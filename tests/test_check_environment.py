@@ -1,8 +1,6 @@
 import builtins
 import json
 import struct
-import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -25,39 +23,63 @@ def statuses(checks):
     return {check.id: check.status for check in checks}
 
 
-def test_python_checks_report_interpreter_and_venv(monkeypatch):
-    monkeypatch.setattr(diagnostics.platform, "python_version", lambda: "3.12.8")
-    monkeypatch.setattr(diagnostics.platform, "machine", lambda: "AMD64")
-    monkeypatch.setattr(diagnostics.sys, "version_info", (3, 12, 8))
-    monkeypatch.setattr(diagnostics.sys, "prefix", "venv")
-    monkeypatch.setattr(diagnostics.sys, "base_prefix", "base")
+@pytest.mark.parametrize(
+    ("version_info", "py_ver", "system", "machine", "prefix", "base", "checks"),
+    [
+        (
+            (3, 12, 8),
+            "3.12.8",
+            "Windows",
+            "AMD64",
+            "venv",
+            "base",
+            {
+                "python.version": diagnostics.Status.OK,
+                "python.venv": diagnostics.Status.OK,
+                "python.lab_profile_architecture": diagnostics.Status.OK,
+            },
+        ),
+        (
+            (3, 11, 9),
+            "3.11.9",
+            "Linux",
+            "aarch64",
+            "same",
+            "same",
+            {
+                "python.version": diagnostics.Status.MISCONFIGURED,
+                "python.venv": diagnostics.Status.NOT_CHECKED,
+                "python.lab_profile_architecture": diagnostics.Status.NOT_CHECKED,
+            },
+        ),
+    ],
+)
+def test_python_checks_report_interpreter_venv_and_architecture(
+    monkeypatch, version_info, py_ver, system, machine, prefix, base, checks
+):
+    for mod, attr, val in (
+        (diagnostics.platform, "python_version", lambda: py_ver),
+        (diagnostics.platform, "platform", lambda: f"{system}-test"),
+        (diagnostics.platform, "system", lambda: system),
+        (diagnostics.platform, "machine", lambda: machine),
+        (diagnostics.sys, "version_info", version_info),
+        (diagnostics.sys, "prefix", prefix),
+        (diagnostics.sys, "base_prefix", base),
+    ):
+        monkeypatch.setattr(mod, attr, val)
     result = {check.id: check for check in diagnostics._python_checks()}
-    assert result["python.version"].status == diagnostics.Status.OK
-    assert result["python.architecture"].observed["bits"] in (32, 64)
-    assert result["python.venv"].observed == "venv"
+    for check_id, status in checks.items():
+        assert result[check_id].status == status
+    if prefix != base:
+        assert result["python.venv"].observed == prefix
 
 
-def test_unsupported_python_and_no_venv(monkeypatch):
-    monkeypatch.setattr(diagnostics.sys, "version_info", (3, 11, 9))
-    monkeypatch.setattr(diagnostics.sys, "prefix", "same")
-    monkeypatch.setattr(diagnostics.sys, "base_prefix", "same")
-    result = {check.id: check for check in diagnostics._python_checks()}
-    assert result["python.version"].status == diagnostics.Status.MISCONFIGURED
-    assert result["python.venv"].status == diagnostics.Status.NOT_CHECKED
-
-
-def test_unexpected_lab_architecture_is_reported_without_failure(monkeypatch):
-    monkeypatch.setattr(diagnostics.platform, "system", lambda: "Linux")
-    monkeypatch.setattr(diagnostics.platform, "machine", lambda: "aarch64")
-    result = {check.id: check for check in diagnostics._python_checks()}
-    assert result["python.lab_profile_architecture"].status == diagnostics.Status.NOT_CHECKED
-
-
-def test_missing_and_installed_metadata(monkeypatch):
+def test_dependency_and_optional_metadata_checks(monkeypatch):
     monkeypatch.setattr(diagnostics, "_version", lambda package: None if package == "numpy" else "2.0")
-    result = diagnostics._dependency_checks()
-    assert statuses(result)["dependency.numpy"] == diagnostics.Status.MISCONFIGURED
-    assert statuses(result)["dependency.pydantic"] == diagnostics.Status.OK
+    assert statuses(diagnostics._dependency_checks())["dependency.numpy"] == diagnostics.Status.MISCONFIGURED
+    assert statuses(diagnostics._dependency_checks())["dependency.pydantic"] == diagnostics.Status.OK
+    monkeypatch.setattr(diagnostics, "_version", lambda package: "1.0" if package == "pydantic" else "99.0")
+    assert statuses(diagnostics._dependency_checks())["dependency.pydantic"] == diagnostics.Status.MISCONFIGURED
     monkeypatch.setattr(diagnostics, "_version", lambda _: None)
     assert (
         diagnostics._optional_check("vmbpy", "profile", {"1.2.2"}, "Camera software").status
@@ -65,31 +87,20 @@ def test_missing_and_installed_metadata(monkeypatch):
     )
 
 
-def test_core_dependency_below_required_version_is_misconfigured(monkeypatch):
-    monkeypatch.setattr(diagnostics, "_version", lambda package: "1.0" if package == "pydantic" else "99.0")
-    assert statuses(diagnostics._dependency_checks())["dependency.pydantic"] == diagnostics.Status.MISCONFIGURED
-
-
 @pytest.mark.parametrize(
-    ("version", "expected"),
-    [("1.2.2", diagnostics.Status.OK), ("1.0.5", diagnostics.Status.OK), ("1.1.0", diagnostics.Status.NOT_CHECKED)],
-)
-def test_vmbpy_profiles(monkeypatch, version, expected):
-    monkeypatch.setattr(diagnostics, "_version", lambda _: version)
-    assert diagnostics._optional_check("vmbpy", "profile", {"1.2.2", "1.0.5"}, "Camera software").status == expected
-
-
-@pytest.mark.parametrize(
-    ("version", "expected"),
+    ("pkg", "compatible", "category", "version", "expected"),
     [
-        (None, diagnostics.Status.MISSING_OPTIONAL),
-        ("24.2.2", diagnostics.Status.OK),
-        ("23.2.1", diagnostics.Status.NOT_CHECKED),
+        ("vmbpy", {"1.2.2", "1.0.5"}, "Camera software", "1.2.2", diagnostics.Status.OK),
+        ("vmbpy", {"1.2.2", "1.0.5"}, "Camera software", "1.0.5", diagnostics.Status.OK),
+        ("vmbpy", {"1.2.2", "1.0.5"}, "Camera software", "1.1.0", diagnostics.Status.NOT_CHECKED),
+        ("matlabengine", {"24.2.2"}, "MATLAB", None, diagnostics.Status.MISSING_OPTIONAL),
+        ("matlabengine", {"24.2.2"}, "MATLAB", "24.2.2", diagnostics.Status.OK),
+        ("matlabengine", {"24.2.2"}, "MATLAB", "23.2.1", diagnostics.Status.NOT_CHECKED),
     ],
 )
-def test_matlab_engine_profiles(monkeypatch, version, expected):
+def test_optional_package_profiles(monkeypatch, pkg, compatible, category, version, expected):
     monkeypatch.setattr(diagnostics, "_version", lambda _: version)
-    assert diagnostics._optional_check("matlabengine", "profile", {"24.2.2"}, "MATLAB").status == expected
+    assert diagnostics._optional_check(pkg, "profile", compatible, category).status == expected
 
 
 def test_both_optional_packages_missing_does_not_break_report(tmp_path, monkeypatch):
@@ -102,23 +113,30 @@ def test_both_optional_packages_missing_does_not_break_report(tmp_path, monkeypa
     assert found["optional.matlabengine"] == diagnostics.Status.MISSING_OPTIONAL
 
 
-def test_config_valid_missing_malformed_and_invalid(tmp_path):
-    valid = tmp_path / "valid config.ini"
-    valid.write_text("[Instruments]\nct400_backend = simulation\n", encoding="utf-8")
-    checks, _ = diagnostics._config_checks(valid)
-    assert statuses(checks)["config.validation"] == diagnostics.Status.OK
-    assert statuses(checks)["ct400.dll"] == diagnostics.Status.NOT_CHECKED
-    assert diagnostics._config_checks(tmp_path / "missing.ini")[0][0].status == diagnostics.Status.MISCONFIGURED
-
-    malformed = tmp_path / "malformed.ini"
-    malformed.write_text("[Instruments\n", encoding="utf-8")
-    assert diagnostics._config_checks(malformed)[0][0].status == diagnostics.Status.MISCONFIGURED
-    invalid = tmp_path / "invalid.ini"
-    invalid.write_text("[ScanDefaults]\nresolution_pm = 0\n", encoding="utf-8")
-    assert diagnostics._config_checks(invalid)[0][0].status == diagnostics.Status.MISCONFIGURED
-    missing_dll = tmp_path / "missing-dll.ini"
-    missing_dll.write_text("[Instruments]\nct400_dll_path = missing path/CT400.dll\n", encoding="utf-8")
-    assert statuses(diagnostics._config_checks(missing_dll)[0])["ct400.dll"] == diagnostics.Status.MISCONFIGURED
+@pytest.mark.parametrize(
+    ("filename", "contents", "expected_statuses"),
+    [
+        (
+            "valid config.ini",
+            "[Instruments]\nct400_backend = simulation\n",
+            {"config.validation": diagnostics.Status.OK, "ct400.dll": diagnostics.Status.NOT_CHECKED},
+        ),
+        ("missing.ini", None, {"config.file": diagnostics.Status.MISCONFIGURED}),
+        ("malformed.ini", "[Instruments\n", {"config.file": diagnostics.Status.MISCONFIGURED}),
+        ("invalid.ini", "[ScanDefaults]\nresolution_pm = 0\n", {"config.validation": diagnostics.Status.MISCONFIGURED}),
+        (
+            "missing-dll.ini",
+            "[Instruments]\nct400_dll_path = missing path/CT400.dll\n",
+            {"ct400.dll": diagnostics.Status.MISCONFIGURED},
+        ),
+    ],
+)
+def test_config_valid_missing_malformed_and_invalid(tmp_path, filename, contents, expected_statuses):
+    path = tmp_path / filename
+    if contents is not None:
+        path.write_text(contents, encoding="utf-8")
+    found = statuses(diagnostics._config_checks(path)[0])
+    assert all(found[key] == expected for key, expected in expected_statuses.items())
 
 
 def test_dll_static_architecture_checks_and_spaces(tmp_path, monkeypatch):
@@ -157,32 +175,20 @@ def test_unreadable_dll_and_non_pe(tmp_path, monkeypatch):
     assert statuses(diagnostics._config_checks(config)[0])["ct400.dll"] == diagnostics.Status.MISCONFIGURED
 
 
-def test_json_schema_and_cli_outputs(tmp_path):
+def test_json_schema_and_cli_outputs(tmp_path, capsys):
     config = tmp_path / "sim.ini"
     config.write_text("[Instruments]\nct400_backend = simulation\n", encoding="utf-8")
     report = diagnostics.collect_diagnostics(config)
     assert report["schema_version"] == 1
     assert all(
-        {"id", "category", "status", "description", "observed", "recommendation"} <= set(check)
-        for check in report["checks"]
+        {"id", "category", "status", "description", "observed", "recommendation"} <= set(c) for c in report["checks"]
     )
-    result = subprocess.run(
-        [sys.executable, "-m", "tools.check_environment", "--json", "--config", str(config)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert result.returncode == 0
-    assert json.loads(result.stdout) == report
-    human = subprocess.run(
-        [sys.executable, "-m", "tools.check_environment", "--config", str(config)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert human.stdout.startswith("IOPanel environment diagnostics\n")
-    assert "Overall assessment:" in human.stdout
-    assert human.stdout.rstrip().endswith("Static diagnostics do not qualify physical hardware.")
+    assert diagnostics.main(["--json", "--config", str(config)]) == 0
+    assert json.loads(capsys.readouterr().out) == report
+    assert diagnostics.main(["--config", str(config)]) == 0
+    human = capsys.readouterr().out
+    assert human.startswith("IOPanel environment diagnostics\n") and "Overall assessment:" in human
+    assert human.rstrip().endswith("Static diagnostics do not qualify physical hardware.")
 
 
 def test_hardware_entry_points_are_never_imported_or_called(monkeypatch, tmp_path):

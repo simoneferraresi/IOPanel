@@ -1,4 +1,4 @@
-"""M4-E2A pure Python device-lease protocol; never starts an instrument."""
+"""Pure Python device-lease registry and synchronized owner acknowledgment tests; never starts an instrument."""
 
 from __future__ import annotations
 
@@ -16,11 +16,20 @@ from logic.device_lease_registry import (
     DeviceResource,
     LeaseState,
 )
+from logic.synchronized_owner_leases import SynchronizedOwnerLeases
+
+# =============================================================================
+# 1. Atomic Multi-Resource Lease Registry
+# =============================================================================
 
 
-def test_atomic_multi_resource_reservation_and_disjoint_owners():
+def test_atomic_multi_resource_reservation_disjoint_owners_and_no_partial_claim():
     registry = DeviceLeaseRegistry()
     ct = registry.acquire("ct400-monitor", (DeviceResource.CT400,))
+    with pytest.raises(DeviceBusyError, match="ct400"):
+        registry.acquire("partial-attempt", (DeviceResource.CT400, DeviceResource.PM5020))
+    # Failed multi-device acquisition must leave PM5020 unclaimed.
+    assert registry.snapshot()[1].owner is None
     pm = registry.acquire("pm-monitor", (DeviceResource.PM5020,))
     with pytest.raises(DeviceBusyError, match="ct400"):
         registry.acquire("coordinated", (DeviceResource.CT400, DeviceResource.PM5020))
@@ -32,17 +41,6 @@ def test_atomic_multi_resource_reservation_and_disjoint_owners():
     assert all(item.owner == "coordinated" for item in registry.snapshot())
     registry.release(joined, operations_complete=True)
     assert all(item.owner is None for item in registry.snapshot())
-
-
-def test_failed_multi_device_request_does_not_partially_claim_resources():
-    registry = DeviceLeaseRegistry()
-    ct = registry.acquire("existing", (DeviceResource.CT400,))
-    with pytest.raises(DeviceBusyError):
-        registry.acquire("new", (DeviceResource.CT400, DeviceResource.PM5020))
-    assert registry.snapshot()[1].owner is None
-    pm = registry.acquire("pm-only", (DeviceResource.PM5020,))
-    registry.release(ct, operations_complete=True)
-    registry.release(pm, operations_complete=True)
 
 
 def test_complete_acknowledgement_required_and_stale_tokens_cannot_release():
@@ -97,6 +95,8 @@ def test_recovery_confirmation_cannot_bypass_normal_completed_reservation():
     lease = registry.acquire("normal", (DeviceResource.CT400,))
     with pytest.raises(DeviceLeaseError, match="Only an uncertain"):
         registry.confirm_recovery(lease, operator_confirmed=True)
+    with pytest.raises(ValueError, match="reason"):
+        registry.mark_uncertain(lease, " ")
     registry.release(lease, operations_complete=True)
 
 
@@ -118,14 +118,6 @@ def test_invalid_lease_requests_are_rejected_without_reserving(owner, resources,
     assert all(entry.owner is None for entry in registry.snapshot())
 
 
-def test_uncertain_reason_required():
-    registry = DeviceLeaseRegistry()
-    lease = registry.acquire("capture", (DeviceResource.PM5020,))
-    with pytest.raises(ValueError, match="reason"):
-        registry.mark_uncertain(lease, " ")
-    registry.release(lease, operations_complete=True)
-
-
 def test_parallel_claim_race_has_exactly_one_success():
     registry = DeviceLeaseRegistry()
     barrier = Barrier(8)
@@ -144,3 +136,97 @@ def test_parallel_claim_race_has_exactly_one_success():
     assert all(item.lease_sequence == winning[0].sequence for item in registry.snapshot())
     registry.release(winning[0], operations_complete=True)
     assert all(item.lease_sequence is None for item in registry.snapshot())
+
+
+# =============================================================================
+# 2. Synchronized Owner Leases & Arm-Before-Scan Gate
+# =============================================================================
+
+
+def test_reserve_claims_both_resources_atomically():
+    registry = DeviceLeaseRegistry()
+    protocol = SynchronizedOwnerLeases(registry)
+    blocked = registry.acquire("monitor", (DeviceResource.PM5020,))
+    with pytest.raises(DeviceBusyError):
+        protocol.reserve(ct400_generation=1, pm5020_generation=1)
+    assert registry.snapshot()[0].owner is None
+    registry.release(blocked, operations_complete=True)
+    request = protocol.reserve(ct400_generation=3, pm5020_generation=4)
+    assert all(entry.lease_sequence == request.lease.sequence for entry in registry.snapshot())
+
+
+def test_arm_must_precede_ct400_start_even_after_ct400_owner_acks():
+    protocol = SynchronizedOwnerLeases(DeviceLeaseRegistry())
+    request = protocol.reserve(ct400_generation=5, pm5020_generation=6)
+    assert protocol.acknowledge_ct400_ready(request, generation=5)
+    assert not protocol.may_start_ct400(request)
+    with pytest.raises(DeviceLeaseError, match="quiescence"):
+        protocol.acknowledge_pm_armed(request, generation=6)
+    assert protocol.acknowledge_pm_quiesced(request, generation=6)
+    assert protocol.acknowledge_pm_armed(request, generation=6)
+    assert protocol.may_start_ct400(request)
+
+
+def _ack_both_complete(protocol, request, *, ct_gen: int, pm_gen: int) -> None:
+    protocol.acknowledge_ct400_complete(request, generation=ct_gen)
+    protocol.acknowledge_pm_complete(request, generation=pm_gen)
+
+
+def test_pending_cancellation_does_not_release_or_allow_scan_start():
+    registry = DeviceLeaseRegistry()
+    protocol = SynchronizedOwnerLeases(registry)
+    request = protocol.reserve(ct400_generation=5, pm5020_generation=6)
+    protocol.acknowledge_ct400_ready(request, generation=5)
+    protocol.acknowledge_pm_quiesced(request, generation=6)
+    protocol.acknowledge_pm_armed(request, generation=6)
+    assert protocol.cancel(request) and not protocol.may_start_ct400(request)
+    with pytest.raises(DeviceBusyError):
+        registry.acquire("other", (DeviceResource.PM5020,))
+    with pytest.raises(DeviceLeaseError, match="Both instrument owners"):
+        protocol.release_after_cleanup(request)
+    _ack_both_complete(protocol, request, ct_gen=5, pm_gen=6)
+    protocol.release_after_cleanup(request)
+    assert all(item.owner is None for item in registry.snapshot())
+
+
+def test_stale_generation_and_request_callbacks_cannot_unlock_devices():
+    protocol = SynchronizedOwnerLeases(DeviceLeaseRegistry())
+    first = protocol.reserve(ct400_generation=5, pm5020_generation=6)
+    assert not protocol.acknowledge_pm_quiesced(first, generation=7)
+    assert not protocol.acknowledge_ct400_complete(first, generation=4) and not protocol.acknowledge_pm_complete(
+        first, generation=7
+    )
+    with pytest.raises(DeviceLeaseError, match="Both"):
+        protocol.release_after_cleanup(first)
+    _ack_both_complete(protocol, first, ct_gen=5, pm_gen=6)
+    protocol.release_after_cleanup(first)
+    second = protocol.reserve(ct400_generation=5, pm5020_generation=6)
+    assert second.request_id != first.request_id
+    assert not protocol.acknowledge_ct400_complete(first, generation=5) and not protocol.cancel(first)
+    with pytest.raises(DeviceLeaseError, match="Stale"):
+        protocol.release_after_cleanup(first)
+    assert protocol.active_request is second
+
+
+def test_timeout_quarantines_both_until_explicit_operator_recovery():
+    registry = DeviceLeaseRegistry()
+    protocol = SynchronizedOwnerLeases(registry)
+    request = protocol.reserve(ct400_generation=0, pm5020_generation=0)
+    protocol.quarantine(request, "owner callback timed out")
+    assert all(snapshot.state is LeaseState.UNCERTAIN for snapshot in registry.snapshot())
+    _ack_both_complete(protocol, request, ct_gen=0, pm_gen=0)
+    with pytest.raises(DeviceRecoveryRequired):
+        protocol.release_after_cleanup(request)
+    with pytest.raises(DeviceBusyError):
+        registry.acquire("new", (DeviceResource.CT400,))
+    assert not protocol.may_start_ct400(request)
+    with pytest.raises(DeviceRecoveryRequired):
+        protocol.confirm_operator_recovery(request)
+    protocol.confirm_operator_recovery(request, operator_confirmed=True)
+    assert protocol.active_request is None and all(snapshot.owner is None for snapshot in registry.snapshot())
+
+
+@pytest.mark.parametrize("ct,pm", [(-1, 0), (0, -1), (True, 0), (0, "1")])
+def test_generation_input_validation(ct, pm):
+    with pytest.raises(ValueError):
+        SynchronizedOwnerLeases(DeviceLeaseRegistry()).reserve(ct400_generation=ct, pm5020_generation=pm)

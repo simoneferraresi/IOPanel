@@ -13,26 +13,28 @@ def native_window_roots(app):
     )
 
 
-def close_native_widget(widget, qtbot):
+def close_native_widget(widget, qtbot, *, timeout=5000):
     # QWidget.close can refuse while a real worker owns resources. pytest-qt
     # 4.5 otherwise posts deleteLater even for that refused close. Wait for the
     # actual accepted close; never destroy a running worker's owning window.
     qtbot.waitUntil(
         lambda: not shiboken6.isValid(widget) or QWidget.close(widget),
-        timeout=5000,
+        timeout=timeout,
     )
 
 
-def release_native_windows(app, previous, qtbot):
+def release_native_windows(app, previous, qtbot_or_factory):
     previous_ids = {id(widget) for widget in previous if shiboken6.isValid(widget)}
     created = [widget for widget in native_window_roots(app) if id(widget) not in previous_ids]
-    # Closing the application owner first normally releases its floating menus
-    # and dialogs too. Re-check validity before touching the remaining snapshot.
-    created.sort(key=lambda widget: isinstance(widget, QMainWindow), reverse=True)
-    for widget in created:
-        if shiboken6.isValid(widget):
-            close_native_widget(widget, qtbot)
+    if created:
+        qtbot = qtbot_or_factory() if callable(qtbot_or_factory) else qtbot_or_factory
+        # Closing the application owner first normally releases its floating menus
+        # and dialogs too. Re-check validity before touching the remaining snapshot.
+        created.sort(key=lambda widget: isinstance(widget, QMainWindow), reverse=True)
+        for widget in created:
             if shiboken6.isValid(widget):
-                widget.deleteLater()
+                close_native_widget(widget, qtbot)
+                if shiboken6.isValid(widget):
+                    widget.deleteLater()
     app.processEvents()
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)

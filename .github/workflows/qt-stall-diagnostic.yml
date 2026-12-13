@@ -46,7 +46,7 @@ jobs:
       - name: Run supervised native Qt stress
         shell: pwsh
         run: >-
-          uv run --no-sync python tools/qt_stall_stress_supervisor.py
+          uv run --no-sync python -m tools.qt_stall_stress_supervisor
           --output qt-stall-artifacts
           --cycles ${{ inputs.cycles }}
           --timeout-seconds ${{ inputs.timeout_seconds }}

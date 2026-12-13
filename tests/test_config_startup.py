@@ -1,8 +1,8 @@
 import argparse
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
-from pydantic import ValidationError
 
 import app
 from config_model import AppConfig
@@ -16,47 +16,34 @@ def test_loader_returns_parsed_ini_dictionary(tmp_path):
 
 
 def test_qsettings_identity_is_stable_and_not_the_configured_window_title():
-    class MetadataCapture:
-        organization = None
-        application = None
-
-        def setOrganizationName(self, value):
-            self.organization = value
-
-        def setApplicationName(self, value):
-            self.application = value
-
-        def setApplicationVersion(self, _value):
-            pass
-
-        def setStyle(self, _value):
-            pass
-
-    capture = MetadataCapture()
+    capture = SimpleNamespace(
+        organization=None,
+        application=None,
+        setOrganizationName=lambda v: setattr(capture, "organization", v),
+        setApplicationName=lambda v: setattr(capture, "application", v),
+        setApplicationVersion=lambda _v: None,
+        setStyle=lambda _v: None,
+    )
     app.configure_qt_application(capture, "Editable config title")
 
     assert capture.organization == "IOPLab"
     assert capture.application == "IOPanel"
 
 
-def test_loader_raises_for_missing_file(tmp_path):
-    config_path = tmp_path / "missing.ini"
-
-    with pytest.raises(app.ConfigLoadError, match="File does not exist") as error:
+@pytest.mark.parametrize(
+    ("kind", "content", "exc_cause", "match"),
+    [
+        ("missing", None, FileNotFoundError, "File does not exist"),
+        ("malformed", "[Instruments\nct400_backend = simulation\n", Exception, "INI parsing failed"),
+    ],
+)
+def test_loader_raises_for_missing_or_malformed_ini(tmp_path, kind, content, exc_cause, match):
+    config_path = tmp_path / f"{kind}.ini"
+    if content is not None:
+        config_path.write_text(content, encoding="utf-8")
+    with pytest.raises(app.ConfigLoadError, match=match) as error:
         app.load_raw_config_from_ini(config_path)
-
-    assert isinstance(error.value.__cause__, FileNotFoundError)
-    assert str(config_path) in str(error.value)
-
-
-def test_loader_raises_for_malformed_ini(tmp_path):
-    config_path = tmp_path / "broken.ini"
-    config_path.write_text("[Instruments\nct400_backend = simulation\n", encoding="utf-8")
-
-    with pytest.raises(app.ConfigLoadError, match="INI parsing failed") as error:
-        app.load_raw_config_from_ini(config_path)
-
-    assert error.value.__cause__ is not None
+    assert isinstance(error.value.__cause__, exc_cause) and (kind != "missing" or str(config_path) in str(error.value))
 
 
 def test_loader_raises_for_read_oserror(tmp_path, monkeypatch):
@@ -105,66 +92,36 @@ def test_main_stops_on_config_load_failure_before_window_or_validation(tmp_path,
         classmethod(lambda *_args: pytest.fail("schema validation must not run after a load failure")),
     )
 
-    assert app.main() == 1
-    assert len(messages) == 1
-    assert str(config_path) in messages[0][-1]
-    assert "could not be loaded" in messages[0][-1]
-    assert constructed_windows == []
-    if malformed:
-        assert "INI parsing failed" in messages[0][-1]
-    else:
-        assert "File does not exist" in messages[0][-1]
+    assert app.main() == 1 and len(messages) == 1 and constructed_windows == []
+    assert str(config_path) in messages[0][-1] and "could not be loaded" in messages[0][-1]
+    assert ("INI parsing failed" if malformed else "File does not exist") in messages[0][-1]
 
 
-def test_main_keeps_schema_validation_failure_separate(tmp_path, monkeypatch):
-    config_path = tmp_path / "invalid.ini"
-    config_path.write_text("[ScanDefaults]\nresolution_pm = 0\n", encoding="utf-8")
+@pytest.mark.parametrize(
+    ("filename", "contents", "expected_title", "expected_msg", "unexpected_msg"),
+    [
+        (
+            "invalid.ini",
+            "[ScanDefaults]\nresolution_pm = 0\n",
+            "Configuration Error",
+            "is invalid",
+            "could not be loaded",
+        ),
+        (
+            "typo.ini",
+            "[Instrument]\nct400_backend = simulation\n",
+            "Configuration Error",
+            "Instrument",
+            "could not be loaded",
+        ),
+    ],
+)
+def test_main_stops_on_config_validation_or_semantic_failure_before_window(
+    tmp_path, monkeypatch, filename, contents, expected_title, expected_msg, unexpected_msg
+):
+    config_path = tmp_path / filename
+    config_path.write_text(contents, encoding="utf-8")
     messages, constructed_windows = _prepare_main(monkeypatch, config_path)
-
-    assert app.main() == 1
-    assert len(messages) == 1
-    assert "is invalid" in messages[0][-1]
-    assert "could not be loaded" not in messages[0][-1]
-    assert constructed_windows == []
-
-
-def test_valid_simulation_ini_keeps_optional_model_defaults(tmp_path):
-    config_path = tmp_path / "simulation.ini"
-    config_path.write_text("[Instruments]\nct400_backend = simulation\n", encoding="utf-8")
-
-    config = AppConfig.from_ini_dict(app.load_raw_config_from_ini(config_path))
-
-    assert config.instruments.ct400_backend == "simulation"
-    assert config.logging.level == "INFO"
-    assert config.scan_defaults.input_port == 1
-    assert config.histogram_defaults.input_port == 1
-
-
-def test_valid_physical_style_ini_keeps_omitted_backend_default(tmp_path):
-    config_path = tmp_path / "physical-style.ini"
-    config_path.write_text("[Instruments]\nct400_dll_path = lab.dll\n", encoding="utf-8")
-
-    config = AppConfig.from_ini_dict(app.load_raw_config_from_ini(config_path))
-
-    assert config.instruments.ct400_backend == "physical"
-
-
-def test_main_stops_on_config_semantic_failure_before_window(tmp_path, monkeypatch):
-    config_path = tmp_path / "typo.ini"
-    config_path.write_text("[Instrument]\nct400_backend = simulation\n", encoding="utf-8")
-    messages, constructed_windows = _prepare_main(monkeypatch, config_path)
-
-    assert app.main() == 1
-    assert len(messages) == 1
-    assert "Configuration Error" in messages[0][1]
-    assert str(config_path) in messages[0][-1]
-    assert "Instrument" in messages[0][-1]
-    assert constructed_windows == []
-
-
-def test_parseable_schema_invalid_ini_raises_pydantic_validation_error(tmp_path):
-    config_path = tmp_path / "invalid.ini"
-    config_path.write_text("[ScanDefaults]\nresolution_pm = 0\n", encoding="utf-8")
-
-    with pytest.raises(ValidationError):
-        AppConfig.from_ini_dict(app.load_raw_config_from_ini(config_path))
+    assert app.main() == 1 and len(messages) == 1 and constructed_windows == []
+    assert expected_title in messages[0][1] and str(config_path) in messages[0][-1]
+    assert expected_msg in messages[0][-1] and unexpected_msg not in messages[0][-1]

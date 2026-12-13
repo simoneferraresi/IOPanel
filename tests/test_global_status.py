@@ -1,3 +1,4 @@
+from hardware.pm5020_types import PM5020State
 from logic.matlab_engine_manager import MatlabEngineState
 from ui.global_status import (
     CameraStatus,
@@ -5,6 +6,7 @@ from ui.global_status import (
     format_cameras_status,
     format_ct400_status,
     format_matlab_status,
+    format_pm5020_status,
 )
 from ui.main_window import CT400OperationState, CT400Status
 
@@ -56,3 +58,17 @@ def test_matlab_and_activity_status_cover_full_lifecycle():
     }
     for operation, expected in operations.items():
         assert format_activity_status(operation).text == expected
+
+
+def test_pm5020_status_formatter_maps_errors_and_physical_states():
+    physical = format_pm5020_status(
+        PM5020State.IDLE, activity="Connected / idle", simulated=False, resource="USB0::SERIAL::INSTR"
+    )
+    assert physical.text == "PM5020: Ready"
+    assert "USB0::SERIAL::INSTR" in physical.tooltip
+    assert physical.state == "ready"
+    error = format_pm5020_status(PM5020State.ERROR, activity="Recovery required", simulated=False, resource="")
+    assert error.state == "error"
+    assert error.text == "PM5020: Error"
+    simulated = format_pm5020_status(PM5020State.IDLE, activity="Monitoring", simulated=True, resource="")
+    assert simulated.text == "PM5020: SIMULATED"

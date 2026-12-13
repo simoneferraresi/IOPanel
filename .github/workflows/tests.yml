@@ -50,7 +50,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [core, camera, plot]
+        group: [pure, core, instruments, camera, plot]
     name: pytest / ${{ matrix.group }}
     steps:
       - uses: actions/checkout@v7.0.1

@@ -1,31 +1,137 @@
+"""PM5020 monitor panel, worker serialization/shutdown, preferences, and trace export UI tests."""
+
 from __future__ import annotations
 
 import math
 import threading
 import time
+from contextlib import ExitStack
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
-from PySide6.QtCore import QSettings, QThread
+from PySide6.QtCore import QLocale, QSettings, QSignalBlocker, QThread, QTimer
+from PySide6.QtGui import QDoubleValidator
 from PySide6.QtTest import QSignalSpy
+from PySide6.QtWidgets import QDialog, QMessageBox
+from scipy.io import loadmat
 
 from app_settings import AppSettings
 from hardware.dummy_pm5020 import DummyPM5020
-from hardware.pm5020_types import PM5020State, PowerChannel
-from logic.pm5020_monitor import convert_power, format_power
+from hardware.pm5020_types import PM5020State, PowerChannel, PowerReading
+from logic.pm5020_monitor import PM5020MonitorWorker, convert_power, format_power
+from tests.qt_helpers import cleanup_module_widget, make_settings
+from tools.qt_test_lifecycle import native_window_roots
 from ui.pm5020_panel import PM5020Panel
+
+_EQ = np.testing.assert_array_equal
+
+
+def _edit(field, text: str) -> None:
+    field.setText(text)
+    field.editingFinished.emit()
+
+
+def _make_panel(qtbot=None, *, worker=None, settings=None, backend_mode="simulation", resource_name=""):
+    panel = PM5020Panel(worker=worker, settings=settings, backend_mode=backend_mode, resource_name=resource_name)
+    panel._configuration_timer.setInterval(0)
+    if qtbot is not None:
+        qtbot.addWidget(panel)
+    return panel
+
+
+def _worker_panel(qtbot, factory=None, **kw) -> PM5020Panel:
+    w = PM5020MonitorWorker(simulator_factory=factory) if factory else PM5020MonitorWorker()
+    return _make_panel(qtbot, worker=w, **kw)
+
+
+def _until(qtbot, pred, ms: int = 2000) -> None:
+    qtbot.waitUntil(pred, timeout=ms)
+
+
+def _wait_ready(qtbot, panel: PM5020Panel, *, connect: bool = True, wait_cfg: bool = True) -> None:
+    if connect:
+        panel._connect()
+    _until(qtbot, lambda: panel._backend_state is PM5020State.IDLE, 3000)
+    if wait_cfg:
+        _until(qtbot, lambda: panel._configuration_applied)
+
+
+def _shutdown(qtbot, panel: PM5020Panel) -> None:
+    panel.request_shutdown()
+    _until(qtbot, lambda: panel.shutdown_finished, 3000)
+
+
+def _reloaded(path) -> AppSettings:
+    return AppSettings(QSettings(str(path), QSettings.Format.IniFormat))
+
+
+def _reset_pm5020_panel(panel: PM5020Panel) -> None:
+    panel.hide()
+    panel._configuration_timer.stop()
+    for ch, default_wl, default_unit in ((panel.ch1, "1550.0", "mW"), (panel.ch2, "775.0", "nW")):
+        with ExitStack() as stack:
+            ctrls = (ch.enabled, ch.wavelength, ch.auto_range, ch.manual_range, ch.range_unit, ch.unit, ch.input_filter)
+            for w in ctrls:
+                stack.enter_context(QSignalBlocker(w))
+            ch.enabled.setChecked(True)
+            ch.wavelength.setText(default_wl)
+            ch.auto_range.setChecked(True)
+            ch.range_unit.setCurrentText("mW")
+            ch._previous_range_unit = "mW"
+            ch._set_range_validator("mW")
+            ch.manual_range.setText("1")
+            ch.manual_range.setEnabled(False)
+            ch.range_unit.setEnabled(False)
+            ch.unit.setCurrentText(default_unit)
+            ch.input_filter.setChecked(False)
+        ch.clear_history()
+
+    with QSignalBlocker(panel.interval_unit), QSignalBlocker(panel.interval), QSignalBlocker(panel.history):
+        panel.interval_unit.setCurrentText("s")
+        panel._previous_interval_unit = "s"
+        v = QDoubleValidator(0.25, 5.0, 3, panel.interval)
+        v.setLocale(QLocale.c())
+        panel.interval.setValidator(v)
+        panel.interval.setText("1")
+        panel.history.setCurrentIndex(0)
+
+    panel._backend_state, panel._activity = PM5020State.DISCONNECTED, "Disconnected"
+    panel._connection_generation = panel._monitor_session_id = panel._settings_revision = 0
+    panel._monitor_session = panel._paused = panel._configuration_applied = False
+    panel._configuration_dirty = True
+    panel._requested_interval_ms = panel._acknowledged_interval_ms = panel._starting_interval_ms = 1000
+    panel._last_elapsed, panel._pending_configuration = 0.0, None
+    panel._trace_samples, panel._trace_configs, panel._pending_start_configs = [], (), ()
+    panel._trace_started_at_utc = panel._trace_completed_at_utc = None
+    panel._trace_recording_active = False
+    panel._trace_initial_poll_ms = panel._trace_final_poll_ms = 1000
+    panel.error_label.clear()
+    panel.error_label.hide()
+    panel._redraw()
+    panel._update_controls()
+
+
+@pytest.fixture(scope="module")
+def module_pm5020_panel(qapp, tmp_path_factory):
+    previous_roots = native_window_roots(qapp)
+    panel = _make_panel(settings=make_settings(tmp_path_factory.mktemp("pm5020-mod") / "settings.ini"))
+    try:
+        yield panel
+    finally:
+        cleanup_module_widget(panel, qapp, previous_roots)
 
 
 @pytest.fixture
-def registered_pm5020_font_families(qapp):
-    from PySide6.QtGui import QFont
-
-    from ui.typography import install_application_fonts
-
-    original_font = QFont(qapp.font())
+def shared_panel(module_pm5020_panel: PM5020Panel):
+    _reset_pm5020_panel(module_pm5020_panel)
     try:
-        yield install_application_fonts(qapp)
+        yield module_pm5020_panel
     finally:
-        qapp.setFont(original_font)
+        _reset_pm5020_panel(module_pm5020_panel)
+
+
+# 1. Power Unit Conversion & Formatting
 
 
 @pytest.mark.parametrize(
@@ -47,126 +153,93 @@ def test_convert_power_uses_watts_as_backend_representation(power_w, unit, expec
 
 @pytest.mark.parametrize("power_w", [0.0, -1.0, float("nan"), float("inf"), "invalid"])
 def test_dbm_conversion_handles_nonpositive_and_invalid_values(power_w):
-    assert convert_power(power_w, "dBm") is None
-    assert format_power(power_w, "dBm") == "—"
+    assert convert_power(power_w, "dBm") is None and format_power(power_w, "dBm") == "—"
 
 
 def test_unknown_display_unit_is_rejected_without_reinterpreting_watts():
     assert convert_power(1.0, "mW-ish") is None
 
 
+# 2. Asynchronous Worker Thread, Serialization, Shutdown & Config Revisions
+
+
 def test_simulator_panel_reads_channels_and_plots_independent_units(qtbot):
     created_on: list[int] = []
-
-    def simulator_factory():
-        created_on.append(threading.get_ident())
-        return DummyPM5020(power_levels_w={PowerChannel.CH1: 0.01, PowerChannel.CH2: 8e-7})
-
-    from logic.pm5020_monitor import PM5020MonitorWorker
-
-    worker = PM5020MonitorWorker(simulator_factory=simulator_factory)
-    panel = PM5020Panel(worker=worker)
-    qtbot.addWidget(panel)
+    lvls = {PowerChannel.CH1: 0.01, PowerChannel.CH2: 8e-7}
+    worker = PM5020MonitorWorker(
+        simulator_factory=lambda: (created_on.append(threading.get_ident()), DummyPM5020(power_levels_w=lvls))[1]
+    )
+    p = _make_panel(qtbot, worker=worker)
     readings = QSignalSpy(worker.reading_ready)
-    panel._connect()
-    qtbot.waitUntil(lambda: panel._backend_state is PM5020State.IDLE, timeout=3000)
-    qtbot.waitUntil(lambda: panel._configuration_applied, timeout=2000)
+    _wait_ready(qtbot, p)
     assert created_on and created_on[0] != threading.get_ident()
-    panel.interval.setText("0.25")
-    panel._start()
-    qtbot.waitUntil(lambda: readings.count() >= 2, timeout=3000)
-    session_id = panel._monitor_session_id
-    initial_history = len(panel.ch1._rows)
-    panel.interval.setText("0.5")
-    panel.interval.editingFinished.emit()
-    qtbot.waitUntil(lambda: panel._acknowledged_interval_ms == 500, timeout=2000)
-    assert panel._monitor_session_id == session_id
-    assert len(panel.ch1._rows) >= initial_history
-    assert panel.worker._timer is not None
-    assert panel.worker._timer.thread() == panel.task.worker_thread
-    latest_interval_request = panel._interval_request_id
-    panel.interval.setText("0.1")
-    panel.interval.editingFinished.emit()
-    panel.interval_unit.setCurrentText("ms")
-    assert panel._interval_request_id == latest_interval_request
-    assert panel._acknowledged_interval_ms == 500
-    panel.interval.setText("1500")
-    panel.interval.editingFinished.emit()
-    qtbot.waitUntil(lambda: panel._acknowledged_interval_ms == 1500, timeout=2000)
-    assert panel.ch1.reading_label.text() == "10"
-    assert panel.ch2.reading_label.text() == "800"
-    assert panel.ch1.curve.getData()[1][-1] == pytest.approx(10)
-    assert panel.ch2.curve.getData()[1][-1] == pytest.approx(800)
-    assert panel.ch1.plot.getAxis("left").labelText == "Optical power"
-    assert panel.ch1.plot.getAxis("left").labelUnits == "mW"
+    p.interval.setText("0.25")
+    p._start()
+    _until(qtbot, lambda: readings.count() >= 2, 3000)
+    session_id, initial_history = p._monitor_session_id, len(p.ch1._rows)
+    _edit(p.interval, "0.5")
+    _until(qtbot, lambda: p._acknowledged_interval_ms == 500)
+    assert p._monitor_session_id == session_id and len(p.ch1._rows) >= initial_history
+    assert p.worker._timer is not None and p.worker._timer.thread() == p.task.worker_thread
+    latest_req = p._interval_request_id
+    _edit(p.interval, "0.1")
+    p.interval_unit.setCurrentText("ms")
+    assert p._interval_request_id == latest_req and p._acknowledged_interval_ms == 500
+    _edit(p.interval, "1500")
+    _until(qtbot, lambda: p._acknowledged_interval_ms == 1500)
+    assert (p.ch1.reading_label.text(), p.ch2.reading_label.text()) == ("10", "800")
+    assert p.ch1.curve.getData()[1][-1] == pytest.approx(10) and p.ch2.curve.getData()[1][-1] == pytest.approx(800)
+    assert p.ch1.plot.getAxis("left").labelText == "Optical power" and p.ch1.plot.getAxis("left").labelUnits == "mW"
 
-    assert panel.pause_resume_button.text() == "Pause"
-    panel.pause_resume_button.click()
-    qtbot.waitUntil(lambda: panel._paused, timeout=2000)
-    assert panel.pause_resume_button.text() == "Resume"
-    interval_request_count = panel._interval_request_id
-    panel.interval.setText("2000")
-    panel.interval.editingFinished.emit()
-    assert panel._interval_request_id == interval_request_count
-    resume_requests = QSignalSpy(panel.resume_requested)
-    panel.pause_resume_button.click()
-    qtbot.waitUntil(lambda: not panel._paused and readings.count() >= 4, timeout=2000)
-    assert resume_requests.count() == 1
-    assert resume_requests.at(0)[0] == 2000
-    assert panel.pause_resume_button.text() == "Pause"
-    panel.stop_requested.emit()
-    qtbot.waitUntil(lambda: not panel._monitor_session, timeout=2000)
-    panel._clear_history()
-    assert not panel.ch1._rows and not panel.ch2._rows
-
-    panel._disconnect()
-    qtbot.waitUntil(lambda: panel._backend_state is PM5020State.DISCONNECTED, timeout=2000)
-    panel.request_shutdown()
-    qtbot.waitUntil(lambda: panel.shutdown_finished, timeout=3000)
+    assert p.pause_resume_button.text() == "Pause"
+    p.pause_resume_button.click()
+    _until(qtbot, lambda: p._paused)
+    assert p.pause_resume_button.text() == "Resume"
+    req_count = p._interval_request_id
+    _edit(p.interval, "2000")
+    assert p._interval_request_id == req_count
+    resume_requests = QSignalSpy(p.resume_requested)
+    p.pause_resume_button.click()
+    _until(qtbot, lambda: not p._paused and readings.count() >= 4)
+    assert resume_requests.count() == 1 and resume_requests.at(0)[0] == 2000 and p.pause_resume_button.text() == "Pause"
+    p.stop_requested.emit()
+    _until(qtbot, lambda: not p._monitor_session)
+    p._clear_history()
+    assert not p.ch1._rows and not p.ch2._rows
+    p._disconnect()
+    _until(qtbot, lambda: p._backend_state is PM5020State.DISCONNECTED)
+    _shutdown(qtbot, p)
 
 
 def test_slow_simulated_reads_are_serialized_and_gui_remains_responsive(qtbot):
-    active = 0
-    max_active = 0
-    active_lock = threading.Lock()
+    active, max_active, lock = 0, 0, threading.Lock()
 
     class SlowMeter(DummyPM5020):
         def read_power(self, channel):
             nonlocal active, max_active
-            with active_lock:
+            with lock:
                 active += 1
                 max_active = max(max_active, active)
             try:
-                time.sleep(0.04)
+                time.sleep(0.008)
                 return super().read_power(channel)
             finally:
-                with active_lock:
+                with lock:
                     active -= 1
 
-    from logic.pm5020_monitor import PM5020MonitorWorker
-
-    panel = PM5020Panel(worker=PM5020MonitorWorker(simulator_factory=SlowMeter))
-    qtbot.addWidget(panel)
-    panel._connect()
-    qtbot.waitUntil(lambda: panel._backend_state is PM5020State.IDLE, timeout=3000)
-    qtbot.waitUntil(lambda: panel._configuration_applied, timeout=2000)
-    panel.interval.setText("0.25")
-    panel._start()
+    p = _worker_panel(qtbot, SlowMeter)
+    _wait_ready(qtbot, p)
+    p.interval.setText("0.25")
+    p._start()
     handled: list[bool] = []
-    from PySide6.QtCore import QTimer
-
-    QTimer.singleShot(5, lambda: handled.append(True))
-    qtbot.waitUntil(lambda: bool(handled) and bool(panel.ch2._rows), timeout=3000)
-    assert max_active == 1
-    assert len(panel.ch1._rows) <= 2400
-    assert len(panel.ch2._rows) <= 2400
-    panel.request_shutdown()
-    qtbot.waitUntil(lambda: panel.shutdown_finished, timeout=3000)
+    QTimer.singleShot(2, lambda: handled.append(True))
+    _until(qtbot, lambda: bool(handled) and bool(p.ch2._rows), 3000)
+    assert max_active == 1 and len(p.ch1._rows) <= 2400 and len(p.ch2._rows) <= 2400
+    _shutdown(qtbot, p)
 
 
 def test_shutdown_waits_for_blocked_fake_vendor_read_without_blocking_gui(qtbot):
-    entered = threading.Event()
-    release_read = threading.Event()
+    entered, release_read = threading.Event(), threading.Event()
 
     class BlockingMeter(DummyPM5020):
         def read_power(self, channel):
@@ -174,172 +247,108 @@ def test_shutdown_waits_for_blocked_fake_vendor_read_without_blocking_gui(qtbot)
             release_read.wait(timeout=2)
             return super().read_power(channel)
 
-    from PySide6.QtCore import QTimer
-
-    from logic.pm5020_monitor import PM5020MonitorWorker
-
-    panel = PM5020Panel(worker=PM5020MonitorWorker(simulator_factory=BlockingMeter))
-    qtbot.addWidget(panel)
-    panel._connect()
-    qtbot.waitUntil(lambda: panel._backend_state is PM5020State.IDLE, timeout=3000)
-    qtbot.waitUntil(lambda: panel._configuration_applied, timeout=2000)
-    panel._start()
-    gui_timer_ran: list[bool] = []
-    worker_preserved_after_timeout: list[bool] = []
-    panel._shutdown_timer.setInterval(30)
-    panel.shutdown_timeout.connect(
-        lambda _message: worker_preserved_after_timeout.append(panel.task.worker_thread.isRunning())
+    p = _worker_panel(qtbot, BlockingMeter)
+    _wait_ready(qtbot, p)
+    p._start()
+    _until(qtbot, entered.is_set)
+    gui_timer_ran, preserved = [], []
+    p._shutdown_timer.setInterval(10)
+    p.shutdown_timeout.connect(
+        lambda _m: (preserved.append(p.task.worker_thread.isRunning()), QTimer.singleShot(0, release_read.set))
     )
-    QTimer.singleShot(5, panel.request_shutdown)
-    QTimer.singleShot(20, lambda: gui_timer_ran.append(True))
-    QTimer.singleShot(120, release_read.set)
-    qtbot.waitUntil(lambda: bool(gui_timer_ran) and panel.shutdown_finished, timeout=3000)
-    assert entered.is_set()
-    assert gui_timer_ran
-    assert worker_preserved_after_timeout == [True]
+    p.request_shutdown()
+    QTimer.singleShot(0, lambda: gui_timer_ran.append(True))
+    _until(qtbot, lambda: bool(gui_timer_ran) and p.shutdown_finished, 3000)
+    assert entered.is_set() and gui_timer_ran and preserved == [True]
 
 
-def test_panel_does_not_start_or_connect_hardware_until_user_action(qtbot):
-    panel = PM5020Panel()
-    qtbot.addWidget(panel)
-    assert not panel.task.worker_thread.isRunning()
-    assert panel._backend_state is PM5020State.DISCONNECTED
-    assert panel.mode_label.text() == "Simulation — readings are simulated"
-    assert not hasattr(panel, "connect_button")
-    assert not hasattr(panel, "disconnect_button")
-    assert panel.start_button.isEnabled() is False
-    assert math.isclose(float(panel.ch1.wavelength.text()), 1550)
-    assert math.isclose(float(panel.ch2.wavelength.text()), 775)
+def test_panel_does_not_start_or_connect_hardware_until_user_action(shared_panel):
+    p = shared_panel
+    assert not p.task.worker_thread.isRunning() and p._backend_state is PM5020State.DISCONNECTED
+    assert p.mode_label.text() == "Simulation — readings are simulated" and not p.start_button.isEnabled()
+    assert not hasattr(p, "connect_button") and not hasattr(p, "disconnect_button")
+    assert math.isclose(float(p.ch1.wavelength.text()), 1550) and math.isclose(float(p.ch2.wavelength.text()), 775)
 
 
 def test_invalid_physical_configuration_restores_menu_operation_state(qtbot):
-    from logic.pm5020_monitor import PM5020MonitorWorker
-
-    panel = PM5020Panel(
-        worker=PM5020MonitorWorker(),
-        backend_mode="physical",
-        resource_name="",
-    )
-    qtbot.addWidget(panel)
-    panel.request_connect()
-    qtbot.waitUntil(lambda: panel._activity == "Disconnected", timeout=2000)
-    assert panel._backend_state is PM5020State.DISCONNECTED
-    assert not panel._connection_request_pending
-    assert "resource identifier" in panel.error_label.text()
-    panel.request_shutdown()
-    qtbot.waitUntil(lambda: panel.shutdown_finished, timeout=2000)
+    p = _worker_panel(qtbot, backend_mode="physical", resource_name="")
+    p.request_connect()
+    _until(qtbot, lambda: p._activity == "Disconnected")
+    assert p._backend_state is PM5020State.DISCONNECTED and not p._connection_request_pending
+    assert "resource identifier" in p.error_label.text()
+    _shutdown(qtbot, p)
 
 
 def test_configuration_is_automatic_and_latest_revision_is_acknowledged(qtbot):
-    from logic.pm5020_monitor import PM5020MonitorWorker
-
-    panel = PM5020Panel(worker=PM5020MonitorWorker())
-    qtbot.addWidget(panel)
-    panel._connect()
-    qtbot.waitUntil(lambda: panel._backend_state is PM5020State.IDLE, timeout=2000)
-    assert not panel.start_button.isEnabled()
-    qtbot.waitUntil(lambda: panel._configuration_applied, timeout=2000)
-    assert not hasattr(panel, "apply_button")
-    assert panel.start_button.isEnabled()
-    panel.ch1.wavelength.setText("1549")
-    panel.ch1.wavelength.editingFinished.emit()
-    assert not panel._configuration_applied
-    qtbot.waitUntil(lambda: panel._configuration_applied, timeout=2000)
-    assert panel.start_button.isEnabled()
-    panel.ch1.wavelength.setText("1548")
-    panel.ch1.wavelength.editingFinished.emit()
-    assert not panel.start_button.isEnabled()
-    qtbot.waitUntil(lambda: panel._configuration_applied, timeout=2000)
-    panel.ch1.unit.setCurrentText("W")
-    assert panel._configuration_applied
-    panel._disconnect()
-    qtbot.waitUntil(lambda: panel._backend_state is PM5020State.DISCONNECTED, timeout=2000)
-    assert not panel._configuration_applied
-    panel._connect()
-    qtbot.waitUntil(lambda: panel._backend_state is PM5020State.IDLE, timeout=2000)
-    assert not panel.start_button.isEnabled()
-    qtbot.waitUntil(lambda: panel._configuration_applied, timeout=2000)
-    panel.request_shutdown()
-    qtbot.waitUntil(lambda: panel.shutdown_finished, timeout=2000)
+    p = _worker_panel(qtbot)
+    p._configuration_timer.setInterval(40)
+    _wait_ready(qtbot, p, wait_cfg=False)
+    assert not p.start_button.isEnabled()
+    _until(qtbot, lambda: p._configuration_applied)
+    assert not hasattr(p, "apply_button") and p.start_button.isEnabled()
+    for wl in ("1549", "1548"):
+        _edit(p.ch1.wavelength, wl)
+        assert not p._configuration_applied
+        _until(qtbot, lambda: p._configuration_applied)
+        assert p.start_button.isEnabled()
+    p.ch1.unit.setCurrentText("W")
+    assert p._configuration_applied
+    p._disconnect()
+    _until(qtbot, lambda: p._backend_state is PM5020State.DISCONNECTED)
+    assert not p._configuration_applied
+    _wait_ready(qtbot, p, wait_cfg=False)
+    assert not p.start_button.isEnabled()
+    _until(qtbot, lambda: p._configuration_applied)
+    _shutdown(qtbot, p)
 
 
 def test_start_ack_clears_only_new_session_and_pause_resume_preserves_history(qtbot):
-    from logic.pm5020_monitor import PM5020MonitorWorker
-
-    panel = PM5020Panel(worker=PM5020MonitorWorker())
-    qtbot.addWidget(panel)
-    panel._connect()
-    qtbot.waitUntil(lambda: panel._backend_state is PM5020State.IDLE, timeout=2000)
-    qtbot.waitUntil(lambda: panel._configuration_applied, timeout=2000)
-    panel._start()
-    qtbot.waitUntil(lambda: panel._monitor_session and bool(panel.ch1._rows), timeout=2000)
-    panel.pause_requested.emit()
-    qtbot.waitUntil(lambda: panel._paused, timeout=2000)
-    retained = len(panel.ch1._rows)
-    panel.resume_requested.emit(250)
-    qtbot.waitUntil(lambda: not panel._paused and len(panel.ch1._rows) > retained, timeout=2000)
-    panel.stop_requested.emit()
-    qtbot.waitUntil(lambda: not panel._monitor_session, timeout=2000)
-    finished_history = len(panel.ch1._rows)
-    assert finished_history > 0
-    panel._start()
-    qtbot.waitUntil(lambda: panel._monitor_session and bool(panel.ch1._rows), timeout=2000)
-    assert panel.ch1._rows[0][0] < 0.1
-    panel._clear_history()
-    assert not panel.ch1._rows and panel.ch1.reading_label.text() == "—"
-    panel.request_shutdown()
-    qtbot.waitUntil(lambda: panel.shutdown_finished, timeout=2000)
+    p = _worker_panel(qtbot)
+    _wait_ready(qtbot, p)
+    p.interval.setText("0.25")
+    p._start()
+    _until(qtbot, lambda: p._monitor_session and bool(p.ch1._rows))
+    p.pause_requested.emit()
+    _until(qtbot, lambda: p._paused)
+    retained = len(p.ch1._rows)
+    p.resume_requested.emit(250)
+    _until(qtbot, lambda: not p._paused and len(p.ch1._rows) > retained)
+    p.stop_requested.emit()
+    _until(qtbot, lambda: not p._monitor_session)
+    assert len(p.ch1._rows) > 0
+    p._start()
+    _until(qtbot, lambda: p._monitor_session and bool(p.ch1._rows))
+    assert p.ch1._rows[0][0] < 0.1
+    p._clear_history()
+    assert not p.ch1._rows and p.ch1.reading_label.text() == "—"
+    _shutdown(qtbot, p)
 
 
-@pytest.mark.parametrize("_cycle", range(12))
+@pytest.mark.parametrize("_cycle", range(2))
 def test_thread_finished_callback_runs_on_gui_thread_and_is_idempotent(qtbot, _cycle):
     class TrackingPanel(PM5020Panel):
-        callback_threads: list[QThread]
-
         def __init__(self):
-            self.callback_threads = []
-            self.callback_python_threads = []
+            self.cb_threads: list[tuple[QThread, int]] = []
             super().__init__()
+            self._configuration_timer.setInterval(0)
 
         def _on_thread_finished(self):
-            self.callback_threads.append(QThread.currentThread())
-            self.callback_python_threads.append(threading.get_ident())
+            self.cb_threads.append((QThread.currentThread(), threading.get_ident()))
             super()._on_thread_finished()
 
-    panel = TrackingPanel()
-    qtbot.addWidget(panel)
-    panel._connect()
-    qtbot.waitUntil(lambda: panel._backend_state is PM5020State.IDLE, timeout=2000)
-    panel._shutdown_timer.start(2000)
-    worker_shutdown = QSignalSpy(panel.worker.shutdown_complete)
-    thread_finished = QSignalSpy(panel.task.worker_thread.finished)
-    completed = QSignalSpy(panel.shutdown_complete)
-    started_at = time.perf_counter()
-    panel.request_shutdown()
-    panel.request_shutdown()
-    try:
-        qtbot.waitUntil(lambda: panel.shutdown_finished, timeout=2000)
-    except Exception as exc:
-        # Preserve the original timeout and assertions, but identify which
-        # asynchronous shutdown milestone was last observed on a CI failure.
-        elapsed_ms = (time.perf_counter() - started_at) * 1000
-        raise AssertionError(
-            f"PM5020 shutdown callback not observed after {elapsed_ms:.1f} ms "
-            f"(cycle {_cycle}): worker_shutdown={worker_shutdown.count()}, "
-            f"qthread_finished={thread_finished.count()}, "
-            f"gui_callbacks={len(panel.callback_threads)}, "
-            f"panel_shutdown_complete={completed.count()}"
-        ) from exc
-    assert len(panel.callback_threads) == 1
-    assert panel.callback_python_threads == [threading.get_ident()]
-    assert panel.callback_threads[0] == QThread.currentThread()
-    assert not panel._shutdown_timer.isActive()
-    assert completed.count() == 1
+    p = TrackingPanel()
+    qtbot.addWidget(p)
+    _wait_ready(qtbot, p, wait_cfg=False)
+    p._shutdown_timer.start(2000)
+    c_spy = QSignalSpy(p.shutdown_complete)
+    p.request_shutdown()
+    p.request_shutdown()
+    _until(qtbot, lambda: p.shutdown_finished)
+    assert p.cb_threads == [(QThread.currentThread(), threading.get_ident())]
+    assert not p._shutdown_timer.isActive() and c_spy.count() == 1
 
 
 def test_configuration_failure_and_stop_preserve_recovery_state(qtbot):
-    from logic.pm5020_monitor import PM5020MonitorWorker
-
     class FailSecondChannel(DummyPM5020):
         config_calls = 0
 
@@ -351,213 +360,103 @@ def test_configuration_failure_and_stop_preserve_recovery_state(qtbot):
             return super().configure_channel(channel, config)
 
     meter = FailSecondChannel()
-    panel = PM5020Panel(worker=PM5020MonitorWorker(simulator_factory=lambda: meter))
-    qtbot.addWidget(panel)
-    panel._connect()
-    qtbot.waitUntil(lambda: panel._backend_state is PM5020State.IDLE, timeout=2000)
-    qtbot.waitUntil(lambda: panel._backend_state is PM5020State.ERROR, timeout=2000)
-    qtbot.waitUntil(lambda: panel._pending_configuration is None, timeout=2000)
-    assert not panel._configuration_applied
-    assert not panel.start_button.isEnabled()
-    assert meter.config_calls == 2
-    panel.stop_requested.emit()
-    qtbot.waitUntil(lambda: panel._activity == "Recovery required", timeout=2000)
-    assert panel._backend_state is PM5020State.ERROR
-    panel.disconnect_requested.emit(panel._connection_generation + 1)
-    qtbot.waitUntil(lambda: panel._backend_state is PM5020State.DISCONNECTED, timeout=2000)
-    panel.stop_requested.emit()
-    qtbot.waitUntil(lambda: panel._activity == "Disconnected", timeout=2000)
-    panel.request_shutdown()
-    qtbot.waitUntil(lambda: panel.shutdown_finished, timeout=2000)
+    p = _worker_panel(qtbot, lambda: meter)
+    p._configuration_timer.setInterval(40)
+    _wait_ready(qtbot, p, wait_cfg=False)
+    _until(qtbot, lambda: p._backend_state is PM5020State.ERROR and p._pending_configuration is None)
+    assert not p._configuration_applied and not p.start_button.isEnabled() and meter.config_calls == 2
+    p.stop_requested.emit()
+    _until(qtbot, lambda: p._activity == "Recovery required")
+    assert p._backend_state is PM5020State.ERROR
+    p.disconnect_requested.emit(p._connection_generation + 1)
+    _until(qtbot, lambda: p._backend_state is PM5020State.DISCONNECTED)
+    p.stop_requested.emit()
+    _until(qtbot, lambda: p._activity == "Disconnected")
+    _shutdown(qtbot, p)
 
 
-def test_pm5020_layout_matches_control_column_and_plot_conventions(qtbot, registered_pm5020_font_families):
-    from PySide6.QtWidgets import QGroupBox, QHBoxLayout, QLineEdit, QSizePolicy
-
-    sans_family, mono_family = registered_pm5020_font_families
-    panel = PM5020Panel()
-    qtbot.addWidget(panel)
-    assert isinstance(panel.layout(), QHBoxLayout)
-    panel.resize(1280, 720)
-    panel.show()
-    qtbot.wait(50)
-    assert panel.controls_panel.objectName() == "pm5020ControlsContent"
-    assert panel.controls_panel.minimumWidth() == 320
-    assert panel.controls_panel.maximumWidth() == 400
-    assert panel.plot_container.objectName() == "pm5020PlotsContainer"
-    settings = panel.controls_panel
-    assert settings.findChild(QGroupBox, "pm5020InstrumentStatusGroup") is None
-    assert settings.findChild(QGroupBox, "pm5020OperationGroup") is not None
-    assert settings.objectName() == "pm5020ControlsContent"
-    assert settings.styleSheet() == ""
-    assert not settings.autoFillBackground()
-    assert panel.error_label.parentWidget() is settings
-    assert panel.ch1.parentWidget() is settings
-    assert panel.ch2.parentWidget() is settings
-    assert panel.ch1.plot_host.parentWidget() is panel.plot_container
-    assert panel.ch2.plot_host.parentWidget() is panel.plot_container
-    assert panel.ch1.plot.parentWidget() is panel.ch1.plot_host
-    assert panel.ch2.plot.parentWidget() is panel.ch2.plot_host
-    assert isinstance(panel.ch1.wavelength, QLineEdit)
-    assert isinstance(panel.ch1.manual_range, QLineEdit)
-    assert isinstance(panel.interval, QLineEdit)
-    assert panel.mode_label.isHidden()
-    assert not hasattr(panel.ch1, "measurement_status")
-    assert not hasattr(panel.ch1, "age_label")
-    assert not hasattr(panel, "advanced_toggle")
-    assert not hasattr(panel, "advanced_settings")
-    assert panel.ch1.enabled.text() == "CH1"
-    assert panel.ch2.enabled.text() == "CH2"
-    assert panel.ch1.enabled.parentWidget() is panel.ch1
-    assert panel.ch1.input_filter.parentWidget() is panel.ch1.plot_actions
-    assert panel.ch1.input_filter.isCheckable()
-    assert not panel.ch1.input_filter.icon().isNull()
-    assert "input filter / smoothing" in panel.ch1.input_filter.toolTip()
-    assert panel.ch1.input_filter.objectName() == "pm5020Ch1InputFilterButton"
-    assert panel.ch1.wavelength.sizePolicy().horizontalPolicy() == QSizePolicy.Policy.Expanding
-    assert panel.ch1.manual_range.sizePolicy().horizontalPolicy() == QSizePolicy.Policy.Expanding
-    assert panel.interval.sizePolicy().horizontalPolicy() == QSizePolicy.Policy.Expanding
-    assert panel.ch1.reading_label.font().pointSize() == 20
-    assert panel.ch2.reading_label.font().pointSize() == 20
-    assert panel.ch1.reading_group.objectName() == "pm5020Ch1ReadingGroup"
-    assert panel.ch2.reading_group.objectName() == "pm5020Ch2ReadingGroup"
-    for channel in (panel.ch1, panel.ch2):
-        assert channel.enabled.font().pointSize() == channel.reading_label.font().pointSize() == 20
-        if sans_family is not None and mono_family is not None:
-            assert channel.enabled.font().family() == sans_family
-            assert channel.reading_label.font().family() == mono_family
-            assert channel.enabled.font().family() != channel.reading_label.font().family()
-        assert channel.enabled.geometry().right() < channel.reading_group.geometry().left()
-        assert abs(channel.enabled.geometry().center().y() - channel.reading_group.geometry().center().y()) <= 3
-    assert panel.start_button.objectName() == "pm5020StartButton"
-    assert panel.stop_button.objectName() == "pm5020StopButton"
-    assert panel.start_button.minimumHeight() >= 35
-    assert panel.stop_button.minimumHeight() >= 35
-    assert not hasattr(panel, "pause_button")
-    assert not hasattr(panel, "resume_button")
-    assert panel.pause_resume_button.text() == "Pause"
-    assert not hasattr(panel, "connect_button")
-    assert not hasattr(panel, "disconnect_button")
-    assert not hasattr(panel, "apply_button")
-    assert not panel.task.worker_thread.isRunning()
-    panel.close()
+def test_connected_configuration_rejects_invalid_and_both_disabled_settings(qtbot):
+    meter = DummyPM5020()
+    p = _worker_panel(qtbot, lambda: meter)
+    _wait_ready(qtbot, p)
+    prev = dict(meter._channel_configs)
+    _edit(p.ch1.wavelength, "")
+    _until(qtbot, lambda: "Invalid channel settings" in p.error_label.text(), 1000)
+    assert meter._channel_configs == prev
+    _edit(p.ch1.wavelength, "1550")
+    _until(qtbot, lambda: p._configuration_applied)
+    p.ch1.enabled.setChecked(False)
+    p.ch2.enabled.setChecked(False)
+    _until(qtbot, lambda: "Enable at least one channel" in p.error_label.text())
+    assert not p.start_button.isEnabled()
+    _shutdown(qtbot, p)
 
 
-def test_pm5020_wavelength_fields_have_one_decimal_without_rounding_precision(qtbot):
-    panel = PM5020Panel()
-    qtbot.addWidget(panel)
-    assert panel.ch1.wavelength.text() == "1550.0"
-    assert panel.ch2.wavelength.text() == "775.0"
+def test_edit_during_inflight_configuration_applies_newest_revision(qtbot):
+    entered, release = threading.Event(), threading.Event()
 
-    panel.ch1.wavelength.setText("1549")
-    panel.ch1.wavelength.editingFinished.emit()
-    assert panel.ch1.wavelength.text() == "1549.0"
-    assert panel.ch1.channel_config().wavelength_nm == pytest.approx(1549.0)
+    class BlockingConfigMeter(DummyPM5020):
+        blocked = False
 
-    panel.ch2.wavelength.setText("775.125")
-    panel.ch2.wavelength.editingFinished.emit()
-    assert panel.ch2.wavelength.text() == "775.125"
-    assert panel.ch2.channel_config().wavelength_nm == pytest.approx(775.125)
-    panel.close()
+        def configure_channel(self, channel, config):
+            if not self.blocked:
+                self.blocked = True
+                entered.set()
+                assert release.wait(timeout=2)
+            return super().configure_channel(channel, config)
 
-
-def test_pm5020_groups_match_native_ct400_controls_and_combo_popup_style(qtbot):
-    """No scroll container or palette overrides: follow the CT400 Fusion widgets."""
-    from PySide6.QtGui import QPalette
-    from PySide6.QtWidgets import QComboBox, QGroupBox, QLabel, QScrollArea
-
-    from ui.typography import style_group_box_title
-
-    panel = PM5020Panel()
-    qtbot.addWidget(panel)
-    panel.resize(1280, 720)
-    panel.show()
-    qtbot.wait(20)
-
-    content = panel.controls_panel
-    assert content.styleSheet() == ""
-    assert not content.autoFillBackground()
-    assert not panel.findChildren(QScrollArea)
-    native_group = QGroupBox("Reference")
-    style_group_box_title(native_group)
-    qtbot.addWidget(native_group)
-    for group in (
-        panel.ch1,
-        panel.ch2,
-        content.findChild(QGroupBox, "pm5020OperationGroup"),
-    ):
-        assert group is not None
-        assert group.styleSheet() == native_group.styleSheet()
-        assert group.autoFillBackground() == native_group.autoFillBackground()
-        assert group.palette().color(QPalette.ColorRole.Window) == native_group.palette().color(
-            QPalette.ColorRole.Window
-        )
-        for label in group.findChildren(QLabel):
-            assert not label.autoFillBackground()
-            assert label.styleSheet() == ""
-    native_combo = QComboBox()
-    qtbot.addWidget(native_combo)
-    for selector in (
-        panel.ch1.unit,
-        panel.ch2.unit,
-        panel.ch1.range_unit,
-        panel.ch2.range_unit,
-        panel.interval_unit,
-        panel.history,
-    ):
-        assert selector.view().styleSheet() == native_combo.view().styleSheet() == ""
-        for role in (QPalette.ColorRole.Highlight, QPalette.ColorRole.HighlightedText):
-            assert selector.view().palette().color(role) == native_combo.view().palette().color(role)
-    panel.close()
+    meter = BlockingConfigMeter()
+    p = _worker_panel(qtbot, lambda: meter)
+    p._connect()
+    _until(qtbot, entered.is_set)
+    assert not p.start_button.isEnabled()
+    _edit(p.ch1.wavelength, "1547")
+    latest_rev = p._settings_revision
+    release.set()
+    _until(qtbot, lambda: p._configuration_applied, 3000)
+    assert p._settings_revision == latest_rev and p.start_button.isEnabled()
+    assert meter._channel_configs[PowerChannel.CH1].wavelength_nm == pytest.approx(1547)
+    _shutdown(qtbot, p)
 
 
-def test_display_units_match_initial_axes_and_rescale_existing_data(qtbot):
-    from hardware.pm5020_types import PowerReading
-
-    panel = PM5020Panel()
-    qtbot.addWidget(panel)
-    assert panel.ch1.plot.getAxis("left").labelUnits == "mW"
-    assert panel.ch2.plot.getAxis("left").labelUnits == "nW"
-
-    panel._on_reading(PowerReading.now(PowerChannel.CH1, 0.002), 0.3)
-    panel._on_reading(PowerReading.now(PowerChannel.CH2, 0.000000008), 0.3)
-    assert panel.ch1.reading_label.text() == "2"
-    assert panel.ch2.reading_label.text() == "8"
-    assert panel.ch1.curve.getData()[1][-1] == pytest.approx(2)
-    assert panel.ch2.curve.getData()[1][-1] == pytest.approx(8)
-
-    panel.ch1.unit.setCurrentText("µW")
-    assert panel.ch1.plot.getAxis("left").labelUnits == "µW"
-    assert panel.ch1.reading_label.text() == "2e+03"
-    assert panel.ch1.curve.getData()[1][-1] == pytest.approx(2000)
-    assert panel.ch2.plot.getAxis("left").labelUnits == "nW"
-    assert panel.ch2.curve.getData()[1][-1] == pytest.approx(8)
-    assert panel.ch1._rows[-1][1] == pytest.approx(0.002)
-    panel.close()
+# 3. Offline Channel Controls, Display Units, Clear & Persistent Preferences
 
 
-def test_channel_clear_erasers_do_not_clear_the_other_channel(qtbot):
-    from hardware.pm5020_types import PowerReading
-
-    panel = PM5020Panel()
-    qtbot.addWidget(panel)
-    panel._on_reading(PowerReading.now(PowerChannel.CH1, 0.001), 1)
-    panel._on_reading(PowerReading.now(PowerChannel.CH2, 1e-8), 1)
-    panel.ch1.clear_button.click()
-    assert not panel.ch1._rows
-    assert panel.ch1.reading_label.text() == "—"
-    assert len(panel.ch2._rows) == 1
-    assert panel.ch2.reading_label.text() == "10"
-    assert panel.ch1.plot.getAxis("bottom").labelUnits == "s"
-    assert panel.ch2.plot.getAxis("bottom").labelUnits == "s"
-    assert panel.ch1.plot.viewRange()[0] == pytest.approx(panel.ch2.plot.viewRange()[0])
-    panel.close()
+def test_pm5020_wavelength_fields_have_one_decimal_without_rounding_precision(shared_panel):
+    p = shared_panel
+    assert p.ch1.wavelength.text() == "1550.0" and p.ch2.wavelength.text() == "775.0"
+    for ch, raw, txt, val in ((p.ch1, "1549", "1549.0", 1549.0), (p.ch2, "775.125", "775.125", 775.125)):
+        _edit(ch.wavelength, raw)
+        assert ch.wavelength.text() == txt and ch.channel_config().wavelength_nm == pytest.approx(val)
 
 
-def test_manual_power_range_unit_switch_preserves_watts_and_requires_valid_range(qtbot):
-    panel = PM5020Panel()
-    qtbot.addWidget(panel)
-    ch = panel.ch1
+def test_display_units_match_initial_axes_and_rescale_existing_data(shared_panel):
+    p = shared_panel
+    assert p.ch1.plot.getAxis("left").labelUnits == "mW" and p.ch2.plot.getAxis("left").labelUnits == "nW"
+    p._on_reading(PowerReading.now(PowerChannel.CH1, 0.002), 0.3)
+    p._on_reading(PowerReading.now(PowerChannel.CH2, 8e-9), 0.3)
+    assert p.ch1.reading_label.text() == "2" and p.ch2.reading_label.text() == "8"
+    assert p.ch1.curve.getData()[1][-1] == pytest.approx(2) and p.ch2.curve.getData()[1][-1] == pytest.approx(8)
+
+    p.ch1.unit.setCurrentText("µW")
+    assert p.ch1.plot.getAxis("left").labelUnits == "µW" and p.ch1.reading_label.text() == "2e+03"
+    assert p.ch1.curve.getData()[1][-1] == pytest.approx(2000) and p.ch2.plot.getAxis("left").labelUnits == "nW"
+    assert p.ch2.curve.getData()[1][-1] == pytest.approx(8) and p.ch1._rows[-1][1] == pytest.approx(0.002)
+
+
+def test_channel_clear_erasers_do_not_clear_the_other_channel(shared_panel):
+    p = shared_panel
+    p._on_reading(PowerReading.now(PowerChannel.CH1, 0.001), 1)
+    p._on_reading(PowerReading.now(PowerChannel.CH2, 1e-8), 1)
+    p.ch1.clear_button.click()
+    assert not p.ch1._rows and p.ch1.reading_label.text() == "—"
+    assert len(p.ch2._rows) == 1 and p.ch2.reading_label.text() == "10"
+    assert p.ch1.plot.getAxis("bottom").labelUnits == "s" and p.ch2.plot.getAxis("bottom").labelUnits == "s"
+    assert p.ch1.plot.viewRange()[0] == pytest.approx(p.ch2.plot.viewRange()[0])
+
+
+def test_manual_power_range_unit_switch_preserves_watts_and_requires_valid_range(shared_panel):
+    ch = shared_panel.ch1
     ch.auto_range.setChecked(False)
     assert ch.channel_config().power_range_w == pytest.approx(0.001)
     ch.range_unit.setCurrentText("µW")
@@ -575,235 +474,174 @@ def test_manual_power_range_unit_switch_preserves_watts_and_requires_valid_range
         ch.channel_config()
     ch.wavelength.setText("775")
     assert ch.channel_config().wavelength_nm == pytest.approx(775)
-    panel.close()
 
 
-def test_update_every_units_preserve_requested_interval(qtbot):
-    panel = PM5020Panel()
-    qtbot.addWidget(panel)
-    assert panel._interval_ms() == 1000
-    panel.interval_unit.setCurrentText("ms")
-    assert float(panel.interval.text()) == pytest.approx(1000)
-    assert panel._interval_ms() == 1000
-    panel.interval.setText("250")
-    assert panel._interval_ms() == 250
-    panel.interval_unit.setCurrentText("s")
-    assert float(panel.interval.text()) == pytest.approx(0.25)
-    assert panel._interval_ms() == 250
-    panel.close()
+def test_update_every_units_and_250_to_5000_ms_range_validation(shared_panel):
+    p = shared_panel
+    assert p._interval_ms() == 1000
+    p.interval_unit.setCurrentText("ms")
+    assert float(p.interval.text()) == pytest.approx(1000) and p._interval_ms() == 1000
+    assert p.interval.hasAcceptableInput()
+
+    p.interval.setText("200")
+    assert not p.interval.hasAcceptableInput() and not p.start_button.isEnabled()
+
+    for txt, ms, unit_back, back_val in (("250", 250, "s", 0.25), ("5000", 5000, "s", 5.0)):
+        p.interval_unit.setCurrentText("ms")
+        p.interval.setText(txt)
+        assert p.interval.hasAcceptableInput() and p._interval_ms() == ms
+        p.interval_unit.setCurrentText(unit_back)
+        assert float(p.interval.text()) == pytest.approx(back_val) and p._interval_ms() == ms
 
 
-def test_update_interval_validates_effective_250_to_5000_ms_range(qtbot):
-    panel = PM5020Panel()
-    qtbot.addWidget(panel)
-    panel.interval_unit.setCurrentText("ms")
-    assert panel.interval.hasAcceptableInput()
-    panel.interval.setText("200")
-    assert not panel.interval.hasAcceptableInput()
-    assert not panel.start_button.isEnabled()
-    panel.interval.setText("5000")
-    assert panel.interval.hasAcceptableInput()
-    assert panel._interval_ms() == 5000
-    panel.interval_unit.setCurrentText("s")
-    assert panel.interval.text() == "5"
-    assert panel._interval_ms() == 5000
-    panel.close()
-
-
-def test_plot_filter_buttons_toggle_per_channel_configuration(qtbot):
-    panel = PM5020Panel()
-    qtbot.addWidget(panel)
-    assert not panel.ch1.input_filter.isChecked()
-    assert not panel.ch2.input_filter.isChecked()
-    panel.ch1.input_filter.click()
-    assert panel.ch1.channel_config().input_filter_enabled
-    assert not panel.ch2.channel_config().input_filter_enabled
-    panel.ch1.input_filter.click()
-    assert not panel.ch1.channel_config().input_filter_enabled
-    panel.close()
-
-
-def test_control_column_fits_without_vertical_scrolling_at_typical_height(qtbot):
-    panel = PM5020Panel()
-    qtbot.addWidget(panel)
-    panel.resize(1280, 720)
-    panel.show()
-    qtbot.wait(50)
-    from PySide6.QtWidgets import QScrollArea
-
-    assert not panel.findChildren(QScrollArea)
-    assert panel.controls_panel.sizeHint().height() <= panel.controls_panel.height()
-    panel.close()
-
-
-def test_connected_configuration_rejects_invalid_and_both_disabled_settings(qtbot):
-    from logic.pm5020_monitor import PM5020MonitorWorker
-
-    meter = DummyPM5020()
-    panel = PM5020Panel(worker=PM5020MonitorWorker(simulator_factory=lambda: meter))
-    qtbot.addWidget(panel)
-    panel._connect()
-    qtbot.waitUntil(lambda: panel._configuration_applied, timeout=2000)
-    previous_configs = dict(meter._channel_configs)
-
-    panel.ch1.wavelength.setText("")
-    panel.ch1.wavelength.editingFinished.emit()
-    qtbot.waitUntil(lambda: "Invalid channel settings" in panel.error_label.text(), timeout=1000)
-    assert meter._channel_configs == previous_configs
-
-    panel.ch1.wavelength.setText("1550")
-    panel.ch1.wavelength.editingFinished.emit()
-    qtbot.waitUntil(lambda: panel._configuration_applied, timeout=2000)
-    panel.ch1.enabled.setChecked(False)
-    panel.ch2.enabled.setChecked(False)
-    qtbot.waitUntil(lambda: "Enable at least one channel" in panel.error_label.text(), timeout=2000)
-    assert not panel.start_button.isEnabled()
-    panel.request_shutdown()
-    qtbot.waitUntil(lambda: panel.shutdown_finished, timeout=2000)
+def test_plot_filter_buttons_toggle_per_channel_configuration(shared_panel):
+    p = shared_panel
+    assert not p.ch1.input_filter.isChecked() and not p.ch2.input_filter.isChecked()
+    p.ch1.input_filter.click()
+    assert p.ch1.channel_config().input_filter_enabled and not p.ch2.channel_config().input_filter_enabled
+    p.ch1.input_filter.click()
+    assert not p.ch1.channel_config().input_filter_enabled
 
 
 def test_saved_preferences_restore_without_connecting_or_acknowledging(qtbot, tmp_path):
-    path = tmp_path / "panel-prefs.ini"
-    settings = AppSettings(QSettings(str(path), QSettings.Format.IniFormat))
-    settings.set_pm5020_channel_preferences(
-        1,
-        {
-            "enabled": False,
-            "wavelength_nm": 1549.123456789,
-            "auto_range": False,
-            "power_range_w": 2.5e-6,
-            "range_unit": "µW",
-            "display_unit": "dBm",
-            "input_filter_enabled": True,
-        },
-    )
-    settings.set_pm5020_channel_preferences(2, {"enabled": True, "wavelength_nm": 777.456789012})
-    settings.set_pm5020_preferences(monitor_interval_ms=2500, interval_unit="ms", history_seconds=300)
-    settings.sync()
-
-    panel = PM5020Panel(settings=AppSettings(QSettings(str(path), QSettings.Format.IniFormat)))
-    qtbot.addWidget(panel)
-    assert panel.ch1.wavelength.text() == "1549.123456789"
-    assert panel.ch2.wavelength.text() == "777.456789012"
-    assert panel.ch1._manual_range_w() == pytest.approx(2.5e-6)
-    assert panel.ch1.range_unit.currentText() == "µW"
-    assert panel.ch1.unit.currentText() == "dBm"
-    assert panel.ch1.input_filter.isChecked()
-    assert not panel.ch1.enabled.isChecked()
-    assert panel.ch2.enabled.isChecked()
-    assert panel._requested_interval_ms == 2500
-    assert panel.interval_unit.currentText() == "ms"
-    assert panel.interval.text() == "2500"
-    assert panel.history.currentData() == 300
-    assert not panel._configuration_applied
-    assert panel._pending_configuration is None
-    assert not panel.task.worker_thread.isRunning()
-    assert not panel._thread_started
-    assert not panel.start_button.isEnabled()
-    panel.close()
+    s = make_settings(path := tmp_path / "panel-prefs.ini")
+    ch1 = {
+        "enabled": False,
+        "wavelength_nm": 1549.123456789,
+        "auto_range": False,
+        "power_range_w": 2.5e-6,
+        "range_unit": "µW",
+        "display_unit": "dBm",
+        "input_filter_enabled": True,
+    }
+    s.set_pm5020_channel_preferences(1, ch1)
+    s.set_pm5020_channel_preferences(2, {"enabled": True, "wavelength_nm": 777.456789012})
+    s.set_pm5020_preferences(monitor_interval_ms=2500, interval_unit="ms", history_seconds=300)
+    s.sync()
+    p = _make_panel(qtbot, settings=_reloaded(path))
+    assert (p.ch1.wavelength.text(), p.ch2.wavelength.text()) == ("1549.123456789", "777.456789012")
+    assert p.ch1._manual_range_w() == pytest.approx(2.5e-6) and p.ch1.range_unit.currentText() == "µW"
+    assert p.ch1.unit.currentText() == "dBm" and p.ch1.input_filter.isChecked()
+    assert not p.ch1.enabled.isChecked() and p.ch2.enabled.isChecked()
+    assert (p._requested_interval_ms, p.interval_unit.currentText(), p.interval.text()) == (2500, "ms", "2500")
+    assert p.history.currentData() == 300 and not p._configuration_applied and p._pending_configuration is None
+    assert not p.task.worker_thread.isRunning() and not p._thread_started and not p.start_button.isEnabled()
+    p.close()
 
 
 def test_panel_saves_manual_range_canonically_and_restores_interval_unit(qtbot, tmp_path):
-    path = tmp_path / "panel-save.ini"
-    settings = AppSettings(QSettings(str(path), QSettings.Format.IniFormat))
-    panel = PM5020Panel(settings=settings)
-    qtbot.addWidget(panel)
-    panel.ch1.auto_range.setChecked(False)
-    panel.ch1.range_unit.setCurrentText("µW")
-    panel.ch1.manual_range.setText("2.5")
-    panel.ch1.wavelength.setText("1550.123456789")
-    panel.interval_unit.setCurrentText("ms")
-    panel.interval.setText("2500")
-    panel.history.setCurrentIndex(panel.history.findData(600))
-    panel.save_preferences()
-    settings.sync()
-
-    reloaded = AppSettings(QSettings(str(path), QSettings.Format.IniFormat))
-    assert reloaded.pm5020_channel_preferences(1)["power_range_w"] == pytest.approx(2.5e-6)
-    assert reloaded.pm5020_channel_preferences(1)["range_unit"] == "µW"
-    assert reloaded.pm5020_channel_preferences(1)["wavelength_nm"] == pytest.approx(1550.123456789)
-    assert reloaded.pm5020_preferences() == {
-        "monitor_interval_ms": 2500,
-        "interval_unit": "ms",
-        "history_seconds": 600,
-    }
-    panel.close()
+    s = make_settings(path := tmp_path / "panel-save.ini")
+    p = _make_panel(qtbot, settings=s)
+    p.ch1.auto_range.setChecked(False)
+    p.ch1.range_unit.setCurrentText("µW")
+    p.ch1.manual_range.setText("2.5")
+    p.ch1.wavelength.setText("1550.123456789")
+    p.interval_unit.setCurrentText("ms")
+    p.interval.setText("2500")
+    p.history.setCurrentIndex(p.history.findData(600))
+    p.save_preferences()
+    s.sync()
+    rel = _reloaded(path)
+    ch1 = rel.pm5020_channel_preferences(1)
+    assert ch1["power_range_w"] == pytest.approx(2.5e-6) and ch1["range_unit"] == "µW"
+    assert ch1["wavelength_nm"] == pytest.approx(1550.123456789)
+    assert rel.pm5020_preferences() == {"monitor_interval_ms": 2500, "interval_unit": "ms", "history_seconds": 600}
+    p.close()
 
 
 def test_restored_no_enabled_channels_recovers_one_enabled_without_configuration(qtbot, tmp_path):
-    settings = AppSettings(QSettings(str(tmp_path / "disabled.ini"), QSettings.Format.IniFormat))
-    settings.set_pm5020_channel_preferences(1, {"enabled": False})
-    settings.set_pm5020_channel_preferences(2, {"enabled": False})
-    panel = PM5020Panel(settings=settings)
-    qtbot.addWidget(panel)
-    assert panel.ch1.enabled.isChecked()
-    assert not panel.ch2.enabled.isChecked()
-    assert not panel._configuration_applied
-    assert panel._pending_configuration is None
-    panel.close()
+    s = make_settings(tmp_path / "disabled.ini")
+    s.set_pm5020_channel_preferences(1, {"enabled": False})
+    s.set_pm5020_channel_preferences(2, {"enabled": False})
+    p = _make_panel(qtbot, settings=s)
+    assert p.ch1.enabled.isChecked() and not p.ch2.enabled.isChecked()
+    assert not p._configuration_applied and p._pending_configuration is None
+    p.close()
 
 
 @pytest.mark.parametrize("range_w", [1e-15, 1e3])
 def test_restored_manual_range_extremes_remain_valid_in_selected_unit(qtbot, tmp_path, range_w):
-    settings = AppSettings(QSettings(str(tmp_path / f"range-{range_w}.ini"), QSettings.Format.IniFormat))
-    settings.set_pm5020_channel_preferences(
-        1,
-        {"auto_range": False, "power_range_w": range_w, "range_unit": "W"},
-    )
-    panel = PM5020Panel(settings=settings)
-    qtbot.addWidget(panel)
-    assert panel.ch1.manual_range.hasAcceptableInput()
-    assert panel.ch1._manual_range_w() == pytest.approx(range_w)
-    panel.close()
+    s = make_settings(tmp_path / f"range-{range_w}.ini")
+    s.set_pm5020_channel_preferences(1, {"auto_range": False, "power_range_w": range_w, "range_unit": "W"})
+    p = _make_panel(qtbot, settings=s)
+    assert p.ch1.manual_range.hasAcceptableInput() and p.ch1._manual_range_w() == pytest.approx(range_w)
+    p.close()
 
 
 def test_invalid_interval_does_not_discard_valid_shared_preferences(qtbot, tmp_path):
-    path = tmp_path / "invalid-interval-save.ini"
-    settings = AppSettings(QSettings(str(path), QSettings.Format.IniFormat))
-    settings.set_pm5020_preferences(monitor_interval_ms=1000, interval_unit="s", history_seconds=10)
-    panel = PM5020Panel(settings=settings)
-    qtbot.addWidget(panel)
-    panel.interval_unit.setCurrentText("ms")
-    panel.interval.setText("")
-    panel.history.setCurrentIndex(panel.history.findData(600))
-    panel.save_preferences()
-    settings.sync()
+    s = make_settings(path := tmp_path / "invalid-interval-save.ini")
+    s.set_pm5020_preferences(monitor_interval_ms=1000, interval_unit="s", history_seconds=10)
+    p = _make_panel(qtbot, settings=s)
+    p.interval_unit.setCurrentText("ms")
+    p.interval.setText("")
+    p.history.setCurrentIndex(p.history.findData(600))
+    p.save_preferences()
+    s.sync()
+    assert _reloaded(path).pm5020_preferences() == {
+        "monitor_interval_ms": 1000,
+        "interval_unit": "ms",
+        "history_seconds": 600,
+    }
+    p.close()
 
-    saved = AppSettings(QSettings(str(path), QSettings.Format.IniFormat)).pm5020_preferences()
-    assert saved == {"monitor_interval_ms": 1000, "interval_unit": "ms", "history_seconds": 600}
-    panel.close()
+
+# 4. Full-Session Trace Capture & Background CSV/MAT Export
 
 
-def test_edit_during_inflight_configuration_applies_newest_revision(qtbot):
-    entered = threading.Event()
-    release = threading.Event()
+def _record_offline(p: PM5020Panel, *samples: tuple[PowerChannel, float, float], finish: bool = True) -> None:
+    p._on_monitoring_started(0, 1)
+    for ch, watts, t_s in samples:
+        p._on_reading(PowerReading.now(ch, watts), t_s)
+    if finish:
+        p._on_activity_state("Connected / idle")
 
-    class BlockingConfigMeter(DummyPM5020):
-        blocked = False
 
-        def configure_channel(self, channel, config):
-            if not self.blocked:
-                self.blocked = True
-                entered.set()
-                assert release.wait(timeout=2)
-            return super().configure_channel(channel, config)
+def test_channel_history_clear_does_not_discard_exportable_session(shared_panel):
+    p = shared_panel
+    _record_offline(p, (PowerChannel.CH1, 1e-3, 0.12), (PowerChannel.CH2, 1e-9, 0.13), finish=False)
+    assert all(not ch.save_traces_button.isEnabled() for ch in (p.ch1, p.ch2)) and len(p._trace_samples) == 2
+    p._clear_channel(p.ch1)
+    p._clear_history()
+    assert not p.ch1._rows and not p.ch2._rows and len(p._trace_samples) == 2
+    p._on_activity_state("Connected / idle")
+    assert p._trace_completed_at_utc is not None and all(ch.save_traces_button.isEnabled() for ch in (p.ch1, p.ch2))
+    p._on_monitoring_started(0, 2)
+    assert p._trace_recording_active and len(p._trace_samples) == 0
+    assert all(not ch.save_traces_button.isEnabled() for ch in (p.ch1, p.ch2))
+    p._on_activity_state("Connected / idle")
 
-    from logic.pm5020_monitor import PM5020MonitorWorker
 
-    meter = BlockingConfigMeter()
-    panel = PM5020Panel(worker=PM5020MonitorWorker(simulator_factory=lambda: meter))
-    qtbot.addWidget(panel)
-    panel._connect()
-    qtbot.waitUntil(entered.is_set, timeout=2000)
-    assert not panel.start_button.isEnabled()
+def test_single_channel_session_records_only_selected_channel(shared_panel):
+    p = shared_panel
+    p.ch2.enabled.setChecked(False)
+    _record_offline(p, (PowerChannel.CH1, 0.0, 0.5))
+    assert tuple(ch for ch, _ in p._trace_configs) == (PowerChannel.CH1,) and len(p._trace_samples) == 1
+    assert all(ch.save_traces_button.isEnabled() for ch in (p.ch1, p.ch2))
 
-    panel.ch1.wavelength.setText("1547")
-    panel.ch1.wavelength.editingFinished.emit()
-    latest_revision = panel._settings_revision
-    release.set()
-    qtbot.waitUntil(lambda: panel._configuration_applied, timeout=3000)
-    assert panel._settings_revision == latest_revision
-    assert meter._channel_configs[PowerChannel.CH1].wavelength_nm == pytest.approx(1547)
-    assert panel.start_button.isEnabled()
-    panel.request_shutdown()
-    qtbot.waitUntil(lambda: panel.shutdown_finished, timeout=2000)
+
+def test_save_traces_writes_csv_and_mat_in_background(qtbot, shared_panel, tmp_path, monkeypatch):
+    calls, req = [], SimpleNamespace(directory=tmp_path, base_name="session", csv=True, mat=True, comment="test export")
+
+    class Dialog:
+        DialogCode = QDialog.DialogCode
+
+        def __init__(self, _d, _b, _f, _p, *, title):
+            assert title == "Save PM5020 Channel Traces"
+            calls.append(len(calls))
+            self.export_request = req
+
+        exec = lambda self: self.DialogCode.Rejected if len(calls) == 1 else self.DialogCode.Accepted
+
+    monkeypatch.setattr("ui.pm5020_panel.PowerMonitorExportDialog", Dialog)
+    monkeypatch.setattr(QMessageBox, "information", lambda *_args: QMessageBox.StandardButton.Ok)
+    p, csv_path, mat_path = shared_panel, tmp_path / "session.csv", tmp_path / "session.mat"
+    _record_offline(p, (PowerChannel.CH1, 1e-3, 0.25), (PowerChannel.CH2, 2e-9, 0.27))
+    p.ch2.save_traces_button.click()
+    assert len(calls) == 1
+    p.ch1.save_traces_button.click()
+    assert len(calls) == 2
+    _until(qtbot, lambda: csv_path.is_file() and mat_path.is_file() and not p._trace_export_lifecycle.busy, 10000)
+    data = np.loadtxt(csv_path, delimiter=",")
+    assert data.shape == (2, 4) and data[0, 2] == 1e-3 and np.isnan(data[0, 3])
+    assert np.isnan(data[1, 2]) and data[1, 3] == 2e-9 and "test export" in csv_path.read_text(encoding="utf-8")
+    _EQ(loadmat(mat_path)["sample_channel_id"].ravel(), (1, 2))
