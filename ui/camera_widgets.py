@@ -18,6 +18,8 @@ background workers needed for performance.
 
 import logging
 import math
+import os
+import tempfile
 import threading
 import time
 from collections.abc import Callable
@@ -1354,24 +1356,40 @@ class CameraPanel(QFrame):
     def get_controls_visible(self) -> bool:
         return self.controls_visible
 
+    def _is_screenshot_shutting_down(self) -> bool:
+        if self._panel_closing or self._conversion_shutdown_requested:
+            return True
+        top_window = self.window()
+        return bool(
+            top_window is not None and top_window is not self and getattr(top_window, "_shutdown_requested", False)
+        )
+
     @Slot()
     def take_screenshot(self):
         """Captures the currently displayed frame and opens a save dialog."""
+        if self._is_screenshot_shutting_down():
+            return
 
-        # 1. Validation: Do we actually have an image?
-        if self._latest_pixmap is None or self._latest_pixmap.isNull():
+        # 1. Validation & snapshot BEFORE opening the modal dialog.
+        pixmap = self._latest_pixmap
+        if pixmap is None or pixmap.isNull():
             logger.warning(f"Cannot take screenshot for {self._panel_title}: No frame available.")
             self._flash_button_feedback(self.screenshot_btn, success=False)
             return
 
         # 2. Generate a smart default filename
-        # Format: CameraName_YYYYMMDD-HHMMSS.png
+        # Format: [SIMULATED]_CameraName_YYYYMMDD-HHMMSS.png (or CameraName_YYYYMMDD-HHMMSS.png)
         timestamp = time.strftime("%Y%m%d-%H%M%S")
-        # Sanitize the camera name to be file-system safe
-        safe_name = (
-            "".join(c for c in self._panel_title if c.isalnum() or c in (" ", "_", "-")).strip().replace(" ", "_")
+        is_simulated = "[SIMULATED]" in self._panel_title.upper() or (
+            self.camera is not None and type(self.camera).__name__ == "SimulatedCamera"
         )
-        default_filename = f"{safe_name}_{timestamp}.png"
+        # Sanitize the camera name to be file-system safe
+        base_title = self._panel_title.replace("[SIMULATED]", "").strip() if is_simulated else self._panel_title
+        safe_name = (
+            "".join(c for c in base_title if c.isalnum() or c in (" ", "_", "-")).strip().replace(" ", "_") or "Camera"
+        )
+        prefix = "[SIMULATED]_" if is_simulated else ""
+        default_filename = f"{prefix}{safe_name}_{timestamp}.png"
 
         # --- NEW: Use the memory ---
         initial_path = self.last_save_dir / default_filename
@@ -1383,34 +1401,49 @@ class CameraPanel(QFrame):
             str(initial_path),  # <--- Pass the full path string
             "PNG Images (*.png);;JPEG Images (*.jpg);;BMP Images (*.bmp)",
         )
+        if not shiboken6.isValid(self) or self._is_screenshot_shutting_down():
+            return
 
         if not file_path:
             return
 
-        # --- NEW: Update the memory ---
-        self.last_save_dir = Path(file_path).parent
-        if self.settings is not None:
-            self.settings.set_camera_screenshot_directory(self.camera_identifier, self.last_save_dir)
-        # ------------------------------
+        dest = Path(file_path)
 
-        # 4. Save the file if user didn't cancel
-        if file_path:
-            try:
-                # Note: _latest_pixmap is the full-resolution image from the camera
-                # BEFORE it gets scaled down to fit the UI label.
-                # It does NOT contain the FPS text overlay, which is scientifically preferred.
-                success = self._latest_pixmap.save(file_path)
+        # 4. Save atomically through a sibling temp file + fsync + os.replace.
+        suffix = dest.suffix or ".png"
+        stage: Path | None = None
+        try:
+            fd, staged_name = tempfile.mkstemp(prefix=".iopanel-shot-", suffix=suffix, dir=dest.parent)
+            os.close(fd)
+            stage = Path(staged_name)
+            # Note: pixmap is the full-resolution image from the camera
+            # BEFORE it gets scaled down to fit the UI label.
+            # It does NOT contain the FPS text overlay, which is scientifically preferred.
+            success = pixmap.save(str(stage))
 
-                if success:
-                    logger.info(f"Screenshot saved to {file_path}")
+            if success and stage.is_file() and stage.stat().st_size > 0:
+                with stage.open("r+b") as handle:
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(stage, dest)
+                self.last_save_dir = dest.parent
+                if self.settings is not None:
+                    self.settings.set_camera_screenshot_directory(self.camera_identifier, self.last_save_dir)
+                logger.info(f"Screenshot saved to {file_path}")
+                if shiboken6.isValid(self) and not self._is_screenshot_shutting_down():
                     self._flash_button_feedback(self.screenshot_btn, success=True)
-                else:
-                    logger.error(f"Qt reported failure saving screenshot to {file_path}")
+            else:
+                logger.error(f"Qt reported failure saving screenshot to {file_path}")
+                if shiboken6.isValid(self) and not self._is_screenshot_shutting_down():
                     self._flash_button_feedback(self.screenshot_btn, success=False)
 
-            except Exception:
-                logger.exception("Exception saving screenshot")
+        except Exception:
+            logger.exception("Exception saving screenshot")
+            if shiboken6.isValid(self) and not self._is_screenshot_shutting_down():
                 self._flash_button_feedback(self.screenshot_btn, success=False)
+        finally:
+            if stage is not None:
+                stage.unlink(missing_ok=True)
 
     def _flash_button_feedback(self, button: QWidget, success: bool):
         """Helper to flash the button green (success) or red (failure)."""

@@ -1,14 +1,24 @@
 import csv
+import decimal
 import json
+import logging
+import math
+import shutil
+from pathlib import Path
 
 import pytest
 
+from hardware.ct400_types import Detector
+from hardware.dummy_ct400 import DummyCT400
+from logic import ct400_calibration as calibration_module
 from logic.ct400_calibration import (
     ISSUE_140_CASES,
     CalibrationCampaign,
     CalibrationCase,
     append_calibration_record,
     build_calibration_matrix,
+    load_calibration_campaign,
+    predicted_sample_count,
     restore_campaign_journal,
     summarize_calibration,
 )
@@ -112,7 +122,7 @@ def test_summary_reports_median_error_and_run_variation():
     assert (
         summary["successful_measurements"] == 2
         and result["median_error_seconds"] == 3
-        and result["run_to_run_sd_seconds"] == 1
+        and result["run_to_run_sd_seconds"] == pytest.approx(math.sqrt(2))
     )
     assert summary["by_case"]["A"]["median_stage_seconds"]["scan_wait_end_seconds"] == 4
 
@@ -209,3 +219,302 @@ def test_summary_does_not_count_real_success_missing_returned_samples():
         and summary["timing_valid_measurements"] == 0
         and summary["outcome_counts"]["success"] == 1
     )
+    assert summary["sample_count_mismatch_count"] == 1
+
+
+@pytest.mark.parametrize(
+    ("start_nm", "end_nm", "resolution_pm", "expected"),
+    [
+        (1530.0, 1535.0, 1, 5001),
+        (1550.0, 1550.3, 1, 301),
+        (1550.1, 1550.7, 1, 601),
+        (1530.0, 1530.2, 1, 201),
+        (1530.0, 1535.0, 3, 1667),
+        (1530.0, 1565.0, 7, 5001),
+        (1549.9, 1550.2, 10, 31),
+        (1550.0, 1550.004, 1, 5),
+    ],
+)
+def test_predicted_sample_count_matches_exact_decimal_and_dummy_ct400(start_nm, end_nm, resolution_pm, expected):
+    assert predicted_sample_count(start_nm, end_nm, resolution_pm) == expected
+    run = build_calibration_matrix((CalibrationCase("X", start_nm, end_nm, 10.0, resolution_pm),))[0]
+    assert run.predicted_sample_count == expected
+    device = DummyCT400(scan_duration=0)
+    device.set_scan(1.0, start_nm, end_nm)
+    device.set_sampling_res(resolution_pm)
+    wavelengths, _powers = device.get_data_points([Detector.DE_1])
+    assert len(wavelengths) == expected
+    assert wavelengths[-1] <= end_nm + 1e-12
+
+
+def test_predicted_sample_count_has_zero_binary_float_overshoot_across_390_decimal_spans():
+    device = DummyCT400(scan_duration=0)
+    for start_tenths in range(15300, 15310):
+        for width_tenths in range(1, 40):
+            start = start_tenths / 10
+            end = (start_tenths + width_tenths) / 10
+            exact = width_tenths * 100 + 1
+            run = build_calibration_matrix((CalibrationCase("X", start, end, 10.0, 1),))[0]
+            device.set_scan(1.0, start, end)
+            device.set_sampling_res(1)
+            dummy_count = len(device.get_data_points([Detector.DE_1])[0])
+            assert run.predicted_sample_count == exact
+            assert dummy_count == exact
+
+
+def test_predicted_sample_count_ignores_caller_decimal_precision_and_rejects_invalid_inputs():
+    with decimal.localcontext() as ctx:
+        ctx.prec = 4
+        assert predicted_sample_count(1550.1, 1550.7, 1) == 601
+    for args in (
+        (1550.0, 1550.0, 1),
+        (1551.0, 1550.0, 1),
+        (math.nan, 1551.0, 1),
+        (1550.0, math.inf, 1),
+        (True, 1551.0, 1),
+        (1550.0, 1551.0, 0),
+        (1550.0, 1551.0, -1),
+        (1550.0, 1551.0, True),
+        (1550.0, 1551.0, 1.5),
+    ):
+        with pytest.raises(ValueError):
+            predicted_sample_count(*args)  # type: ignore[arg-type]
+
+
+def test_decimal_nm_physical_calibration_runs_are_retained_in_summary():
+    runs = build_calibration_matrix((CalibrationCase("X_decimal", 1550.1, 1550.7, 10.0, 1, ("DE_1",), 3),))
+    assert all(run.predicted_sample_count == 601 for run in runs)
+    records = [
+        {
+            "run_id": run.run_id,
+            "case_id": run.case_id,
+            "outcome": "success",
+            "simulated": False,
+            "speed_block_nm_s": run.speed_block_nm_s,
+            "nominal_sweep_seconds": run.nominal_sweep_seconds,
+            "gui_start_to_completion_seconds": 5.5 + 0.1 * index,
+            "predicted_sample_count": run.predicted_sample_count,
+            "returned_sample_count": 601,
+            "failed_stages": [],
+            "cleanup_failed": False,
+        }
+        for index, run in enumerate(runs)
+    ]
+    summary = summarize_calibration(records)
+    assert summary["total_measurements"] == 3
+    assert summary["successful_measurements"] == 3
+    assert summary["timing_valid_measurements"] == 3
+    assert summary["sample_count_mismatch_count"] == 0
+    assert summary["by_speed_nm_s"]["10.0"]["run_to_run_sd_seconds"] == pytest.approx(0.1)
+
+
+def test_summary_uses_sample_stdev_and_none_for_single_run_and_serializes_cleanly(tmp_path):
+    single_campaign = CalibrationCampaign.create({"test": True})
+    append_calibration_record(
+        tmp_path,
+        single_campaign,
+        {
+            "run_id": "solo",
+            "case_id": "A",
+            "outcome": "success",
+            "speed_block_nm_s": 10.0,
+            "nominal_sweep_seconds": 0.5,
+            "gui_start_to_completion_seconds": 1.5,
+        },
+    )
+    assert single_campaign.analysis_summary["by_speed_nm_s"]["10.0"]["run_to_run_sd_seconds"] is None
+    loaded = load_calibration_campaign(tmp_path / f"{single_campaign.campaign_id}.json")
+    assert loaded.analysis_summary["by_speed_nm_s"]["10.0"]["run_to_run_sd_seconds"] is None
+
+    three_summary = summarize_calibration(
+        [
+            {
+                "run_id": f"r{i}",
+                "case_id": "D",
+                "outcome": "success",
+                "speed_block_nm_s": 5.0,
+                "nominal_sweep_seconds": 1.0,
+                "gui_start_to_completion_seconds": 1.0 + error,
+            }
+            for i, error in enumerate((1.0, 2.0, 3.0), start=1)
+        ]
+    )
+    assert three_summary["by_speed_nm_s"]["5.0"]["run_to_run_sd_seconds"] == pytest.approx(1.0)
+
+
+def test_summary_surfaces_sample_count_mismatch_diagnostics_and_warns(caplog):
+    records = [
+        {
+            "run_id": "mismatch-1",
+            "case_id": "X",
+            "outcome": "success",
+            "simulated": False,
+            "speed_block_nm_s": 10.0,
+            "nominal_sweep_seconds": 1.0,
+            "gui_start_to_completion_seconds": 2.0,
+            "predicted_sample_count": 601,
+            "returned_sample_count": 600,
+        },
+        {
+            "run_id": "bool-returned",
+            "case_id": "X",
+            "outcome": "success",
+            "simulated": False,
+            "speed_block_nm_s": 10.0,
+            "nominal_sweep_seconds": 1.0,
+            "gui_start_to_completion_seconds": 2.0,
+            "predicted_sample_count": 1,
+            "returned_sample_count": True,
+        },
+    ]
+    with caplog.at_level(logging.WARNING, logger="LabApp.ct400_calibration"):
+        summary = summarize_calibration(records)
+    assert summary["timing_valid_measurements"] == 0
+    assert summary["sample_count_mismatch_count"] == 2
+    assert [item["run_id"] for item in summary["sample_count_mismatches"]] == ["mismatch-1", "bool-returned"]
+    assert "sample-count mismatch" in caplog.text
+
+
+def test_first_record_fsync_failure_unlinks_journal_and_allows_retry_while_preserving_collision_guard(
+    tmp_path, monkeypatch
+):
+    campaign = CalibrationCampaign.create({})
+    journal = tmp_path / f"{campaign.campaign_id}.jsonl"
+
+    def failing_fsync(_fd):
+        raise OSError("simulated disk error during first fsync")
+
+    monkeypatch.setattr(calibration_module.os, "fsync", failing_fsync)
+    with pytest.raises(OSError, match="first fsync"):
+        append_calibration_record(tmp_path, campaign, {"run_id": "a"})
+    monkeypatch.undo()
+
+    assert campaign.records == []
+    assert not journal.exists()
+
+    # Retry succeeds without FileExistsError lockout.
+    append_calibration_record(tmp_path, campaign, {"run_id": "a"})
+    assert [row["run_id"] for row in campaign.records] == ["a"]
+    assert json.loads(journal.read_text(encoding="utf-8"))["run_id"] == "a"
+
+    # A separate brand-new campaign with the same ID must still fail closed on pre-existing journal.
+    collision = CalibrationCampaign(campaign.campaign_id, campaign.created_at_utc, {})
+    with pytest.raises(FileExistsError):
+        append_calibration_record(tmp_path, collision, {"run_id": "b"})
+    assert json.loads(journal.read_text(encoding="utf-8"))["run_id"] == "a"
+
+
+def test_subsequent_record_fsync_failure_truncates_unflushed_row_and_allows_retry(tmp_path, monkeypatch):
+    campaign = CalibrationCampaign.create({})
+    append_calibration_record(tmp_path, campaign, {"run_id": "a"})
+    journal = tmp_path / f"{campaign.campaign_id}.jsonl"
+
+    def failing_fsync(_fd):
+        raise OSError("simulated disk error during second fsync")
+
+    monkeypatch.setattr(calibration_module.os, "fsync", failing_fsync)
+    with pytest.raises(OSError, match="second fsync"):
+        append_calibration_record(tmp_path, campaign, {"run_id": "b"})
+    monkeypatch.undo()
+
+    assert [row["run_id"] for row in campaign.records] == ["a"]
+    assert [json.loads(line)["run_id"] for line in journal.read_text(encoding="utf-8").splitlines()] == ["a"]
+
+    append_calibration_record(tmp_path, campaign, {"run_id": "b"})
+    assert [row["run_id"] for row in campaign.records] == ["a", "b"]
+    assert [json.loads(line)["run_id"] for line in journal.read_text(encoding="utf-8").splitlines()] == ["a", "b"]
+
+
+@pytest.mark.parametrize("bad_token", ["NaN", "Infinity", "-Infinity", "1e500"])
+def test_restore_and_load_reject_non_finite_json_constants_with_row_context(tmp_path, bad_token):
+    campaign = CalibrationCampaign.create({})
+    journal = tmp_path / f"{campaign.campaign_id}.jsonl"
+    journal.write_bytes(f'{{"run_id":"a","gui_start_to_completion_seconds":{bad_token}}}\n'.encode())
+    with pytest.raises(ValueError, match="Invalid calibration journal row 1"):
+        restore_campaign_journal(tmp_path, campaign)
+
+    manifest = tmp_path / f"{campaign.campaign_id}.json"
+    manifest.write_bytes(
+        (
+            f'{{"campaign_id":"{campaign.campaign_id}","created_at_utc":"2026-10-09T00:00:00+00:00",'
+            f'"settings":{{}},"records":[{{"run_id":"a","x":{bad_token}}}]}}\n'
+        ).encode()
+    )
+    with pytest.raises(ValueError, match="Invalid calibration campaign manifest"):
+        load_calibration_campaign(manifest)
+
+
+def test_append_rejects_non_finite_values_before_creating_journal(tmp_path):
+    campaign = CalibrationCampaign.create({})
+    for bad_value in (math.nan, math.inf, -math.inf):
+        with pytest.raises(ValueError):
+            append_calibration_record(tmp_path, campaign, {"run_id": "a", "stage_seconds": {"s": bad_value}})
+    assert not (tmp_path / f"{campaign.campaign_id}.jsonl").exists()
+    assert campaign.records == []
+
+
+def test_committed_calibration_example_matches_live_schema_and_restores_identically(tmp_path):
+    repo_root = Path(__file__).resolve().parents[1]
+    example_dir = repo_root / "docs" / "calibration-example"
+    campaign_id = "e39c92da-893f-403e-b9dd-364968d60043"
+    manifest_path = example_dir / f"{campaign_id}.json"
+    journal_path = example_dir / f"{campaign_id}.jsonl"
+
+    loaded = load_calibration_campaign(manifest_path)
+    assert loaded.campaign_id == campaign_id
+    assert len(loaded.records) == 2
+    assert loaded.provenance.get("synthetic_example") is True
+
+    expected_live_keys = {
+        "campaign_id",
+        "run_id",
+        "case_id",
+        "repetition",
+        "speed_block_nm_s",
+        "start_wavelength_nm",
+        "end_wavelength_nm",
+        "resolution_pm",
+        "detectors",
+        "predicted_sample_count",
+        "nominal_sweep_seconds",
+        "outcome",
+        "simulated",
+        "laser_input",
+        "entered_power_mw",
+        "configured_connect_speed_nm_s",
+        "gui_start_to_completion_seconds",
+        "gui_completion_dispatch_latency_seconds",
+        "stage_seconds",
+        "worker_duration_seconds",
+        "returned_sample_count",
+        "failed_stages",
+        "cleanup_failed",
+        "raw_result_code",
+        "result_message",
+        "terminal_result_kind",
+        "failure_stage",
+        "failure_type",
+        "stop_failed",
+        "reason",
+        "recorded_at_utc",
+    }
+    for record in loaded.records:
+        assert set(record.keys()) == expected_live_keys
+        assert record["simulated"] is True
+        assert record["predicted_sample_count"] == predicted_sample_count(
+            record["start_wavelength_nm"],
+            record["end_wavelength_nm"],
+            record["resolution_pm"],
+        )
+        assert record["returned_sample_count"] == record["predicted_sample_count"]
+        assert record["gui_start_to_completion_seconds"] >= (
+            record["worker_duration_seconds"] + record["gui_completion_dispatch_latency_seconds"]
+        )
+
+    assert loaded.analysis_summary == summarize_calibration(loaded.records)
+
+    shutil.copy2(journal_path, tmp_path / journal_path.name)
+    restored = CalibrationCampaign(loaded.campaign_id, loaded.created_at_utc, loaded.settings, loaded.provenance)
+    assert restore_campaign_journal(tmp_path, restored) == 2
+    assert restored.records == loaded.records
+    assert restored.analysis_summary == loaded.analysis_summary

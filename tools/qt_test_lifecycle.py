@@ -17,10 +17,13 @@ def close_native_widget(widget, qtbot, *, timeout=5000):
     # QWidget.close can refuse while a real worker owns resources. pytest-qt
     # 4.5 otherwise posts deleteLater even for that refused close. Wait for the
     # actual accepted close; never destroy a running worker's owning window.
-    qtbot.waitUntil(
-        lambda: not shiboken6.isValid(widget) or QWidget.close(widget),
-        timeout=timeout,
-    )
+    from ui.unsaved_prompts import suppress_unsaved_prompts
+
+    with suppress_unsaved_prompts(True):
+        qtbot.waitUntil(
+            lambda: not shiboken6.isValid(widget) or QWidget.close(widget),
+            timeout=timeout,
+        )
 
 
 def release_native_windows(app, previous, qtbot_or_factory):

@@ -20,6 +20,7 @@ def _reset_histogram_panel(panel: HistogramControlPanel) -> None:
     panel.timer.stop()
     panel.monitoring = panel._monitor_starting = panel._monitor_stop_pending = False
     panel._clear_recording_state()
+    panel._clear_recording_error_banner()
     panel.last_recording = None
     panel.set_instrument(DummyCT400(scan_duration=0))
     panel.ct400_operation_state = "IDLE"
@@ -115,7 +116,12 @@ def test_recording_captures_irregular_samples_and_manual_stop_keeps_monitoring(h
         assert len(samples) == 2 and samples[0].elapsed_s == 0.25
         assert samples[0].detectors == (Detector.DE_1, Detector.DE_3) and samples[0].detector_values == (11.0, 13.0)
         assert np.isnan(samples[1].detector_values[1])
-        assert displayed[-1] == {"pout": 20.0, "detectors": {"Det 1": 21.0, "Det 2": 0.0, "Det 3": 0.0, "Det 4": 0.0}}
+        assert displayed[-1]["pout"] == 20.0
+        assert set(displayed[-1]["detectors"]) == {"Det 1", "Det 2", "Det 3", "Det 4"}
+        assert displayed[-1]["detectors"]["Det 1"] == 21.0
+        assert np.isnan(displayed[-1]["detectors"]["Det 2"])
+        assert np.isnan(displayed[-1]["detectors"]["Det 3"])
+        assert np.isnan(displayed[-1]["detectors"]["Det 4"])
 
         panel._finalize_recording(PowerMonitorRecordingStopReason.USER_STOPPED)
         rec = panel.last_recording
@@ -207,3 +213,87 @@ def test_recording_stop_recovers_when_finalization_fails(qtbot, hist_panel, monk
             assert panel.monitoring and panel.timer.isActive() and panel.record_btn.isEnabled()
         assert not panel._recording_active and panel._recording_settings is None
         assert emitted == [] and panel.record_btn.text() == "Record"
+        assert not panel.recording_error_label.isHidden()
+        assert "controlled recording construction failure" in panel.recording_error_label.text()
+        assert panel.last_recording is None
+
+
+def test_backward_ntp_step_preserves_power_monitor_recording_and_logs_warning(hist_panel, monkeypatch, caplog):
+    import logging
+    from datetime import UTC, datetime, timedelta
+    from unittest.mock import patch
+
+    panel, _ = hist_panel
+    times = iter([100.0, 100.25, 100.75, 101.2])
+    monkeypatch.setattr("ui.control_panel.time.monotonic", lambda: next(times))
+    completed, discarded = [], []
+    with ExitStack() as stack:
+        _connect_temp(stack, panel.recording_completed, completed.append)
+        _connect_temp(stack, panel.recording_discarded, lambda: discarded.append(True))
+        panel.monitoring = True
+        panel.timer.start()
+        panel._update_recording_button()
+
+        t_start = datetime(2026, 12, 5, 12, 0, 10, 500000, tzinfo=UTC)
+        t_stepped_back = t_start - timedelta(milliseconds=50)
+
+        with patch("ui.control_panel.datetime") as mock_dt:
+            mock_dt.now.return_value = t_start
+            panel._start_recording()
+
+        panel._handle_worker_data_ready(PowerData(10.0, {Detector.DE_1: -12.0, Detector.DE_3: -15.0}))
+        panel._handle_worker_data_ready(PowerData(10.1, {Detector.DE_1: -12.2, Detector.DE_3: -15.2}))
+
+        with (
+            caplog.at_level(logging.WARNING, logger="LabApp.control_panel"),
+            patch("ui.control_panel.datetime") as mock_dt,
+        ):
+            mock_dt.now.return_value = t_stepped_back
+            panel._finalize_recording_safely(PowerMonitorRecordingStopReason.USER_STOPPED)
+
+        assert len(completed) == 1
+        assert discarded == []
+        recording = panel.last_recording
+        assert recording is completed[0]
+        assert recording.wall_clock_step_detected is True
+        assert recording.wall_clock_step_warning is not None
+        assert recording.duration_s == pytest.approx(1.2)
+        np.testing.assert_allclose(recording.elapsed_s, [0.25, 0.75])
+        assert panel.recording_error_label.isHidden()
+        assert "stepped backward" in caplog.text.lower()
+
+
+def test_finalization_error_surfaces_explicit_banner_clears_last_recording_and_resets_on_new_recording(
+    hist_panel, monkeypatch
+):
+    panel, _ = hist_panel
+    times = iter([10.0, 10.5, 11.0, 20.0, 20.5, 21.0, 30.0])
+    monkeypatch.setattr("ui.control_panel.time.monotonic", lambda: next(times))
+    panel.monitoring = True
+    panel.timer.start()
+    panel._update_recording_button()
+
+    panel._start_recording()
+    panel._handle_worker_data_ready(PowerData(1.0, {Detector.DE_1: -10.0, Detector.DE_3: -20.0}))
+    panel._finalize_recording_safely(PowerMonitorRecordingStopReason.USER_STOPPED)
+    assert panel.last_recording is not None
+
+    errors = []
+    with ExitStack() as stack:
+        _connect_temp(stack, panel.recording_finalization_failed, errors.append)
+        panel._start_recording()
+        monkeypatch.setattr(
+            "ui.control_panel.PowerMonitorRecording",
+            lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("unexpected serialization bug")),
+        )
+        panel._finalize_recording_safely(PowerMonitorRecordingStopReason.USER_STOPPED)
+
+        assert panel.last_recording is None
+        assert len(errors) == 1
+        assert "unexpected serialization bug" in errors[0]
+        assert not panel.recording_error_label.isHidden()
+        assert "unexpected serialization bug" in panel.recording_error_label.text()
+
+        panel._start_recording()
+        assert panel.recording_error_label.isHidden()
+        panel._clear_recording_state()

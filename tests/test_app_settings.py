@@ -135,7 +135,9 @@ def test_pm5020_corrupt_values_fall_back_individually_and_future_schema_is_read_
     _set_values(
         settings,
         {
-            "PM5020/Channels/1/enabled": "false",
+            # IOP-059: Qt serializes bools as "true"/"false" strings across process restarts;
+            # use an actually invalid string to test boolean fallback behavior.
+            "PM5020/Channels/1/enabled": "not-a-bool",
             "PM5020/Channels/1/wavelength_nm": float("nan"),
             "PM5020/Channels/1/auto_range": False,
             "PM5020/Channels/1/power_range_w": float("inf"),
@@ -277,3 +279,200 @@ def test_active_tab_legacy_migration_and_semantic_precedence(tmp_path):
     semantic.set_active_tab(1)
     semantic._settings.setValue("MainWindow/active_tab", 0)
     assert semantic.active_tab(3) == 1 and semantic._settings.value("MainWindow/active_tab_id") == "wavelength_scan"
+
+
+def test_shg_simulation_tab_identity_round_trips_and_respects_tab_count(tmp_path):
+    assert "shg_simulation" in AppSettings.ACTIVE_TAB_IDS
+    shg_index = AppSettings.ACTIVE_TAB_IDS.index("shg_simulation")
+    assert shg_index == 5
+    path = tmp_path / "shg-tab.ini"
+    settings = make_settings(path)
+    settings.set_active_tab(shg_index)
+    settings.sync()
+
+    reloaded = AppSettings(QSettings(str(path), QSettings.Format.IniFormat))
+    assert reloaded._settings.value("MainWindow/active_tab_id") == "shg_simulation"
+    assert reloaded.active_tab(6) == shg_index
+    assert reloaded.active_tab(5, fallback=0) == 0
+
+
+def test_string_serialized_bools_and_floats_parse_cleanly_and_reject_garbage(tmp_path):
+    ini_path = tmp_path / "string-encoded.ini"
+    ini_path.write_text(
+        "[_meta]\nschema_version=1\n\n"
+        "[MainWindow]\n"
+        "log_console_visible=TRUE\n"
+        "active_tab_id=shg_simulation\n\n"
+        "[CameraPanels]\n"
+        "CAM1\\controls_visible= True \n"
+        "CAM2\\controls_visible=FALSE\n"
+        "CAM_BAD\\controls_visible=yes\n\n"
+        "[Export]\n"
+        "formats\\csv=False\n"
+        "formats\\mat=FALSE\n"
+        "formats\\fig=true\n"
+        "power_monitor_formats\\csv=false\n"
+        "power_monitor_formats\\mat=TRUE\n"
+        "pm5020_trace_formats\\csv=False\n"
+        "pm5020_trace_formats\\mat=false\n\n"
+        "[PM5020]\n"
+        "monitor_interval_ms=500\n"
+        "interval_unit=ms\n"
+        "history_seconds=60\n"
+        "Channels\\1\\enabled=false\n"
+        "Channels\\1\\wavelength_nm=1064.25\n"
+        "Channels\\1\\auto_range=FALSE\n"
+        "Channels\\1\\power_range_w=5e-05\n"
+        "Channels\\1\\range_unit=µW\n"
+        "Channels\\1\\display_unit=dBm\n"
+        "Channels\\1\\input_filter_enabled=true\n"
+        "Channels\\2\\enabled=maybe\n"
+        "Channels\\2\\wavelength_nm=nan\n"
+        "Channels\\2\\auto_range=0\n"
+        "Channels\\2\\power_range_w=-inf\n"
+        "Channels\\2\\input_filter_enabled=1\n",
+        encoding="utf-8",
+    )
+
+    settings = AppSettings(QSettings(str(ini_path), QSettings.Format.IniFormat))
+
+    assert settings.supported is True
+    assert settings.active_tab(6) == 5
+    assert settings.log_console_visible() is True
+    assert settings.camera_controls_visible("CAM1") is True
+    assert settings.camera_controls_visible("CAM2", fallback=True) is False
+    assert settings.camera_controls_visible("CAM_BAD", fallback=False) is False
+    assert settings.scan_export_formats() == (False, False, True)
+    assert settings.power_monitor_export_formats() == (False, True)
+    assert settings.pm5020_trace_export_formats() == (False, False)
+    assert settings.pm5020_preferences() == {
+        "monitor_interval_ms": 500,
+        "interval_unit": "ms",
+        "history_seconds": 60,
+    }
+    ch1 = settings.pm5020_channel_preferences(1)
+    assert ch1 == {
+        "enabled": False,
+        "wavelength_nm": pytest.approx(1064.25),
+        "auto_range": False,
+        "power_range_w": pytest.approx(5e-5),
+        "range_unit": "µW",
+        "display_unit": "dBm",
+        "input_filter_enabled": True,
+    }
+    ch2 = settings.pm5020_channel_preferences(2)
+    assert ch2 == {
+        "enabled": True,
+        "wavelength_nm": 775.0,
+        "auto_range": True,
+        "power_range_w": 1e-3,
+        "range_unit": "mW",
+        "display_unit": "nW",
+        "input_filter_enabled": False,
+    }
+    for bad in ("nan", "NaN", "inf", "-inf", "+Infinity", "1e1000", "1_000", "abc", "", True, False):
+        assert AppSettings._finite_number(bad, 1.0, 100000.0) is None
+    for bad_bool in ("yes", "no", "1", "0", 1, 0, "bad", "", "nan", None):
+        assert AppSettings._as_bool(bad_bool) is None
+
+
+def test_cross_process_ini_round_trip_preserves_all_bool_float_and_tab_preferences(tmp_path):
+    """IOP-059 / BLIND-009: fresh subprocess defeats Qt's in-process QVariant cache."""
+    import os
+    import subprocess
+    import sys
+
+    ini_path = tmp_path / "cross-process-roundtrip.ini"
+    settings = make_settings(ini_path)
+    settings.set_active_tab(AppSettings.ACTIVE_TAB_IDS.index("shg_simulation"))
+    settings.set_log_console_visible(True)
+    settings.set_camera_controls_visible("CAM-1", True)
+    settings.set_camera_controls_visible("CAM-2", False)
+    settings.set_scan_export_formats(csv=False, mat=False, fig=True)
+    settings.set_power_monitor_export_formats(csv=False, mat=False)
+    settings.set_pm5020_trace_export_formats(csv=False, mat=True)
+    settings.set_pm5020_preferences(monitor_interval_ms=500, interval_unit="ms", history_seconds=60)
+    settings.set_pm5020_channel_preferences(
+        1,
+        {
+            "enabled": False,
+            "wavelength_nm": 1064.5,
+            "auto_range": False,
+            "power_range_w": 5e-5,
+            "range_unit": "µW",
+            "display_unit": "dBm",
+            "input_filter_enabled": True,
+        },
+    )
+    settings.set_pm5020_channel_preferences(
+        2,
+        {
+            "enabled": False,
+            "wavelength_nm": 532.25,
+            "auto_range": False,
+            "power_range_w": 2.5e-8,
+            "range_unit": "nW",
+            "display_unit": "µW",
+            "input_filter_enabled": True,
+        },
+    )
+    settings.sync()
+
+    child_code = """
+import math
+import sys
+from PySide6.QtCore import QSettings
+from app_settings import AppSettings
+
+path = sys.argv[1]
+raw = QSettings(path, QSettings.Format.IniFormat)
+# Verify Qt really returns strings in a fresh process without in-memory cache.
+assert isinstance(raw.value("MainWindow/log_console_visible"), str)
+assert isinstance(raw.value("PM5020/Channels/1/wavelength_nm"), str)
+assert isinstance(raw.value("PM5020/Channels/1/power_range_w"), str)
+
+reloaded = AppSettings(QSettings(path, QSettings.Format.IniFormat))
+assert reloaded.supported is True
+assert reloaded.active_tab(6) == 5
+assert reloaded.log_console_visible() is True
+assert reloaded.camera_controls_visible("CAM-1") is True
+assert reloaded.camera_controls_visible("CAM-2", fallback=True) is False
+assert reloaded.scan_export_formats() == (False, False, True)
+assert reloaded.power_monitor_export_formats() == (False, False)
+assert reloaded.pm5020_trace_export_formats() == (False, True)
+assert reloaded.pm5020_preferences() == {
+    "monitor_interval_ms": 500,
+    "interval_unit": "ms",
+    "history_seconds": 60,
+}
+ch1 = reloaded.pm5020_channel_preferences(1)
+assert ch1["enabled"] is False
+assert math.isclose(ch1["wavelength_nm"], 1064.5)
+assert ch1["auto_range"] is False
+assert math.isclose(ch1["power_range_w"], 5e-5)
+assert ch1["range_unit"] == "µW"
+assert ch1["display_unit"] == "dBm"
+assert ch1["input_filter_enabled"] is True
+
+ch2 = reloaded.pm5020_channel_preferences(2)
+assert ch2["enabled"] is False
+assert math.isclose(ch2["wavelength_nm"], 532.25)
+assert ch2["auto_range"] is False
+assert math.isclose(ch2["power_range_w"], 2.5e-8)
+assert ch2["range_unit"] == "nW"
+assert ch2["display_unit"] == "µW"
+assert ch2["input_filter_enabled"] is True
+"""
+    env = os.environ.copy()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["QT_QPA_PLATFORM"] = "offscreen"
+    result = subprocess.run(
+        [sys.executable, "-c", child_code, str(ini_path)],
+        cwd=Path(__file__).resolve().parents[1],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"

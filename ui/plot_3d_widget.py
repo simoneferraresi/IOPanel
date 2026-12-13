@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+from typing import override
+
 import numpy as np
 import pyqtgraph as pg
 import pyqtgraph.opengl as gl
+import shiboken6
 from PySide6.QtCore import Qt, Signal, Slot
-from PySide6.QtGui import QSurfaceFormat, QVector3D
+from PySide6.QtGui import QCloseEvent, QSurfaceFormat, QVector3D
 from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
 
 from ui.typography import plot_title_font
@@ -22,6 +25,9 @@ class Plot3DWidget(QWidget):
     # This factor scales the Z-axis to make height variations visible.
     # Tune this value to adjust the "peakiness" of the plot.
     Z_SCALE_FACTOR = 200.0
+    _FLAT_Z_SPAN_THRESHOLD = 1e-9
+    _FLAT_SURFACE_COLOR = (0.8, 0.8, 0.8, 1.0)
+    _NONFINITE_CELL_COLOR = (0.5, 0.5, 0.5, 1.0)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -63,6 +69,27 @@ class Plot3DWidget(QWidget):
         self.view.addItem(self.y_label)
         self.view.addItem(self.z_label)
 
+    def _clear_surface_plot(self) -> None:
+        """Remove any active surface item and clear the reference to avoid stale removals."""
+        surface = self.surface_plot
+        self.surface_plot = None
+        view = getattr(self, "view", None)
+        if surface is not None and view is not None and surface in getattr(view, "items", ()):
+            view.removeItem(surface)
+
+    def cleanup(self) -> None:
+        """Release OpenGL scene items idempotently before widget teardown."""
+        self._clear_surface_plot()
+        view = getattr(self, "view", None)
+        if view is not None and (not isinstance(view, QWidget) or shiboken6.isValid(view)):
+            for item in list(getattr(view, "items", ())):
+                view.removeItem(item)
+
+    @override
+    def closeEvent(self, event: QCloseEvent) -> None:
+        self.cleanup()
+        super().closeEvent(event)
+
     @Slot(np.ndarray, np.ndarray, np.ndarray)
     def update_plot(self, x: np.ndarray, y: np.ndarray, z: np.ndarray):
         """
@@ -70,72 +97,101 @@ class Plot3DWidget(QWidget):
         x, y: 1D arrays of coordinates in micrometers.
         z: 2D array of power values in milliwatts.
         """
-        if self.surface_plot:
-            self.view.removeItem(self.surface_plot)
-
         if x is None or y is None or z is None or z.size == 0:
+            self._clear_surface_plot()
             self.title_label.setText("Power Map (No Data)")
+            self.colormap_updated.emit(None, 0.0, 0.0)
             return
 
-        expected_z_shape = (len(x), len(y))
-        if z.ndim != 2 or z.shape != expected_z_shape:
-            raise ValueError(f"Mapping z shape {z.shape} does not match expected {expected_z_shape} (len(x), len(y))")
+        x_arr = np.asarray(x, dtype=float)
+        y_arr = np.asarray(y, dtype=float)
+        z_arr = np.asarray(z, dtype=float)
+
+        expected_z_shape = (len(x_arr), len(y_arr))
+        if x_arr.ndim != 1 or y_arr.ndim != 1 or z_arr.ndim != 2 or z_arr.shape != expected_z_shape:
+            self._clear_surface_plot()
+            raise ValueError(
+                f"Mapping z shape {z_arr.shape} does not match expected {expected_z_shape} (len(x), len(y))"
+            )
+
+        if not (np.all(np.isfinite(x_arr)) and np.all(np.isfinite(y_arr))):
+            self._clear_surface_plot()
+            raise ValueError("Mapping x and y coordinates must be finite")
+
+        finite_z_mask = np.isfinite(z_arr)
+        if not np.any(finite_z_mask):
+            self._clear_surface_plot()
+            self.title_label.setText("Power Map (No Finite Data)")
+            self.colormap_updated.emit(None, 0.0, 0.0)
+            return
 
         self.title_label.setText("Power Map (mW)")
 
-        x_min, x_max = x.min(), x.max()
-        y_min, y_max = y.min(), y.max()
-        z_min, z_max = z.min(), z.max()
+        x_min, x_max = float(np.min(x_arr)), float(np.max(x_arr))
+        y_min, y_max = float(np.min(y_arr)), float(np.max(y_arr))
+        finite_z = z_arr[finite_z_mask]
+        z_min, z_max = float(np.nanmin(finite_z)), float(np.nanmax(finite_z))
+        z_plot = np.where(finite_z_mask, z_arr, z_min)
 
         # --- 1. DYNAMIC Z-AXIS AUTO-SCALING ---
-        xy_span = max(x_max - x_min, y_max - y_min)
+        axis_len_x = x_max - x_min
+        axis_len_y = y_max - y_min
+        xy_span = max(axis_len_x, axis_len_y)
         if xy_span == 0:
             xy_span = 1.0  # Avoid division by zero
 
-        # If z is flat, don't scale it, otherwise compute a dynamic scale factor
-        z_span = z_max - z_min
-        if z_span > 1e-9:
-            # We want the visual height of the peak to be a fraction of the plot's width
-            # 0.3 is a good starting point, tune as needed.
+        # Use one consistent overflow-safe flat-surface threshold for scaling,
+        # coloring, and colorbar emission. Half-span avoids float64 overflow on
+        # extreme finite ranges such as [-1e308, 1e308].
+        z_half_span = (z_max / 2.0) - (z_min / 2.0)
+        is_flat = not np.isfinite(z_half_span) or z_half_span <= self._FLAT_Z_SPAN_THRESHOLD / 2.0
+
+        # Center the plot visually by shifting the data (half-sum avoids overflow).
+        x_shifted = x_arr - ((x_max / 2.0) + (x_min / 2.0))
+        y_shifted = y_arr - ((y_max / 2.0) + (y_min / 2.0))
+
+        # --- 2. UPDATE OR REUSE THE PLOT SURFACE ---
+        if is_flat:
+            z_scaled_shifted = np.zeros_like(z_plot, dtype=float)
+            cmap = None
+            colors = np.empty((*z_arr.shape, 4), dtype=float)
+            colors[:] = self._FLAT_SURFACE_COLOR
+        else:
             desired_z_height = xy_span * 0.3
-            z_scale_factor = desired_z_height / z_span
-            z_scaled = z * z_scale_factor
-        else:
-            # If the surface is flat, no scaling is needed.
-            z_scaled = z.copy()
-
-        # Center the plot visually by shifting the data
-        x_shifted = x - (x_max + x_min) / 2
-        y_shifted = y - (y_max + y_min) / 2
-        z_scaled_shifted = z_scaled - z_scaled.min()
-
-        # --- 2. UPDATE THE PLOT SURFACE ---
-        if z_span < 1e-9:  # Flat surface
-            color = (0.8, 0.8, 0.8, 1.0)
-            self.surface_plot = gl.GLSurfacePlotItem(
-                x=x_shifted, y=y_shifted, z=z_scaled_shifted, color=color, shader="shaded"
-            )
-        else:
+            normalized_z = np.clip(((z_plot / 2.0) - (z_min / 2.0)) / z_half_span, 0.0, 1.0)
+            z_scaled_shifted = normalized_z * desired_z_height
             cmap = pg.colormap.get("viridis")
-            normalized_z = (z - z_min) / z_span
-            colors = cmap.map(normalized_z, "float")
+            colors = np.array(cmap.map(normalized_z, "float"), dtype=float, copy=True)
+        if not np.all(finite_z_mask):
+            colors[~finite_z_mask] = self._NONFINITE_CELL_COLOR
+
+        existing_surface = self.surface_plot
+        if (
+            existing_surface is not None
+            and existing_surface in getattr(self.view, "items", ())
+            and hasattr(existing_surface, "setData")
+        ):
+            existing_surface.setData(x=x_shifted, y=y_shifted, z=z_scaled_shifted, colors=colors)
+        else:
+            self._clear_surface_plot()
             self.surface_plot = gl.GLSurfacePlotItem(
                 x=x_shifted, y=y_shifted, z=z_scaled_shifted, colors=colors, shader="shaded"
             )
-
-        self.surface_plot.setGLOptions("opaque")
-        self.view.addItem(self.surface_plot)
+            self.surface_plot.setGLOptions("opaque")
+            self.view.addItem(self.surface_plot)
 
         # --- 3. CONFIGURE AXES AND GRID TO MATCH DATA ---
-        # Configure the grid to match the shifted data ranges
+        # GLGridItem draws over [-size/2, +size/2], so full coordinate spans (not half-spans)
+        # are required, with a strictly positive fallback for 1D and single-point (1x1) grids.
+        fallback_span = max(axis_len_x, axis_len_y, 1.0)
+        grid_size_x = axis_len_x if axis_len_x > 0.0 else fallback_span
+        grid_size_y = axis_len_y if axis_len_y > 0.0 else fallback_span
         self.grid_item.resetTransform()
-        self.grid_item.setSize(x=max(abs(x_shifted)), y=max(abs(y_shifted)))
-        self.grid_item.setSpacing(x=max(abs(x_shifted)) / 5, y=max(abs(y_shifted)) / 5)
+        self.grid_item.setSize(x=grid_size_x, y=grid_size_y)
+        self.grid_item.setSpacing(x=grid_size_x / 5.0, y=grid_size_y / 5.0)
 
         # Configure the axis lines
-        axis_len_x = x_max - x_min
-        axis_len_y = y_max - y_min
-        axis_len_z = z_scaled.max() - z_scaled.min()
+        axis_len_z = float(np.max(z_scaled_shifted) - np.min(z_scaled_shifted))
         self.view.setCameraPosition(
             pos=QVector3D(0, 0, axis_len_z / 2), distance=max(xy_span * 2.5, axis_len_z * 2.5, 1.0)
         )
@@ -160,4 +216,4 @@ class Plot3DWidget(QWidget):
         self.z_label.setData(pos=(x_shifted.min(), y_shifted.min(), axis_len_z * 1.05), text="Power (a.u.)")
 
         # --- 4. UPDATE THE COLOR BAR ---
-        self.colormap_updated.emit(cmap if z_span > 1e-9 else None, z_min, z_max)
+        self.colormap_updated.emit(cmap, z_min, z_max)

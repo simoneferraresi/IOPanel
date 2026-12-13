@@ -37,7 +37,7 @@ class CsvMatPayload(Protocol):
     """The common read-only fields provided by both export payloads."""
 
     @property
-    def csv_data(self) -> np.ndarray: ...
+    def csv_data(self) -> np.ndarray | None: ...
 
     @property
     def csv_header(self) -> str: ...
@@ -82,6 +82,8 @@ def write_staged_csv_mat(
     try:
         with os.fdopen(fd, "wb") as raw:
             if name == "CSV":
+                if payload.csv_data is None:
+                    raise ValueError(f"CSV data was not built for {error_context} export.")
                 # NumPy emits one write per row. Text buffering coalesces those
                 # writes while flush + fsync below retain durable publication.
                 with io.TextIOWrapper(raw, encoding="utf-8", newline="") as stream:

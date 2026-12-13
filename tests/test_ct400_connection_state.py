@@ -781,3 +781,62 @@ def test_failed_initialization_can_be_retried_to_disconnected_ready(qtbot, monke
     w.close()
     qtbot.waitUntil(lambda: w._shutdown_complete)
     assert calls == ["initialize", "close"]
+
+
+def test_motor_speed_is_locked_while_physical_ct400_connected_and_synced(ct400_window):
+    window = ct400_window
+    device = fake_physical_ct400()
+    window._on_ct400_initialized(device)
+    panel = window.control_panel
+    panel.input_port.setCurrentIndex(panel.input_port.findData(LaserInput.LI_3))
+    assert not panel.motor_speed.isReadOnly()
+    assert panel.scan_btn.toolTip() != ""
+    assert window.histogram_control.monitor_btn.toolTip() != ""
+
+    token = window._ct400_connection_operation_token
+    window._ct400_pending_connect_speed = (token, 20)
+    window._handle_ct400_connection_success("Connected", LaserInput.LI_3, token=token, device=device)
+
+    assert panel.motor_speed.text() == "20"
+    assert panel.motor_speed.isReadOnly()
+    assert "20 nm/s" in panel.motor_speed.toolTip()
+    assert panel.scan_btn.isEnabled()
+    assert panel.scan_btn.toolTip() == ""
+
+    # Port mismatch disables scan_btn and exposes a clear tooltip reason.
+    panel.input_port.setCurrentIndex(panel.input_port.findData(LaserInput.LI_1))
+    assert not panel.scan_btn.isEnabled()
+    assert "LI_3" in panel.scan_btn.toolTip()
+
+    window._handle_ct400_disconnection_success("Disconnected")
+    assert not panel.motor_speed.isReadOnly()
+
+
+@pytest.mark.parametrize("bad_speed", ["", "0", "-5", "abc"])
+def test_control_panel_rejects_invalid_or_nonpositive_motor_speed_before_scan(qtbot, monkeypatch, bad_speed):
+    device = DummyCT400(scan_duration=0)
+    panel = CT400ControlPanel(ScanSettings(), None, _config())
+    qtbot.addWidget(panel)
+    panel.set_instrument(device)
+    panel.motor_speed.setText(bad_speed)
+    criticals = []
+    monkeypatch.setattr(control_panel_module.QMessageBox, "critical", lambda *args: criticals.append(args[-1]))
+
+    panel._start_scan()
+
+    assert not panel.scanning
+    assert panel.scan_worker is None
+    assert len(criticals) == 1
+    assert "speed" in criticals[0].lower()
+
+
+def test_unavailable_ct400_connect_action_remains_disabled(ct400_window):
+    window = ct400_window
+    window.ct400_device = None
+    # Force-enable action to simulate a stale trigger before UNAVAILABLE transition.
+    window.ct400_connect_action.setEnabled(True)
+    window.ct400_connect_action.trigger()
+
+    assert window._ct400_visual_state.name == "UNAVAILABLE"
+    assert not window.ct400_connect_action.isEnabled()
+    assert not window.ct400_connect_action.isChecked()

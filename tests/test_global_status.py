@@ -31,7 +31,11 @@ def test_camera_status_covers_disabled_initializing_failed_streaming_and_recover
     assert format_cameras_status([CameraStatus.RECOVERING]).state == "busy"
     mixed = format_cameras_status([CameraStatus.STREAMING, CameraStatus.UNAVAILABLE])
     assert mixed.text == "Cameras: Mixed"
-    assert format_cameras_status([CameraStatus.RECOVERING, CameraStatus.STREAMING]).text == "Cameras: Mixed"
+    recovering_mixed = format_cameras_status([CameraStatus.RECOVERING, CameraStatus.STREAMING])
+    assert recovering_mixed.text == "Cameras: Recovering"
+    assert recovering_mixed.state == "busy"
+    assert "recovering" in recovering_mixed.tooltip.lower()
+    assert format_cameras_status([CameraStatus.RECOVERING, CameraStatus.UNAVAILABLE]).text == "Cameras: Recovering"
 
 
 def test_matlab_and_activity_status_cover_full_lifecycle():
@@ -72,3 +76,17 @@ def test_pm5020_status_formatter_maps_errors_and_physical_states():
     assert error.text == "PM5020: Error"
     simulated = format_pm5020_status(PM5020State.IDLE, activity="Monitoring", simulated=True, resource="")
     assert simulated.text == "PM5020: SIMULATED"
+
+
+def test_global_status_formatters_fallback_cleanly_on_unknown_values():
+    unknown_ct400 = format_ct400_status("FUTURE_STATE")  # type: ignore[arg-type]
+    assert unknown_ct400.text == "CT400: Future State"
+    assert unknown_ct400.state == "idle"
+
+    unknown_matlab = format_matlab_status("FUTURE_MATLAB")  # type: ignore[arg-type]
+    assert unknown_matlab.text == "MATLAB: Future Matlab"
+    assert unknown_matlab.state == "idle"
+
+    unknown_activity = format_activity_status("FUTURE_OP")  # type: ignore[arg-type]
+    assert unknown_activity.text == "Activity: Future Op"
+    assert unknown_activity.state == "idle"

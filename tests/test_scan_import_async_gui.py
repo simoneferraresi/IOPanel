@@ -18,6 +18,7 @@ from tests.qt_helpers import (
 )
 from tools.qt_test_lifecycle import native_window_roots
 from ui import main_window as main_window_module
+from ui.unsaved_prompts import suppress_unsaved_prompts
 
 _MW_FLAGS = ("disable_lazy_init", "stub_histogram", "stub_log_console", "stub_monitor_thread", "stub_vimba", "show")
 
@@ -251,24 +252,27 @@ def test_import_confirms_unsaved_acquisition_and_preserves_reference(
     pw._handle_matlab_save_finished("fig", True, str(tmp_path / "acquired.fig"))
     assert pw.has_unsaved_acquisition()
 
-    _run_action(qtbot, window, window._add_scan_to_plot)
-    assert pw.current_measurement is acquired and pw.reference_measurement is frozen
-    assert (
-        len(pw.scan_overlays) == 1 and prompts == [] and settings.directory("Paths/scan_import") == scan_dir.resolve()
-    )
+    with suppress_unsaved_prompts(False):
+        _run_action(qtbot, window, window._add_scan_to_plot)
+        assert pw.current_measurement is acquired and pw.reference_measurement is frozen
+        assert (
+            len(pw.scan_overlays) == 1
+            and prompts == []
+            and settings.directory("Paths/scan_import") == scan_dir.resolve()
+        )
 
-    _run_action(qtbot, window, window._open_scan_file)
-    assert pw.current_measurement is acquired and pw.reference_measurement is frozen
+        _run_action(qtbot, window, window._open_scan_file)
+        assert pw.current_measurement is acquired and pw.reference_measurement is frozen
 
-    _run_action(qtbot, window, window._open_scan_file)
-    imported = pw.current_imported_scan
-    assert imported is not None and imported.source_path == scan_path.resolve()
-    assert pw.reference_measurement is frozen and not pw.has_unsaved_acquisition()
-    assert not pw.save_btn.isEnabled() and len(prompts) == 2
+        _run_action(qtbot, window, window._open_scan_file)
+        imported = pw.current_imported_scan
+        assert imported is not None and imported.source_path == scan_path.resolve()
+        assert pw.reference_measurement is frozen and not pw.has_unsaved_acquisition()
+        assert not pw.save_btn.isEnabled() and len(prompts) == 2
 
-    _run_action(qtbot, window, pw.load_btn.click)
-    assert len(prompts) == 2
-    imported = pw.current_imported_scan
-    selected_path[0] = str(corrupt_path)
-    _run_action(qtbot, window, window._open_scan_file)
-    assert pw.current_imported_scan is imported and pw.reference_measurement is frozen and warnings
+        _run_action(qtbot, window, pw.load_btn.click)
+        assert len(prompts) == 2
+        imported = pw.current_imported_scan
+        selected_path[0] = str(corrupt_path)
+        _run_action(qtbot, window, window._open_scan_file)
+        assert pw.current_imported_scan is imported and pw.reference_measurement is frozen and warnings

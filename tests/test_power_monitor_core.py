@@ -88,12 +88,34 @@ def test_recording_rejects_invalid_shape_and_time_contracts(updates):
         make_pm_recording(settings=make_pm_acquisition_settings(), **updates)
 
 
-def test_recording_rejects_naive_or_reversed_utc_timestamps():
+def test_recording_rejects_naive_utc_timestamps():
     started = datetime.now(UTC)
     with pytest.raises(ValueError, match="timezone-aware"):
         make_pm_recording(started_at_utc=started.replace(tzinfo=None))
-    with pytest.raises(ValueError, match="precede"):
-        make_pm_recording(started_at_utc=started, completed_at_utc=started - timedelta(seconds=1))
+    with pytest.raises(ValueError, match="timezone-aware"):
+        make_pm_recording(completed_at_utc=started.replace(tzinfo=None))
+
+
+@pytest.mark.parametrize("backward_step", [timedelta(milliseconds=50), timedelta(seconds=2)])
+def test_recording_survives_backward_ntp_wall_clock_step(backward_step):
+    started = datetime(2026, 12, 5, 12, 0, 10, 500000, tzinfo=UTC)
+    completed = started - backward_step
+    recording = make_pm_recording(started_at_utc=started, completed_at_utc=completed, duration_s=1.25)
+
+    assert recording.started_at_utc == started
+    assert recording.completed_at_utc == completed
+    assert recording.duration_s == 1.25
+    assert recording.wall_clock_step_detected is True
+    assert recording.wall_clock_step_warning is not None
+    assert "backward" in recording.wall_clock_step_warning.lower()
+    for array in (recording.elapsed_s, recording.pout_data, recording.detector_data):
+        assert not array.flags.writeable
+
+
+def test_recording_normal_wall_clock_has_no_step_warning():
+    recording = make_pm_recording()
+    assert recording.wall_clock_step_detected is False
+    assert recording.wall_clock_step_warning is None
 
 
 def test_recording_sample_preserves_irregular_time_detector_order_and_nonfinite_values():
@@ -267,7 +289,7 @@ def _export_recording(
         pout_data=[-5, -4, -3, -2] if pout is None else pout,
         detector_data=[[30, 31, 32, 33], [10, 11, 12, 13]] if detector_data is None else detector_data,
         started_at_utc=started,
-        completed_at_utc=started + timedelta(seconds=2),
+        completed_at_utc=overrides.pop("completed_at_utc", started + timedelta(seconds=2)),
         duration_s=overrides.pop("duration_s", 2.0),
         backend="hardware.ct400.CT400",
         simulated=False,
@@ -393,3 +415,23 @@ def test_export_target_derivation_is_format_specific(selected, include_csv, incl
     targets = derive_power_monitor_export_targets(selected, include_csv=include_csv, include_mat=include_mat)
     assert {key: value.name for key, value in targets.items()} == expected
     assert all(path.suffix.lower() in {".csv", ".mat"} for path in targets.values())
+
+
+@pytest.mark.parametrize("backward_step", [timedelta(milliseconds=50), timedelta(seconds=2)])
+def test_export_preserves_backward_ntp_recording_with_warning_metadata(tmp_path, backward_step):
+    started = datetime(2026, 12, 5, 12, 0, 10, 500000, tzinfo=UTC)
+    recording = _export_recording(started_at_utc=started, completed_at_utc=started - backward_step, duration_s=2.0)
+
+    payload = build_power_monitor_export_v1(recording)
+
+    assert payload.csv_header.endswith("# " + ", ".join(POWER_MONITOR_CSV_COLUMNS))
+    assert "# WallClockStepDetected: True" in payload.csv_header
+    assert "# WallClockStepWarning: " in payload.csv_header
+    assert payload.mat_data["wall_clock_step_detected"] is True
+    assert "wall_clock_step_warning" in payload.mat_data
+    assert all(len(key) <= 31 for key in payload.mat_data)
+    mat_path = tmp_path / "ntp-backward.mat"
+    savemat(mat_path, payload.mat_data, do_compression=True)
+    round_trip = loadmat(mat_path, simplify_cells=True)
+    assert bool(round_trip["wall_clock_step_detected"]) is True
+    assert "backward" in str(round_trip["wall_clock_step_warning"]).lower()

@@ -4,6 +4,9 @@ import importlib
 import importlib.util
 import json
 import logging
+import math
+import os
+import tempfile
 import time
 import uuid
 from dataclasses import dataclass
@@ -57,7 +60,7 @@ from logic.power_monitor_recording import (
     PowerMonitorRecordingSample,
 )
 from logic.qt_worker_lifecycle import retire_worker_on_thread_finish
-from logic.scan_export import build_scan_export_v2
+from logic.scan_export import ScanExportPayload, build_scan_export_v2
 from logic.scan_export_worker import ScanExportOutcome, ScanExportWorker
 from logic.scan_import import ImportedScan
 from logic.scan_measurement import ScanMeasurement
@@ -67,6 +70,7 @@ from ui.alignment_colorbar import ColorBarWidget  # noqa: F401 - Public compatib
 from ui.power_monitor_export_dialog import PowerMonitorExportDialog
 from ui.scan_export_dialog import ScanExportDialog
 from ui.typography import make_font, pyqtgraph_title_style
+from ui.unsaved_prompts import confirm_discard_unsaved_acquisition
 
 # Module discovery is cheap compared with importing matlab.engine, which can
 # take seconds on the Windows lab PC. find_spec on a child may import the
@@ -93,9 +97,12 @@ def _start_matlab_for_plot(**kwargs: Any) -> Any:
 
 
 logger = logging.getLogger("LabApp.plot_widgets")
+_ORIGINAL_BUILD_SCAN_EXPORT_V2 = build_scan_export_v2
 
-_GENERIC_SCAN_Y_LABEL = "Power (dB)"
-_MEASUREMENT_SCAN_Y_LABEL = "Transfer function (dB)"
+_GENERIC_SCAN_UNIT = "dB"
+_GENERIC_SCAN_Y_LABEL = f"Power ({_GENERIC_SCAN_UNIT})"
+_DEFAULT_MEASUREMENT_DETECTOR_UNIT = "dB"
+_MEASUREMENT_SCAN_Y_LABEL = f"Transfer function ({_DEFAULT_MEASUREMENT_DETECTOR_UNIT})"
 _OUTPUT_POWER_TRACE_COLOR = "#b45519"
 MAX_OVERLAY_SCANS = 8
 _OVERLAY_LINE_STYLES = (Qt.PenStyle.DashLine, Qt.PenStyle.DotLine, Qt.PenStyle.DashDotLine, Qt.PenStyle.DashDotDotLine)
@@ -161,6 +168,39 @@ class ScanOverlay:
     wavelength_lookup: _WavelengthLookup
 
 
+class _SafeTextItem(pg.TextItem):
+    """TextItem that skips singular parent transforms to avoid pyqtgraph's NumPy 2.5 _pinv_fallback warning."""
+
+    @Slot()
+    @override
+    def updateTransform(self, force: bool = False) -> None:
+        if not self.isVisible():
+            return
+        parent = self.parentItem()
+        if parent is not None and parent.sceneTransform().determinant() == 0.0:
+            return
+        super().updateTransform(force=force)
+
+
+def _mask_nonfinite_x_for_plot(
+    x_values: np.ndarray,
+    y_values: np.ndarray,
+    finite_x_mask: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Preserve connect='finite' gaps and monotonic X for clipToView when X contains non-finite entries."""
+    if np.all(finite_x_mask):
+        return x_values, y_values
+    finite_indices = np.flatnonzero(finite_x_mask)
+    if finite_indices.size == 0:
+        return np.empty(0, dtype=float), np.empty(0, dtype=float)
+    plot_x = np.interp(
+        np.arange(x_values.size, dtype=float),
+        finite_indices.astype(float),
+        x_values[finite_indices],
+    )
+    return plot_x, np.where(finite_x_mask, y_values, np.nan)
+
+
 def _build_wavelength_lookup(wavelengths: np.ndarray | None) -> _WavelengthLookup:
     if wavelengths is None or wavelengths.size == 0:
         return _WavelengthLookup(np.array([], dtype=int), np.array([], dtype=float), 0, None, None)
@@ -216,13 +256,14 @@ def _configure_power_monitor_axes(
     """Apply the shared Power Monitor axis typography and grid conventions."""
     tick_font = make_font("sans", _POWER_MONITOR_TICK_POINT_SIZE)
     bottom_axis = plot_widget.getAxis("bottom")
-    bottom_axis.setLabel(text=bottom_label, **_POWER_MONITOR_AXIS_LABEL_STYLE)
+    bottom_axis.setLabel(text=bottom_label, siPrefixEnableRanges=(), **_POWER_MONITOR_AXIS_LABEL_STYLE)
     bottom_axis.setTickFont(tick_font)
+    bottom_axis.enableAutoSIPrefix(False)
     if bottom_ticks is not None:
         bottom_axis.setTicks(bottom_ticks)
 
     left_axis = plot_widget.getAxis("left")
-    left_axis.setLabel(text="Power (dBm)", **_POWER_MONITOR_AXIS_LABEL_STYLE)
+    left_axis.setLabel(text="Power (dBm)", siPrefixEnableRanges=(), **_POWER_MONITOR_AXIS_LABEL_STYLE)
     left_axis.setTickFont(tick_font)
     left_axis.enableAutoSIPrefix(False)
 
@@ -342,9 +383,12 @@ class PreparedMatlabFigPayload:
 
     wavelengths_nm: np.ndarray
     traces: tuple[PreparedMatlabFigTrace, ...]
+    comment: str = ""
+    simulated: bool = False
+    laser_output_power_dbm: np.ndarray | None = None
 
 
-def build_prepared_matlab_fig_payload(measurement: ScanMeasurement) -> PreparedMatlabFigPayload:
+def build_prepared_matlab_fig_payload(measurement: ScanMeasurement, *, comment: str = "") -> PreparedMatlabFigPayload:
     """Prepare FIG metadata on the GUI thread without materializing JSON/lists."""
     if measurement.wavelengths_nm.size == 0 or not measurement.detectors:
         raise ValueError("FIG export requires wavelength data and at least one detector.")
@@ -355,9 +399,16 @@ def build_prepared_matlab_fig_payload(measurement: ScanMeasurement) -> PreparedM
         color = _DETECTOR_COLOR_BY_ID[detector]
         rgb = (int(color[1:3], 16) / 255, int(color[3:5], 16) / 255, int(color[5:7], 16) / 255)
         traces.append(PreparedMatlabFigTrace(f"Det {int(detector)}", measurement.detector_data[row], rgb))
+    normalized_comment = comment.replace("\r\n", "\n").replace("\r", "\n")
     # ScanMeasurement.__post_init__ already copied both arrays and made them
     # read-only, so retaining references is safe and avoids an extra 4 MiB copy.
-    return PreparedMatlabFigPayload(measurement.wavelengths_nm, tuple(traces))
+    return PreparedMatlabFigPayload(
+        measurement.wavelengths_nm,
+        tuple(traces),
+        comment=normalized_comment,
+        simulated=measurement.simulated,
+        laser_output_power_dbm=measurement.laser_output_power_dbm,
+    )
 
 
 class PowerMonitorTraceWidget(QWidget):
@@ -372,16 +423,19 @@ class PowerMonitorTraceWidget(QWidget):
         self.app_settings = settings
         self.settings: PowerMonitorAcquisitionSettings | None = None
         self.current_recording: PowerMonitorRecording | None = None
+        self._saved_recording_ref: ReferenceType[PowerMonitorRecording] | None = None
+        self._export_recording: PowerMonitorRecording | None = None
         self.recording_active = False
         self._user_hidden = False
         self._power_monitor_export_lifecycle = ExportTaskLifecycle[PowerMonitorExportOutcome](self)
         self._pending_power_monitor_export_close = False
         self._closing_for_power_monitor_export = False
-        self.elapsed_values: list[float] = []
-        self.detector_values: dict[Detector, list[float]] = {}
+        self._elapsed_source: list[float] | np.ndarray = []
+        self._detector_sources: dict[Detector, list[float] | np.ndarray] = {}
         self.display_history: PowerMonitorDisplayHistory | None = None
         self.curve_items: dict[Detector, pg.PlotDataItem] = {}
         self.legend: pg.LegendItem | None = None
+        self._legend_signal_connected_to: pg.LegendItem | None = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -442,6 +496,31 @@ class PowerMonitorTraceWidget(QWidget):
         self._set_status("")
 
     @property
+    def elapsed_values(self) -> list[float]:
+        """Full-resolution sample timestamps (live list or lazy copy of completed array)."""
+        if isinstance(self._elapsed_source, np.ndarray):
+            return self._elapsed_source.tolist()
+        return self._elapsed_source
+
+    @elapsed_values.setter
+    def elapsed_values(self, values: list[float] | np.ndarray) -> None:
+        self._elapsed_source = values
+
+    @property
+    def detector_values(self) -> dict[Detector, list[float]]:
+        """Full-resolution detector samples (live lists or lazy copies of completed arrays)."""
+        if any(isinstance(values, np.ndarray) for values in self._detector_sources.values()):
+            return {
+                detector: values.tolist() if isinstance(values, np.ndarray) else values
+                for detector, values in self._detector_sources.items()
+            }
+        return cast(dict[Detector, list[float]], self._detector_sources)
+
+    @detector_values.setter
+    def detector_values(self, values: dict[Detector, list[float] | np.ndarray]) -> None:
+        self._detector_sources = values
+
+    @property
     def raw_elapsed_values(self) -> list[float]:
         """Full-resolution sample timestamps mirrored from the recorder."""
         return self.elapsed_values
@@ -451,20 +530,37 @@ class PowerMonitorTraceWidget(QWidget):
         """Full-resolution detector samples mirrored from the recorder."""
         return self.detector_values
 
+    def has_unsaved_acquisition(self) -> bool:
+        """Whether the completed non-empty recording lacks a successful export."""
+        recording = self.current_recording
+        if recording is None or len(recording.elapsed_s) == 0:
+            return False
+        saved = self._saved_recording_ref() if self._saved_recording_ref is not None else None
+        return saved is not recording
+
+    def _mark_recording_saved(self, recording: PowerMonitorRecording) -> None:
+        self._saved_recording_ref = ref(recording)
+
     def start_recording(self, settings: PowerMonitorAcquisitionSettings) -> None:
         self._user_hidden = False
         self._reset_trace(settings)
         self.show()
 
+    @Slot(object)
+    def _on_legend_sample_clicked(self, item: pg.PlotDataItem) -> None:
+        if self.legend is not None:
+            _update_plot_legend_hidden_state(self.legend, item)
+
     def _reset_trace(self, settings: PowerMonitorAcquisitionSettings) -> None:
         self.current_recording = None
+        self._saved_recording_ref = None
         self.save_recording_button.setEnabled(False)
         self.settings = settings
         self.recording_active = True
-        self.elapsed_values = []
-        self.detector_values = {detector: [] for detector in settings.detectors}
+        self._elapsed_source = []
+        self._detector_sources = {detector: [] for detector in settings.detectors}
         self.display_history = PowerMonitorDisplayHistory(len(settings.detectors), DEFAULT_DISPLAY_POINT_LIMIT)
-        self.display_history.bind_raw_values([self.detector_values[detector] for detector in settings.detectors])
+        self.display_history.bind_raw_values([self._detector_sources[detector] for detector in settings.detectors])
         self.plot_widget.clear()
         self.legend = self.plot_widget.addLegend(
             pen=pg.mkPen(_PLOT_LEGEND_BORDER, width=1),
@@ -475,9 +571,9 @@ class PowerMonitorTraceWidget(QWidget):
         )
         if self.legend is None:
             raise RuntimeError("Unable to create Power Monitor legend")
-        self.legend.sigSampleClicked.connect(
-            lambda item, legend=self.legend: _update_plot_legend_hidden_state(legend, item)
-        )
+        if self._legend_signal_connected_to is not self.legend:
+            self.legend.sigSampleClicked.connect(self._on_legend_sample_clicked)
+            self._legend_signal_connected_to = self.legend
         self.curve_items = {}
         for detector in settings.detectors:
             curve = self.plot_widget.plot(
@@ -496,10 +592,24 @@ class PowerMonitorTraceWidget(QWidget):
             return
         if sample.detectors != self.settings.detectors:
             raise ValueError("recording sample detector identities must match the active trace settings")
-        self.elapsed_values.append(sample.elapsed_s)
+        elapsed_source = self._elapsed_source
+        if isinstance(elapsed_source, np.ndarray):
+            elapsed_source = elapsed_source.tolist()
+            self._elapsed_source = elapsed_source
+        elapsed_source.append(sample.elapsed_s)
+        rebind_raw = False
         for detector, value in zip(sample.detectors, sample.detector_values, strict=True):
-            self.detector_values[detector].append(value)
+            channel_source = self._detector_sources[detector]
+            if isinstance(channel_source, np.ndarray):
+                channel_source = channel_source.tolist()
+                self._detector_sources[detector] = channel_source
+                rebind_raw = True
+            channel_source.append(value)
         if self.display_history is not None:
+            if rebind_raw:
+                self.display_history.bind_raw_values(
+                    [self._detector_sources[detector] for detector in self.settings.detectors]
+                )
             self.display_history.append(sample.detector_values)
         if self.isVisible():
             self._render_display_history()
@@ -509,25 +619,31 @@ class PowerMonitorTraceWidget(QWidget):
         display = self.display_history
         if display is None:
             return
+        elapsed_source = self._elapsed_source
+        elapsed_is_array = isinstance(elapsed_source, np.ndarray)
         for channel, (detector, curve) in enumerate(self.curve_items.items()):
             indices = display.indices(channel)
-            curve.setData(
-                [self.elapsed_values[int(index)] for index in indices],
-                [self.detector_values[detector][int(index)] for index in indices],
-                connect="finite",
+            detector_source = self._detector_sources[detector]
+            x_data = elapsed_source[indices] if elapsed_is_array else [elapsed_source[int(index)] for index in indices]
+            y_data = (
+                detector_source[indices]
+                if isinstance(detector_source, np.ndarray)
+                else [detector_source[int(index)] for index in indices]
             )
+            curve.setData(x_data, y_data, connect="finite")
 
     def set_completed_recording(self, recording: PowerMonitorRecording) -> None:
         self._reset_trace(recording.settings)
         self.recording_active = False
         self.current_recording = recording
         self.save_recording_button.setEnabled(len(recording.elapsed_s) > 0 and not self.power_monitor_export_busy)
-        self.elapsed_values = recording.elapsed_s.tolist()
-        self.detector_values = {
-            detector: recording.detector_data[row].tolist() for row, detector in enumerate(recording.detectors)
+        # Retain direct read-only NumPy views without duplicating Python lists via .tolist().
+        self._elapsed_source = recording.elapsed_s
+        self._detector_sources = {
+            detector: recording.detector_data[row] for row, detector in enumerate(recording.detectors)
         }
         self.display_history = PowerMonitorDisplayHistory(len(recording.detectors), DEFAULT_DISPLAY_POINT_LIMIT)
-        self.display_history.bind_raw_values([self.detector_values[detector] for detector in recording.detectors])
+        self.display_history.bind_raw_values([self._detector_sources[detector] for detector in recording.detectors])
         self.display_history.rebuild_from_raw()
         if self.isVisible():
             self._render_display_history()
@@ -535,16 +651,20 @@ class PowerMonitorTraceWidget(QWidget):
             self._set_status("No detector channels selected")
         elif not len(recording.elapsed_s):
             self._set_status("No samples captured")
+        elif recording.wall_clock_step_detected:
+            self._set_status("Note: System wall clock stepped backward; monotonic elapsed time preserved")
         else:
             self._set_status("")
 
     def discard_recording(self) -> None:
         self.settings = None
         self.current_recording = None
+        self._saved_recording_ref = None
+        self._export_recording = None
         self.save_recording_button.setEnabled(False)
         self.recording_active = False
-        self.elapsed_values = []
-        self.detector_values = {}
+        self._elapsed_source = []
+        self._detector_sources = {}
         self.display_history = None
         self.curve_items = {}
         self.legend = None
@@ -637,6 +757,7 @@ class PowerMonitorTraceWidget(QWidget):
             return
 
         worker = PowerMonitorExportWorker(payload, targets, frozenset(conflicts))
+        self._export_recording = recording
         self.save_recording_button.setEnabled(False)
         self._set_status("Saving Power Monitor recording…")
         self._power_monitor_export_lifecycle.start(
@@ -677,6 +798,10 @@ class PowerMonitorTraceWidget(QWidget):
         result = self._power_monitor_export_lifecycle.take_ready_result()
         if result is None:
             return
+        exported_recording = self._export_recording
+        self._export_recording = None
+        if result.saved and exported_recording is not None:
+            self._mark_recording_saved(exported_recording)
         self._notify_power_monitor_export_idle_if_ready()
         if self._closing_for_power_monitor_export:
             return
@@ -840,7 +965,18 @@ class MatlabSaveWorker(QObject):
             return
         wavelengths_list = payload.wavelengths_nm.tolist()
         traces = [(trace.label, trace.values.tolist(), list(trace.rgb)) for trace in payload.traces]
-        self._render_matlab_figure(wavelengths_list, traces, fig_filename, title_str, xlabel_str, ylabel_str)
+        pout_list = payload.laser_output_power_dbm.tolist() if payload.laser_output_power_dbm is not None else None
+        self._render_matlab_figure(
+            wavelengths_list,
+            traces,
+            fig_filename,
+            title_str,
+            xlabel_str,
+            ylabel_str,
+            comment=payload.comment,
+            simulated=payload.simulated,
+            laser_output_power_dbm=pout_list,
+        )
 
     def _render_matlab_figure(
         self,
@@ -850,6 +986,10 @@ class MatlabSaveWorker(QObject):
         title_str: str,
         xlabel_str: str,
         ylabel_str: str,
+        *,
+        comment: str = "",
+        simulated: bool = False,
+        laser_output_power_dbm: list[float] | None = None,
     ) -> None:
         # The Engine reference was obtained by the GUI before this QThread began.
         # In particular, do not access PlotWidget or Qt manager methods here.
@@ -872,39 +1012,77 @@ class MatlabSaveWorker(QObject):
 
             matlab_package = matlab if matlab is not None else importlib.import_module("matlab")
             wavelengths_mat = matlab_package.double(wavelengths_list)
+            effective_title = (
+                f"[SIMULATED] {title_str}" if simulated and not title_str.startswith("[SIMULATED]") else title_str
+            )
 
+            destination = Path(fig_filename)
+            stage_dir = destination.parent if str(destination.parent) else Path.cwd()
+            fd, staged_name = tempfile.mkstemp(prefix=".iopanel-fig-", suffix=".fig", dir=stage_dir)
+            os.close(fd)
+            stage = Path(staged_name)
             h_fig = None
             try:
-                h_fig = eng_to_use.figure(nargout=1)
-                if not self._is_running:
-                    self.finished_saving.emit("fig", False, "Save cancelled by user.")
-                    return
-                eng_to_use.hold("on", nargout=0)
-                for label, values, rgb in traces:
-                    rgb_mat = matlab_package.double(rgb)
-                    eng_to_use.plot(
-                        wavelengths_mat,
-                        matlab_package.double(values),
-                        "Color",
-                        rgb_mat,
-                        "DisplayName",
-                        label,
-                        nargout=0,
-                    )
-                eng_to_use.hold("off", nargout=0)
-                eng_to_use.xlabel(xlabel_str, nargout=0)
-                eng_to_use.ylabel(ylabel_str, nargout=0)
-                eng_to_use.title(title_str, nargout=0)
-                eng_to_use.grid("on", nargout=0)
-                eng_to_use.legend(nargout=0)
-                eng_to_use.savefig(h_fig, fig_filename, nargout=0)
+                try:
+                    h_fig = eng_to_use.figure(nargout=1)
+                    if not self._is_running:
+                        self.finished_saving.emit("fig", False, "Save cancelled by user.")
+                        return
+                    eng_to_use.hold("on", nargout=0)
+                    for label, values, rgb in traces:
+                        rgb_mat = matlab_package.double(rgb)
+                        eng_to_use.plot(
+                            wavelengths_mat,
+                            matlab_package.double(values),
+                            "Color",
+                            rgb_mat,
+                            "DisplayName",
+                            label,
+                            nargout=0,
+                        )
+                    eng_to_use.hold("off", nargout=0)
+                    eng_to_use.xlabel(xlabel_str, nargout=0)
+                    eng_to_use.ylabel(ylabel_str, nargout=0)
+                    eng_to_use.title(effective_title, nargout=0)
+                    if comment.strip():
+                        if hasattr(eng_to_use, "subtitle"):
+                            eng_to_use.subtitle(comment, "Interpreter", "none", nargout=0)
+                        if hasattr(eng_to_use, "set"):
+                            eng_to_use.set(h_fig, "UserData", comment, nargout=0)
+                    if laser_output_power_dbm is not None and hasattr(eng_to_use, "yyaxis"):
+                        pout_rgb = [180 / 255, 85 / 255, 25 / 255]
+                        eng_to_use.yyaxis("right", nargout=0)
+                        eng_to_use.plot(
+                            wavelengths_mat,
+                            matlab_package.double(laser_output_power_dbm),
+                            "--",
+                            "Color",
+                            matlab_package.double(pout_rgb),
+                            "DisplayName",
+                            "Laser output (dBm, provisional)",
+                            nargout=0,
+                        )
+                        eng_to_use.ylabel("Laser output power (dBm, provisional)", nargout=0)
+                        eng_to_use.yyaxis("left", nargout=0)
+                    eng_to_use.grid("on", nargout=0)
+                    eng_to_use.legend(nargout=0)
+                    eng_to_use.savefig(h_fig, str(stage), nargout=0)
+                finally:
+                    if h_fig is not None:
+                        try:
+                            eng_to_use.close(h_fig, nargout=0)
+                            logger.info("MatlabSaveWorker: MATLAB figure closed.")
+                        except Exception as e_close:  # noqa: BLE001  # Preserve optional MATLAB and export fallbacks.
+                            logger.warning(f"MatlabSaveWorker: Could not close MATLAB figure: {e_close}")
+
+                if not stage.is_file() or stage.stat().st_size == 0:
+                    raise OSError(f"MATLAB savefig did not write figure data for '{destination.name}'.")
+                with stage.open("r+b") as handle:
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(stage, destination)
             finally:
-                if h_fig is not None:
-                    try:
-                        eng_to_use.close(h_fig, nargout=0)
-                        logger.info("MatlabSaveWorker: MATLAB figure closed.")
-                    except Exception as e_close:  # noqa: BLE001  # Preserve optional MATLAB and export fallbacks.
-                        logger.warning(f"MatlabSaveWorker: Could not close MATLAB figure: {e_close}")
+                stage.unlink(missing_ok=True)
 
             logger.info(f"MatlabSaveWorker: Saved plot to FIG: {fig_filename}")
             self.finished_saving.emit("fig", True, fig_filename)
@@ -954,9 +1132,9 @@ class HistogramWidget(QtWidgets.QWidget):
         self.detector_keys = detector_keys
         self.num_bars = len(self.detector_keys)
 
-        # Data storage
-        self.current_values = np.zeros(self.num_bars)
-        self.max_values = np.full(self.num_bars, -np.inf)  # Initialize max to -infinity
+        # Data storage (NaN denotes an inactive/reset detector rather than 0.00 dBm)
+        self.current_values = np.full(self.num_bars, np.nan, dtype=float)
+        self.max_values = np.full(self.num_bars, -np.inf, dtype=float)  # Initialize max to -infinity
 
         # Plot configuration (colors, fonts, etc.)
         self.bar_width = 0.6
@@ -1053,14 +1231,17 @@ class HistogramWidget(QtWidgets.QWidget):
         self.plot_widget.getViewBox().setXRange(-0.5, self.num_bars - 0.5, padding=0)
 
     def _create_plot_items(self):
-        # Create BarGraphItem
-        self.bars = pg.BarGraphItem(
-            x=np.arange(self.num_bars),
-            height=self.current_values,  # Initialized to zeros
-            width=self.bar_width,
-            brushes=self.bar_brushes,
-            pens=self.bar_pens,
-        )
+        # Create BarGraphItem with empty geometry initially so no fake 0.00 dBm bars appear,
+        # while retaining the per-detector brush/pen palette metadata.
+        bar_kwargs: dict[str, Any] = {
+            "x": np.array([], dtype=float),
+            "height": np.array([], dtype=float),
+            "width": self.bar_width,
+        }
+        if self.num_bars > 0:
+            bar_kwargs["brushes"] = self.bar_brushes
+            bar_kwargs["pens"] = self.bar_pens
+        self.bars = pg.BarGraphItem(**bar_kwargs)
         self.plot_widget.addItem(self.bars)
 
         # Create PlotCurveItems for max lines and TextItems for annotations
@@ -1075,14 +1256,14 @@ class HistogramWidget(QtWidgets.QWidget):
             self.max_lines.append(line)
 
             # Max texts (initially invisible)
-            max_text = pg.TextItem(text="", color=_POWER_MONITOR_MAX_TEXT_COLOR)
+            max_text = _SafeTextItem(text="", color=_POWER_MONITOR_MAX_TEXT_COLOR)
             max_text.setFont(self.text_font)
             max_text.setVisible(False)
             self.plot_widget.addItem(max_text)
             self.max_texts.append(max_text)
 
             # Current texts (initially invisible)
-            curr_text = pg.TextItem(text="", color=self.current_text_color)
+            curr_text = _SafeTextItem(text="", color=self.current_text_color)
             curr_text.setFont(self.text_font)
             curr_text.setVisible(False)
             self.plot_widget.addItem(curr_text)
@@ -1107,12 +1288,11 @@ class HistogramWidget(QtWidgets.QWidget):
     @Slot()
     def reset_maxima(self):
         t_start = time.perf_counter()
-        logger.info("Resetting histogram: current values to 0, max_values to -infinity.")
+        logger.info("Resetting histogram: current values to NaN, max_values to -infinity.")
 
-        self.current_values.fill(0.0)
+        self.current_values.fill(np.nan)
         self.max_values.fill(-np.inf)
 
-        self._update_y_axis_scale()
         self._update_visual_elements()
         t_end = time.perf_counter()
         logger.debug(f"Reset Axes execution took: {(t_end - t_start) * 1000:.3f} ms")
@@ -1136,28 +1316,32 @@ class HistogramWidget(QtWidgets.QWidget):
 
         try:
             detector_values_from_signal = data_to_process.get("detectors", {})
+            if not isinstance(detector_values_from_signal, dict):
+                logger.warning(f"HistogramWidget: Invalid detectors payload type: {type(detector_values_from_signal)}")
+                return
 
-            new_values_from_signal = np.array(
-                [detector_values_from_signal.get(key, -np.inf) for key in self.detector_keys],
-                dtype=float,
-            )
+            parsed_values: list[float] = []
+            for key in self.detector_keys:
+                raw_value = detector_values_from_signal.get(key, np.nan)
+                if raw_value is None or isinstance(raw_value, (bool, np.bool_)):
+                    parsed_values.append(np.nan)
+                    continue
+                try:
+                    numeric_value = float(raw_value)
+                except (TypeError, ValueError):
+                    parsed_values.append(np.nan)
+                    continue
+                parsed_values.append(numeric_value if math.isfinite(numeric_value) else np.nan)
 
-            new_values_processed = np.nan_to_num(
-                new_values_from_signal,
-                nan=self._LOW_SIGNAL_FLOOR,
-                posinf=self._HIGH_SIGNAL_CEILING,
-                neginf=self._LOW_SIGNAL_FLOOR,
-            )
-
+            new_values_processed = np.asarray(parsed_values, dtype=float)
             self._update_values(new_values_processed)
-            self._update_y_axis_scale()
             self._update_visual_elements()
 
         except Exception:
             logger.exception("HistogramWidget: Error processing histogram update")
 
     def _update_values(self, new_values_from_processing: np.ndarray):
-        self.current_values = np.array(new_values_from_processing, copy=True)
+        self.current_values = np.array(new_values_from_processing, dtype=float, copy=True)
         valid_to_update_max_mask = np.isfinite(self.current_values)
         if np.any(valid_to_update_max_mask):
             self.max_values[valid_to_update_max_mask] = np.maximum(
@@ -1169,7 +1353,20 @@ class HistogramWidget(QtWidgets.QWidget):
         if not self.bars:
             logger.warning("HistogramWidget: Bars not initialized in _update_visual_elements.")
             return
-        self.bars.setOpts(height=self.current_values)
+        active_indices = np.flatnonzero(np.isfinite(self.current_values))
+        if active_indices.size > 0:
+            self.bars.setOpts(
+                x=active_indices.astype(float),
+                height=self.current_values[active_indices],
+                brushes=[self.bar_brushes[int(index)] for index in active_indices],
+                pens=[self.bar_pens[int(index)] for index in active_indices],
+            )
+        else:
+            # Omit brushes/pens on empty data to avoid PyQtGraph BarGraphItem._updateColors UnboundLocalError.
+            self.bars.setOpts(
+                x=np.array([], dtype=float),
+                height=np.array([], dtype=float),
+            )
         for i in range(self.num_bars):
             current_val = self.current_values[i]
             max_val = self.max_values[i]
@@ -1204,6 +1401,7 @@ class HistogramWidget(QtWidgets.QWidget):
             text_item.setPos(x_center, text_y_position)
             text_item.setVisible(True)
         else:
+            text_item.setText("")
             text_item.setVisible(False)
 
     def _update_current_text(self, i: int, x_center: float, current_val: float):
@@ -1221,17 +1419,23 @@ class HistogramWidget(QtWidgets.QWidget):
             text_item.setPos(x_center, text_y_position)
             text_item.setVisible(True)
         else:
+            text_item.setText("")
             text_item.setVisible(False)
 
     def _value_label_gap_y(self) -> float:
-        _pixel_width, pixel_height = self.plot_widget.getViewBox().viewPixelSize()
+        if self._VALUE_LABEL_GAP_PX == 0:
+            return 0.0
+        view_box = self.plot_widget.getViewBox()
+        if view_box.childTransform().determinant() == 0.0:
+            return 0.0
+        _pixel_width, pixel_height = view_box.viewPixelSize()
         if not np.isfinite(pixel_height) or pixel_height == 0:
             return 0.0
         return self._VALUE_LABEL_GAP_PX * abs(pixel_height)
 
     def _reposition_value_texts(self, *_args) -> None:
         gap_y = self._value_label_gap_y()
-        for i, (max_text, current_text) in enumerate(zip(self.max_texts, self.current_texts)):
+        for i, (max_text, current_text) in enumerate(zip(self.max_texts, self.current_texts, strict=True)):
             if max_text is not None and max_text.isVisible() and np.isfinite(self.max_values[i]):
                 max_text.setPos(i, self.max_values[i] + gap_y)
             if current_text is not None and current_text.isVisible() and np.isfinite(self.current_values[i]):
@@ -1427,7 +1631,13 @@ class PlotWidget(QWidget):
         self.output_power_viewbox: pg.ViewBox | None = None
         self.output_power_curve: pg.PlotDataItem | None = None
         self.output_power_axis = plot_item.getAxis("right")
-        self.output_power_axis.setLabel("Laser output power", units="dBm", color=_OUTPUT_POWER_TRACE_COLOR)
+        self.output_power_axis.setLabel(
+            "Laser output power",
+            units="dBm",
+            color=_OUTPUT_POWER_TRACE_COLOR,
+            siPrefixEnableRanges=(),
+        )
+        self.output_power_axis.enableAutoSIPrefix(False)
         self.output_power_axis.setTextPen(pg.mkPen(_OUTPUT_POWER_TRACE_COLOR))
         plot_item.hideAxis("right")
 
@@ -1437,7 +1647,8 @@ class PlotWidget(QWidget):
         self.reference_plot_item = self.plot_widget.plot(
             pen=pg.mkPen(color="#A0A0A0", width=1.5),
             name="Reference",
-            skipFiniteCheck=True,
+            connect="finite",
+            skipFiniteCheck=False,
         )
         self.reference_plot_item.setZValue(0)  # Send to back
         # -----------------------------------------------------
@@ -1446,6 +1657,8 @@ class PlotWidget(QWidget):
         self.plot_data_item = self.plot_widget.plot(
             pen=pg.mkPen(color="#1f78b4", width=2.0),
             autoDownsampleFactor=_SCAN_AUTO_DOWNSAMPLE_FACTOR,
+            connect="finite",
+            skipFiniteCheck=False,
             # symbol="o",
             # symbolPen=None,  # No outline for symbol
             # symbolBrush=pg.mkBrush("#1f78b4"),
@@ -1460,7 +1673,7 @@ class PlotWidget(QWidget):
         self.clear_btn.setObjectName("scanPlotClearButton")
         self.clear_btn.setAutoRaise(True)
         self.clear_btn.setFixedSize(28, 28)
-        self.clear_btn.clicked.connect(self.clear_plot)
+        self.clear_btn.clicked.connect(self._on_clear_plot_clicked)
 
         self.freeze_btn = QToolButton()
         self.freeze_btn.setIcon(QIcon(":/icons/snowflake.svg"))
@@ -1502,11 +1715,13 @@ class PlotWidget(QWidget):
         tick_font = make_font("sans", 11)
         label_style = {"color": "black", "font-size": "12pt"}
 
-        self.plot_widget.setLabel("left", _GENERIC_SCAN_Y_LABEL, **label_style)
+        self.plot_widget.setLabel("left", _GENERIC_SCAN_Y_LABEL, siPrefixEnableRanges=(), **label_style)
         self.plot_widget.getAxis("left").setTickFont(tick_font)
+        self.plot_widget.getAxis("left").enableAutoSIPrefix(False)
         self.output_power_axis.setTickFont(tick_font)
-        self.plot_widget.setLabel("bottom", "Wavelength (nm)", **label_style)
+        self.plot_widget.setLabel("bottom", "Wavelength (nm)", siPrefixEnableRanges=(), **label_style)
         self.plot_widget.getAxis("bottom").setTickFont(tick_font)
+        self.plot_widget.getAxis("bottom").enableAutoSIPrefix(False)
         self.set_plot_title("Wavelength Scan")
         self.plot_widget.showGrid(x=True, y=True, alpha=0.3)
         # PyQtGraph auto-ranges by default, which is often sufficient.
@@ -1523,7 +1738,8 @@ class PlotWidget(QWidget):
         plot_item.addItem(self.h_line, ignoreBounds=True)
 
         # Label to display coordinates
-        self.cursor_label = pg.TextItem(anchor=(0, 1), color="k")  # 'k' is black, use 'w' for dark mode
+        self.cursor_label = _SafeTextItem(anchor=(0, 1), color="k")  # 'k' is black, use 'w' for dark mode
+        self.cursor_label.setVisible(False)
         self.plot_widget.addItem(self.cursor_label)
 
         # Connect mouse move event
@@ -1607,7 +1823,8 @@ class PlotWidget(QWidget):
             curve = pg.PlotDataItem(
                 pen=pg.mkPen(_OUTPUT_POWER_TRACE_COLOR, width=1.75),
                 autoDownsampleFactor=_SCAN_AUTO_DOWNSAMPLE_FACTOR,
-                skipFiniteCheck=True,
+                connect="finite",
+                skipFiniteCheck=False,
             )
             view.addItem(curve)
             self.output_power_axis.linkToView(view)
@@ -1645,7 +1862,8 @@ class PlotWidget(QWidget):
         show = available and self.output_power_btn.isChecked()
         if show and values is not None and wavelengths is not None and finite is not None:
             view, curve = self._ensure_output_power_viewbox()
-            curve.setData(wavelengths[finite], values[finite])
+            plot_x, plot_y = _mask_nonfinite_x_for_plot(wavelengths, values, np.isfinite(wavelengths))
+            curve.setData(plot_x, plot_y, connect="finite", skipFiniteCheck=False)
             visible_values = values[finite]
             view.setYRange(float(np.min(visible_values)), float(np.max(visible_values)), padding=0.05)
             curve.show()
@@ -1673,35 +1891,64 @@ class PlotWidget(QWidget):
 
     @Slot()
     def export_plot_image(self):
+        if self._is_export_shutting_down():
+            return
         # 1. Define filename
         # Use last_save_dir logic
-        default_name = self.last_plot_image_dir / "plot_capture.png"
+        is_simulated = (self.current_measurement is not None and bool(self.current_measurement.simulated)) or (
+            self.current_imported_scan is not None and bool(self.current_imported_scan.simulated)
+        )
+        default_stem = "[SIMULATED]_plot_capture.png" if is_simulated else "plot_capture.png"
+        default_name = self.last_plot_image_dir / default_stem
 
         file_path, _ = QFileDialog.getSaveFileName(
             self, "Save Plot Image", str(default_name), "PNG Image (*.png);;JPG Image (*.jpg)"
         )
+        if not shiboken6.isValid(self) or self._is_export_shutting_down():
+            return
 
         if file_path:
+            if not shiboken6.isValid(self.plot_widget):
+                return
+            dest = Path(file_path)
+            suffix = dest.suffix or ".png"
+            stage: Path | None = None
+            original_title: str | None = None
             try:
-                # 2. Export
+                # 2. Export atomically through a sibling temp file, tagging simulated plots.
                 from pyqtgraph.exporters import ImageExporter
 
+                plot_item = self.plot_widget.getPlotItem()
+                current_title = plot_item.titleLabel.text if plot_item is not None else ""
+                if is_simulated and "SIMULATED" not in current_title.upper():
+                    original_title = current_title
+                    tagged_title = f"[SIMULATED] {current_title}" if current_title else "[SIMULATED]"
+                    self.set_plot_title(tagged_title)
+
+                fd, staged_name = tempfile.mkstemp(prefix=".iopanel-plot-", suffix=suffix, dir=dest.parent)
+                os.close(fd)
+                stage = Path(staged_name)
                 exporter = ImageExporter(self.plot_widget.plotItem)
-
-                # Optional: Force a specific high resolution width (e.g. 1920px)
-                # exporter.parameters()['width'] = 1920
-
-                # If background is transparent/black, ensure it saves correctly
-                # (PyQtGraph usually handles this based on current view settings)
-
-                exporter.export(file_path)
-                self.last_plot_image_dir = Path(file_path).parent
+                exporter.export(str(stage))
+                if not stage.is_file() or stage.stat().st_size == 0:
+                    raise OSError(f"ImageExporter did not write image data for '{dest.name}'.")
+                with stage.open("r+b") as handle:
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(stage, dest)
+                self.last_plot_image_dir = dest.parent
                 if self.settings is not None:
                     self.settings.set_plot_image_directory(self.last_plot_image_dir)
                 logger.info(f"Plot image saved to: {file_path}")
             except Exception as e:  # noqa: BLE001  # Preserve optional MATLAB and export fallbacks.
                 logger.error(f"Failed to export image: {e}")
-                QMessageBox.warning(self, "Export Error", f"Could not save image:\n{e}")
+                if shiboken6.isValid(self) and not self._is_export_shutting_down():
+                    QMessageBox.warning(self, "Export Error", f"Could not save image:\n{e}")
+            finally:
+                if original_title is not None and shiboken6.isValid(self) and shiboken6.isValid(self.plot_widget):
+                    self.set_plot_title(original_title)
+                if stage is not None:
+                    stage.unlink(missing_ok=True)
 
     @Slot(object)
     def _queue_mouse_moved(self, pos) -> None:
@@ -1744,9 +1991,12 @@ class PlotWidget(QWidget):
         if index is None:
             return [f"{overlay.label}: n/a"]
         lines = [f"{overlay.label} @ {overlay.scan.wavelengths_nm[index]:.3f} nm:"]
+        overlay_unit = overlay.scan.detector_unit or _DEFAULT_MEASUREMENT_DETECTOR_UNIT
         for detector, value in zip(overlay.scan.detectors, overlay.scan.detector_data[:, index], strict=True):
             lines.append(
-                f"Det {detector.value}: {float(value):.2f} dB" if np.isfinite(value) else f"Det {detector.value}: n/a"
+                f"Det {detector.value}: {float(value):.2f} {overlay_unit}"
+                if np.isfinite(value)
+                else f"Det {detector.value}: n/a"
             )
         return lines
 
@@ -1758,7 +2008,11 @@ class PlotWidget(QWidget):
     def _on_mouse_moved(self, pos):
         """Updates the crosshair position and label text."""
         if self.plot_widget.sceneBoundingRect().contains(pos):
-            mouse_point = self.plot_widget.getViewBox().mapSceneToView(pos)
+            view_box = self.plot_widget.getViewBox()
+            if view_box.childTransform().determinant() == 0.0:
+                self._hide_crosshair()
+                return
+            mouse_point = view_box.mapSceneToView(pos)
             mouse_x, mouse_y = mouse_point.x(), mouse_point.y()
             wavelengths = self.current_wavelengths
             if wavelengths is not None and len(wavelengths) > 0:
@@ -1782,12 +2036,13 @@ class PlotWidget(QWidget):
                 reference = self.reference_measurement
                 if reference is not None:
                     label_lines.append("Imported:" if isinstance(measurement, ImportedScan) else "Live:")
+                measurement_unit = measurement.detector_unit or _DEFAULT_MEASUREMENT_DETECTOR_UNIT
                 finite_values = []
                 for detector, value in zip(measurement.detectors, values, strict=True):
                     if np.isfinite(value):
                         value = float(value)
                         finite_values.append(value)
-                        label_lines.append(f"Det {detector.value}: {value:.2f} dB")
+                        label_lines.append(f"Det {detector.value}: {value:.2f} {measurement_unit}")
                     else:
                         label_lines.append(f"Det {detector.value}: n/a")
 
@@ -1813,6 +2068,7 @@ class PlotWidget(QWidget):
                             reference_idx = _nearest_wavelength_index(reference_lookup, x)
                             assert reference_idx is not None
                             reference_x = float(reference.wavelengths_nm[reference_idx])
+                            reference_unit = reference.detector_unit or _DEFAULT_MEASUREMENT_DETECTOR_UNIT
                             label_lines.append(f"Reference @ {reference_x:.3f} nm:")
                             for detector, value in zip(
                                 reference.detectors,
@@ -1820,7 +2076,7 @@ class PlotWidget(QWidget):
                                 strict=True,
                             ):
                                 if np.isfinite(value):
-                                    label_lines.append(f"Det {detector.value}: {float(value):.2f} dB")
+                                    label_lines.append(f"Det {detector.value}: {float(value):.2f} {reference_unit}")
                                 else:
                                     label_lines.append(f"Det {detector.value}: n/a")
 
@@ -1850,7 +2106,8 @@ class PlotWidget(QWidget):
             self.h_line.setVisible(bool(np.isfinite(y)))
             if np.isfinite(y):
                 self.h_line.setPos(y)
-            cursor_lines = [f"\u03bb: {x:.3f} nm", f"P: {y:.2f} dBm"]
+            y_text = f"P: {y:.2f} {_GENERIC_SCAN_UNIT}" if np.isfinite(y) else "P: n/a"
+            cursor_lines = [f"\u03bb: {x:.3f} nm", y_text]
             cursor_lines.extend(self._overlay_readout_lines(x))
             self._set_cursor_text("\n".join(cursor_lines))
             self.cursor_label.setPos(x, y if np.isfinite(y) else mouse_y)
@@ -2035,7 +2292,9 @@ class PlotWidget(QWidget):
     def update_plot(self, x_data: np.ndarray, y_data: np.ndarray, output_power: float | None = None) -> bool:
         # Array-only updates are useful for previews and older callers, but are
         # not exportable as a completed acquisition without its snapshot.
-        self.plot_widget.setLabel("left", _GENERIC_SCAN_Y_LABEL)
+        self.plot_widget.setLabel("left", _GENERIC_SCAN_Y_LABEL, siPrefixEnableRanges=())
+        self.plot_widget.getAxis("left").enableAutoSIPrefix(False)
+        self.plot_widget.setToolTip("")
         self.current_measurement = None
         self.current_imported_scan = None
         self._refresh_output_power_display()
@@ -2061,12 +2320,16 @@ class PlotWidget(QWidget):
                 logger.debug("PlotWidget y_data last 100: %s", y_data_np[-100:])
 
             # One finite mask is shared by the plot, diagnostics and title.
-            finite_mask = np.isfinite(x_data_np) & np.isfinite(y_data_np)
+            finite_x_mask = np.isfinite(x_data_np)
+            finite_mask = finite_x_mask & np.isfinite(y_data_np)
             finite_count = int(np.count_nonzero(finite_mask))
             filtered_count = len(y_data_np) - finite_count
             if filtered_count:
                 # Full-array NaN/Inf diagnostics are needed only for exceptional
                 # measurements, not for every normal plot refresh.
+                nonfinite_x_count = int(np.count_nonzero(~finite_x_mask))
+                if nonfinite_x_count:
+                    logger.warning("PlotWidget: Wavelength array contains %d non-finite value(s)!", nonfinite_x_count)
                 nan_mask = np.isnan(y_data_np)
                 inf_mask = np.isinf(y_data_np)
                 nan_count = int(np.count_nonzero(nan_mask))
@@ -2089,22 +2352,25 @@ class PlotWidget(QWidget):
             self.current_powers = y_data_np
             self.current_output_power = output_power
 
-            # Filter out non-finite points FOR PLOTTING ONLY
-            # This prevents PyQtGraph from trying to plot NaNs/Infs which can cause extreme axes
-            x_plot_data = x_data_np[finite_mask]
-            y_plot_data = y_data_np[finite_mask]
-
-            self.plot_data_item.setData(x_plot_data, y_plot_data)
-
-            # Fit the new live trace once. Passing the live item explicitly keeps
-            # a frozen reference trace from changing the scan's visible range.
-            # Unlike enableAutoRange(), autoRange() does not stay active, so users
-            # can zoom and pan normally after each scan update.
-            if len(x_plot_data) > 0:
+            # Preserve NaN/Inf positions using connect="finite" so optical dropouts render as visible gaps
+            # instead of straight line bridges across missing regions.
+            if finite_count > 0:
+                plot_x, plot_y = _mask_nonfinite_x_for_plot(x_data_np, y_data_np, finite_x_mask)
+                self.plot_data_item.setData(plot_x, plot_y, connect="finite", skipFiniteCheck=False)
+                # Fit the new live trace once. Passing the live item explicitly keeps
+                # a frozen reference trace from changing the scan's visible range.
+                # Unlike enableAutoRange(), autoRange() does not stay active, so users
+                # can zoom and pan normally after each scan update.
                 self.plot_widget.getViewBox().autoRange(items=[self.plot_data_item])
+            else:
+                self.plot_data_item.setData([], [])
 
             if len(x_data_np) > 0:
-                title_text = f"Wavelength Scan ({x_data_np[0]:.1f} - {x_data_np[-1]:.1f} nm)"
+                finite_wl = self._current_wavelength_lookup.finite_wavelengths
+                if finite_wl.size > 0:
+                    title_text = f"Wavelength Scan ({finite_wl[0]:.1f} - {finite_wl[-1]:.1f} nm)"
+                else:
+                    title_text = "Wavelength Scan"
                 if filtered_count:  # If any points were filtered
                     title_text += " (Non-finite data filtered for display)"
                 self.set_plot_title(title_text)
@@ -2153,7 +2419,8 @@ class PlotWidget(QWidget):
             item = self.plot_widget.plot(
                 pen=pg.mkPen(self._DETECTOR_COLORS[detector], width=2.0),
                 autoDownsampleFactor=_SCAN_AUTO_DOWNSAMPLE_FACTOR,
-                skipFiniteCheck=True,
+                connect="finite",
+                skipFiniteCheck=False,
             )
             self._configure_detector_display_item(item)
             item.setZValue(10)
@@ -2166,12 +2433,18 @@ class PlotWidget(QWidget):
             item = self.plot_widget.plot(
                 pen=pg.mkPen(_DETECTOR_REFERENCE_COLOR_BY_ID[detector], width=1.25),
                 autoDownsampleFactor=_SCAN_AUTO_DOWNSAMPLE_FACTOR,
-                skipFiniteCheck=True,
+                connect="finite",
+                skipFiniteCheck=False,
             )
             self._configure_detector_display_item(item)
             item.setZValue(0)
             self.reference_detector_plot_items[detector] = item
         return item
+
+    @Slot(object)
+    def _on_detector_legend_sample_clicked(self, item: pg.PlotDataItem) -> None:
+        if self.detector_legend is not None:
+            _update_plot_legend_hidden_state(self.detector_legend, item)
 
     def _ensure_detector_legend(self) -> pg.LegendItem:
         legend = self.detector_legend
@@ -2186,7 +2459,7 @@ class PlotWidget(QWidget):
             if legend is None:
                 raise RuntimeError("Unable to create detector legend")
             self.detector_legend = legend
-            legend.sigSampleClicked.connect(lambda item, target=legend: _update_plot_legend_hidden_state(target, item))
+            legend.sigSampleClicked.connect(self._on_detector_legend_sample_clicked)
         legend.setVisible(True)
         return legend
 
@@ -2233,14 +2506,28 @@ class PlotWidget(QWidget):
             for overlay in self.scan_overlays:
                 if overlay.label == scan.source_path.name:
                     overlay.label = f"{overlay.source_path.parent.name}/{overlay.label}"
+        finite_overlay_wl_mask = np.isfinite(scan.wavelengths_nm)
+        if scan.wavelengths_nm.size > 0 and not np.all(finite_overlay_wl_mask):
+            nonfinite_overlay_wl = int(np.count_nonzero(~finite_overlay_wl_mask))
+            logger.warning(
+                "PlotWidget: Imported overlay '%s' contains %d non-finite wavelength value(s).",
+                label,
+                nonfinite_overlay_wl,
+            )
         for row_index, detector in enumerate(scan.detectors):
             color = self._DETECTOR_COLORS[detector]
-            item = self.plot_widget.plot(
+            plot_x, plot_y = _mask_nonfinite_x_for_plot(
                 scan.wavelengths_nm,
                 scan.detector_data[row_index],
+                finite_overlay_wl_mask,
+            )
+            item = self.plot_widget.plot(
+                plot_x,
+                plot_y,
                 pen=_overlay_pen(color, style_index),
                 autoDownsampleFactor=_SCAN_AUTO_DOWNSAMPLE_FACTOR,
-                connect="auto",
+                connect="finite",
+                skipFiniteCheck=False,
             )
             item.setClipToView(True)
             item.setDownsampling(auto=True, method="peak")
@@ -2362,14 +2649,24 @@ class PlotWidget(QWidget):
             self.remove_overlay(item.data(Qt.ItemDataRole.UserRole))
             table.removeRow(row)
 
+        def clear_all_overlays() -> None:
+            self.clear_overlays()
+            table.setRowCount(0)
+
         remove.clicked.connect(remove_selected)
-        clear.clicked.connect(self.clear_overlays)
+        clear.clicked.connect(clear_all_overlays)
         close.clicked.connect(dialog.accept)
-        dialog.exec()
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
 
     def set_measurement(self, measurement: ScanMeasurement | ImportedScan) -> bool:
         """Display every detector row and retain the completed acquisition."""
-        self.plot_widget.setLabel("left", _MEASUREMENT_SCAN_Y_LABEL)
+        unit = measurement.detector_unit or _DEFAULT_MEASUREMENT_DETECTOR_UNIT
+        self.plot_widget.setLabel("left", f"Transfer function ({unit})", siPrefixEnableRanges=())
+        self.plot_widget.getAxis("left").enableAutoSIPrefix(False)
+        self.plot_widget.setToolTip("")
         self.current_measurement = measurement
         self.current_imported_scan = None
         self.current_wavelengths = measurement.wavelengths_nm
@@ -2382,14 +2679,30 @@ class PlotWidget(QWidget):
 
         finite_live_items: list[pg.PlotDataItem] = []
         wavelengths = measurement.wavelengths_nm
+        finite_wavelength_mask = np.isfinite(wavelengths)
+        has_nonfinite_wavelengths = bool(wavelengths.size > 0 and not np.all(finite_wavelength_mask))
+        has_nonfinite_detectors = False
+        if has_nonfinite_wavelengths:
+            nonfinite_wl_count = int(np.count_nonzero(~finite_wavelength_mask))
+            logger.warning(
+                "PlotWidget: Wavelength array contains %d non-finite value(s); breaking plotted segments.",
+                nonfinite_wl_count,
+            )
         for row_index, detector in enumerate(measurement.detectors):
             row = measurement.detector_data[row_index]
-            finite_mask = np.isfinite(wavelengths) & np.isfinite(row)
+            finite_row_mask = np.isfinite(row)
+            if row.size > 0 and not np.all(finite_row_mask):
+                has_nonfinite_detectors = True
+            finite_mask = finite_wavelength_mask & finite_row_mask
             item = self._detector_item(detector)
-            item.setData(wavelengths[finite_mask], row[finite_mask])
-            item.setVisible(bool(np.any(finite_mask)))
             if np.any(finite_mask):
+                plot_x, plot_y = _mask_nonfinite_x_for_plot(wavelengths, row, finite_wavelength_mask)
+                item.setData(plot_x, plot_y, connect="finite", skipFiniteCheck=False)
+                item.setVisible(True)
                 finite_live_items.append(item)
+            else:
+                item.setData([], [])
+                item.setVisible(False)
 
         self._refresh_scan_legend()
         self._refresh_output_power_display()
@@ -2398,31 +2711,46 @@ class PlotWidget(QWidget):
             self.plot_widget.getViewBox().autoRange(items=finite_live_items)
 
         if len(wavelengths) > 0:
-            title_text = f"Wavelength Scan ({wavelengths[0]:.1f} - {wavelengths[-1]:.1f} nm)"
-            if any(not np.all(np.isfinite(row)) for row in measurement.detector_data):
+            finite_wl = self._current_wavelength_lookup.finite_wavelengths
+            if finite_wl.size > 0:
+                title_text = f"Wavelength Scan ({finite_wl[0]:.1f} - {finite_wl[-1]:.1f} nm)"
+            else:
+                title_text = "Wavelength Scan"
+            if has_nonfinite_wavelengths or has_nonfinite_detectors:
                 title_text += " (Non-finite data filtered for display)"
             self.set_plot_title(title_text)
         else:
             self.set_plot_title("Wavelength Scan")
 
         self.save_btn.setEnabled(
-            isinstance(measurement, ScanMeasurement) and self.pending_saves == 0 and not self.scan_export_busy
+            self._measurement_is_exportable(measurement) and self.pending_saves == 0 and not self.scan_export_busy
         )
         self.freeze_btn.setEnabled(bool(measurement.detectors))
         return True
 
+    @staticmethod
+    def _measurement_is_exportable(measurement: ScanMeasurement | ImportedScan | None) -> bool:
+        return (
+            isinstance(measurement, ScanMeasurement)
+            and measurement.wavelengths_nm.size > 0
+            and bool(measurement.detectors)
+            and Detector.DE_5 not in measurement.detectors
+        )
+
     def has_unsaved_acquisition(self) -> bool:
-        """Whether the displayed acquisition lacks a successful export."""
+        """Whether the displayed acquisition is exportable and lacks a successful export."""
         measurement = self.current_measurement
+        if not self._measurement_is_exportable(measurement):
+            return False
         saved = self._saved_measurement_ref() if self._saved_measurement_ref is not None else None
-        return isinstance(measurement, ScanMeasurement) and saved is not measurement
+        return saved is not measurement
 
     def _mark_measurement_saved(self, measurement: ScanMeasurement) -> None:
         self._saved_measurement_ref = ref(measurement)
 
     def _update_save_button_state(self) -> None:
         self.save_btn.setEnabled(
-            isinstance(self.current_measurement, ScanMeasurement)
+            self._measurement_is_exportable(self.current_measurement)
             and self.pending_saves == 0
             and not self.scan_export_busy
         )
@@ -2447,11 +2775,31 @@ class PlotWidget(QWidget):
         return result
 
     @Slot()
-    def clear_plot(self):
-        """Clears all traces and resets internal data."""
+    def _on_clear_plot_clicked(self) -> None:
+        self.clear_plot(confirm=True)
+
+    @Slot()
+    def clear_plot(self, *, confirm: bool = True) -> bool:
+        """Clears all traces and resets internal data after confirming unsaved scans."""
+        if confirm and self.has_unsaved_acquisition():
+            if not confirm_discard_unsaved_acquisition(
+                self,
+                title="Clear Unsaved Scan?",
+                message=(
+                    "The current acquired wavelength scan has not been saved.\n\n"
+                    "Clear the plot and discard the unsaved scan?"
+                ),
+                context="PlotWidget.clear_plot",
+                message_box_cls=QMessageBox,
+            ):
+                return False
+            if self._cleaned_up:
+                return False
         self._hide_crosshair()
         self.clear_overlays()
-        self.plot_widget.setLabel("left", _GENERIC_SCAN_Y_LABEL)
+        self.plot_widget.setLabel("left", _GENERIC_SCAN_Y_LABEL, siPrefixEnableRanges=())
+        self.plot_widget.getAxis("left").enableAutoSIPrefix(False)
+        self.plot_widget.setToolTip("")
         # 1. Clear the visual plot items
         self.plot_data_item.setData([], [])
         self.reference_plot_item.setData([], [])
@@ -2483,6 +2831,7 @@ class PlotWidget(QWidget):
         self.freeze_btn.setToolTip("Snapshot the current trace to the background for comparison")
 
         logger.info("Plot cleared.")
+        return True
 
     @Slot()
     def freeze_current_trace(self):
@@ -2495,18 +2844,34 @@ class PlotWidget(QWidget):
             self.reference_measurement = None
             self._reference_wavelength_lookup = _build_wavelength_lookup(None)
             self._clear_detector_reference_items()
-            self.reference_plot_item.setData(self.current_wavelengths, self.current_powers)
+            plot_x, plot_y = _mask_nonfinite_x_for_plot(
+                self.current_wavelengths,
+                self.current_powers,
+                np.isfinite(self.current_wavelengths),
+            )
+            self.reference_plot_item.setData(
+                plot_x,
+                plot_y,
+                connect="finite",
+                skipFiniteCheck=False,
+            )
         else:
             self.reference_measurement = measurement
             self._reference_wavelength_lookup = _build_wavelength_lookup(measurement.wavelengths_nm)
             self.reference_plot_item.setData([], [])
             self._clear_detector_reference_items()
+            finite_wavelength_mask = np.isfinite(measurement.wavelengths_nm)
             for row_index, detector in enumerate(measurement.detectors):
                 row = measurement.detector_data[row_index]
-                finite_mask = np.isfinite(measurement.wavelengths_nm) & np.isfinite(row)
+                finite_mask = finite_wavelength_mask & np.isfinite(row)
                 item = self._reference_detector_item(detector)
-                item.setData(measurement.wavelengths_nm[finite_mask], row[finite_mask])
-                item.setVisible(bool(np.any(finite_mask)))
+                if np.any(finite_mask):
+                    plot_x, plot_y = _mask_nonfinite_x_for_plot(measurement.wavelengths_nm, row, finite_wavelength_mask)
+                    item.setData(plot_x, plot_y, connect="finite", skipFiniteCheck=False)
+                    item.setVisible(True)
+                else:
+                    item.setData([], [])
+                    item.setVisible(False)
 
         # Visual feedback (Optional but nice)
         logger.info("Current trace frozen as reference.")
@@ -2554,6 +2919,9 @@ class PlotWidget(QWidget):
             QMessageBox.warning(
                 self, "No Detector Data", "Cannot export a scan with no wavelength-resolved detector data."
             )
+            return
+        if measurement.wavelengths_nm.size == 0:
+            QMessageBox.warning(self, "No Data", "Cannot export a scan with no wavelength samples.")
             return
 
         self.save_btn.setEnabled(False)
@@ -2617,28 +2985,37 @@ class PlotWidget(QWidget):
                 self._update_save_button_state()
                 return
 
-        export_payload = None
-        if request.csv or request.mat:
-            try:
-                export_payload = build_scan_export_v2(measurement, comment=request.comment)
-            except (TypeError, ValueError) as error:
-                if not self._is_export_shutting_down():
-                    QMessageBox.warning(self, "Scan Export Not Supported", str(error))
-                self._update_save_button_state()
-                return
-
         self.saved_files_list: list[Path] = []
         self.error_list: list[str] = []
         self.pending_saves = 0
         self._export_measurement = measurement
         self._completion_reported = False
 
-        if export_payload is not None:
-            # Payload is an immutable acquisition snapshot plus the chosen
-            # annotation. The potentially slow serialization and disk writes
-            # belong entirely to the worker thread.
+        if request.csv or request.mat:
+            # Offload build_scan_export_v2() off the GUI thread and skip unused CSV
+            # column stacking on MAT-only exports (PERF-004).
             data_targets = {name: path for name, path in targets.items() if name in ("CSV", "MAT")}
-            worker = ScanExportWorker(export_payload, data_targets, frozenset(conflicts))
+            include_csv = "CSV" in data_targets
+            include_mat = "MAT" in data_targets
+            builder = build_scan_export_v2
+            export_comment = request.comment
+
+            def _build_export_payload() -> ScanExportPayload:
+                if builder is _ORIGINAL_BUILD_SCAN_EXPORT_V2:
+                    return builder(
+                        measurement,
+                        comment=export_comment,
+                        include_csv=include_csv,
+                        include_mat=include_mat,
+                    )
+                return builder(measurement, comment=export_comment)
+
+            worker = ScanExportWorker(
+                None,
+                data_targets,
+                frozenset(conflicts),
+                payload_builder=_build_export_payload,
+            )
             self.pending_saves += 1
             self._scan_export_lifecycle.start(
                 worker,
@@ -2650,15 +3027,18 @@ class PlotWidget(QWidget):
         if request.fig:
             fig_path = targets["FIG"]
             title_str_matlab = f"Scan {wavelengths[0]:.1f} - {wavelengths[-1]:.1f} nm"
-            if pout is not None:
+            if measurement.simulated:
+                title_str_matlab = f"[SIMULATED] {title_str_matlab}"
+            if pout is not None and math.isfinite(pout):
                 title_str_matlab += f" (Pout: {pout:.2f} dBm)"
+            fig_unit = measurement.detector_unit or _DEFAULT_MEASUREMENT_DETECTOR_UNIT
             self._queue_matlab_fig(
                 (
-                    build_prepared_matlab_fig_payload(measurement),
+                    build_prepared_matlab_fig_payload(measurement, comment=request.comment),
                     str(fig_path.resolve()),
                     title_str_matlab,
                     "Wavelength (nm)",
-                    "Transfer function (dB)",
+                    f"Transfer function ({fig_unit})",
                 )
             )
 

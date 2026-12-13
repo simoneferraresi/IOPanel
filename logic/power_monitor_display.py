@@ -7,9 +7,12 @@ bucket width must double (amortized, infrequent work).
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
+
+type _RawChannelValues = Sequence[float] | np.ndarray
 
 DEFAULT_DISPLAY_POINT_LIMIT = 4000
 _RECENT_FULL_RESOLUTION_POINTS = 256
@@ -38,13 +41,13 @@ class PowerMonitorDisplayHistory:
         self._bucket_width = 1
         self._count = 0
         self._buckets: list[_Bucket] = []
-        self._values: list[list[float]] = [[] for _ in range(detector_count)]
+        self._values: list[_RawChannelValues] = [[] for _ in range(detector_count)]
 
-    def bind_raw_values(self, values: list[list[float]]) -> None:
-        """Use the authoritative channel lists without copying their samples."""
+    def bind_raw_values(self, values: Sequence[_RawChannelValues]) -> None:
+        """Use the authoritative channel sequences or arrays without copying their samples."""
         if len(values) != self.detector_count:
             raise ValueError("raw channel count does not match display history")
-        self._values = values
+        self._values = list(values)
 
     def clear(self) -> None:
         self._bucket_width = 1
@@ -118,7 +121,7 @@ class PowerMonitorDisplayHistory:
 
     def _value_at(self, channel: int, index: int) -> float:
         # Read extrema comparisons directly from the authoritative raw channel.
-        return self._values[channel][index]
+        return float(self._values[channel][index])
 
     def _rebuild(self) -> None:
         self._buckets = []

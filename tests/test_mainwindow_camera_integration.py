@@ -136,7 +136,8 @@ def test_global_status_tracks_lifecycle_without_startup_or_hardware_commands(qtb
 
     panel = next(iter(window.camera_panels.values()))
     panel.recovery_started()
-    assert window.cameras_status_label.text() == "Cameras: Mixed"
+    assert window.cameras_status_label.text() == "Cameras: Recovering"
+    assert window.cameras_status_label.property("status") == "busy"
     panel.recovery_failed("test failure")
     assert window.cameras_status_label.text() == "Cameras: Mixed"
     panel.recovery_succeeded()

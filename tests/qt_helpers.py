@@ -259,7 +259,7 @@ def reset_plot_widget(widget: PlotWidget) -> None:
     widget._status_clear_timer.stop()
     widget._crosshair_refresh_timer.stop()
     widget._latest_mouse_position = None
-    widget.clear_plot()
+    widget.clear_plot(confirm=False)
     for mapping in (widget.detector_plot_items, widget.reference_detector_plot_items):
         for item in mapping.values():
             widget.plot_widget.removeItem(item)

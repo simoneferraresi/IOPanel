@@ -43,6 +43,7 @@ from logic.power_monitor_export_worker import PowerMonitorExportOutcome, PowerMo
 from logic.task_runner import TaskRunner
 from ui.power_monitor_export_dialog import PowerMonitorExportDialog
 from ui.typography import make_font, pyqtgraph_title_style, style_group_box_title
+from ui.unsaved_prompts import confirm_discard_unsaved_acquisition
 
 logger = logging.getLogger("LabApp.pm5020_panel")
 
@@ -166,8 +167,10 @@ class PM5020ChannelControls(QGroupBox):
         layout.addLayout(form)
 
         self.plot = pg.PlotWidget(background="w")
-        self.plot.setLabel("bottom", "Elapsed time", units="s")
-        self.plot.setLabel("left", "Optical power", units=default_unit)
+        self.plot.setLabel("bottom", "Elapsed time", units="s", siPrefixEnableRanges=())
+        self.plot.getAxis("bottom").enableAutoSIPrefix(False)
+        self.plot.setLabel("left", "Optical power", units=default_unit, siPrefixEnableRanges=())
+        self.plot.getAxis("left").enableAutoSIPrefix(False)
         self.plot.showGrid(x=True, y=True, alpha=0.2)
         # The two traces may shrink below their former 155 px floor; the
         # adjacent channel controls remain the actual minimum-height bound.
@@ -283,11 +286,12 @@ class PM5020ChannelControls(QGroupBox):
     def redraw(self, elapsed_now: float, window_s: float) -> None:
         visible = [(x, y) for x, y in self._rows if x >= elapsed_now - window_s]
         unit = self.unit.currentText()
-        self.plot.setLabel("left", "Optical power", units=unit)
+        self.plot.setLabel("left", "Optical power", units=unit, siPrefixEnableRanges=())
+        self.plot.getAxis("left").enableAutoSIPrefix(False)
         if visible:
             times, raw_powers = zip(*visible, strict=True)
             powers = [convert_power(power, unit) for power in raw_powers]
-            self.curve.setData(times, [float("nan") if power is None else power for power in powers])
+            self.curve.setData(times, [float("nan") if power is None else power for power in powers], connect="finite")
         else:
             self.curve.setData([], [])
         # Keep both channel plots on the same elapsed-time window even if one is empty.
@@ -376,6 +380,9 @@ class PM5020Panel(QWidget):
         self._trace_recording_active = False
         self._trace_initial_poll_ms = 1000
         self._trace_final_poll_ms = 1000
+        self._trace_session_generation = 0
+        self._saved_trace_generation: int | None = None
+        self._export_trace_generation: int | None = None
         self._trace_export_lifecycle = ExportTaskLifecycle[PowerMonitorExportOutcome](self)
         self._pm_owner_retired = False
         self._shutdown_requested = False
@@ -1063,6 +1070,28 @@ class PM5020Panel(QWidget):
         except ValueError as exc:
             self._show_error(str(exc))
             return
+        if self.has_unsaved_acquisition():
+            if not confirm_discard_unsaved_acquisition(
+                self,
+                title="Replace Unsaved PM5020 Traces?",
+                message=(
+                    "The previous PM5020 monitoring traces have not been saved.\n\n"
+                    "Start a new monitoring session and discard the previous traces?"
+                ),
+                context="PM5020Panel._start",
+                message_box_cls=QMessageBox,
+            ):
+                self._pending_start_configs = ()
+                return
+            if (
+                self._sync_active
+                or self._is_shutting_down()
+                or self._monitor_session
+                or not self.start_button.isEnabled()
+            ):
+                logger.info("Aborting PM5020 monitoring start after confirmation because state changed.")
+                self._pending_start_configs = ()
+                return
         self.channels_requested.emit(enabled)
         self._requested_interval_ms = interval_ms
         self._starting_interval_ms = interval_ms
@@ -1275,6 +1304,41 @@ class PM5020Panel(QWidget):
             )
         self._update_controls()
 
+    def has_unsaved_acquisition(self) -> bool:
+        """Whether captured PM5020 session traces lack a successful export."""
+        return bool(self._trace_samples) and self._saved_trace_generation != self._trace_session_generation
+
+    def clear_trace_recording(self, *, confirm: bool = True) -> bool:
+        """Discard the retained completed PM5020 trace session after optional unsaved-data confirmation."""
+        if self._trace_recording_active or self._monitor_session or self._trace_export_lifecycle.busy:
+            return False
+        if confirm and self.has_unsaved_acquisition():
+            if not confirm_discard_unsaved_acquisition(
+                self,
+                title="Clear Unsaved PM5020 Traces?",
+                message=(
+                    "The captured PM5020 monitoring traces have not been saved.\n\n"
+                    "Clear and discard the unsaved traces?"
+                ),
+                context="PM5020Panel.clear_trace_recording",
+                message_box_cls=QMessageBox,
+            ):
+                return False
+            if (
+                self._trace_recording_active
+                or self._monitor_session
+                or self._trace_export_lifecycle.busy
+                or self._is_shutting_down()
+            ):
+                return False
+        self._trace_samples = []
+        self._trace_configs = ()
+        self._trace_started_at_utc = None
+        self._trace_completed_at_utc = None
+        self._saved_trace_generation = None
+        self._update_controls()
+        return True
+
     @Slot(int, int)
     def _on_monitoring_started(self, generation: int, session_id: int) -> None:
         if (
@@ -1285,6 +1349,8 @@ class PM5020Panel(QWidget):
         ):
             return
         self._clear_history()
+        self._trace_session_generation += 1
+        self._saved_trace_generation = None
         self._trace_samples = []
         self._trace_configs = self._pending_start_configs or tuple(
             (channel.channel, channel.channel_config())
@@ -1384,6 +1450,13 @@ class PM5020Panel(QWidget):
         if self._trace_recording_active:
             self._trace_recording_active = False
             self._trace_completed_at_utc = datetime.now(UTC)
+            if self._trace_started_at_utc is not None and self._trace_completed_at_utc < self._trace_started_at_utc:
+                logger.warning(
+                    "PM5020: System wall clock stepped backward during trace recording (%s -> %s); "
+                    "retaining trace with monotonic elapsed_s.",
+                    self._trace_started_at_utc.isoformat(),
+                    self._trace_completed_at_utc.isoformat(),
+                )
 
     @Slot()
     def _save_traces(self) -> None:
@@ -1409,9 +1482,12 @@ class PM5020Panel(QWidget):
                 final_poll_interval_ms=self._trace_final_poll_ms,
             )
         except ValueError as exc:
+            self._show_error(f"Could not prepare PM5020 trace export: {exc}")
             if not self._is_shutting_down():
                 QMessageBox.warning(self, "Save PM5020 Traces", str(exc))
             return
+        if snapshot.wall_clock_step_detected:
+            logger.warning("PM5020: %s", snapshot.wall_clock_step_warning)
 
         directory = self.settings.pm5020_trace_export_directory() if self.settings else Path.cwd()
         formats = self.settings.pm5020_trace_export_formats() if self.settings else (True, True)
@@ -1474,6 +1550,7 @@ class PM5020Panel(QWidget):
             self.settings.set_pm5020_trace_export_directory(request.directory)
             self.settings.set_pm5020_trace_export_formats(csv=request.csv, mat=request.mat)
             self.settings.sync()
+        self._export_trace_generation = self._trace_session_generation
         self._trace_export_lifecycle.start(
             PowerMonitorExportWorker(payload, targets, conflicts),
             on_outcome=self._on_trace_export_outcome,
@@ -1494,16 +1571,21 @@ class PM5020Panel(QWidget):
 
     def _finish_trace_export_if_ready(self) -> None:
         result = self._trace_export_lifecycle.take_ready_result()
-        if result is not None and not self._shutdown_requested:
-            files = "\n".join(str(path) for path in result.saved)
-            if result.errors:
-                QMessageBox.warning(
-                    self,
-                    "PM5020 Export Issues",
-                    "Files saved:\n" + files + "\n\nErrors:\n" + "\n".join(result.errors),
-                )
-            elif result.saved:
-                QMessageBox.information(self, "PM5020 Export Complete", "Saved:\n" + files)
+        if result is not None:
+            exported_generation = self._export_trace_generation
+            self._export_trace_generation = None
+            if result.saved and exported_generation is not None:
+                self._saved_trace_generation = exported_generation
+            if not self._shutdown_requested:
+                files = "\n".join(str(path) for path in result.saved)
+                if result.errors:
+                    QMessageBox.warning(
+                        self,
+                        "PM5020 Export Issues",
+                        "Files saved:\n" + files + "\n\nErrors:\n" + "\n".join(result.errors),
+                    )
+                elif result.saved:
+                    QMessageBox.information(self, "PM5020 Export Complete", "Saved:\n" + files)
         self._notify_trace_export_idle()
 
     def _on_trace_export_task_destroyed(self, task_id: int) -> None:

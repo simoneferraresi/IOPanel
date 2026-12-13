@@ -70,7 +70,7 @@ def test_fresh_window_navigation_menus_and_deferred_tabs(qtbot, monkeypatch, tmp
     assert [a.text().replace("&", "") for a in w.menuBar().actions()] == list(menus)
     labels = lambda name: [a.text() for a in menus[name].actions() if not a.isSeparator()]
     assert labels("File") == ["Open Scan...", "Add Scan to Plot...", "E&xit"]
-    assert labels("View") == ["Application Icon…", "Log Console"]
+    assert labels("View") == ["Application Icon…", "Log Console", "Cinema Mode"]
     assert all(x in labels("Instruments") for x in ("CT400 ETA Calibration…", "Connect PM5020", "Connect EDFA"))
     assert "CT400 ETA Calibration…" not in labels("File")
     assert labels("Cameras") == ["Discover Cameras..."] and labels("Help") == ["&About"]
@@ -78,6 +78,8 @@ def test_fresh_window_navigation_menus_and_deferred_tabs(qtbot, monkeypatch, tmp
     cal = next(a for a in menus["Instruments"].actions() if a.objectName() == "ct400EtaCalibrationAction")
     assert cal.text() == "CT400 ETA Calibration…"
     assert w.log_console_action.shortcut() == QKeySequence("F12") and w.log_console_action.isCheckable()
+    assert w.cinema_mode_action.shortcut() == QKeySequence("F11")
+    assert w.cinema_mode_action.isCheckable() and not w.cinema_mode_action.isChecked()
 
     mgr = w.matlab_engine_manager
     assert mgr.parent() is w and w.findChildren(main_window_module.MatlabEngineManager) == [mgr]
@@ -450,4 +452,83 @@ def test_loading_defaults_error_uses_qt_status_bar(qtbot, monkeypatch, tmp_path)
     )
     window._load_defaults_from_config()
     assert window.statusBar().currentMessage() == "Error loading defaults from config"
+    window.close()
+
+
+def test_global_status_bar_provides_qss_for_all_semantic_status_values(qtbot, monkeypatch, tmp_path):
+    window = _make_window(qtbot, monkeypatch, tmp_path, name="status-qss.ini")
+
+    status_bar_qss = window.statusBar().styleSheet()
+    for semantic_state in (
+        "error",
+        "warning",
+        "mixed",
+        "connected",
+        "ready",
+        "busy",
+        "initializing",
+        "simulated",
+        "disconnected",
+        "unavailable",
+        "disabled",
+        "idle",
+    ):
+        assert f'[status="{semantic_state}"]' in status_bar_qss
+
+    indicators = (
+        window.ct400_status_label,
+        window.cameras_status_label,
+        window.matlab_status_label,
+        window.activity_status_label,
+    )
+    assert all(not label.styleSheet() for label in indicators)
+    assert all(label.property("status") for label in indicators)
+    window.close()
+
+
+def test_cinema_mode_supports_menu_banner_and_escape_exit_without_hiding_escape_when_inactive(
+    qtbot, monkeypatch, tmp_path
+):
+    from PySide6.QtCore import Qt
+
+    window = _make_window(qtbot, monkeypatch, tmp_path, name="cinema-mode.ini")
+    window.resize(1280, 720)
+    window.show()
+    qtbot.waitExposed(window)
+
+    assert not window._cinema_mode
+    assert not window.cinema_mode_action.isChecked()
+    assert window.cinema_mode_banner.isHidden()
+    assert not window._cinema_mode_escape_shortcut.isEnabled()
+
+    # Enter via View -> Cinema Mode action.
+    window.cinema_mode_action.trigger()
+    assert window._cinema_mode
+    assert window.cinema_mode_action.isChecked()
+    assert not window.cinema_mode_banner.isHidden()
+    assert window.control_container.isHidden()
+    assert window.statusBar().isHidden()
+    assert window._cinema_mode_escape_shortcut.isEnabled()
+
+    # Exit via restore banner button.
+    window.exit_cinema_mode_btn.click()
+    assert not window._cinema_mode
+    assert not window.cinema_mode_action.isChecked()
+    assert window.cinema_mode_banner.isHidden()
+    assert not window.control_container.isHidden()
+    assert not window.statusBar().isHidden()
+    assert not window._cinema_mode_escape_shortcut.isEnabled()
+
+    # Re-enter via double-click toggle and exit via Esc shortcut.
+    window.toggle_cinema_mode()
+    assert window._cinema_mode
+    assert window.control_container.isHidden()
+    assert window._cinema_mode_escape_shortcut.isEnabled()
+    qtbot.keyClick(window, Qt.Key.Key_Escape)
+    qtbot.waitUntil(lambda: not window._cinema_mode, timeout=1000)
+    assert not window.cinema_mode_action.isChecked()
+    assert window.cinema_mode_banner.isHidden()
+    assert not window.control_container.isHidden()
+    assert not window.statusBar().isHidden()
+    assert not window._cinema_mode_escape_shortcut.isEnabled()
     window.close()

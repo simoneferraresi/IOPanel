@@ -128,7 +128,7 @@ def test_view_menu_dialog_applies_only_after_accept_and_persists(qapp, qtbot, mo
     try:
         view_menu = next(a.menu() for a in w.menuBar().actions() if a.text().replace("&", "") == "View")
         assert isinstance(view_menu, QtWidgets.QMenu)
-        assert [a.text() for a in view_menu.actions()] == ["Application Icon…", "Log Console"]
+        assert [a.text() for a in view_menu.actions()] == ["Application Icon…", "Log Console", "Cinema Mode"]
         opt_key = application_icon("optical_burst").cacheKey()
         assert w.windowIcon().cacheKey() == opt_key and qapp.windowIcon().cacheKey() == opt_key
         opened = []

@@ -182,7 +182,7 @@ class CT400SupervisedCampaignDialog(QDialog):
             or window._ct400_connected_laser_input is not window._ct400_cleanup_laser_input
             or self.panel.connected_laser_input is not window._ct400_connected_laser_input
             or window._ct400_connected_speed_nm_s != required_speed
-            or float(window.config.scan_defaults.speed_nm_s) != required_speed
+            or float(window.effective_ct400_next_connect_speed_nm_s()) != required_speed
             or window._ct400_operation_state.name != "IDLE"
             or self.panel.scanning
             or self.panel.scan_thread is not None
@@ -536,7 +536,7 @@ class CT400SupervisedCampaignDialog(QDialog):
             or self.window._ct400_scan_state_uncertain
         ):
             return
-        self.window.config.scan_defaults.speed_nm_s = 10
+        self.window.set_ct400_next_connect_speed_override(10)
         self._status("Next Connect configured to 10 nm/s, not instrument readback. Connect normally.")
 
     def _prepare_next_connect_speed(self) -> None:
@@ -573,7 +573,7 @@ class CT400SupervisedCampaignDialog(QDialog):
             or self.window._ct400_recovery_disconnect_completed
         ):
             return
-        self.window.config.scan_defaults.speed_nm_s = 5
+        self.window.set_ct400_next_connect_speed_override(5)
         self._status("Next Connect configured to 5 nm/s (not instrument readback). Use normal Connect, then confirm.")
 
     def _acknowledge_speed_checkpoint(self) -> None:
@@ -625,6 +625,7 @@ class CT400SupervisedCampaignDialog(QDialog):
         if not self._owns_panel:
             self.active_run = None
             self._timing = None
+            self._clear_next_connect_speed_override()
         self._status(
             f"Campaign {state}: {self.next_index}/{len(self.runs)} results recorded. "
             f"{reason} Files: {self.export_directory.text()}"
@@ -648,7 +649,10 @@ class CT400SupervisedCampaignDialog(QDialog):
         self.panel.initial_wl.setText(fields["start"])
         self.panel.final_wl.setText(fields["end"])
         self.panel.resolution.setText(fields["resolution"])
-        self.panel.motor_speed.setText(fields["speed"])
+        restored_speed = (
+            str(self.panel.connected_speed_nm_s) if self.panel.connected_speed_nm_s is not None else fields["speed"]
+        )
+        self.panel.motor_speed.setText(restored_speed)
         self.panel.set_laser_power_input(fields["power"], fields["power_unit"])
         index = self.panel.input_port.findData(fields["input_port"])
         if index >= 0:
@@ -687,10 +691,14 @@ class CT400SupervisedCampaignDialog(QDialog):
             self._in_close_deferral = False
         return self._owns_panel
 
+    def _clear_next_connect_speed_override(self) -> None:
+        self.window.set_ct400_next_connect_speed_override(None)
+
     def reject(self) -> None:
         if self._defer_close_for_owned_panel():
             return
         self._next_timer.stop()
+        self._clear_next_connect_speed_override()
         self._closing_or_closed = True
         super().reject()
 
@@ -698,6 +706,7 @@ class CT400SupervisedCampaignDialog(QDialog):
         if self._defer_close_for_owned_panel():
             return
         self._next_timer.stop()
+        self._clear_next_connect_speed_override()
         self._closing_or_closed = True
         super().done(result)
 
@@ -706,5 +715,6 @@ class CT400SupervisedCampaignDialog(QDialog):
             event.ignore()
             return
         self._next_timer.stop()
+        self._clear_next_connect_speed_override()
         self._closing_or_closed = True
         super().closeEvent(event)

@@ -72,6 +72,8 @@ class PowerMonitorRecording:
     stop_reason: PowerMonitorRecordingStopReason
     detector_unit: str = "dBm"
     pout_unit: str = "dBm"
+    wall_clock_step_detected: bool = False
+    wall_clock_step_warning: str | None = None
 
     def __post_init__(self) -> None:
         detectors = _normalize_detectors(self.detectors)
@@ -84,8 +86,22 @@ class PowerMonitorRecording:
             value = getattr(self, name)
             if value.utcoffset() is None:
                 raise ValueError(f"{name} must be timezone-aware")
-        if self.completed_at_utc < self.started_at_utc:
-            raise ValueError("completed_at_utc must not precede started_at_utc")
+        wall_clock_delta_s = (self.completed_at_utc - self.started_at_utc).total_seconds()
+        step_detected = bool(self.wall_clock_step_detected) or wall_clock_delta_s < 0.0
+        warning = self.wall_clock_step_warning
+        if step_detected and not warning:
+            if wall_clock_delta_s < 0.0:
+                warning = (
+                    f"System wall clock stepped backward by {abs(wall_clock_delta_s):.6f} s "
+                    "during recording; monotonic elapsed_s and duration_s remain authoritative."
+                )
+            else:
+                warning = (
+                    "System wall clock step detected during recording; "
+                    "monotonic elapsed_s and duration_s remain authoritative."
+                )
+        object.__setattr__(self, "wall_clock_step_detected", step_detected)
+        object.__setattr__(self, "wall_clock_step_warning", warning if step_detected else None)
         if not np.isfinite(self.duration_s) or self.duration_s < 0:
             raise ValueError("duration_s must be finite and non-negative")
 

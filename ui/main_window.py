@@ -29,7 +29,7 @@ from typing import TYPE_CHECKING, cast, override
 import shiboken6
 from PySide6 import QtGui, QtWidgets
 from PySide6.QtCore import QObject, QRunnable, QSignalBlocker, QSize, Qt, QThreadPool, QTimer, Signal, Slot
-from PySide6.QtGui import QAction, QFont, QIcon
+from PySide6.QtGui import QAction, QFont, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -41,6 +41,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMenu,
     QMessageBox,
+    QPushButton,
     QSizePolicy,
     QSplitter,
     QStatusBar,
@@ -124,6 +125,7 @@ from ui.control_panel import (
 )
 from ui.log_console import LogConsole
 from ui.plot_widgets import HistogramWidget, PlotWidget, PowerMonitorTraceWidget
+from ui.unsaved_prompts import confirm_discard_unsaved_acquisition
 
 if TYPE_CHECKING:
     from ui.alignment_panel import AlignmentPanel
@@ -134,6 +136,62 @@ if TYPE_CHECKING:
     from ui.shg_synchronized_panel import SimulatedSHGPanel
 
 logger = logging.getLogger("LabApp.main_window")
+
+GLOBAL_STATUS_BAR_STYLE = """
+QStatusBar QLabel[status] {
+    border-radius: 3px;
+    padding: 1px 6px;
+}
+QStatusBar QLabel[status="error"] {
+    background-color: #fdecea;
+    color: #8b1e1e;
+    border: 1px solid #f5c2c7;
+    font-weight: 600;
+}
+QStatusBar QLabel[status="warning"],
+QStatusBar QLabel[status="mixed"] {
+    background-color: #fff4e5;
+    color: #7a4100;
+    border: 1px solid #f5c27b;
+    font-weight: 600;
+}
+QStatusBar QLabel[status="connected"],
+QStatusBar QLabel[status="ready"] {
+    background-color: #e8f5e9;
+    color: #1b5e20;
+    border: 1px solid #a5d6a7;
+}
+QStatusBar QLabel[status="busy"],
+QStatusBar QLabel[status="initializing"] {
+    background-color: #e3f2fd;
+    color: #0d47a1;
+    border: 1px solid #90caf9;
+}
+QStatusBar QLabel[status="simulated"] {
+    background-color: #f3e8ff;
+    color: #5b21b6;
+    border: 1px solid #d8b4fe;
+}
+QStatusBar QLabel[status="disconnected"],
+QStatusBar QLabel[status="unavailable"],
+QStatusBar QLabel[status="disabled"],
+QStatusBar QLabel[status="idle"] {
+    background-color: transparent;
+    color: #555555;
+    border: 1px solid transparent;
+}
+"""
+
+CINEMA_MODE_BANNER_STYLE = """
+QFrame#cinemaModeBanner {
+    background-color: #eef5ff;
+    border: 1px solid #b6d4fe;
+    border-radius: 4px;
+}
+QFrame#cinemaModeBanner QLabel {
+    color: #0d47a1;
+}
+"""
 
 
 class PiezoConnectionSignals(QObject):
@@ -229,7 +287,14 @@ class MainWindow(QMainWindow):
     _camera_recovery_thread_finished = Signal(str, object)
     shutdown_complete = Signal()
 
-    def __init__(self, config: AppConfig, parent=None, settings: AppSettings | None = None):
+    def __init__(
+        self,
+        config: AppConfig,
+        parent=None,
+        settings: AppSettings | None = None,
+        *,
+        suppress_unsaved_prompts: bool = False,
+    ):
         """Initializes the MainWindow.
 
         Sets up the main UI components and defers the slow hardware
@@ -242,6 +307,9 @@ class MainWindow(QMainWindow):
         super().__init__(parent)
         self.config = config
         self.settings = settings if settings is not None else AppSettings()
+        self._suppress_unsaved_prompts = bool(suppress_unsaved_prompts)
+        self._prompting_unsaved_on_close = False
+        self._unsaved_close_confirmed = False
         self._application_icon_id = self.settings.application_icon()
         self._set_application_icon(self._application_icon_id)
         logger.info("Initializing MainWindow...")
@@ -301,6 +369,7 @@ class MainWindow(QMainWindow):
         self._ct400_connection_operation_token = 0
         self._ct400_pending_connect_speed: tuple[int, int] | None = None
         self._ct400_connected_speed_nm_s: int | None = None
+        self._ct400_next_connect_speed_override_nm_s: int | None = None
         self._ct400_campaign_dialog: CT400SupervisedCampaignDialog | None = None
         self._pending_ct400_device_replacement: AbstractCT400 | None = None
         self._ct400_connection_configured: bool = False
@@ -533,6 +602,12 @@ class MainWindow(QMainWindow):
             else "Configured serial port not detected; use Refresh Instruments after connecting hardware."
         )
 
+    def _ct400_lease_snapshot(self):
+        return next(
+            (item for item in self.device_lease_registry.snapshot() if item.resource is DeviceResource.CT400),
+            None,
+        )
+
     def _pm5020_lease_snapshot(self):
         return next(
             (item for item in self.device_lease_registry.snapshot() if item.resource is DeviceResource.PM5020),
@@ -718,12 +793,14 @@ class MainWindow(QMainWindow):
 
     def _ct400_lease_available_for_new_operation(self) -> bool:
         """Preflight the shared CT400 owner before dispatching native work."""
+        ct400_snapshot = self._ct400_lease_snapshot()
         return (
             not self._shutdown_requested
             and self._ct400_operation_state is CT400OperationState.IDLE
             and self._ct400_operation_lease is None
             and not self._ct400_scan_state_uncertain
-            and self.device_lease_registry.snapshot()[0].owner is None
+            and ct400_snapshot is not None
+            and ct400_snapshot.owner is None
         )
 
     def _is_alignment_operation_authorized(self) -> bool:
@@ -824,9 +901,11 @@ class MainWindow(QMainWindow):
         that depends on the CT400.
         """
         logger.info(f"CT400 initialization finished. Received device: {type(device)}")
-        if device is not self.ct400_device and any(
-            item.resource is DeviceResource.CT400 and item.owner == "synchronized-acquisition"
-            for item in self.device_lease_registry.snapshot()
+        ct400_snapshot = self._ct400_lease_snapshot()
+        if (
+            device is not self.ct400_device
+            and ct400_snapshot is not None
+            and ct400_snapshot.owner == "synchronized-acquisition"
         ):
             self._defer_ct400_device_replacement(device)
             return
@@ -950,10 +1029,12 @@ class MainWindow(QMainWindow):
 
     def _apply_pending_ct400_device_replacement(self):
         replacement = self._pending_ct400_device_replacement
+        ct400_snapshot = self._ct400_lease_snapshot()
         if (
             replacement is None
             or self._ct400_operation_state is not CT400OperationState.IDLE
-            or self.device_lease_registry.snapshot()[0].owner is not None
+            or ct400_snapshot is None
+            or ct400_snapshot.owner is not None
         ):
             return
         if self._ct400_device_has_unresolved_laser_state():
@@ -1360,6 +1441,7 @@ class MainWindow(QMainWindow):
         plot.add_scan_requested.connect(self._add_scan_to_plot)
         plot.scan_export_idle.connect(self._resume_close_after_scan_export)
         panel.set_lease_start_authorizer(self._ct400_lease_available_for_new_operation)
+        panel.set_unsaved_acquisition_checker(self._has_unsaved_scan_acquisition)
         panel.scan_data_ready.connect(self._handle_scan_data)
         panel.operation_started.connect(self._handle_ct400_scan_started)
         panel.operation_finished.connect(self._handle_ct400_scan_finished)
@@ -1390,6 +1472,29 @@ class MainWindow(QMainWindow):
         main_layout = QVBoxLayout(central_widget)
         main_layout.setContentsMargins(5, 5, 5, 5)
         main_layout.setSpacing(5)
+        self._cinema_mode = False
+        self.cinema_mode_banner = QFrame(central_widget)
+        self.cinema_mode_banner.setObjectName("cinemaModeBanner")
+        self.cinema_mode_banner.setStyleSheet(CINEMA_MODE_BANNER_STYLE)
+        banner_layout = QHBoxLayout(self.cinema_mode_banner)
+        banner_layout.setContentsMargins(8, 3, 8, 3)
+        banner_layout.setSpacing(8)
+        self.cinema_mode_banner_label = QLabel(
+            "Cinema Mode active — press Esc, F11, or double-click a camera to restore controls.",
+            self.cinema_mode_banner,
+        )
+        self.exit_cinema_mode_btn = QPushButton("Exit Cinema Mode", self.cinema_mode_banner)
+        self.exit_cinema_mode_btn.setObjectName("exitCinemaModeButton")
+        self.exit_cinema_mode_btn.clicked.connect(self.exit_cinema_mode)
+        banner_layout.addWidget(self.cinema_mode_banner_label)
+        banner_layout.addStretch(1)
+        banner_layout.addWidget(self.exit_cinema_mode_btn)
+        self.cinema_mode_banner.hide()
+        main_layout.addWidget(self.cinema_mode_banner)
+        self._cinema_mode_escape_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
+        self._cinema_mode_escape_shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
+        self._cinema_mode_escape_shortcut.setEnabled(False)
+        self._cinema_mode_escape_shortcut.activated.connect(self.exit_cinema_mode)
         splitter = QSplitter(Qt.Orientation.Vertical)
         self.main_splitter = splitter
         splitter.setHandleWidth(6)
@@ -1440,7 +1545,9 @@ class MainWindow(QMainWindow):
             self.tab_widget.addTab(placeholder, label)
         self.tab_widget.setCurrentIndex(0)
 
-        self.setStatusBar(QStatusBar())
+        status_bar = QStatusBar()
+        status_bar.setStyleSheet(GLOBAL_STATUS_BAR_STYLE)
+        self.setStatusBar(status_bar)
         self.edfa_observations_status_label = QLabel(
             "EDFA [SIM]: Disconnected"
             if self.config.instruments.edfa_backend == "simulation"
@@ -1494,6 +1601,17 @@ class MainWindow(QMainWindow):
         self.log_console_action.triggered.connect(self._toggle_log_console)
         self.log_console_dock.visibilityChanged.connect(self.log_console_action.setChecked)
         self.view_menu.addAction(self.log_console_action)
+
+        self.cinema_mode_action = QAction("Cinema Mode", self)
+        self.cinema_mode_action.setObjectName("cinemaModeAction")
+        self.cinema_mode_action.setCheckable(True)
+        self.cinema_mode_action.setShortcut(QKeySequence("F11"))
+        self.cinema_mode_action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+        self.cinema_mode_action.setStatusTip(
+            "Hide lower control tabs and status bar for unobstructed camera view (Esc or F11 to exit)"
+        )
+        self.cinema_mode_action.triggered.connect(self.set_cinema_mode)
+        self.view_menu.addAction(self.cinema_mode_action)
 
         self._update_ct400_visuals(state=CT400Status.UNKNOWN, message="Initializing...")
         self._refresh_global_status()
@@ -1756,16 +1874,38 @@ class MainWindow(QMainWindow):
             self._update_piezo_action(side)
         self._sync_alignment_hardware()
 
+    @Slot(bool)
+    def set_cinema_mode(self, enabled: bool) -> None:
+        """Show or hide the lower control tabs and status bar with clear exit affordances."""
+        enabled = bool(enabled)
+        self._cinema_mode = enabled
+        self.control_container.setVisible(not enabled)
+        self.statusBar().setVisible(not enabled)
+        self.cinema_mode_banner.setVisible(enabled)
+        self._cinema_mode_escape_shortcut.setEnabled(enabled)
+        if hasattr(self, "cinema_mode_action"):
+            with QSignalBlocker(self.cinema_mode_action):
+                self.cinema_mode_action.setChecked(enabled)
+        logger.debug("Cinema Mode %s", "Enabled" if enabled else "Disabled")
+
     @Slot()
-    def toggle_cinema_mode(self):
+    def toggle_cinema_mode(self) -> None:
         """Toggles the visibility of the bottom control section."""
-        is_visible = self.control_container.isVisible()
-        self.control_container.setVisible(not is_visible)
+        self.set_cinema_mode(not self._cinema_mode)
 
-        # Optional: Hide the status bar too for a cleaner look
-        self.statusBar().setVisible(not is_visible)
+    @Slot()
+    def exit_cinema_mode(self) -> None:
+        """Restore controls and status bar when Cinema Mode is active."""
+        if self._cinema_mode:
+            self.set_cinema_mode(False)
 
-        logger.debug(f"Cinema Mode {'Enabled' if is_visible else 'Disabled'}")
+    @override
+    def keyPressEvent(self, event: QtGui.QKeyEvent) -> None:
+        if event.key() == Qt.Key.Key_Escape and self._cinema_mode:
+            self.exit_cinema_mode()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     @Slot(bool)
     def _toggle_log_console(self, visible: bool) -> None:
@@ -1804,7 +1944,6 @@ class MainWindow(QMainWindow):
             return
 
         action_enabled, action_checked = True, False
-        status_property = state.name.lower()
 
         state_map = {
             CT400Status.CONNECTED: ("Disconnect CT400", ":/icons/disconnect.svg", True, True),
@@ -1839,11 +1978,6 @@ class MainWindow(QMainWindow):
             )
         )
         action.setChecked(action_checked)
-
-        label.setText(f"CT400: {state.name.replace('_', ' ').title()}")
-        label.setProperty(PROP_STATUS, status_property)
-        label.style().unpolish(label)
-        label.style().polish(label)
 
         self._render_status_label(
             label,
@@ -2131,7 +2265,23 @@ class MainWindow(QMainWindow):
             return
         if self._ct400_campaign_dialog is dialog:
             self._ct400_campaign_dialog = None
+            self.set_ct400_next_connect_speed_override(None)
         dialog.deleteLater()
+
+    def effective_ct400_next_connect_speed_nm_s(self) -> int:
+        """Return the explicit next-Connect speed override if active, else config default."""
+        if self._ct400_next_connect_speed_override_nm_s is not None:
+            return self._ct400_next_connect_speed_override_nm_s
+        return int(self.config.scan_defaults.speed_nm_s)
+
+    def set_ct400_next_connect_speed_override(self, speed_nm_s: int | None) -> None:
+        """Stage or clear an in-memory speed for the next ordinary CT400 Connect without mutating AppConfig."""
+        if speed_nm_s is None:
+            self._ct400_next_connect_speed_override_nm_s = None
+            return
+        if isinstance(speed_nm_s, bool) or not isinstance(speed_nm_s, int) or not 1 <= speed_nm_s <= 100:
+            raise ValueError("CT400 next Connect speed override must be an integer between 1 and 100 nm/s.")
+        self._ct400_next_connect_speed_override_nm_s = speed_nm_s
 
     @Slot()
     def _open_scan_file(self) -> None:
@@ -2263,17 +2413,20 @@ class MainWindow(QMainWindow):
             return
         while self.plot_widget.has_unsaved_acquisition():
             existing_measurement = self.plot_widget.current_measurement
-            answer = QMessageBox.question(
+            if not confirm_discard_unsaved_acquisition(
                 self,
-                "Replace Unsaved Scan?",
-                "The current acquired scan has not been successfully saved. Replace it with this imported scan?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
-            if answer != QMessageBox.StandardButton.Yes:
+                title="Replace Unsaved Scan?",
+                message=(
+                    "The current acquired scan has not been successfully saved. Replace it with this imported scan?"
+                ),
+                context="MainWindow._apply_imported_scan",
+                message_box_cls=QMessageBox,
+            ):
                 return
             if self._scan_import_is_blocked():
                 self.statusBar().showMessage("The CT400 scan started during confirmation; import cancelled.", 5000)
+                return
+            if self._scan_import_shutdown_in_progress():
                 return
             if self.plot_widget.current_measurement is not existing_measurement:
                 continue
@@ -2487,7 +2640,7 @@ class MainWindow(QMainWindow):
             self._update_ct400_visuals(state=CT400Status.UNAVAILABLE, message="CT400 Not Initialized or Dummy.")
             if action:
                 action.setChecked(False)
-                action.setEnabled(True)
+                action.setEnabled(False)
             return
 
         if self._ct400_operation_state is not CT400OperationState.IDLE:
@@ -2615,7 +2768,7 @@ class MainWindow(QMainWindow):
         self._ct400_connection_operation_token += 1
         token = self._ct400_connection_operation_token
         device = self.ct400_device
-        connect_speed = int(self.config.scan_defaults.speed_nm_s) if checked else None
+        connect_speed = self.effective_ct400_next_connect_speed_nm_s() if checked else None
         if checked and connect_speed is not None:
             self._ct400_pending_connect_speed = (token, connect_speed)
         worker = CT400ConnectionWorker(
@@ -3322,8 +3475,52 @@ class MainWindow(QMainWindow):
         except Exception:
             logger.exception("Error finalizing Power Monitor recording trace")
 
+    def set_unsaved_prompts_suppressed(self, suppressed: bool) -> None:
+        """Enable or disable unsaved-acquisition confirmation dialogs for this window."""
+        self._suppress_unsaved_prompts = bool(suppressed)
+
+    def _has_unsaved_scan_acquisition(self) -> bool:
+        plot = self._plot_widget
+        return bool(plot is not None and plot.has_unsaved_acquisition())
+
+    def _has_unsaved_power_monitor_recording(self) -> bool:
+        trace = self.power_monitor_trace_widget
+        if trace is not None and trace.has_unsaved_acquisition():
+            return True
+        monitor = getattr(self, "histogram_control", None)
+        if monitor is not None:
+            if getattr(monitor, "_recording_active", False) and getattr(monitor, "_recording_elapsed", None):
+                return True
+            if trace is None:
+                recording = getattr(monitor, "last_recording", None)
+                if recording is not None and len(recording.elapsed_s) > 0:
+                    return True
+        return False
+
+    def _has_unsaved_pm5020_traces(self) -> bool:
+        panel = self._pm5020_panel
+        return bool(panel is not None and panel.has_unsaved_acquisition())
+
+    def unsaved_acquisition_descriptions(self) -> list[str]:
+        """Return human-readable labels for every unsaved acquisition currently in memory."""
+        items: list[str] = []
+        if self._has_unsaved_scan_acquisition():
+            items.append("Wavelength Scan measurement")
+        if self._has_unsaved_power_monitor_recording():
+            items.append("CT400 Power Monitor recording")
+        if self._has_unsaved_pm5020_traces():
+            items.append("PM5020 channel traces")
+        return items
+
+    def has_unsaved_acquisition(self) -> bool:
+        """Whether any active or completed acquisition in memory has not yet been saved."""
+        return bool(self.unsaved_acquisition_descriptions())
+
     @Slot()
     def _handle_power_monitor_recording_discarded(self) -> None:
+        monitor = getattr(self, "histogram_control", None)
+        if monitor is not None:
+            monitor.discard_last_recording()
         trace_widget = self.power_monitor_trace_widget
         if trace_widget is None:
             return
@@ -3331,6 +3528,10 @@ class MainWindow(QMainWindow):
             trace_widget.discard_recording()
         except Exception:
             logger.exception("Error clearing discarded Power Monitor recording trace")
+
+    @Slot(str)
+    def _handle_power_monitor_recording_finalization_failed(self, message: str) -> None:
+        self.statusBar().showMessage(message, 0)
 
     def _cleanup_cameras(self):
         if self._camera_cleanup_complete:
@@ -3536,6 +3737,36 @@ class MainWindow(QMainWindow):
         Handles the user closing the window. Ensures all hardware and threads
         are shut down gracefully. This is the single source of truth for cleanup.
         """
+        if self._prompting_unsaved_on_close:
+            event.ignore()
+            return
+        if not self._shutdown_requested and not self._shutdown_complete and not self._unsaved_close_confirmed:
+            unsaved = self.unsaved_acquisition_descriptions()
+            if unsaved:
+                self._prompting_unsaved_on_close = True
+                try:
+                    bullet_list = "\n".join(f"• {label}" for label in unsaved)
+                    confirmed = confirm_discard_unsaved_acquisition(
+                        self,
+                        title="Close With Unsaved Measurements?",
+                        message=(
+                            "The following measurements have not been saved:\n\n"
+                            f"{bullet_list}\n\n"
+                            "Close the application and discard unsaved data?"
+                        ),
+                        context="MainWindow.closeEvent",
+                        message_box_cls=QMessageBox,
+                    )
+                finally:
+                    self._prompting_unsaved_on_close = False
+                if self._shutdown_complete:
+                    event.accept()
+                    return
+                if not confirmed:
+                    event.ignore()
+                    return
+                self._unsaved_close_confirmed = True
+
         self._in_close_event = True
         self._deferred_close_needed = False
         try:
@@ -3927,11 +4158,15 @@ class MainWindow(QMainWindow):
         if hasattr(self, "histogram_control") and self.histogram_control:
             logger.debug("Connecting histogram_control signals")
             self.histogram_control.set_lease_start_authorizer(self._ct400_lease_available_for_new_operation)
+            self.histogram_control.set_unsaved_recording_checker(self._has_unsaved_power_monitor_recording)
             self.histogram_control.power_data_ready.connect(self.handle_power_data)
             self.histogram_control.recording_started.connect(self._handle_power_monitor_recording_started)
             self.histogram_control.recording_sample_captured.connect(self._handle_power_monitor_recording_sample)
             self.histogram_control.recording_completed.connect(self._handle_power_monitor_recording_completed)
             self.histogram_control.recording_discarded.connect(self._handle_power_monitor_recording_discarded)
+            self.histogram_control.recording_finalization_failed.connect(
+                self._handle_power_monitor_recording_finalization_failed
+            )
             self.histogram_control.monitor_safety_uncertain.connect(self._handle_ct400_scan_safety_uncertain)
             self.histogram_control.operation_started.connect(self._handle_ct400_monitor_started)
             self.histogram_control.operation_finished.connect(self._handle_ct400_monitor_finished)

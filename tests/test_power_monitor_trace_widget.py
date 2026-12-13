@@ -473,3 +473,93 @@ def test_replaced_recording_remains_selected_after_earlier_export(qtbot, shared_
         release.set()
     qtbot.waitUntil(lambda: not shared_trace.power_monitor_export_busy, timeout=5000)
     assert shared_trace.current_recording is None and not shared_trace.save_recording_button.isEnabled()
+
+
+def test_trace_legend_signal_connected_once_across_repeated_recordings_and_discards(shared_trace, monkeypatch):
+    widget = shared_trace
+    settings = _settings((Detector.DE_1, Detector.DE_3))
+
+    for cycle in range(5):
+        widget.start_recording(settings)
+        widget.append_sample(PowerMonitorRecordingSample(0.25 + cycle, 1.0, settings.detectors, (-10.0, -20.0)))
+        widget.set_completed_recording(_recording(settings, [0.25, 0.5], [[-10.0, -11.0], [-20.0, -21.0]]))
+        widget.discard_recording()
+
+    widget.start_recording(settings)
+    widget.append_sample(PowerMonitorRecordingSample(0.25, 1.0, settings.detectors, (-10.0, -20.0)))
+
+    calls: list[object] = []
+    original_toggle = plot_widgets._update_plot_legend_hidden_state
+
+    def counted_toggle(legend, item):
+        calls.append(item)
+        return original_toggle(legend, item)
+
+    monkeypatch.setattr(plot_widgets, "_update_plot_legend_hidden_state", counted_toggle)
+    assert widget.legend is not None
+    sample, _label = widget.legend.items[0]
+    sample.mouseClickEvent(fake_left_click())
+
+    # Exactly one slot invocation (no duplicate sigSampleClicked accumulation across resets).
+    assert len(calls) == 1
+    assert not widget.curve_items[Detector.DE_1].isVisible()
+
+
+def test_completed_recording_binds_numpy_arrays_without_tolist_duplication(shared_trace):
+    widget = shared_trace
+    settings = _settings((Detector.DE_1, Detector.DE_3))
+    recording = _recording(settings, [0.1, 0.2, 0.3], [[-10.0, -11.0, -12.0], [-20.0, np.nan, -22.0]])
+
+    widget.set_completed_recording(recording)
+
+    assert isinstance(widget._elapsed_source, np.ndarray)
+    assert np.shares_memory(widget._elapsed_source, recording.elapsed_s)
+    assert isinstance(widget._detector_sources[Detector.DE_1], np.ndarray)
+    assert np.shares_memory(widget._detector_sources[Detector.DE_1], recording.detector_data)
+    assert np.shares_memory(widget._detector_sources[Detector.DE_3], recording.detector_data)
+    # Public list properties still work lazily when requested.
+    assert widget.elapsed_values == [0.1, 0.2, 0.3]
+    assert widget.detector_values[Detector.DE_1] == [-10.0, -11.0, -12.0]
+    assert np.isnan(widget.detector_values[Detector.DE_3][1])
+
+
+def test_trace_axes_disable_auto_si_prefix_across_ranges(qtbot, tmp_path):
+    widget = PowerMonitorTraceWidget(make_settings(tmp_path / "settings.ini"))
+    qtbot.addWidget(widget)
+
+    for axis in (widget.plot_widget.getAxis("bottom"), widget.plot_widget.getAxis("left")):
+        assert axis.autoSIPrefix is False
+        axis.setRange(0.0, 1e-4)
+        axis.updateAutoSIPrefix()
+        assert axis.autoSIPrefixScale == pytest.approx(1.0)
+        assert axis.labelUnitPrefix == ""
+        axis.setRange(0.0, 1e5)
+        axis.updateAutoSIPrefix()
+        assert axis.autoSIPrefixScale == pytest.approx(1.0)
+        assert axis.labelUnitPrefix == ""
+    widget.close()
+
+
+def test_append_sample_after_completed_recording_rebinds_display_history_raw_values(shared_trace):
+    """W2-10: converting ndarray sources to lists on append_sample() must rebind display_history raw sources."""
+    widget = shared_trace
+    widget.show()
+    settings = _settings((Detector.DE_1, Detector.DE_3))
+    recording = _recording(settings, [0.1, 0.2, 0.3], [[-10.0, -11.0, -12.0], [-20.0, -21.0, -22.0]])
+
+    widget.set_completed_recording(recording)
+    assert isinstance(widget._detector_sources[Detector.DE_1], np.ndarray)
+    assert widget.display_history is not None
+
+    # Appending a sample converts ndarray -> list and rebinds display_history without raising ValueError.
+    widget.append_sample(PowerMonitorRecordingSample(0.4, 0.0, (Detector.DE_1, Detector.DE_3), (-13.0, -23.0)))
+    assert isinstance(widget._elapsed_source, list)
+    assert isinstance(widget._detector_sources[Detector.DE_1], list)
+    assert isinstance(widget._detector_sources[Detector.DE_3], list)
+    assert widget.display_history._values[0] is widget._detector_sources[Detector.DE_1]
+    assert widget.display_history._values[1] is widget._detector_sources[Detector.DE_3]
+    assert widget.elapsed_values == [0.1, 0.2, 0.3, 0.4]
+    assert widget.detector_values[Detector.DE_1] == [-10.0, -11.0, -12.0, -13.0]
+    x_data, y_data = widget.curve_items[Detector.DE_1].getData()
+    np.testing.assert_allclose(x_data, [0.1, 0.2, 0.3, 0.4])
+    np.testing.assert_allclose(y_data, [-10.0, -11.0, -12.0, -13.0])

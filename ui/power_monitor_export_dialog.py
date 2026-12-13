@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import override
 
 from ui.export_dialog_base import ExportDialogBase
 
@@ -42,13 +43,17 @@ class PowerMonitorExportDialog(ExportDialogBase):
     def export_request(self) -> PowerMonitorExportRequest | None:
         return self._request
 
+    @override
+    def _recognized_suffixes(self) -> frozenset[str]:
+        return frozenset({".csv", ".mat"})
+
     def _accept_request(self) -> None:
         values = self._validated_values()
         if values is None:
             self._update_validation()
             return
         directory, base_name = values
-        base_name = self._strip_recognized_suffix(base_name, frozenset({".csv", ".mat"}))
+        base_name = self._strip_recognized_suffix(base_name, self._recognized_suffixes())
         self._request = PowerMonitorExportRequest(
             directory=directory,
             base_name=base_name,

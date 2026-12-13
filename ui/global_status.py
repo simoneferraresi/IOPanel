@@ -54,9 +54,13 @@ def format_ct400_status(
             "error",
         ),
     }
-    text, tooltip, status = labels[getattr(state, "name", str(state))]
+    state_key = getattr(state, "name", str(state))
+    text, tooltip, status = labels.get(
+        state_key,
+        (str(state_key).replace("_", " ").title(), f"CT400 status: {state_key}", "idle"),
+    )
     if getattr(operation, "name", "") in ("CONNECTING", "DISCONNECTING"):
-        text = operation.name.title()
+        text = getattr(operation, "name", "").title()
         status = "busy"
     return StatusText(f"CT400: {text}", tooltip, status)
 
@@ -64,7 +68,7 @@ def format_ct400_status(
 def format_cameras_status(states: list[CameraStatus]) -> StatusText:
     if not states:
         return StatusText("Cameras: Disabled", "All cameras are disabled in configuration", "disabled")
-    if CameraStatus.RECOVERING in states and len(set(states)) == 1:
+    if CameraStatus.RECOVERING in states:
         return StatusText("Cameras: Recovering", "At least one camera is recovering", "busy")
     unique = set(states)
     if unique == {CameraStatus.INITIALIZING}:
@@ -91,7 +95,11 @@ def format_matlab_status(state: MatlabEngineState) -> StatusText:
         MatlabEngineState.SHUT_DOWN: ("Stopped", "MATLAB Engine cleanup completed", "idle"),
         MatlabEngineState.SHUTDOWN_FAILED: ("Stop Failed", "MATLAB Engine cleanup failed; ownership retained", "error"),
     }
-    text, tooltip, status = labels[state]
+    state_key = getattr(state, "name", str(state))
+    text, tooltip, status = labels.get(
+        state,
+        (str(state_key).replace("_", " ").title(), f"MATLAB Engine status: {state_key}", "idle"),
+    )
     return StatusText(f"MATLAB: {text}", tooltip, status)
 
 
@@ -104,7 +112,11 @@ def format_activity_status(operation: Enum) -> StatusText:
         "MONITORING": ("Monitoring", "CT400 power monitoring is active", "busy"),
         "ALIGNMENT": ("Aligning", "Authorized alignment operation is active", "busy"),
     }
-    text, tooltip, state = labels[getattr(operation, "name", str(operation))]
+    op_key = getattr(operation, "name", str(operation))
+    text, tooltip, state = labels.get(
+        op_key,
+        (str(op_key).replace("_", " ").title(), f"CT400 activity: {op_key}", "idle"),
+    )
     return StatusText(f"Activity: {text}", tooltip, state)
 
 
@@ -118,11 +130,12 @@ def format_pm5020_status(
     """Summarize confirmed PM5020 state; never read the hardware here."""
     detail = "Simulator" if simulated else (resource or "No VISA resource configured")
     tooltip = f"PM5020 backend: {detail}; activity: {activity}"
+    state_name = getattr(state, "name", str(state))
     if activity in {"Connecting", "Disconnecting", "Shutting down"}:
         return StatusText(f"PM5020: {activity}", tooltip, "busy")
-    if state.name == "ERROR" or activity == "Recovery required":
+    if state_name == "ERROR" or activity == "Recovery required":
         return StatusText("PM5020: Error", tooltip + "; disconnect and reconnect to recover", "error")
-    if state.name == "DISCONNECTED":
+    if state_name == "DISCONNECTED":
         return StatusText(
             "PM5020: Sim (Off)" if simulated else "PM5020: Disconnected",
             tooltip,
