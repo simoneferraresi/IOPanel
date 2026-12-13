@@ -645,3 +645,821 @@ def test_save_traces_writes_csv_and_mat_in_background(qtbot, shared_panel, tmp_p
     assert data.shape == (2, 4) and data[0, 2] == 1e-3 and np.isnan(data[0, 3])
     assert np.isnan(data[1, 2]) and data[1, 3] == 2e-9 and "test export" in csv_path.read_text(encoding="utf-8")
     _EQ(loadmat(mat_path)["sample_channel_id"].ravel(), (1, 2))
+
+
+def test_failed_physical_close_preserves_error_quarantine_and_recovers_via_ui(qtbot, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    from hardware.pm5020 import TLPMXPM5020
+    from logic.device_lease_registry import DeviceLeaseRegistry, DeviceRecoveryRequired, DeviceResource, LeaseState
+    from logic.pm5020_monitor import PM5020MonitorWorker
+
+    class FailCloseTLPMX:
+        def __init__(self, *, fail_close: bool = True):
+            self.fail_close = fail_close
+            self.close_calls = 0
+
+        def open(self, *_args):
+            return 0
+
+        def close(self):
+            self.close_calls += 1
+            if self.fail_close:
+                raise OSError("VI_ERROR_CONN_LOST")
+            return 0
+
+        def setFreqMode(self, *_args):
+            return 0
+
+        def setPowerAutoRange(self, *_args):
+            return 0
+
+        def setPowerRange(self, *_args):
+            return 0
+
+        def setWavelength(self, *_args):
+            return 0
+
+        def setInputFilterState(self, *_args):
+            return 0
+
+    reg = DeviceLeaseRegistry()
+    drivers = [FailCloseTLPMX(fail_close=True), FailCloseTLPMX(fail_close=False)]
+    worker = PM5020MonitorWorker(
+        physical_factory=lambda: TLPMXPM5020(driver_factory=lambda: drivers.pop(0)),
+        lease_registry=reg,
+    )
+    panel = PM5020Panel(worker=worker, backend_mode="physical", resource_name="USB0::0x1313::0x80BB::SIM::INSTR")
+    qtbot.addWidget(panel)
+
+    panel.request_connect()
+    qtbot.waitUntil(lambda: panel._backend_state is PM5020State.IDLE, timeout=3000)
+
+    panel.request_disconnect()
+    qtbot.waitUntil(lambda: panel._backend_state is PM5020State.ERROR and panel.is_quarantined, timeout=3000)
+    qtbot.waitUntil(lambda: not panel._connection_request_pending, timeout=2000)
+
+    snap = next(item for item in reg.snapshot() if item.resource is DeviceResource.PM5020)
+    assert snap.state is LeaseState.UNCERTAIN
+    assert panel._activity == "Recovery required"
+    assert panel.error_label.text() != ""
+    assert not panel.error_label.isHidden()
+    assert panel.can_confirm_recovery
+    assert not panel.confirm_recovery_button.isHidden()
+    assert panel.confirm_recovery_button.isEnabled()
+
+    # Spurious "Disconnected" activity or reconnect attempts while quarantined must NEVER clear error_label.
+    saved_error = panel.error_label.text()
+    panel._on_activity_state("Disconnected")
+    assert panel._activity == "Recovery required"
+    assert panel.error_label.text() == saved_error
+    assert not panel.error_label.isHidden()
+    panel.request_connect()
+    assert panel._activity == "Recovery required"
+    assert panel.error_label.text() == saved_error
+    assert not panel.error_label.isHidden()
+
+    # Unconfirmed recovery is rejected fail-closed.
+    with pytest.raises(DeviceRecoveryRequired):
+        panel.confirm_recovery(operator_confirmed=False)
+
+    # Operator declining the recovery dialog preserves quarantine.
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(lambda *_a, **_k: QMessageBox.StandardButton.No))
+    assert panel.prompt_operator_recovery() is False
+    assert panel.is_quarantined
+    assert not panel.error_label.isHidden()
+
+    # Operator confirming recovery clears UNCERTAIN quarantine and allows deliberate reconnect.
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(lambda *_a, **_k: QMessageBox.StandardButton.Yes))
+    assert panel.prompt_operator_recovery() is True
+    qtbot.waitUntil(
+        lambda: not panel.is_quarantined and panel._backend_state is PM5020State.DISCONNECTED,
+        timeout=3000,
+    )
+    assert panel._activity == "Disconnected"
+    assert panel.confirm_recovery_button.isHidden()
+    snap_after = next(item for item in reg.snapshot() if item.resource is DeviceResource.PM5020)
+    assert snap_after.state is None and snap_after.owner is None
+
+    panel.request_connect()
+    qtbot.waitUntil(lambda: panel._backend_state is PM5020State.IDLE, timeout=3000)
+    panel.request_shutdown()
+    qtbot.waitUntil(lambda: panel.shutdown_finished, timeout=3000)
+
+
+def test_mainwindow_pm5020_menu_surfaces_operator_recovery_on_quarantined_close(qtbot, monkeypatch, tmp_path):
+    from PySide6.QtWidgets import QMessageBox
+
+    from config_model import AppConfig
+    from hardware.pm5020 import TLPMXPM5020
+    from logic.device_lease_registry import DeviceResource, LeaseState
+    from ui.main_window import MainWindow
+
+    class FailCloseOnceTLPMX:
+        def open(self, *_args):
+            return 0
+
+        def close(self):
+            raise OSError("VI_ERROR_CONN_LOST")
+
+        def setFreqMode(self, *_args):
+            return 0
+
+        def setPowerAutoRange(self, *_args):
+            return 0
+
+        def setPowerRange(self, *_args):
+            return 0
+
+        def setWavelength(self, *_args):
+            return 0
+
+        def setInputFilterState(self, *_args):
+            return 0
+
+    settings = AppSettings(QSettings(str(tmp_path / "mw-pm-recovery.ini"), QSettings.Format.IniFormat))
+    monkeypatch.setattr(MainWindow, "_begin_lazy_init", lambda _self: None)
+    config = AppConfig.from_ini_dict(
+        {
+            "Instruments": {
+                "ct400_backend": "simulation",
+                "pm5020_backend": "physical",
+                "pm5020_resource_name": "USB0::0x1313::0x80BB::SIM::INSTR",
+            }
+        }
+    )
+    window = MainWindow(config, settings=settings)
+    qtbot.addWidget(window)
+    panel = window.pm5020_panel
+    panel.worker._physical_factory = lambda: TLPMXPM5020(driver_factory=FailCloseOnceTLPMX)
+    action = window.pm5020_connect_action
+
+    # Explicit click-only connection policy preserved at startup.
+    assert not panel.task.worker_thread.isRunning()
+    assert action.text() == "Connect PM5020"
+
+    action.trigger()
+    qtbot.waitUntil(lambda: panel._backend_state is PM5020State.IDLE, timeout=3000)
+    assert action.text() == "Disconnect PM5020"
+
+    action.trigger()
+    qtbot.waitUntil(lambda: panel._backend_state is PM5020State.ERROR and panel.is_quarantined, timeout=3000)
+    qtbot.waitUntil(lambda: action.text() == "Confirm PM5020 Recovery", timeout=2000)
+    assert not panel.error_label.isHidden()
+    snap = next(item for item in window.device_lease_registry.snapshot() if item.resource is DeviceResource.PM5020)
+    assert snap.state is LeaseState.UNCERTAIN
+
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(lambda *_a, **_k: QMessageBox.StandardButton.Yes))
+    action.trigger()
+    qtbot.waitUntil(
+        lambda: not panel.is_quarantined and panel._backend_state is PM5020State.DISCONNECTED,
+        timeout=3000,
+    )
+    qtbot.waitUntil(lambda: action.text() == "Connect PM5020", timeout=2000)
+    window.close()
+
+
+@pytest.mark.parametrize("bad_reading", [float("nan"), float("inf"), float("-inf")])
+def test_non_finite_poll_reading_transitions_worker_and_panel_to_error_recovery(qtbot, bad_reading):
+    from hardware.pm5020 import TLPMXPM5020
+    from logic.pm5020_monitor import PM5020MonitorWorker
+
+    class NonFinitePollTLPMX:
+        def open(self, *_args):
+            return 0
+
+        def close(self):
+            return 0
+
+        def setFreqMode(self, *_args):
+            return 0
+
+        def setPowerAutoRange(self, *_args):
+            return 0
+
+        def setPowerRange(self, *_args):
+            return 0
+
+        def setWavelength(self, *_args):
+            return 0
+
+        def setInputFilterState(self, *_args):
+            return 0
+
+        def measPower(self, ref, _ch):
+            ref._obj.value = bad_reading
+            return 0
+
+    worker = PM5020MonitorWorker(physical_factory=lambda: TLPMXPM5020(driver_factory=NonFinitePollTLPMX))
+    panel = PM5020Panel(worker=worker, backend_mode="physical", resource_name="USB0::0x1313::0x80BB::SIM::INSTR")
+    qtbot.addWidget(panel)
+    panel.request_connect()
+    qtbot.waitUntil(lambda: panel._backend_state is PM5020State.IDLE, timeout=3000)
+    qtbot.waitUntil(lambda: panel._configuration_applied, timeout=2000)
+
+    panel._start()
+    qtbot.waitUntil(lambda: panel._backend_state is PM5020State.ERROR, timeout=3000)
+    assert panel._activity == "Recovery required"
+    assert panel._activity != "Connected / idle"
+    assert not panel._monitor_session
+    assert "PM5020 measurement failed" in panel.error_label.text()
+    assert not panel.error_label.isHidden()
+
+    panel.request_shutdown()
+    qtbot.waitUntil(lambda: panel.shutdown_finished, timeout=3000)
+
+
+def test_all_16_manual_range_unit_switches_and_preference_restore_preserve_exact_watts(qtbot):
+    from ui.pm5020_panel import PM5020ChannelControls
+
+    ctrl = PM5020ChannelControls(PowerChannel.CH1, default_wavelength_nm=1550.0, default_unit="mW")
+    qtbot.addWidget(ctrl)
+    ctrl.auto_range.setChecked(False)
+
+    # All 16 cases including all 9 previously failing nW values (0.3, 0.6, 1.1, 1.2, 3, 6, 7, 12, 300 nW).
+    cases = [
+        ("0.3", "nW", "µW"),
+        ("0.6", "nW", "µW"),
+        ("0.7", "nW", "µW"),
+        ("1.1", "nW", "µW"),
+        ("1.2", "nW", "µW"),
+        ("2.3", "nW", "µW"),
+        ("3", "nW", "µW"),
+        ("6", "nW", "µW"),
+        ("7", "nW", "µW"),
+        ("12", "nW", "µW"),
+        ("30", "nW", "mW"),
+        ("300", "nW", "mW"),
+        ("0.3", "µW", "mW"),
+        ("0.07", "µW", "mW"),
+        ("0.3", "mW", "W"),
+        ("0.03", "mW", "W"),
+    ]
+    for text, src_unit, dst_unit in cases:
+        ctrl.range_unit.setCurrentText(src_unit)
+        ctrl.manual_range.setText(text)
+        assert ctrl.manual_range.hasAcceptableInput(), f"{text} {src_unit} should be acceptable"
+        before_w = ctrl._manual_range_w()
+
+        ctrl.range_unit.setCurrentText(dst_unit)
+        assert ctrl.manual_range.hasAcceptableInput(), (
+            f"{text} {src_unit} -> {dst_unit} produced invalid {ctrl.manual_range.text()!r}"
+        )
+        cfg = ctrl.channel_config()
+        assert cfg.power_range_w == pytest.approx(before_w, rel=1e-12)
+
+        ctrl.range_unit.setCurrentText(src_unit)
+        assert ctrl.manual_range.hasAcceptableInput()
+        assert ctrl._manual_range_w() == pytest.approx(before_w, rel=1e-12)
+
+    # Extreme 1e-15 W <-> nW boundary stays valid under QDoubleValidator.
+    ctrl.range_unit.setCurrentText("W")
+    ctrl.manual_range.setText("1e-15")
+    assert ctrl.manual_range.hasAcceptableInput()
+    ctrl.range_unit.setCurrentText("nW")
+    assert ctrl.manual_range.hasAcceptableInput()
+    assert ctrl._manual_range_w() == pytest.approx(1e-15, rel=1e-12)
+    ctrl.close()
+
+    # _restore_preferences() with binary-float 3.0 * 1e-9 W (= 3.0000000000000004e-09) in µW remains acceptable.
+    class _StubSettings:
+        def pm5020_channel_preferences(self, ch: int):
+            return {
+                "enabled": True,
+                "wavelength_nm": 1550.0 if ch == 1 else 775.0,
+                "auto_range": False,
+                "power_range_w": 3.0 * 1e-9,
+                "range_unit": "µW",
+                "display_unit": "nW",
+                "input_filter_enabled": False,
+            }
+
+        def pm5020_preferences(self):
+            return {"monitor_interval_ms": 1000, "interval_unit": "s", "history_seconds": 60}
+
+    restored = PM5020Panel(backend_mode="simulation", settings=_StubSettings())  # type: ignore[arg-type]
+    qtbot.addWidget(restored)
+    assert restored.ch1.manual_range.hasAcceptableInput()
+    assert restored.ch1.manual_range.text() == "0.003"
+    assert restored.ch1._manual_range_w() == pytest.approx(3e-9, rel=1e-12)
+    restored.close()
+
+
+def test_rejected_connect_does_not_overwrite_active_connection_generation():
+    from hardware.pm5020_types import ChannelConfig
+    from logic.pm5020_monitor import ConfigurationRequest, PM5020MonitorWorker
+
+    worker = PM5020MonitorWorker()
+    config_results: list[tuple[int, int, int, bool, str]] = []
+    errors: list[str] = []
+    worker.configuration_result.connect(lambda *args: config_results.append(args))
+    worker.error_occurred.connect(errors.append)
+    worker.initialize()
+
+    # Generation 1 connects cleanly.
+    worker.connect_instrument("Simulator", "", 1)
+    assert worker._connection_generation == 1
+
+    # Duplicate connect at generation 2 is rejected and MUST preserve generation 1.
+    worker.connect_instrument("Simulator", "", 2)
+    assert worker._connection_generation == 1
+    assert any("Disconnect the current PM5020" in msg for msg in errors)
+
+    # Configuration request for active generation 1 is STILL accepted (not silently dropped!).
+    worker.configure_channels(ConfigurationRequest(1, 1, 1, ((PowerChannel.CH1, ChannelConfig()),)))
+    assert config_results == [(1, 1, 1, True, "")]
+
+    # Disconnect, then test invalid mode / missing physical resource preserve prior generation too.
+    worker.disconnect_instrument(3)
+    assert worker._connection_generation == 3
+    worker.connect_instrument("InvalidBackend", "", 4)
+    assert worker._connection_generation == 3
+    worker.connect_instrument("Physical PM5020", "   ", 5)
+    assert worker._connection_generation == 3
+    worker.shutdown()
+
+
+def test_inflight_poll_interval_revert_and_pause_edit_converge_trace_metadata(qtbot):
+    panel = PM5020Panel(backend_mode="simulation")
+    qtbot.addWidget(panel)
+    # Hold requests in flight so we can deterministically exercise pre-ack edits.
+    panel.interval_update_requested.disconnect(panel.worker.update_monitor_interval)
+    emitted: list[tuple[int, int, int, int]] = []
+    panel.interval_update_requested.connect(lambda g, s, r, ms: emitted.append((g, s, r, ms)))
+
+    panel._backend_state = PM5020State.IDLE
+    panel._connection_generation = 1
+    panel._starting_interval_ms = 1000
+    panel._requested_interval_ms = 1000
+    panel._on_monitoring_started(1, 1)
+    assert panel._acknowledged_interval_ms == 1000
+    assert panel._trace_final_poll_ms == 1000
+
+    # Scenario A: 1000 -> 500 -> 1000 ms BEFORE ack must NOT suppress the revert request!
+    panel.interval_unit.setCurrentText("ms")
+    panel.interval.setText("500")
+    panel._interval_edit_finished()
+    assert emitted == [(1, 1, 1, 500)]
+
+    panel.interval.setText("1000")
+    panel._interval_edit_finished()
+    assert emitted == [(1, 1, 1, 500), (1, 1, 2, 1000)]
+
+    # Ack for req 1 reflects what req 1 actually applied (500 ms), then req 2 converges back to 1000 ms.
+    panel._on_monitor_interval_result(1, 1, 1, True, "")
+    assert panel._acknowledged_interval_ms == 500
+    assert panel._trace_final_poll_ms == 500
+    panel._on_monitor_interval_result(1, 1, 2, True, "")
+    assert panel._acknowledged_interval_ms == 1000
+    assert panel._trace_final_poll_ms == 1000
+    assert "confirmed at 1000 ms" in panel.interval.toolTip()
+
+    # Scenario B: Edit 1000 -> 500 (req 3), pause, edit to 250, then req 3 ack arrives.
+    panel.interval.setText("500")
+    panel._interval_edit_finished()
+    assert emitted[-1] == (1, 1, 3, 500)
+    panel._paused = True
+    panel.interval.setText("250")
+    panel._interval_edit_finished()
+    assert len(emitted) == 3  # no update sent while paused
+
+    # Req 3 applied 500 ms on the worker; panel MUST record 500 ms, never the unapplied 250 ms!
+    panel._on_monitor_interval_result(1, 1, 3, True, "")
+    assert panel._acknowledged_interval_ms == 500
+    assert panel._trace_final_poll_ms == 500
+    assert "confirmed at 500 ms" in panel.interval.toolTip()
+
+    # Resuming applies 250 ms and converges _trace_final_poll_ms to 250 ms.
+    panel._resuming_interval_ms = 250
+    panel._on_activity_state("Monitoring")
+    assert panel._acknowledged_interval_ms == 250
+    assert panel._trace_final_poll_ms == 250
+    panel.close()
+
+
+def test_real_worker_poll_interval_revert_converges_timer_and_trace_metadata(qtbot):
+    panel = PM5020Panel(backend_mode="simulation")
+    qtbot.addWidget(panel)
+    panel._connect()
+    qtbot.waitUntil(lambda: panel._backend_state is PM5020State.IDLE, timeout=3000)
+    qtbot.waitUntil(lambda: panel._configuration_applied, timeout=2000)
+    panel._start()
+    qtbot.waitUntil(lambda: panel._monitor_session, timeout=2000)
+
+    panel.interval_unit.setCurrentText("ms")
+    panel.interval.setText("500")
+    panel.interval.editingFinished.emit()
+    panel.interval.setText("1000")
+    panel.interval.editingFinished.emit()
+    qtbot.waitUntil(
+        lambda: panel._pending_interval_request is None and panel._acknowledged_interval_ms == 1000,
+        timeout=3000,
+    )
+    assert panel._trace_final_poll_ms == 1000
+    assert panel.worker._timer is not None
+    assert panel.worker._timer.interval() == 1000
+
+    panel.request_shutdown()
+    qtbot.waitUntil(lambda: panel.shutdown_finished, timeout=3000)
+
+
+def test_worker_set_channels_rejects_python_and_numpy_bool():
+    import numpy as np
+
+    from logic.pm5020_monitor import PM5020MonitorWorker
+
+    worker = PM5020MonitorWorker()
+    for bad_channel in (True, False, np.bool_(True), np.bool_(False)):
+        with pytest.raises(TypeError):
+            worker.set_channels([bad_channel])  # type: ignore[list-item]
+
+
+def test_recover_synchronized_invokes_tlpmx_discard_after_close_failure():
+    from hardware.pm5020 import TLPMXPM5020
+    from logic.device_lease_registry import DeviceLeaseRegistry, DeviceResource
+    from logic.pm5020_monitor import PM5020MonitorWorker
+
+    class FailCloseTLPMX:
+        def __init__(self):
+            self.close_calls = 0
+
+        def open(self, *_args):
+            return 0
+
+        def close(self):
+            self.close_calls += 1
+            raise OSError("VI_ERROR_CONN_LOST")
+
+    released_handles: list[str] = []
+
+    class FakeDllHandle:
+        def close(self):
+            released_handles.append("closed")
+
+    reg = DeviceLeaseRegistry()
+    lease = reg.acquire("synchronized-acquisition", (DeviceResource.CT400, DeviceResource.PM5020))
+    reg.mark_uncertain(lease, "PM cleanup close failed")
+    backend = TLPMXPM5020(driver_factory=FailCloseTLPMX)
+    backend.connect("USB0::0x1313::0x80BB::SIM::INSTR")
+    backend._dll_directory_handle = (FakeDllHandle(),)
+
+    discard_calls: list[bool] = []
+    orig_discard = backend.discard_after_operator_recovery
+
+    def spy_discard(*, operator_confirmed: bool = False) -> None:
+        discard_calls.append(operator_confirmed)
+        orig_discard(operator_confirmed=operator_confirmed)
+
+    backend.discard_after_operator_recovery = spy_discard  # type: ignore[method-assign]
+
+    worker = PM5020MonitorWorker(lease_registry=reg)
+    worker._backend = backend
+    worker._sync_lease = lease
+    worker._sync_token = 7
+    worker._sync_generation = 1
+    states: list[PM5020State] = []
+    activities: list[str] = []
+    worker.instrument_state.connect(states.append)
+    worker.activity_state.connect(activities.append)
+
+    worker.recover_synchronized(True)
+    assert discard_calls == [True]
+    assert released_handles == ["closed"]
+    assert backend.state is PM5020State.DISCONNECTED
+    assert not backend.is_connected()
+    assert worker._backend is None
+    assert worker._sync_lease is None
+    assert worker._sync_token is None
+    assert states[-1] is PM5020State.DISCONNECTED
+    assert activities[-1] == "Disconnected"
+    reg.confirm_recovery(lease, operator_confirmed=True)
+
+
+def test_shg_cleanup_close_failure_and_arm_timeout_recover_pm5020_ui_and_actions(qtbot, monkeypatch, tmp_path):
+    from config_model import AppConfig
+    from hardware.dummy_ct400 import DummyCT400
+    from ui.main_window import MainWindow
+
+    settings = AppSettings(QSettings(str(tmp_path / "shg-pm-f02.ini"), QSettings.Format.IniFormat))
+    monkeypatch.setattr(MainWindow, "_begin_lazy_init", lambda _self: None)
+    config = AppConfig.from_ini_dict(
+        {
+            "Instruments": {
+                "ct400_backend": "simulation",
+                "pm5020_backend": "simulation",
+                "edfa_backend": "simulation",
+            }
+        }
+    )
+    window = MainWindow(config, settings=settings)
+    qtbot.addWidget(window)
+    window._on_ct400_initialized(DummyCT400(scan_duration=0.0))
+
+    shg = window.shg_tab
+    pm_panel = window.pm5020_panel
+    action = window.pm5020_connect_action
+
+    # 1) Organic SHG cleanup_synchronized() close failure -> quarantine -> confirm_operator_recovery(True).
+    class FailCloseOnceDummyPM(DummyPM5020):
+        def __init__(self):
+            super().__init__()
+            self.fail_next_close = True
+            self.discard_calls: list[bool] = []
+
+        def close(self) -> None:
+            if self.fail_next_close:
+                self.fail_next_close = False
+                self._set_state(PM5020State.ERROR)
+                raise OSError("simulated PM sync close failure")
+            super().close()
+
+        def discard_after_operator_recovery(self, *, operator_confirmed: bool = False) -> None:
+            self.discard_calls.append(operator_confirmed)
+            super().close()
+
+    fail_pm = FailCloseOnceDummyPM()
+    use_fail = {"once": True}
+
+    def sim_factory():
+        if use_fail["once"]:
+            use_fail["once"] = False
+            return fail_pm
+        return DummyPM5020()
+
+    pm_panel.worker._simulator_factory = sim_factory
+    finished_spy = QSignalSpy(shg.finished)
+    shg.start_capture(destination_root=tmp_path / "run1")
+    qtbot.waitUntil(lambda: finished_spy.count() == 1, timeout=5000)
+    assert finished_spy.at(0)[0] is False
+    assert shg.quarantined is True
+    assert pm_panel.is_quarantined is True
+    assert not action.isEnabled()
+    assert window.pm5020_status_label.text() == "PM5020: Error"
+    assert not pm_panel.error_label.isHidden()
+
+    # Zero manual refresh calls: confirm_operator_recovery restores PM5020 menu, status bar, and connectability.
+    assert shg.confirm_operator_recovery(operator_confirmed=True) is True
+    qtbot.waitUntil(lambda: pm_panel.worker._sync_token is None and pm_panel.worker._backend is None, timeout=3000)
+    assert action.isEnabled()
+    assert action.text() == "Connect PM5020"
+    assert window.pm5020_status_label.text() != "PM5020: Error"
+    assert pm_panel.error_label.isHidden()
+
+    # Ordinary PM5020 connect/disconnect works cleanly after SHG recovery.
+    pm_panel.request_connect()
+    qtbot.waitUntil(lambda: pm_panel._backend_state is PM5020State.IDLE, timeout=3000)
+    pm_panel.request_disconnect()
+    qtbot.waitUntil(lambda: pm_panel._backend_state is PM5020State.DISCONNECTED, timeout=3000)
+
+    # A second SHG capture succeeds cleanly.
+    shg.start_capture(destination_root=tmp_path / "run2")
+    qtbot.waitUntil(lambda: finished_spy.count() == 2, timeout=5000)
+    assert finished_spy.at(1)[0] is True
+
+    # 2) Organic post-quiesce SHG arm timeout -> confirm_operator_recovery(True) restores PM5020 UI & SHG.
+    arm_entered = threading.Event()
+    release_arm = threading.Event()
+
+    class SlowArmDummyPM(DummyPM5020):
+        def start_burst(self) -> None:
+            arm_entered.set()
+            release_arm.wait(timeout=3.0)
+            super().start_burst()
+
+    use_slow = {"once": True}
+
+    def slow_arm_factory():
+        if use_slow["once"]:
+            use_slow["once"] = False
+            return SlowArmDummyPM()
+        return DummyPM5020()
+
+    pm_panel.worker._simulator_factory = slow_arm_factory
+    shg.start_capture(destination_root=tmp_path / "run3")
+    qtbot.waitUntil(arm_entered.is_set, timeout=3000)
+    shg._on_timeout()
+    release_arm.set()
+    qtbot.waitUntil(lambda: finished_spy.count() == 3, timeout=5000)
+    assert finished_spy.at(2)[0] is False
+    assert shg.quarantined is True
+    assert not action.isEnabled()
+    assert window.pm5020_status_label.text() == "PM5020: Error"
+
+    assert shg.confirm_operator_recovery(operator_confirmed=True) is True
+    qtbot.waitUntil(lambda: pm_panel.worker._sync_token is None and pm_panel.worker._backend is None, timeout=3000)
+    assert action.isEnabled()
+    assert action.text() == "Connect PM5020"
+    assert window.pm5020_status_label.text() != "PM5020: Error"
+    assert pm_panel.error_label.isHidden()
+
+    pm_panel.request_connect()
+    qtbot.waitUntil(lambda: pm_panel._backend_state is PM5020State.IDLE, timeout=3000)
+    pm_panel.request_disconnect()
+    qtbot.waitUntil(lambda: pm_panel._backend_state is PM5020State.DISCONNECTED, timeout=3000)
+
+    shg.start_capture(destination_root=tmp_path / "run4")
+    qtbot.waitUntil(lambda: finished_spy.count() == 4, timeout=5000)
+    assert finished_spy.at(3)[0] is True
+
+    window.close()
+    qtbot.waitUntil(lambda: window._shutdown_complete, timeout=5000)
+
+
+def test_double_resume_race_disables_second_resume_and_converges_interval(qtbot):
+    from logic.pm5020_monitor import PM5020MonitorWorker
+
+    panel = PM5020Panel(worker=PM5020MonitorWorker(simulator_factory=DummyPM5020))
+    qtbot.addWidget(panel)
+    panel._connect()
+    qtbot.waitUntil(lambda: panel._backend_state is PM5020State.IDLE, timeout=3000)
+    qtbot.waitUntil(lambda: panel._configuration_applied, timeout=2000)
+
+    panel._start()
+    qtbot.waitUntil(lambda: panel._monitor_session and panel._acknowledged_interval_ms == 1000, timeout=3000)
+    panel.pause_resume_button.click()
+    qtbot.waitUntil(lambda: panel._paused, timeout=2000)
+
+    # Set resume target to 500 ms and hold worker resume in flight so we can edit before Monitoring ack arrives.
+    panel.interval_unit.setCurrentText("ms")
+    panel.interval.setText("500")
+    panel.interval.editingFinished.emit()
+    assert panel._requested_interval_ms == 500
+
+    resume_spy = QSignalSpy(panel.resume_requested)
+    panel.resume_requested.disconnect(panel.worker.resume_monitoring)
+    dispatched_resumes: list[int] = []
+    panel.resume_requested.connect(dispatched_resumes.append)
+
+    # First Resume click records 500 ms in flight and immediately disables pause_resume_button.
+    panel.pause_resume_button.click()
+    assert dispatched_resumes == [500]
+    assert panel._resuming_interval_ms == 500
+    assert not panel.pause_resume_button.isEnabled()
+
+    # Edit interval to 750 ms while resume is still in flight; button stays disabled and duplicate Resume is ignored.
+    panel.interval.setText("750")
+    panel.interval.editingFinished.emit()
+    assert panel._requested_interval_ms == 750
+    assert panel._resuming_interval_ms == 500
+    assert not panel.pause_resume_button.isEnabled()
+    panel._toggle_pause_resume()
+    assert dispatched_resumes == [500]
+    assert resume_spy.count() == 1
+
+    # Deliver the original 500 ms resume to the real worker; panel detects 750 != 500 and converges.
+    panel.resume_requested.disconnect(dispatched_resumes.append)
+    panel.resume_requested.connect(panel.worker.resume_monitoring)
+    panel.resume_requested.emit(500)
+    qtbot.waitUntil(
+        lambda: (
+            not panel._paused
+            and panel._resuming_interval_ms is None
+            and panel._pending_interval_request is None
+            and panel._acknowledged_interval_ms == 750
+        ),
+        timeout=3000,
+    )
+    assert panel._trace_final_poll_ms == 750
+    assert panel.worker._timer is not None
+    assert panel.worker._timer.interval() == 750
+    assert panel.pause_resume_button.isEnabled()
+    assert panel.pause_resume_button.text() == "Pause"
+
+    panel.request_shutdown()
+    qtbot.waitUntil(lambda: panel.shutdown_finished, timeout=3000)
+
+
+def test_connection_generation_stays_synced_across_failed_connect_sync_reject_and_failed_recovery(
+    qtbot, monkeypatch, tmp_path
+):
+    from config_model import AppConfig
+    from hardware.dummy_ct400 import DummyCT400
+    from ui.main_window import MainWindow
+
+    settings = AppSettings(QSettings(str(tmp_path / "shg-pm-r206.ini"), QSettings.Format.IniFormat))
+    monkeypatch.setattr(MainWindow, "_begin_lazy_init", lambda _self: None)
+    config = AppConfig.from_ini_dict(
+        {
+            "Instruments": {
+                "ct400_backend": "simulation",
+                "pm5020_backend": "simulation",
+                "edfa_backend": "simulation",
+            }
+        }
+    )
+    window = MainWindow(config, settings=settings)
+    qtbot.addWidget(window)
+    window._on_ct400_initialized(DummyCT400(scan_duration=0.0))
+
+    shg = window.shg_tab
+    pm_panel = window.pm5020_panel
+    finished_spy = QSignalSpy(shg.finished)
+
+    # (a) Failed request_connect() must NOT drift panel._connection_generation ahead of worker.
+    fail_connect = {"once": True}
+
+    def factory_fail_connect_once():
+        if fail_connect["once"]:
+            fail_connect["once"] = False
+            return DummyPM5020(fail_operations={"connect"})
+        return DummyPM5020()
+
+    pm_panel.worker._simulator_factory = factory_fail_connect_once
+    pm_panel.request_connect()
+    qtbot.waitUntil(
+        lambda: not pm_panel._connection_request_pending and "connection failed" in pm_panel.error_label.text().lower(),
+        timeout=3000,
+    )
+    assert pm_panel._backend_state is PM5020State.DISCONNECTED
+    assert pm_panel._connection_generation == pm_panel.worker._connection_generation == 0
+    assert pm_panel._next_connection_generation == 1
+
+    shg.start_capture(destination_root=tmp_path / "run_after_failed_connect")
+    qtbot.waitUntil(lambda: finished_spy.count() == 1, timeout=5000)
+    assert finished_spy.at(0)[0] is True
+
+    # (b) F-05 connect rejected while _sync_token is held must NOT drift panel._connection_generation.
+    gen_before_sync_reject = pm_panel.worker._connection_generation
+    pm_panel.worker._sync_token = 777
+    pm_panel.request_connect()
+    qtbot.waitUntil(
+        lambda: (
+            not pm_panel._connection_request_pending
+            and "reserved for synchronized acquisition" in pm_panel.error_label.text().lower()
+        ),
+        timeout=3000,
+    )
+    assert pm_panel._connection_generation == pm_panel.worker._connection_generation == gen_before_sync_reject
+    pm_panel.worker._sync_token = None
+
+    shg.start_capture(destination_root=tmp_path / "run_after_sync_reject")
+    qtbot.waitUntil(lambda: finished_spy.count() == 2, timeout=5000)
+    assert finished_spy.at(1)[0] is True
+
+    # (c) Failed confirm_recovery() must keep panel and worker generations aligned, and subsequent recovery + SHG work.
+    class FailCloseOnceDummyPM(DummyPM5020):
+        def __init__(self):
+            super().__init__()
+            self.fail_next_close = True
+
+        def close(self) -> None:
+            if self.fail_next_close:
+                self.fail_next_close = False
+                self._set_state(PM5020State.ERROR)
+                raise OSError("simulated disconnect close failure")
+            super().close()
+
+    use_fail_close = {"once": True}
+
+    def factory_fail_close_once():
+        if use_fail_close["once"]:
+            use_fail_close["once"] = False
+            return FailCloseOnceDummyPM()
+        return DummyPM5020()
+
+    pm_panel.worker._simulator_factory = factory_fail_close_once
+    pm_panel.request_connect()
+    qtbot.waitUntil(lambda: pm_panel._backend_state is PM5020State.IDLE, timeout=3000)
+    assert pm_panel._connection_generation == pm_panel.worker._connection_generation
+
+    pm_panel.request_disconnect()
+    qtbot.waitUntil(
+        lambda: pm_panel.is_quarantined and not pm_panel._connection_request_pending,
+        timeout=3000,
+    )
+    gen_after_quarantine = pm_panel.worker._connection_generation
+    assert pm_panel._connection_generation == gen_after_quarantine
+
+    real_confirm = window.device_lease_registry.confirm_recovery
+
+    def fail_recovery_once(lease, *, operator_confirmed=False):
+        raise RuntimeError("simulated recovery failure")
+
+    monkeypatch.setattr(window.device_lease_registry, "confirm_recovery", fail_recovery_once)
+    assert pm_panel.confirm_recovery(operator_confirmed=True) is True
+    qtbot.waitUntil(
+        lambda: not pm_panel._connection_request_pending and "recovery failed" in pm_panel.error_label.text().lower(),
+        timeout=3000,
+    )
+    assert pm_panel.is_quarantined is True
+    assert pm_panel._connection_generation == pm_panel.worker._connection_generation == gen_after_quarantine
+
+    monkeypatch.setattr(window.device_lease_registry, "confirm_recovery", real_confirm)
+    assert pm_panel.confirm_recovery(operator_confirmed=True) is True
+    qtbot.waitUntil(
+        lambda: (
+            not pm_panel.is_quarantined
+            and not pm_panel._connection_request_pending
+            and pm_panel._backend_state is PM5020State.DISCONNECTED
+        ),
+        timeout=3000,
+    )
+    assert pm_panel._connection_generation == pm_panel.worker._connection_generation
+    assert pm_panel._connection_generation > gen_after_quarantine
+
+    shg.start_capture(destination_root=tmp_path / "run_after_recovery")
+    qtbot.waitUntil(lambda: finished_spy.count() == 3, timeout=5000)
+    assert finished_spy.at(2)[0] is True
+
+    window.close()
+    qtbot.waitUntil(lambda: window._shutdown_complete, timeout=5000)

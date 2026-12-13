@@ -154,6 +154,8 @@ class CT400SupervisedCampaignDialog(QDialog):
             or self._closing_or_closed
             or getattr(self.window, "_shutdown_requested", False)
             or getattr(self.window, "_shutdown_complete", False)
+            or getattr(self.window, "_hardware_cleanup_complete", False)
+            or getattr(self.window, "_pending_scan_close", False)
             or getattr(self.window, "_pending_init_close", False)
             or getattr(self.window, "_pending_ct400_operation_close", False)
         )

@@ -114,8 +114,14 @@ def _reset_lifecycle_window(w) -> threading.Event:
     w._ct400_error_reset_timer.stop()
     w._lazy_init_timer.stop()
     if w._alignment_tab is not None:
-        w._alignment_tab._active_mode, w._alignment_tab._ct400_operation_state = None, "IDLE"
-        w._alignment_tab.clear_hardware()
+        a = w._alignment_tab
+        a._active_mode, a._ct400_operation_state = None, "IDLE"
+        a._shutdown_requested = False
+        a._shutdown_complete_emitted = False
+        a._close_pending = False
+        a._safety_quarantined = False
+        a._last_safety_issue = None
+        a.clear_hardware()
     for cb in w.histogram_control.detector_cbs:
         cb.setChecked(False)
     for a in ("_ct400_operation_lease", "ct400_device", "_pending_ct400_device_replacement"):

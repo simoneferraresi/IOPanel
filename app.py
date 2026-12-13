@@ -9,22 +9,29 @@ This script is responsible for:
     exceptions, preventing the application from crashing silently.
 5.  Initializing the QApplication, setting the application theme, and
     creating and showing the MainWindow.
-6.  Connecting the application's `aboutToQuit` signal to a cleanup
-    handler in the MainWindow to ensure graceful shutdown of all hardware
-    and threads.
+6.  Connecting the application's `aboutToQuit` signal to record exit timing
+    and invoke a best-effort idempotent emergency hardware safe-state fallback
+    if `MainWindow.closeEvent()` did not already complete.
 """
 
+from __future__ import annotations
+
 import argparse
+import contextlib
 import logging
 import os
 import sys
 import tempfile
+import threading
 import time
+from collections.abc import Callable
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from types import TracebackType
 
+import shiboken6
 from pydantic import ValidationError
-from PySide6.QtCore import QSettings
+from PySide6.QtCore import Q_ARG, QCoreApplication, QMetaObject, QObject, QSettings, Qt, QThread, Slot
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from app_settings import AppSettings
@@ -111,13 +118,24 @@ class ConfigLoadError(Exception):
 
 
 def configure_qt_application(app: QApplication, app_name: str = APP_NAME) -> None:
-    """Set application metadata and use Qt's native Fusion widget style."""
+    """Set application metadata and use Qt's native Fusion widget style.
+
+    Keep ``applicationName`` stable (``APP_NAME``) so ``QSettings`` storage
+    keys remain invariant when ``app_name`` is edited in ``config.ini``, while
+    honoring ``app_name`` via ``applicationDisplayName`` when supported.
+    """
     app.setOrganizationName("IOPLab")
-    app.setApplicationName("IOPanel")
+    app.setApplicationName(APP_NAME)
+    display_name = app_name.strip() or APP_NAME
+    set_display_name = getattr(app, "setApplicationDisplayName", None)
+    if callable(set_display_name):
+        set_display_name(display_name)
     app.setApplicationVersion(APP_VERSION)
     app.setStyle("Fusion")
     if isinstance(app, QApplication):
         install_application_fonts(app)
+        if QThread.currentThread() == app.thread():
+            _get_exception_dialog_dispatcher(app)
 
 
 def create_application_settings(*, smoke_test: bool, log_file: Path) -> AppSettings:
@@ -189,36 +207,251 @@ def setup_logger(
     return logger_instance
 
 
-def global_exception_hook(exctype, value, tb):
-    """A global exception hook to catch and log any unhandled exceptions.
+_exception_hook_lock = threading.Lock()
+_active_exception_hook_threads: set[int] = set()
+_exception_dialog_open = False
+_emergency_safe_state_hooks: list[Callable[[], object]] = []
+_exception_dialog_dispatcher: _ExceptionDialogDispatcher | None = None
 
-    This function is assigned to `sys.excepthook` to act as a last line of
-    defense. It logs the full traceback of any uncaught exception to the main
-    application logger and displays a user-friendly error message before
-    allowing the application to terminate.
 
-    Args:
-        exctype: The type of the exception.
-        value: The exception instance.
-        tb: The traceback object.
-    """
-    logger = logging.getLogger("LabApp")
-    logger.critical("Unhandled exception occurred:", exc_info=(exctype, value, tb))
+class _ExceptionDialogDispatcher(QObject):
+    """GUI-thread receiver that displays unhandled exception dialogs safely."""
 
-    # Show a message box to the user if the Qt Application exists
-    if QApplication.instance():
-        error_message = (
-            "A critical error occurred and the application must close.\n\n"
-            f"Error: {value}\n\n"
-            "Please check the log file for detailed information."
-        )
+    @Slot(str)
+    def show_critical(self, message: str) -> None:
+        qt_app = QApplication.instance()
+        if not isinstance(qt_app, QApplication) or QCoreApplication.closingDown():
+            return
+        if shiboken6.isValid(self) and self.parent() is None:
+            self.setParent(qt_app)
+        _show_exception_dialog_on_gui_thread(message)
+
+
+def register_emergency_safe_state_hook(callback: Callable[[], object]) -> None:
+    """Register a thread-safe, widget-free best-effort hardware safe-state hook."""
+    with _exception_hook_lock:
+        if callback not in _emergency_safe_state_hooks:
+            _emergency_safe_state_hooks.append(callback)
+
+
+def unregister_emergency_safe_state_hook(callback: Callable[[], object] | None = None) -> None:
+    """Unregister a previously registered emergency hardware safe-state hook."""
+    with _exception_hook_lock:
+        if callback is None:
+            _emergency_safe_state_hooks.clear()
+            return
+        while callback in _emergency_safe_state_hooks:
+            _emergency_safe_state_hooks.remove(callback)
+
+
+def _safe_log(action: Callable[[], None]) -> None:
+    """Run a logging call without letting a failing handler abort crash handling."""
+    try:
+        action()
+    except Exception as log_exc:  # noqa: BLE001  # Logging itself failed; fall back to stderr.
+        with contextlib.suppress(OSError):
+            print(f"CRITICAL: Logging handler failed during exception handling: {log_exc}", file=sys.stderr)
+
+
+def _invoke_emergency_safe_state_hooks() -> None:
+    with _exception_hook_lock:
+        hooks = tuple(_emergency_safe_state_hooks)
+    for hook in hooks:
+        try:
+            hook()
+        except Exception:  # noqa: BLE001  # Emergency safe-state hooks are strictly best-effort.
+            _safe_log(lambda: logging.getLogger("LabApp").exception("Emergency hardware safe-state hook failed."))
+
+
+def _get_exception_dialog_dispatcher(qt_app: QApplication) -> _ExceptionDialogDispatcher:
+    global _exception_dialog_dispatcher
+    with _exception_hook_lock:
+        dispatcher = _exception_dialog_dispatcher
+        if dispatcher is not None and shiboken6.isValid(dispatcher) and dispatcher.thread() == qt_app.thread():
+            return dispatcher
+        dispatcher = _ExceptionDialogDispatcher()
+        if QThread.currentThread() == qt_app.thread():
+            dispatcher.setParent(qt_app)
+        else:
+            dispatcher.moveToThread(qt_app.thread())
+        _exception_dialog_dispatcher = dispatcher
+        return dispatcher
+
+
+def _format_unhandled_exception_message(
+    value: BaseException | None,
+    *,
+    thread_name: str | None = None,
+) -> str:
+    context = f" in background thread '{thread_name}'" if thread_name else ""
+    return (
+        f"An unexpected error occurred{context}. Best-effort hardware safe-state actions "
+        "were attempted, and the application has not been force-closed.\n\n"
+        f"Error: {value}\n\n"
+        "Verify instrument state, save any pending work if possible, close and restart the "
+        "application, and check the log file for detailed diagnostics."
+    )
+
+
+def _show_exception_dialog_on_gui_thread(message: str) -> None:
+    global _exception_dialog_open
+    qt_app = QApplication.instance()
+    if not isinstance(qt_app, QApplication) or QCoreApplication.closingDown():
+        return
+    if QThread.currentThread() != qt_app.thread():
+        return
+    with _exception_hook_lock:
+        if _exception_dialog_open:
+            return
+        _exception_dialog_open = True
+    try:
+        display_name = qt_app.applicationDisplayName() or APP_NAME
         QMessageBox.critical(
             None,
-            f"{APP_NAME} - Fatal Error",
-            error_message,
+            f"{display_name} - Unexpected Error",
+            message,
         )
-    # Also call the default excepthook to print to stderr
-    sys.__excepthook__(exctype, value, tb)
+    finally:
+        with _exception_hook_lock:
+            _exception_dialog_open = False
+
+
+def _schedule_exception_dialog(qt_app: QApplication, message: str) -> None:
+    if QCoreApplication.closingDown():
+        return
+    if QThread.currentThread() == qt_app.thread():
+        _show_exception_dialog_on_gui_thread(message)
+        return
+    dispatcher = _get_exception_dialog_dispatcher(qt_app)
+    invoked = QMetaObject.invokeMethod(
+        dispatcher,
+        "show_critical",
+        Qt.ConnectionType.QueuedConnection,
+        Q_ARG(str, message),
+    )
+    if not invoked:
+        _safe_log(
+            lambda: logging.getLogger("LabApp").error(
+                "Failed to marshal unexpected error dialog onto the Qt GUI thread."
+            )
+        )
+
+
+def _invoke_window_safe_state(window: object) -> None:
+    if isinstance(window, QObject) and not shiboken6.isValid(window):
+        return
+    emergency_fn = getattr(window, "emergency_hardware_safe_state", None)
+    if callable(emergency_fn):
+        try:
+            emergency_fn()
+        except Exception:  # aboutToQuit safe-state fallback is best-effort.
+            logging.getLogger("LabApp").exception("aboutToQuit emergency hardware safe-state fallback failed.")
+
+
+def global_exception_hook(
+    exctype: type[BaseException] | None,
+    value: BaseException | None,
+    tb: TracebackType | None,
+) -> None:
+    """Thread-safe global exception hook for ``sys.excepthook``.
+
+    Logs the full traceback unconditionally, runs registered best-effort
+    emergency hardware safe-state hooks, and surfaces an operator alert on the
+    Qt GUI thread (marshaled via ``QMetaObject.invokeMethod(..., QueuedConnection)``
+    when called from a background ``QThread`` or ``QRunnable``).
+    """
+    if exctype is not None and issubclass(exctype, (KeyboardInterrupt, SystemExit)):
+        if value is not None:
+            sys.__excepthook__(exctype, value, tb)
+        return
+
+    tid = threading.get_ident()
+    with _exception_hook_lock:
+        if tid in _active_exception_hook_threads:
+            reentered = True
+        else:
+            _active_exception_hook_threads.add(tid)
+            reentered = False
+
+    if reentered:
+        if exctype is not None and value is not None:
+            sys.__excepthook__(exctype, value, tb)
+        return
+
+    try:
+        if exctype is not None:
+            exc_value = value if value is not None else exctype()
+            _safe_log(
+                lambda: logging.getLogger("LabApp").critical(
+                    "Unhandled exception occurred:", exc_info=(exctype, exc_value, tb)
+                )
+            )
+        else:
+            _safe_log(lambda: logging.getLogger("LabApp").critical("Unhandled exception occurred: %s", value))
+
+        _invoke_emergency_safe_state_hooks()
+
+        qt_app = QApplication.instance()
+        if isinstance(qt_app, QApplication) and not QCoreApplication.closingDown():
+            error_message = _format_unhandled_exception_message(value)
+            try:
+                _schedule_exception_dialog(qt_app, error_message)
+            except Exception:  # noqa: BLE001  # Never let dialog marshaling mask the original traceback.
+                _safe_log(lambda: logging.getLogger("LabApp").exception("Failed to display unexpected error dialog."))
+
+        if exctype is not None and value is not None:
+            sys.__excepthook__(exctype, value, tb)
+    finally:
+        with _exception_hook_lock:
+            _active_exception_hook_threads.discard(tid)
+
+
+def threading_exception_hook(args: threading.ExceptHookArgs) -> None:
+    """Uniform exception hook for unhandled Python ``threading.Thread`` errors."""
+    exc_type = args.exc_type
+    if exc_type is None or issubclass(exc_type, SystemExit):
+        return
+    if issubclass(exc_type, KeyboardInterrupt):
+        threading.__excepthook__(args)
+        return
+
+    tid = threading.get_ident()
+    with _exception_hook_lock:
+        if tid in _active_exception_hook_threads:
+            reentered = True
+        else:
+            _active_exception_hook_threads.add(tid)
+            reentered = False
+
+    if reentered:
+        threading.__excepthook__(args)
+        return
+
+    try:
+        thread_name = args.thread.name if args.thread is not None else "<unknown>"
+        exc_value = args.exc_value if args.exc_value is not None else exc_type()
+        _safe_log(
+            lambda: logging.getLogger("LabApp").critical(
+                "Unhandled exception in thread '%s':",
+                thread_name,
+                exc_info=(exc_type, exc_value, args.exc_traceback),
+            )
+        )
+
+        _invoke_emergency_safe_state_hooks()
+
+        qt_app = QApplication.instance()
+        if isinstance(qt_app, QApplication) and not QCoreApplication.closingDown():
+            error_message = _format_unhandled_exception_message(args.exc_value, thread_name=thread_name)
+            try:
+                _schedule_exception_dialog(qt_app, error_message)
+            except Exception:  # noqa: BLE001  # Never let dialog marshaling mask the original thread traceback.
+                _safe_log(lambda: logging.getLogger("LabApp").exception("Failed to display thread error dialog."))
+
+        threading.__excepthook__(args)
+    finally:
+        with _exception_hook_lock:
+            _active_exception_hook_threads.discard(tid)
 
 
 def load_raw_config_from_ini(config_file: Path) -> dict:
@@ -356,13 +589,19 @@ def main() -> int:
     # Install before startup messages so the in-app console can replay them.
     install_log_handler(logger)
 
-    # Set the global exception hook AFTER the logger is fully configured
+    # Set the global exception hooks AFTER the logger is fully configured
     sys.excepthook = global_exception_hook
+    threading.excepthook = threading_exception_hook
 
     logger.info(f"--- Starting {app_config.app_name} v{APP_VERSION} ---")
     logger.info(f"Using configuration from: {config_path.resolve()}")
     logger.info(f"Log level set to: {log_level_str}")
     logger.info(f"Logging to file: {log_file_path.resolve()}")
+
+    app: QApplication | None = None
+    emergency_hook: Callable[[], object] | None = None
+    on_shutdown: Callable[[], None] | None = None
+    on_shutdown_connected = False
 
     try:
         app = QApplication(sys.argv)
@@ -386,6 +625,10 @@ def main() -> int:
         window = MainWindow(
             config=app_config, settings=create_application_settings(smoke_test=args.smoke_test, log_file=log_file_path)
         )
+        candidate_emergency_hook = getattr(window, "emergency_hardware_safe_state", None)
+        if callable(candidate_emergency_hook):
+            emergency_hook = candidate_emergency_hook
+            register_emergency_safe_state_hook(emergency_hook)
         window.log_console.log_file = log_file_path
         window.show()
         if args.smoke_test:
@@ -430,14 +673,23 @@ def main() -> int:
 
         about_to_quit_at: float | None = None
 
-        def on_shutdown():
-            """A closure to be called when the application is about to quit."""
+        def _on_shutdown() -> None:
+            """Record exit timing and run best-effort safe-state cleanup if closeEvent did not finish."""
             nonlocal about_to_quit_at
             about_to_quit_at = time.perf_counter()
-            logger.info("Qt aboutToQuit received; interpreter cleanup follows.")
+            if not getattr(window, "_shutdown_complete", False):
+                logger.warning(
+                    "Qt aboutToQuit received before MainWindow shutdown completed; "
+                    "running best-effort emergency hardware safe-state fallback."
+                )
+                _invoke_window_safe_state(window)
+            else:
+                logger.info("Qt aboutToQuit received; interpreter cleanup follows.")
 
-        # Connect the cleanup function to the application's exit signal
+        on_shutdown = _on_shutdown
+        # Connect the exit fallback to the application's quit signal
         app.aboutToQuit.connect(on_shutdown)
+        on_shutdown_connected = True
 
         logger.info("Application started successfully. Entering event loop.")
 
@@ -445,10 +697,23 @@ def main() -> int:
         if about_to_quit_at is not None:
             logger.info("Qt event loop returned %.2f s after aboutToQuit.", time.perf_counter() - about_to_quit_at)
         return exit_code
-    except Exception:  # noqa: BLE001  # Preserve the application error-to-exit-code fallback.
-        # The global exception hook will log this exception.
-        # We return 1 to indicate an error to the operating system.
+    except Exception:  # Log and surface unhandled startup/runtime errors before exiting 1.
+        logger.exception("Unhandled exception during application startup or execution:")
+        exc_type, exc_value, exc_tb = sys.exc_info()
+        if exc_type is not None:
+            try:
+                global_exception_hook(exc_type, exc_value, exc_tb)
+            except Exception:  # Never let a failing hook mask exit code 1.
+                logger.critical("Global exception hook failed during startup/runtime error handling.", exc_info=True)
         return 1
+    finally:
+        if on_shutdown_connected and app is not None and on_shutdown is not None:
+            try:
+                app.aboutToQuit.disconnect(on_shutdown)
+            except (RuntimeError, TypeError):
+                pass
+        if emergency_hook is not None:
+            unregister_emergency_safe_state_hook(emergency_hook)
 
 
 if __name__ == "__main__":

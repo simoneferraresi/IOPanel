@@ -168,6 +168,7 @@ def test_mainwindow_scan_updates_real_plot_while_camera_frames_continue(qtbot, m
 
     qtbot.waitUntil(lambda: not camera_thread.is_alive(), timeout=1500)
     qtbot.waitUntil(lambda: window._shutdown_complete, timeout=4000)
+    assert window._camera_cleanup_complete
     assert not window.cameras
 
 

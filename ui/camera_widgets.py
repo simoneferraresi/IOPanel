@@ -470,8 +470,36 @@ class AutoOpWorker(QRunnable):
         self.op_type = op_type
         self.panel_callback = panel_callback
 
+    def _panel_is_valid(self) -> bool:
+        panel = self.panel_callback
+        return panel is not None and shiboken6.isValid(panel)
+
+    def _invoke_panel_callback(self, method_name: str, invoke: Callable[["CameraPanel"], object]) -> bool:
+        panel = self.panel_callback
+        if panel is None or not shiboken6.isValid(panel):
+            logger.debug("Skipping %s callback (%s): CameraPanel is no longer valid.", self.op_type, method_name)
+            return False
+        try:
+            return bool(invoke(panel))
+        except RuntimeError:
+            # CameraPanel can be destroyed on the GUI thread between isValid()
+            # and QMetaObject.invokeMethod(); never leak RuntimeError out of QRunnable.run().
+            logger.debug(
+                "Skipping %s callback (%s): CameraPanel was deleted concurrently.",
+                self.op_type,
+                method_name,
+            )
+            return False
+
     @override
     def run(self):
+        if not self._panel_is_valid():
+            logger.debug(
+                "Skipping %s for %s: CameraPanel was deleted before worker start.",
+                self.op_type,
+                self.camera.camera_name,
+            )
+            return
         try:
             result_value: float | None = None
             success = False
@@ -509,12 +537,16 @@ class AutoOpWorker(QRunnable):
                     raise ValueError(f"Unknown auto operation type: {self.op_type}")
 
             if success and result_value is not None:
-                QMetaObject.invokeMethod(
-                    self.panel_callback,
+                final_value = result_value
+                self._invoke_panel_callback(
                     "handle_auto_result",
-                    Qt.ConnectionType.QueuedConnection,
-                    Q_ARG(str, self.op_type),
-                    Q_ARG(float, result_value),
+                    lambda panel: QMetaObject.invokeMethod(
+                        panel,
+                        "handle_auto_result",
+                        Qt.ConnectionType.QueuedConnection,
+                        Q_ARG(str, self.op_type),
+                        Q_ARG(float, final_value),
+                    ),
                 )
             elif not camera_method_success:
                 raise RuntimeError(f"Camera method for {self.op_type} reported failure to set 'Once' mode.")
@@ -525,19 +557,26 @@ class AutoOpWorker(QRunnable):
         except Exception as e:
             error_msg = f"Error during {self.op_type} for {self.camera.camera_name}: {e}"
             logger.exception(error_msg)
-            QMetaObject.invokeMethod(
-                self.panel_callback,
+            err_text = str(e)
+            self._invoke_panel_callback(
                 "handle_auto_error",
-                Qt.ConnectionType.QueuedConnection,
-                Q_ARG(str, self.op_type),
-                Q_ARG(str, str(e)),
+                lambda panel: QMetaObject.invokeMethod(
+                    panel,
+                    "handle_auto_error",
+                    Qt.ConnectionType.QueuedConnection,
+                    Q_ARG(str, self.op_type),
+                    Q_ARG(str, err_text),
+                ),
             )
         finally:
-            QMetaObject.invokeMethod(
-                self.panel_callback,
+            self._invoke_panel_callback(
                 "handle_auto_finished",
-                Qt.ConnectionType.QueuedConnection,
-                Q_ARG(str, self.op_type),
+                lambda panel: QMetaObject.invokeMethod(
+                    panel,
+                    "handle_auto_finished",
+                    Qt.ConnectionType.QueuedConnection,
+                    Q_ARG(str, self.op_type),
+                ),
             )
 
 

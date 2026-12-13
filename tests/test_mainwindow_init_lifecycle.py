@@ -448,14 +448,19 @@ def test_close_defers_active_ct400_retry_until_terminal_thread_boundary(qtbot, m
     assert w.close() is False and w._pending_init_close and task.worker_thread.isRunning()
     msg = w.statusBar().currentMessage()
     w._retry_ct400_initialization()
-    assert w.statusBar().currentMessage() == msg and task_starts == [task] and not stop_requests and not worker_runs
+    assert (
+        w.statusBar().currentMessage() == msg
+        and task_starts == [task]
+        and stop_requests == ["stop"]
+        and not worker_runs
+    )
     release.set()
     qtbot.waitUntil(lambda: qt_thread_stopped(task.worker_thread), timeout=3000)
     qtbot.waitUntil(lambda: w._camera_cleanup_complete, timeout=3000)
     c0 = candidates[0]
     assert w._active_ct400_init_attempt_id is None and w.ct400_device is None
     assert c0.close_calls == 1 and c0.laser_calls == 0 and worker_runs == ["finished"]
-    assert not stop_requests and qt_thread_stopped(w.histogram_control.power_fetch_thread)
+    assert stop_requests == ["stop"] and qt_thread_stopped(w.histogram_control.power_fetch_thread)
 
 
 def test_stress_child_error_path_pumps_close_events_until_shutdown_complete(qapp, monkeypatch, tmp_path, capsys):

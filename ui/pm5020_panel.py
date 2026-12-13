@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from collections import deque
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import override
 
@@ -29,7 +30,7 @@ from PySide6.QtWidgets import (
 
 from app_settings import AppSettings
 from hardware.pm5020_types import ChannelConfig, PM5020State, PowerChannel, PowerReading
-from logic.device_lease_registry import DeviceLeaseRegistry
+from logic.device_lease_registry import DeviceLeaseRegistry, DeviceRecoveryRequired, LeaseState
 from logic.export_task_lifecycle import ExportTaskLifecycle
 from logic.pm5020_monitor import DISPLAY_UNITS, ConfigurationRequest, PM5020MonitorWorker, convert_power, format_power
 from logic.pm5020_trace_export import (
@@ -48,6 +49,20 @@ logger = logging.getLogger("LabApp.pm5020_panel")
 HISTORY_SECONDS = (10, 30, 60, 300, 600)
 MAX_HISTORY_POINTS = 2400
 POWER_RANGE_SCALES = {"W": 1.0, "mW": 1e-3, "µW": 1e-6, "nW": 1e-9}
+_POWER_RANGE_EXPONENTS = {"W": 0, "mW": -3, "µW": -6, "nW": -9}
+
+
+def _format_range_decimal(value: Decimal) -> str:
+    """Format a positive manual range with bounded precision accepted by QDoubleValidator."""
+    normalized = value.normalize()
+    return f"{float(normalized):.12g}"
+
+
+def _format_watts_in_unit(watts: float, unit: str) -> str:
+    """Convert a watt float to an exact decimal string in ``unit`` without binary-float tails."""
+    exponent = _POWER_RANGE_EXPONENTS[unit]
+    watts_decimal = Decimal(f"{float(watts):.12g}")
+    return _format_range_decimal(watts_decimal.scaleb(-exponent))
 
 
 # Follow the existing CT400 monitor (blue) and Stop Alignment (red) controls.
@@ -194,29 +209,40 @@ class PM5020ChannelControls(QGroupBox):
     @Slot(str)
     def _change_range_unit(self, unit: str) -> None:
         """Change manual-range presentation without changing the physical range."""
-        watts = (
-            float(self.manual_range.text()) * POWER_RANGE_SCALES[self._previous_range_unit]
-            if self.manual_range.hasAcceptableInput()
-            else 1e-3
-        )
-        with QSignalBlocker(self.manual_range):
-            self.manual_range.setText(repr(watts / POWER_RANGE_SCALES[unit]))
+        target_exponent = _POWER_RANGE_EXPONENTS[unit]
+        if self.manual_range.hasAcceptableInput():
+            try:
+                current = Decimal(self.manual_range.text().strip())
+                scaled = current.scaleb(_POWER_RANGE_EXPONENTS[self._previous_range_unit] - target_exponent)
+                if not scaled.is_finite() or scaled <= 0:
+                    scaled = Decimal("1e-3").scaleb(-target_exponent)
+            except InvalidOperation:
+                scaled = Decimal("1e-3").scaleb(-target_exponent)
+        else:
+            scaled = Decimal("1e-3").scaleb(-target_exponent)
         self._set_range_validator(unit)
+        with QSignalBlocker(self.manual_range):
+            self.manual_range.setText(_format_range_decimal(scaled))
         self._previous_range_unit = unit
 
     def _set_range_validator(self, unit: str) -> None:
-        scale = POWER_RANGE_SCALES[unit]
-        validator = QDoubleValidator(1e-15 / scale, 1e3 / scale, 17, self.manual_range)
+        exponent = _POWER_RANGE_EXPONENTS[unit]
+        bottom = float(Decimal("1e-15").scaleb(-exponent))
+        top = float(Decimal("1e3").scaleb(-exponent))
+        validator = QDoubleValidator(bottom, top, 17, self.manual_range)
         validator.setLocale(QLocale.c())
         self.manual_range.setValidator(validator)
 
     def _manual_range_w(self) -> float:
         if not self.manual_range.hasAcceptableInput():
             raise ValueError(f"CH{self.channel.value}: enter a valid manual power range")
-        value = float(self.manual_range.text())
-        if value <= 0:
+        try:
+            value = Decimal(self.manual_range.text().strip())
+        except InvalidOperation as exc:
+            raise ValueError(f"CH{self.channel.value}: enter a valid manual power range") from exc
+        if not value.is_finite() or value <= 0:
             raise ValueError(f"CH{self.channel.value}: manual power range must be positive")
-        return value * POWER_RANGE_SCALES[self.range_unit.currentText()]
+        return float(value.scaleb(_POWER_RANGE_EXPONENTS[self.range_unit.currentText()]))
 
     @Slot()
     def _format_wavelength_display(self) -> None:
@@ -283,6 +309,7 @@ class PM5020Panel(QWidget):
     sync_arm_requested = Signal(int, int, object, object)
     sync_retrieve_requested = Signal(int, int)
     sync_cleanup_requested = Signal(int, int)
+    sync_recovery_requested = Signal(bool)
     connect_requested = Signal(str, str, int)
     configure_requested = Signal(object)
     channels_requested = Signal(object)
@@ -292,6 +319,7 @@ class PM5020Panel(QWidget):
     interval_update_requested = Signal(int, int, int, int)
     stop_requested = Signal()
     disconnect_requested = Signal(int)
+    recovery_confirm_requested = Signal(int, bool)
     shutdown_requested = Signal()
     shutdown_complete = Signal()
     shutdown_timeout = Signal(str)
@@ -305,6 +333,7 @@ class PM5020Panel(QWidget):
         resource_name: str = "",
         wrapper_path: str = "",
         dll_path: str = "",
+        wrapper_sha256: str = "",
         settings: AppSettings | None = None,
         lease_registry: DeviceLeaseRegistry | None = None,
     ):
@@ -323,11 +352,14 @@ class PM5020Panel(QWidget):
         self._configuration_dirty = True
         self._settings_revision = 0
         self._connection_generation = 0
+        self._next_connection_generation = 0
         self._configuration_request_id = 0
         self._pending_configuration: tuple[int, int, int] | None = None
         self._monitor_session_id = 0
         self._interval_request_id = 0
         self._pending_interval_request: tuple[int, int, int] | None = None
+        self._in_flight_interval_requests: dict[tuple[int, int, int], int] = {}
+        self._resuming_interval_ms: int | None = None
         self._requested_interval_ms = 1000
         self._acknowledged_interval_ms = 1000
         self._starting_interval_ms = 1000
@@ -347,6 +379,7 @@ class PM5020Panel(QWidget):
         self._trace_export_lifecycle = ExportTaskLifecycle[PowerMonitorExportOutcome](self)
         self._pm_owner_retired = False
         self._shutdown_requested = False
+        self._shutdown_dispatched = False
         self._shutdown_complete = False
         self._thread_started = False
         self._shutdown_timer = QTimer(self)
@@ -361,7 +394,11 @@ class PM5020Panel(QWidget):
         self.worker = (
             worker
             if worker is not None
-            else PM5020MonitorWorker(wrapper_path=wrapper_path or None, dll_path=dll_path or None)
+            else PM5020MonitorWorker(
+                wrapper_path=wrapper_path or None,
+                dll_path=dll_path or None,
+                wrapper_sha256=wrapper_sha256 or None,
+            )
         )
         if lease_registry is not None:
             self.worker.bind_lease_registry(lease_registry)
@@ -372,12 +409,14 @@ class PM5020Panel(QWidget):
         self.task.worker_thread.started.connect(self.worker.initialize)
         self.worker.instrument_state.connect(self._on_instrument_state)
         self.worker.activity_state.connect(self._on_activity_state)
+        self.worker.connection_generation_changed.connect(self._on_connection_generation_changed)
         self.worker.reading_ready.connect(self._on_reading)
         self.worker.error_occurred.connect(self._show_error)
         self.task.worker_thread.finished.connect(self._on_thread_finished, Qt.ConnectionType.QueuedConnection)
         self.worker.configuration_result.connect(self._on_configuration_result)
         self.worker.monitoring_started.connect(self._on_monitoring_started)
         self.worker.monitor_interval_result.connect(self._on_monitor_interval_result)
+        self.worker.recovery_completed.connect(self._on_recovery_completed)
         self._set_request_connections()
 
         # Match the Wavelength Scan and Power Monitor tabs: settings on the left,
@@ -408,6 +447,15 @@ class PM5020Panel(QWidget):
         self.error_label.setStyleSheet("color: #b71c1c;")
         self.error_label.hide()
         layout.addWidget(self.error_label)
+        self.confirm_recovery_button = QPushButton("Confirm PM5020 Recovery")
+        self.confirm_recovery_button.setObjectName("pm5020ConfirmRecoveryButton")
+        self.confirm_recovery_button.setToolTip(
+            "Confirm that the PM5020 has been verified or reset externally and release quarantine"
+        )
+        self.confirm_recovery_button.setEnabled(False)
+        self.confirm_recovery_button.hide()
+        self.confirm_recovery_button.clicked.connect(self.prompt_operator_recovery)
+        layout.addWidget(self.confirm_recovery_button)
 
         self.ch1 = PM5020ChannelControls(PowerChannel.CH1, default_wavelength_nm=1550.0, default_unit="mW")
         self.ch2 = PM5020ChannelControls(PowerChannel.CH2, default_wavelength_nm=775.0, default_unit="nW")
@@ -532,7 +580,7 @@ class PM5020Panel(QWidget):
             controls.range_unit.setCurrentText(range_unit)
             controls._previous_range_unit = range_unit
             controls._set_range_validator(range_unit)
-            controls.manual_range.setText(repr(prefs["power_range_w"] / POWER_RANGE_SCALES[range_unit]))
+            controls.manual_range.setText(_format_watts_in_unit(prefs["power_range_w"], range_unit))
             controls.manual_range.setEnabled(not prefs["auto_range"])
             controls.range_unit.setEnabled(not prefs["auto_range"])
             controls.unit.setCurrentText(prefs["display_unit"])
@@ -650,20 +698,38 @@ class PM5020Panel(QWidget):
         self.interval_update_requested.connect(self.worker.update_monitor_interval)
         self.stop_requested.connect(self.worker.stop_monitoring)
         self.disconnect_requested.connect(self.worker.disconnect_instrument)
+        self.recovery_confirm_requested.connect(self.worker.confirm_operator_recovery)
         self.shutdown_requested.connect(self.worker.shutdown)
         self.sync_quiesce_requested.connect(self.worker.quiesce_for_synchronized, Qt.ConnectionType.QueuedConnection)
         self.sync_arm_requested.connect(self.worker.arm_synchronized, Qt.ConnectionType.QueuedConnection)
         self.sync_retrieve_requested.connect(self.worker.retrieve_synchronized, Qt.ConnectionType.QueuedConnection)
         self.sync_cleanup_requested.connect(self.worker.cleanup_synchronized, Qt.ConnectionType.QueuedConnection)
+        self.sync_recovery_requested.connect(self.worker.recover_synchronized, Qt.ConnectionType.QueuedConnection)
+
+    def _is_shutting_down(self) -> bool:
+        if self._shutdown_requested or self._shutdown_complete:
+            return True
+        top_window = self.window()
+        return bool(
+            top_window is not None and top_window is not self and getattr(top_window, "_shutdown_requested", False)
+        )
+
+    def prepare_shutdown(self) -> None:
+        """Latch shutdown admission guards immediately without interrupting an active SHG handoff."""
+        if self._shutdown_requested:
+            return
+        self._shutdown_requested = True
+        self._configuration_timer.stop()
+        self._update_controls()
 
     def _ensure_worker_started(self) -> None:
-        if not self.task.worker_thread.isRunning() and not self._shutdown_requested:
+        if not self.task.worker_thread.isRunning() and not self._is_shutting_down():
             self._thread_started = True
             self.task.start()
 
     def begin_synchronized_handoff(self, token: int) -> int:
         """Lock ordinary UI before emitting the queued PM owner request."""
-        if self.backend_mode != "simulation" or self._shutdown_requested or self._sync_active:
+        if self.backend_mode != "simulation" or self._is_shutting_down() or self._sync_active:
             raise RuntimeError("Synchronized acquisition requires an available simulated PM5020")
         if self._connection_request_pending or self._activity in {"Connecting", "Disconnecting"}:
             raise RuntimeError("PM5020 connection transition must finish first")
@@ -673,31 +739,183 @@ class PM5020Panel(QWidget):
         generation = self._connection_generation
         self.sync_quiesce_requested.emit(token, generation)
         self._update_controls()
+        self.connection_status_changed.emit(self._backend_state, self._activity)
         return generation
 
     def finish_synchronized_handoff(self) -> None:
         self._sync_active = False
         self._monitor_session = False
         self._paused = False
+        self._pending_interval_request = None
+        self._in_flight_interval_requests.clear()
+        self._resuming_interval_ms = None
         self._invalidate_configuration()
+        if self.is_quarantined and not self._shutdown_requested:
+            self._activity = "Recovery required"
+            if not self.error_label.text():
+                self._show_error(
+                    self.quarantine_reason
+                    or "PM5020 is quarantined after synchronized acquisition; confirm operator recovery."
+                )
         self._update_controls()
+        self.connection_status_changed.emit(self._backend_state, self._activity)
+
+    def request_synchronized_recovery(self, operator_confirmed: bool = True) -> None:
+        """Queue owner-thread cleanup of synchronized PM state after explicit operator confirmation."""
+        if operator_confirmed is not True or self._is_shutting_down():
+            return
+        has_sync_state = (
+            self.worker._sync_token is not None
+            or self.worker._sync_lease is not None
+            or self.worker._backend is not None
+        )
+        if not self.task.worker_thread.isRunning() and not has_sync_state:
+            return
+        self._ensure_worker_started()
+        self.sync_recovery_requested.emit(True)
+
+    def refresh_after_external_recovery(self) -> None:
+        """Refresh panel UI after an external coordinator releases PM5020 quarantine."""
+        if self.is_quarantined:
+            return
+        self.error_label.setText("")
+        self.error_label.hide()
+        if (
+            self._activity == "Recovery required"
+            or self._backend_state in {PM5020State.DISCONNECTED, PM5020State.ERROR}
+            or (self._backend_state is not PM5020State.IDLE and not self._monitor_session and not self._paused)
+        ):
+            self._backend_state = PM5020State.DISCONNECTED
+            self._activity = "Disconnected"
+            self._connection_request_pending = False
+            self._connection_operation_started = False
+            self._monitor_session = False
+            self._paused = False
+            self._pending_interval_request = None
+            self._in_flight_interval_requests.clear()
+            self._resuming_interval_ms = None
+            self._invalidate_configuration()
+        self._update_controls()
+        self.connection_status_changed.emit(self._backend_state, self._activity)
+
+    @property
+    def is_quarantined(self) -> bool:
+        snapshot = self.worker.pm5020_lease_snapshot()
+        return snapshot is not None and snapshot.state is LeaseState.UNCERTAIN
+
+    @property
+    def quarantine_reason(self) -> str | None:
+        snapshot = self.worker.pm5020_lease_snapshot()
+        if snapshot is not None and snapshot.state is LeaseState.UNCERTAIN:
+            return snapshot.reason or "PM5020 ownership is uncertain; explicit operator recovery is required."
+        return None
+
+    @property
+    def can_confirm_recovery(self) -> bool:
+        snapshot = self.worker.pm5020_lease_snapshot()
+        return (
+            snapshot is not None and snapshot.state is LeaseState.UNCERTAIN and snapshot.owner == "pm5020-owner-worker"
+        )
+
+    @Slot()
+    def prompt_operator_recovery(self) -> bool:
+        """Ask the operator to explicitly confirm external PM5020 recovery before releasing quarantine."""
+        if self._sync_active or self._is_shutting_down() or self._connection_request_pending:
+            return False
+        if not self.can_confirm_recovery:
+            if self.is_quarantined:
+                self._show_error(
+                    "PM5020 is quarantined by a synchronized acquisition; confirm recovery on the SHG tab."
+                )
+            return False
+        reason = self.quarantine_reason or "PM5020 disconnect or state verification failed."
+        answer = QMessageBox.question(
+            self,
+            "Confirm PM5020 Recovery",
+            f"PM5020 is quarantined because its hardware state is uncertain:\n\n{reason}\n\n"
+            "Have you physically checked, reconnected, or reset the PM5020 and verified it is ready "
+            "to release quarantine? Reconnecting remains a separate explicit action.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return False
+        if self._is_shutting_down():
+            return False
+        return self.confirm_recovery(operator_confirmed=True)
+
+    def _allocate_connection_generation(self) -> int:
+        self._next_connection_generation = max(self._next_connection_generation, self._connection_generation) + 1
+        return self._next_connection_generation
+
+    @Slot(int)
+    def _on_connection_generation_changed(self, generation: int) -> None:
+        self._connection_generation = generation
+        self._next_connection_generation = max(self._next_connection_generation, generation)
+
+    def confirm_recovery(self, *, operator_confirmed: bool = False) -> bool:
+        """Dispatch explicit operator recovery confirmation for a quarantined PM5020 owner lease."""
+        if operator_confirmed is not True:
+            raise DeviceRecoveryRequired("External operator must confirm PM5020 recovery explicitly")
+        if self._sync_active or self._is_shutting_down() or self._connection_request_pending:
+            return False
+        if not self.is_quarantined:
+            return False
+        if not self.can_confirm_recovery:
+            self._show_error("PM5020 is quarantined by a synchronized acquisition; confirm recovery on the SHG tab.")
+            return False
+        self._ensure_worker_started()
+        generation = self._allocate_connection_generation()
+        self._monitor_session_id = 0
+        self._pending_interval_request = None
+        self._in_flight_interval_requests.clear()
+        self._resuming_interval_ms = None
+        self._invalidate_configuration()
+        self._connection_request_pending = True
+        self._connection_operation_started = False
+        self._activity = "Disconnecting"
+        self.recovery_confirm_requested.emit(generation, True)
+        self._update_controls()
+        self.connection_status_changed.emit(self._backend_state, self._activity)
+        return True
+
+    @Slot(int, bool, str)
+    def _on_recovery_completed(self, _generation: int, success: bool, message: str) -> None:
+        self._connection_request_pending = False
+        self._connection_operation_started = False
+        if success and not self.is_quarantined:
+            self.error_label.clear()
+            self.error_label.hide()
+        elif message:
+            self._show_error(message)
+        self._update_controls()
+        self.connection_status_changed.emit(self._backend_state, self._activity)
 
     @Slot()
     def _connect(self) -> None:
         self.request_connect()
 
     def request_connect(self) -> None:
-        if self._sync_active or self._shutdown_requested or self._connection_request_pending:
+        if self._sync_active or self._is_shutting_down() or self._connection_request_pending:
+            return
+        if self.is_quarantined:
+            self._activity = "Recovery required"
+            if not self.error_label.text():
+                self._show_error(self.quarantine_reason or "PM5020 is quarantined until explicit recovery.")
+            else:
+                self.error_label.show()
+            self._update_controls()
+            self.connection_status_changed.emit(self._backend_state, self._activity)
             return
         if self._backend_state is not PM5020State.DISCONNECTED or self._activity in {"Connecting", "Disconnecting"}:
             return
         self.error_label.clear()
         self.error_label.hide()
         self._ensure_worker_started()
-        self._connection_generation += 1
+        generation = self._allocate_connection_generation()
         self._invalidate_configuration()
         mode = "Simulator" if self.backend_mode == "simulation" else "Physical PM5020"
-        self.connect_requested.emit(mode, self.resource_name, self._connection_generation)
+        self.connect_requested.emit(mode, self.resource_name, generation)
         self._connection_request_pending = True
         self._connection_operation_started = False
         self._activity = "Connecting"
@@ -713,11 +931,13 @@ class PM5020Panel(QWidget):
             return
         if self._backend_state is PM5020State.DISCONNECTED or self._activity in {"Connecting", "Disconnecting"}:
             return
-        self._connection_generation += 1
+        generation = self._allocate_connection_generation()
         self._monitor_session_id = 0
         self._pending_interval_request = None
+        self._in_flight_interval_requests.clear()
+        self._resuming_interval_ms = None
         self._invalidate_configuration()
-        self.disconnect_requested.emit(self._connection_generation)
+        self.disconnect_requested.emit(generation)
         self._connection_request_pending = True
         self._connection_operation_started = False
         self._activity = "Disconnecting"
@@ -772,8 +992,14 @@ class PM5020Panel(QWidget):
             return
         self._requested_interval_ms = value
         self._update_controls()
-        if self._monitor_session and not self._paused and value != self._acknowledged_interval_ms:
-            self._send_interval_update()
+        if self._monitor_session and not self._paused:
+            effective_target = (
+                self._in_flight_interval_requests.get(self._pending_interval_request, self._acknowledged_interval_ms)
+                if self._pending_interval_request is not None
+                else self._acknowledged_interval_ms
+            )
+            if value != effective_target:
+                self._send_interval_update()
 
     def _send_interval_update(self) -> None:
         if (
@@ -786,9 +1012,12 @@ class PM5020Panel(QWidget):
             return
         self._interval_request_id += 1
         request_id = self._interval_request_id
-        self._pending_interval_request = (self._connection_generation, self._monitor_session_id, request_id)
+        key = (self._connection_generation, self._monitor_session_id, request_id)
+        target_ms = self._requested_interval_ms
+        self._pending_interval_request = key
+        self._in_flight_interval_requests[key] = target_ms
         self.interval_update_requested.emit(
-            self._connection_generation, self._monitor_session_id, request_id, self._requested_interval_ms
+            self._connection_generation, self._monitor_session_id, request_id, target_ms
         )
 
     @Slot(int, int, int, bool, str)
@@ -796,17 +1025,20 @@ class PM5020Panel(QWidget):
         self, generation: int, session_id: int, request_id: int, success: bool, message: str
     ) -> None:
         key = (generation, session_id, request_id)
-        if self._pending_interval_request != key:
+        requested_ms = self._in_flight_interval_requests.pop(key, None)
+        is_latest = self._pending_interval_request == key
+        if is_latest:
+            self._pending_interval_request = None
+        if requested_ms is None:
             return
-        self._pending_interval_request = None
         if success and generation == self._connection_generation and session_id == self._monitor_session_id:
-            self._acknowledged_interval_ms = self._requested_interval_ms
-            self._trace_final_poll_ms = self._acknowledged_interval_ms
+            self._acknowledged_interval_ms = requested_ms
+            self._trace_final_poll_ms = requested_ms
             self.interval.setToolTip(
                 f"Active interval confirmed at {self._acknowledged_interval_ms} ms; "
                 "actual acquisition rate depends on USB/instrument latency"
             )
-        elif message and self._monitor_session and not self._paused:
+        elif is_latest and message and self._monitor_session and not self._paused:
             self._show_error(f"Could not update monitoring interval: {message}")
 
     @Slot()
@@ -841,8 +1073,14 @@ class PM5020Panel(QWidget):
         if self._sync_active or not self.pause_resume_button.isEnabled():
             return
         if self._paused:
-            self.resume_requested.emit(self._requested_interval_ms)
+            if self._resuming_interval_ms is not None:
+                return
+            resume_ms = self._requested_interval_ms
+            self._resuming_interval_ms = resume_ms
+            self._update_controls()
+            self.resume_requested.emit(resume_ms)
         else:
+            self._resuming_interval_ms = None
             self.pause_requested.emit()
 
     @Slot()
@@ -892,14 +1130,30 @@ class PM5020Panel(QWidget):
             self._connection_operation_started = False
         if state is PM5020State.DISCONNECTED or state is PM5020State.ERROR:
             self._invalidate_configuration()
-        if state is PM5020State.ERROR:
+        quarantined = self.is_quarantined
+        if state is PM5020State.ERROR or quarantined:
             self._finish_trace_recording()
-            self._activity = "Recovery required"
+            if self._activity != "Disconnecting" or not self._connection_request_pending:
+                self._activity = "Recovery required"
             self._monitor_session = False
             self._paused = False
-            self._show_error("Recovery required. Stop monitoring, disconnect, and reconnect deliberately.")
+            self._pending_interval_request = None
+            self._in_flight_interval_requests.clear()
+            self._resuming_interval_ms = None
+            if not self.error_label.text():
+                self._show_error(
+                    self.quarantine_reason
+                    or "Recovery required. Stop monitoring, disconnect, and reconnect deliberately."
+                )
+            else:
+                self.error_label.show()
         self._update_controls()
-        if state is PM5020State.IDLE and self._configuration_dirty and self._pending_configuration is None:
+        if (
+            state is PM5020State.IDLE
+            and not quarantined
+            and self._configuration_dirty
+            and self._pending_configuration is None
+        ):
             self._configuration_timer.start()
         self.connection_status_changed.emit(self._backend_state, self._activity)
 
@@ -909,12 +1163,23 @@ class PM5020Panel(QWidget):
             self._connection_operation_started = True
         elif activity == "Disconnected" and self._connection_request_pending and not self._connection_operation_started:
             return
-        if self._backend_state is PM5020State.ERROR and activity != "Recovery required":
+        quarantined = self.is_quarantined
+        if (
+            self._backend_state is PM5020State.ERROR or (quarantined and not self._shutdown_requested)
+        ) and activity not in {
+            "Recovery required",
+            "Disconnecting",
+        }:
             activity = "Recovery required"
         self._activity = activity
-        if activity in {"Connected / idle", "Disconnected"}:
+        if activity in {"Connected / idle", "Disconnected"} and not quarantined:
             self.error_label.clear()
             self.error_label.hide()
+        elif quarantined:
+            if not self.error_label.text():
+                self._show_error(self.quarantine_reason or "PM5020 is quarantined until explicit recovery.")
+            else:
+                self.error_label.show()
         if activity == "Paused":
             self._paused = True
         elif activity in {"Monitoring", "Busy with acquisition"}:
@@ -922,14 +1187,34 @@ class PM5020Panel(QWidget):
             self._monitor_session = True
             self._paused = False
             if was_paused:
-                self._acknowledged_interval_ms = self._requested_interval_ms
-                self._trace_final_poll_ms = self._acknowledged_interval_ms
+                applied_ms = (
+                    self._resuming_interval_ms
+                    if self._resuming_interval_ms is not None
+                    else self._requested_interval_ms
+                )
+                self._resuming_interval_ms = None
+                self._acknowledged_interval_ms = applied_ms
+                self._trace_final_poll_ms = applied_ms
+                self.interval.setToolTip(
+                    f"Active interval confirmed at {self._acknowledged_interval_ms} ms; "
+                    "actual acquisition rate depends on USB/instrument latency"
+                )
+                if self._requested_interval_ms != self._acknowledged_interval_ms:
+                    self._send_interval_update()
         elif activity in {"Connected / idle", "Disconnected", "Recovery required"}:
             self._finish_trace_recording()
             self._monitor_session = False
             self._paused = False
+            self._pending_interval_request = None
+            self._in_flight_interval_requests.clear()
+            self._resuming_interval_ms = None
         self._update_controls()
-        if activity == "Connected / idle" and self._configuration_dirty and self._pending_configuration is None:
+        if (
+            activity == "Connected / idle"
+            and not quarantined
+            and self._configuration_dirty
+            and self._pending_configuration is None
+        ):
             self._configuration_timer.start()
         if activity in {"Connected / idle", "Disconnected", "Recovery required"}:
             self._connection_request_pending = False
@@ -976,7 +1261,7 @@ class PM5020Panel(QWidget):
         )
         self._configuration_applied = valid
         self._configuration_dirty = False
-        if valid:
+        if valid and not self.is_quarantined:
             self.error_label.clear()
             self.error_label.hide()
             self._activity = "Connected / idle"
@@ -992,7 +1277,12 @@ class PM5020Panel(QWidget):
 
     @Slot(int, int)
     def _on_monitoring_started(self, generation: int, session_id: int) -> None:
-        if generation != self._connection_generation:
+        if (
+            generation != self._connection_generation
+            or self._connection_request_pending
+            or self._activity == "Disconnecting"
+            or self._is_shutting_down()
+        ):
             return
         self._clear_history()
         self._trace_samples = []
@@ -1010,6 +1300,9 @@ class PM5020Panel(QWidget):
         self._monitor_session_id = session_id
         self._monitor_session = True
         self._paused = False
+        self._pending_interval_request = None
+        self._in_flight_interval_requests.clear()
+        self._resuming_interval_ms = None
         self._acknowledged_interval_ms = self._starting_interval_ms
         self._activity = "Monitoring"
         self._update_controls()
@@ -1023,8 +1316,22 @@ class PM5020Panel(QWidget):
 
     @Slot()
     def _update_controls(self, *_args: object) -> None:
-        recovering = self._backend_state is PM5020State.ERROR
-        ready = self._backend_state is PM5020State.IDLE
+        quarantined = self.is_quarantined
+        can_recover = self.can_confirm_recovery
+        recovering = self._backend_state is PM5020State.ERROR or quarantined
+        ready = self._backend_state is PM5020State.IDLE and not quarantined
+        self.confirm_recovery_button.setVisible(can_recover)
+        self.confirm_recovery_button.setEnabled(
+            can_recover
+            and not self._sync_active
+            and not self._is_shutting_down()
+            and not self._connection_request_pending
+        )
+        if quarantined:
+            if not self.error_label.text():
+                self._show_error(self.quarantine_reason or "PM5020 is quarantined until explicit recovery.")
+            else:
+                self.error_label.show()
         interval_valid = self.interval.hasAcceptableInput()
         if interval_valid:
             try:
@@ -1043,7 +1350,11 @@ class PM5020Panel(QWidget):
         self.pause_resume_button.setText("Resume" if self._paused else "Pause")
         self.pause_resume_button.setIcon(QIcon(":/icons/play.svg") if self._paused else QIcon(":/icons/pause.svg"))
         self.pause_resume_button.setEnabled(
-            self._monitor_session and not recovering and (not self._paused or interval_valid) and not self._sync_active
+            self._monitor_session
+            and not recovering
+            and self._resuming_interval_ms is None
+            and (not self._paused or interval_valid)
+            and not self._sync_active
         )
         self.stop_button.setEnabled((self._monitor_session or self._paused) and not self._sync_active)
         can_save_traces = (
@@ -1077,7 +1388,8 @@ class PM5020Panel(QWidget):
     @Slot()
     def _save_traces(self) -> None:
         if (
-            self._trace_recording_active
+            self._is_shutting_down()
+            or self._trace_recording_active
             or self._monitor_session
             or self._sync_active
             or self._trace_export_lifecycle.busy
@@ -1097,7 +1409,8 @@ class PM5020Panel(QWidget):
                 final_poll_interval_ms=self._trace_final_poll_ms,
             )
         except ValueError as exc:
-            QMessageBox.warning(self, "Save PM5020 Traces", str(exc))
+            if not self._is_shutting_down():
+                QMessageBox.warning(self, "Save PM5020 Traces", str(exc))
             return
 
         directory = self.settings.pm5020_trace_export_directory() if self.settings else Path.cwd()
@@ -1110,6 +1423,15 @@ class PM5020Panel(QWidget):
             title="Save PM5020 Channel Traces",
         )
         if dialog.exec() != dialog.DialogCode.Accepted:
+            return
+        if (
+            self._is_shutting_down()
+            or self._trace_recording_active
+            or self._monitor_session
+            or self._sync_active
+            or self._trace_export_lifecycle.busy
+        ):
+            logger.info("Aborting PM5020 trace export after dialog because shutdown or state change occurred.")
             return
         request = dialog.export_request
         if request is None or not (request.csv or request.mat):
@@ -1131,10 +1453,22 @@ class PM5020Panel(QWidget):
             )
             if response != QMessageBox.StandardButton.Yes:
                 return
+            if (
+                self._is_shutting_down()
+                or self._trace_recording_active
+                or self._monitor_session
+                or self._sync_active
+                or self._trace_export_lifecycle.busy
+            ):
+                logger.info(
+                    "Aborting PM5020 trace export after overwrite confirmation because shutdown or state change occurred."
+                )
+                return
         try:
             payload = build_pm5020_trace_export_v1(snapshot, comment=request.comment)
         except (ValueError, TypeError) as exc:
-            QMessageBox.warning(self, "Save PM5020 Traces", str(exc))
+            if not self._is_shutting_down():
+                QMessageBox.warning(self, "Save PM5020 Traces", str(exc))
             return
         if self.settings:
             self.settings.set_pm5020_trace_export_directory(request.directory)
@@ -1209,12 +1543,12 @@ class PM5020Panel(QWidget):
 
     def request_shutdown(self) -> None:
         """Stop and close on the owner thread without waiting in the GUI thread."""
-        if self._shutdown_complete:
-            return
-        if self._shutdown_requested:
+        if self._shutdown_complete or self._shutdown_dispatched:
             return
         self._shutdown_requested = True
+        self._shutdown_dispatched = True
         self._configuration_timer.stop()
+        self._update_controls()
         self.connection_status_changed.emit(self._backend_state, "Shutting down")
         if self.task.worker_thread.isRunning():
             self._shutdown_timer.start()
@@ -1229,8 +1563,8 @@ class PM5020Panel(QWidget):
 
     @override
     def closeEvent(self, event: QCloseEvent) -> None:
+        self.request_shutdown()
         if not self.shutdown_finished:
-            self.request_shutdown()
             event.ignore()
             return
         super().closeEvent(event)

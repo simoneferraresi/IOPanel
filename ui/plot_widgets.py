@@ -561,8 +561,16 @@ class PowerMonitorTraceWidget(QWidget):
         self._user_hidden = True
         self.hide()
 
+    def _is_power_monitor_export_shutting_down(self) -> bool:
+        if self._closing_for_power_monitor_export or self._pending_power_monitor_export_close:
+            return True
+        top_window = self.window()
+        return bool(
+            top_window is not None and top_window is not self and getattr(top_window, "_shutdown_requested", False)
+        )
+
     def save_recording(self) -> None:
-        if self.power_monitor_export_busy:
+        if self.power_monitor_export_busy or self._is_power_monitor_export_shutting_down():
             return
         recording = self.current_recording
         if recording is None:
@@ -584,6 +592,11 @@ class PowerMonitorTraceWidget(QWidget):
         default_name = default_power_monitor_export_name(recording)
         dialog = PowerMonitorExportDialog(directory, default_name, formats, self)
         if dialog.exec() != dialog.DialogCode.Accepted:
+            return
+        if self._is_power_monitor_export_shutting_down() or self.power_monitor_export_busy:
+            logger.info(
+                "Aborting Power Monitor recording export after dialog because shutdown or another export is active."
+            )
             return
         request = dialog.export_request
         if request is None or not (request.csv or request.mat):
@@ -610,15 +623,20 @@ class PowerMonitorTraceWidget(QWidget):
             )
             if answer != QMessageBox.StandardButton.Yes:
                 return
+            if self._is_power_monitor_export_shutting_down() or self.power_monitor_export_busy:
+                logger.info(
+                    "Aborting Power Monitor recording export after overwrite prompt because shutdown or another export is active."
+                )
+                return
 
         try:
             payload = build_power_monitor_export_v1(recording, comment=request.comment)
         except (TypeError, ValueError) as error:
-            QMessageBox.warning(self, "Power Monitor Export Not Supported", str(error))
+            if not self._is_power_monitor_export_shutting_down():
+                QMessageBox.warning(self, "Power Monitor Export Not Supported", str(error))
             return
 
         worker = PowerMonitorExportWorker(payload, targets, frozenset(conflicts))
-        self._closing_for_power_monitor_export = False
         self.save_recording_button.setEnabled(False)
         self._set_status("Saving Power Monitor recording…")
         self._power_monitor_export_lifecycle.start(
@@ -641,8 +659,9 @@ class PowerMonitorTraceWidget(QWidget):
         return self._power_monitor_export_lifecycle.busy
 
     def request_power_monitor_export_close(self) -> None:
-        """Suppress completion dialogs while MainWindow defers shutdown."""
+        """Suppress completion dialogs and new exports while MainWindow defers shutdown."""
         self._closing_for_power_monitor_export = True
+        self.save_recording_button.setEnabled(False)
 
     @Slot(object)
     def _on_power_monitor_export_outcome(self, result: PowerMonitorExportOutcome) -> None:
@@ -683,7 +702,8 @@ class PowerMonitorTraceWidget(QWidget):
         if not self._power_monitor_export_lifecycle.take_idle_notification():
             return
         self.save_recording_button.setEnabled(
-            self.current_recording is not None
+            not self._is_power_monitor_export_shutting_down()
+            and self.current_recording is not None
             and bool(len(self.current_recording.elapsed_s))
             and not self.recording_active
         )
@@ -694,9 +714,10 @@ class PowerMonitorTraceWidget(QWidget):
 
     @override
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        self._closing_for_power_monitor_export = True
+        self.save_recording_button.setEnabled(False)
         if self.power_monitor_export_busy:
             self._pending_power_monitor_export_close = True
-            self._closing_for_power_monitor_export = True
             event.ignore()
             return
         super().closeEvent(event)
@@ -1347,6 +1368,7 @@ class PlotWidget(QWidget):
         self.matlab_save_thread: QThread | None = None
         self.matlab_save_worker: MatlabSaveWorker | None = None
         self._fig_engine_lease: QThread | None = None
+        self._matlab_save_thread_contexts: dict[int, tuple[QThread, MatlabSaveWorker]] = {}
         # --- End Worker Thread Setup ---
 
         # Standalone instances own MATLAB as before; MainWindow injects a
@@ -1907,11 +1929,8 @@ class PlotWidget(QWidget):
         worker.finished_saving.connect(thread.quit)
         worker.engine_unhealthy.connect(thread.quit)
         thread.started.connect(lambda: logger.info("MATLAB save worker thread started for FIG."))
-        thread.finished.connect(
-            lambda completed_thread=thread, completed_worker=worker: self._matlab_save_thread_finished.emit(
-                completed_thread, completed_worker
-            )
-        )
+        self._matlab_save_thread_contexts[id(thread)] = (thread, worker)
+        thread.finished.connect(self._on_matlab_save_worker_thread_finished)
         thread.finished.connect(thread.deleteLater)
         thread.start()
         if isinstance(payload, PreparedMatlabFigPayload):
@@ -1936,6 +1955,15 @@ class PlotWidget(QWidget):
                 Q_ARG(str, xlabel),
                 Q_ARG(str, ylabel),
             )
+
+    @Slot()
+    def _on_matlab_save_worker_thread_finished(self) -> None:
+        sender = self.sender()
+        context = self._matlab_save_thread_contexts.pop(id(sender), None) if sender is not None else None
+        if context is None:
+            return
+        completed_thread, completed_worker = context
+        self._matlab_save_thread_finished.emit(completed_thread, completed_worker)
 
     @Slot(object, object)
     def _handle_matlab_save_thread_finished(self, thread: QThread, worker: MatlabSaveWorker) -> None:
@@ -2491,10 +2519,18 @@ class PlotWidget(QWidget):
             item.setData([], [])
             item.setVisible(False)
 
+    def _is_export_shutting_down(self) -> bool:
+        if self._cleaned_up or self._closing_for_export or self._matlab_shutdown_requested:
+            return True
+        top_window = self.window()
+        return bool(
+            top_window is not None and top_window is not self and getattr(top_window, "_shutdown_requested", False)
+        )
+
     @Slot()
     def save_scan_data(self):
         measurement = self.current_measurement
-        if self.pending_saves or self.scan_export_busy:
+        if self.pending_saves or self.scan_export_busy or self._is_export_shutting_down():
             return
         if isinstance(measurement, ImportedScan):
             QMessageBox.information(
@@ -2535,6 +2571,10 @@ class PlotWidget(QWidget):
             logger.info("Save Scan dialog cancelled by user.")
             self._update_save_button_state()
             return
+        if self._is_export_shutting_down() or self.pending_saves or self.scan_export_busy:
+            logger.info("Aborting scan export after dialog because shutdown or another export is active.")
+            self._update_save_button_state()
+            return
         request = dialog.export_request
         if request is None or not (request.csv or request.mat or request.fig):
             self._update_save_button_state()
@@ -2572,13 +2612,18 @@ class PlotWidget(QWidget):
                 logger.info("Scan export cancelled because overwrite was declined.")
                 self._update_save_button_state()
                 return
+            if self._is_export_shutting_down() or self.pending_saves or self.scan_export_busy:
+                logger.info("Aborting scan export after overwrite prompt because shutdown or another export is active.")
+                self._update_save_button_state()
+                return
 
         export_payload = None
         if request.csv or request.mat:
             try:
                 export_payload = build_scan_export_v2(measurement, comment=request.comment)
             except (TypeError, ValueError) as error:
-                QMessageBox.warning(self, "Scan Export Not Supported", str(error))
+                if not self._is_export_shutting_down():
+                    QMessageBox.warning(self, "Scan Export Not Supported", str(error))
                 self._update_save_button_state()
                 return
 
@@ -2750,6 +2795,8 @@ class PlotWidget(QWidget):
         self._status_clear_timer.stop()
         thread = self.matlab_save_thread
         if thread is None or not shiboken6.isValid(thread):
+            if thread is not None:
+                self._matlab_save_thread_contexts.pop(id(thread), None)
             self.matlab_save_thread = None
             self.matlab_save_worker = None
             if self._fig_engine_lease is not None:
@@ -2781,6 +2828,7 @@ class PlotWidget(QWidget):
             return
         if self.matlab_save_thread is not None or not self.matlab_engine_manager.shutdown_finished:
             return
+        self._matlab_save_thread_contexts.clear()
         self._cleanup_complete = True
         self.shutdown_complete.emit()
         if self._pending_cleanup_widget_close:

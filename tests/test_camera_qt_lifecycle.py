@@ -727,3 +727,273 @@ def test_simulator_error_can_be_recovered_and_closed(qtbot):
     frame_thread = instance._frame_thread
     instance.close()
     assert frame_thread is not None and not frame_thread.is_alive() and not instance.is_streaming
+
+
+def test_camera_discovery_dialog_unavailable_copy_has_no_camera_extra(qtbot, monkeypatch):
+    """IOP-055: Unavailable Vimba copy must not refer to the removed camera extra."""
+    from ui import discovery_dialog as discovery_mod
+
+    monkeypatch.setattr(discovery_mod, "VIMBA_AVAILABLE", False)
+    dialog = discovery_mod.CameraDiscoveryDialog()
+    qtbot.addWidget(dialog)
+    item = dialog.table.item(0, 0)
+    assert item is not None
+    text = item.text()
+    assert "camera extra" not in text.lower()
+    assert "vimba x sdk" in text.lower()
+
+
+def test_camera_discovery_close_button_and_escape_cancel_and_retire_cleanly(qtbot, monkeypatch):
+    """IOP-006/QT-001: Close button and Escape must set _discovery_cancel_event and defer destruction."""
+    import threading
+
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QDialogButtonBox
+
+    from ui import discovery_dialog as discovery_mod
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def blocking_list(*, on_update=None, cancel_event=None):
+        entered.set()
+        release.wait(timeout=3.0)
+        return []
+
+    monkeypatch.setattr(discovery_mod, "VIMBA_AVAILABLE", True)
+    monkeypatch.setattr(discovery_mod.VimbaCam, "list_cameras", staticmethod(blocking_list))
+
+    dlg1 = discovery_mod.CameraDiscoveryDialog()
+    qtbot.addWidget(dlg1)
+    assert entered.wait(timeout=2.0)
+    box = dlg1.findChild(QDialogButtonBox)
+    assert box is not None
+    close_btn = box.button(QDialogButtonBox.StandardButton.Close)
+    assert close_btn is not None
+    close_btn.click()
+    assert dlg1._discovery_cancel_event.is_set()
+    assert dlg1.discovery_active
+    release.set()
+    qtbot.waitUntil(lambda: not dlg1.discovery_active, timeout=3000)
+
+    entered.clear()
+    release.clear()
+    dlg2 = discovery_mod.CameraDiscoveryDialog()
+    qtbot.addWidget(dlg2)
+    dlg2.show()
+    assert entered.wait(timeout=2.0)
+    QTest.keyClick(dlg2, Qt.Key.Key_Escape)
+    assert dlg2._discovery_cancel_event.is_set()
+    assert dlg2.discovery_active
+    release.set()
+    qtbot.waitUntil(lambda: not dlg2.discovery_active, timeout=3000)
+    qtbot.waitUntil(lambda: not dlg2.isVisible(), timeout=3000)
+
+
+def test_mainwindow_close_defers_vimba_exit_until_camera_discovery_finishes(qtbot, monkeypatch, tmp_path):
+    """IOP-006/QT-001: MainWindow must wait for camera discovery retirement before VmbSystem.__exit__."""
+    import threading
+
+    from PySide6.QtCore import QSettings
+
+    from app_settings import AppSettings
+    from config_model import AppConfig
+    from ui import discovery_dialog as discovery_mod
+    from ui import main_window as main_window_module
+    from ui import plot_widgets as plot_widgets_module
+
+    monkeypatch.setattr(main_window_module.MainWindow, "_begin_lazy_init", lambda _self: None)
+    monkeypatch.setattr(plot_widgets_module, "MATLAB_ENGINE_AVAILABLE", False)
+    settings = AppSettings(QSettings(str(tmp_path / "prefs.ini"), QSettings.Format.IniFormat))
+    window = main_window_module.MainWindow(AppConfig(instruments={"ct400_backend": "simulation"}), settings=settings)
+    qtbot.addWidget(window)
+
+    vmb_exited = threading.Event()
+    observed_exit_during_discovery: list[bool] = []
+    entered = threading.Event()
+    release = threading.Event()
+
+    class FakeVmb:
+        def __exit__(self, *_args):
+            vmb_exited.set()
+
+    def blocking_list(*, on_update=None, cancel_event=None):
+        entered.set()
+        release.wait(timeout=3.0)
+        observed_exit_during_discovery.append(vmb_exited.is_set())
+        return []
+
+    window.vmb_instance = FakeVmb()
+    monkeypatch.setattr(discovery_mod, "VIMBA_AVAILABLE", True)
+    monkeypatch.setattr(discovery_mod.VimbaCam, "list_cameras", staticmethod(blocking_list))
+
+    dialog = discovery_mod.CameraDiscoveryDialog(window)
+    assert entered.wait(timeout=2.0)
+    try:
+        assert window.close() is False
+        assert not window._shutdown_complete
+        assert not vmb_exited.is_set()
+        assert dialog._discovery_cancel_event.is_set()
+    finally:
+        release.set()
+
+    qtbot.waitUntil(lambda: window._shutdown_complete, timeout=3000)
+    assert observed_exit_during_discovery == [False]
+    assert vmb_exited.is_set()
+
+
+def test_show_camera_discovery_dialog_does_not_leak_dialog_children(qtbot, qapp, monkeypatch, tmp_path):
+    """IOP-006/ARCH-007 Pt 2: Repeated _show_camera_discovery_dialog() calls must deleteLater closed dialogs."""
+    from PySide6.QtCore import QCoreApplication, QEvent, QSettings
+
+    from app_settings import AppSettings
+    from config_model import AppConfig
+    from ui import discovery_dialog as discovery_mod
+    from ui import main_window as main_window_module
+    from ui import plot_widgets as plot_widgets_module
+
+    monkeypatch.setattr(main_window_module.MainWindow, "_begin_lazy_init", lambda _self: None)
+    monkeypatch.setattr(plot_widgets_module, "MATLAB_ENGINE_AVAILABLE", False)
+    settings = AppSettings(QSettings(str(tmp_path / "prefs.ini"), QSettings.Format.IniFormat))
+    window = main_window_module.MainWindow(AppConfig(instruments={"ct400_backend": "simulation"}), settings=settings)
+    qtbot.addWidget(window)
+    window.vmb_instance = object()
+
+    monkeypatch.setattr(discovery_mod, "VIMBA_AVAILABLE", True)
+    monkeypatch.setattr(discovery_mod.VimbaCam, "list_cameras", staticmethod(lambda **_kw: []))
+    monkeypatch.setattr(discovery_mod.CameraDiscoveryDialog, "exec", lambda self: (self.reject(), 0)[1])
+
+    for _ in range(3):
+        window._show_camera_discovery_dialog()
+
+    def _no_dialog_children():
+        qapp.processEvents()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        return len(window.findChildren(discovery_mod.CameraDiscoveryDialog)) == 0
+
+    qtbot.waitUntil(_no_dialog_children, timeout=3000)
+
+
+def test_camera_discovery_worker_destroys_only_on_gui_thread(qtbot, qapp, monkeypatch):
+    """BLIND-015: TaskRunner + retire_worker_on_thread_finish must destroy discovery workers strictly on GUI thread."""
+    import gc
+    import threading
+
+    from PySide6.QtCore import QCoreApplication, QEvent
+
+    from ui import discovery_dialog as discovery_mod
+
+    gui_tid = threading.get_ident()
+    bg_destroys = 0
+    gui_destroys = 0
+    orig_worker_cls = discovery_mod._CameraDiscoveryWorker
+
+    class TrackedWorker(orig_worker_cls):
+        def __del__(self):
+            nonlocal bg_destroys, gui_destroys
+            if threading.get_ident() == gui_tid:
+                gui_destroys += 1
+            else:
+                bg_destroys += 1
+
+    monkeypatch.setattr(discovery_mod, "VIMBA_AVAILABLE", True)
+    monkeypatch.setattr(discovery_mod, "_CameraDiscoveryWorker", TrackedWorker)
+
+    for _ in range(5):
+        entered = threading.Event()
+        release = threading.Event()
+        monkeypatch.setattr(
+            discovery_mod.VimbaCam,
+            "list_cameras",
+            staticmethod(
+                lambda *, on_update=None, cancel_event=None, e=entered, r=release: (e.set(), r.wait(1.0), [])[2]
+            ),
+        )
+        dlg = discovery_mod.CameraDiscoveryDialog()
+        qtbot.addWidget(dlg)
+        assert entered.wait(timeout=2.0)
+        dlg.reject()
+        release.set()
+        qtbot.waitUntil(lambda d=dlg: not d.discovery_active, timeout=3000)
+        dlg.close()
+        dlg.deleteLater()
+
+    def _all_destroyed():
+        qapp.processEvents()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        gc.collect()
+        return gui_destroys + bg_destroys >= 5
+
+    qtbot.waitUntil(_all_destroyed, timeout=3000)
+    assert bg_destroys == 0
+    assert gui_destroys >= 5
+
+
+def test_mainwindow_close_closes_idle_camera_discovery_dialog_and_blocks_post_close_refresh(
+    qtbot, monkeypatch, tmp_path
+):
+    """F-03: Open idle CameraDiscoveryDialog must close/disable on MainWindow close and block post-exit refresh."""
+    import threading
+
+    from PySide6.QtCore import QSettings
+
+    from app_settings import AppSettings
+    from config_model import AppConfig
+    from ui import discovery_dialog as discovery_mod
+    from ui import main_window as main_window_module
+    from ui import plot_widgets as plot_widgets_module
+
+    monkeypatch.setattr(main_window_module.MainWindow, "_begin_lazy_init", lambda _self: None)
+    monkeypatch.setattr(plot_widgets_module, "MATLAB_ENGINE_AVAILABLE", False)
+    settings = AppSettings(QSettings(str(tmp_path / "prefs.ini"), QSettings.Format.IniFormat))
+    window = main_window_module.MainWindow(AppConfig(instruments={"ct400_backend": "simulation"}), settings=settings)
+    qtbot.addWidget(window)
+
+    vmb_exited = threading.Event()
+    list_calls = 0
+    calls_after_exit: list[bool] = []
+
+    class FakeVmb:
+        def __exit__(self, *_args):
+            vmb_exited.set()
+
+    def quick_list(*, on_update=None, cancel_event=None):
+        nonlocal list_calls
+        list_calls += 1
+        if vmb_exited.is_set():
+            calls_after_exit.append(True)
+        if on_update is not None:
+            on_update([])
+        return []
+
+    window.vmb_instance = FakeVmb()
+    monkeypatch.setattr(discovery_mod, "VIMBA_AVAILABLE", True)
+    monkeypatch.setattr(discovery_mod.VimbaCam, "list_cameras", staticmethod(quick_list))
+
+    dialog = discovery_mod.CameraDiscoveryDialog(window)
+    dialog.show()
+    qtbot.waitUntil(lambda: not dialog.discovery_active and dialog.refresh_button.isEnabled(), timeout=3000)
+    assert dialog.isVisible()
+    assert list_calls == 1
+
+    window.close()
+    qtbot.waitUntil(lambda: window._shutdown_complete, timeout=3000)
+
+    assert vmb_exited.is_set()
+    assert not dialog.isVisible()
+    assert not dialog.refresh_button.isEnabled()
+    assert dialog._closing is True
+
+    dialog.refresh_button.click()
+    dialog.populate_table()
+    assert list_calls == 1
+    assert calls_after_exit == []
+    assert not dialog.discovery_active
+
+    late_dialog = discovery_mod.CameraDiscoveryDialog(window)
+    assert list_calls == 1
+    assert calls_after_exit == []
+    assert not late_dialog.discovery_active
+    assert not late_dialog.refresh_button.isEnabled()
+    late_dialog.deleteLater()
