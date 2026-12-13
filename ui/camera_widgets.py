@@ -282,7 +282,11 @@ class ParameterControl(QWidget):
         self.slider = QSlider(Qt.Orientation.Horizontal)
         self.slider.setRange(0, 1000)  # Always use a fixed high-resolution slider range
         self.edit = QLineEdit()
-        self.edit.setValidator(QtGui.QDoubleValidator(self.min_val, self.max_val, self.decimals))
+        validator = QtGui.QDoubleValidator(self.min_val, self.max_val, self.decimals, self.edit)
+        c_locale = QtCore.QLocale.c()
+        c_locale.setNumberOptions(QtCore.QLocale.NumberOption.RejectGroupSeparator)
+        validator.setLocale(c_locale)
+        self.edit.setValidator(validator)
         self.edit.setFixedWidth(70)
         layout.addWidget(self.label)
         layout.addWidget(self.slider)
@@ -356,7 +360,12 @@ class ParameterControl(QWidget):
     def _handle_edit_change(self):
         """Updates the slider when the line edit is finished and emits the new value."""
         try:
-            value = float(self.edit.text())
+            text = self.edit.text().strip()
+            if "," in text or "_" in text:
+                raise ValueError("Non-C-locale numeric input")
+            value = float(text)
+            if not math.isfinite(value):
+                raise ValueError("Non-finite numeric input")
             value = max(self.min_val, min(self.max_val, value))  # Clamp value
             self.edit.setText(f"{value:.{self.decimals}f}")
             self.slider.blockSignals(True)

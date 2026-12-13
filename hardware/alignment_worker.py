@@ -1,14 +1,27 @@
 # hardware/alignment_worker.py
 
+from __future__ import annotations
+
 import logging
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import numpy as np
 from PySide6.QtCore import QObject, QThread, Signal, Slot
 
 from hardware.ct400_types import Detector, Enable, LaserInput
-from hardware.interfaces import AbstractCT400
+from hardware.interfaces import AbstractCT400, CT400SafetyIssue, is_non_simulated_ct400
 from hardware.piezo import PiezoController
+from logic.laser_power import (
+    DEFAULT_MAX_WAVELENGTH_NM,
+    DEFAULT_MIN_WAVELENGTH_NM,
+    laser_power_to_mw,
+    resolve_safe_disable_parameters,
+    validate_wavelength_nm,
+)
+
+if TYPE_CHECKING:
+    from config_model import AppConfig
 
 logger = logging.getLogger("LabApp.AlignmentWorker")
 
@@ -74,6 +87,7 @@ class AlignmentWorker(QObject):
     error_occurred = Signal(str)
     mapping_progress = Signal(int, int)  # percentage, total_points
     mapping_finished = Signal(object, object, object)  # x_coords, y_coords, z_power_grid
+    safety_uncertain = Signal(object)
     operation_finished = Signal()
 
     def __init__(
@@ -81,26 +95,66 @@ class AlignmentWorker(QObject):
         ct400: AbstractCT400,
         piezo_left: PiezoController,
         piezo_right: PiezoController,
+        config: AppConfig | None = None,
     ):
         super().__init__()
         self.ct400 = ct400
         self.piezo_left = piezo_left
         self.piezo_right = piezo_right
+        self.config = config
         self._is_running = False
+        self.recovery_required = False
+        self._last_safety_issue: CT400SafetyIssue | None = None
 
     def begin_operation(self):
         """Mark an accepted UI operation active before its queued slot runs."""
         self._is_running = True
+        self.recovery_required = False
+        self._last_safety_issue = None
+
+    def safety_issue(self) -> CT400SafetyIssue | None:
+        """Return the unconfirmed laser-disable safety issue, if recovery is required."""
+        if not self.recovery_required or not is_non_simulated_ct400(self.ct400):
+            return None
+        return self._last_safety_issue
+
+    def clear_safety_issue(self) -> None:
+        """Clear unconfirmed laser-disable recovery state after explicit operator recovery."""
+        self.recovery_required = False
+        self._last_safety_issue = None
 
     def _finish_operation(self, settings: AlignmentSettings | MappingSettings):
         """Attempt selected-input cleanup before publishing operation completion."""
+        safety_issue: CT400SafetyIssue | None = None
+        disable_error: Exception | None = None
         try:
             self._shutdown_laser(settings)
         except Exception as exc:
+            disable_error = exc
             logger.exception("Alignment laser disable could not be confirmed.")
-            self.error_occurred.emit(f"Laser disable could not be confirmed for input {settings.input_port}: {exc}")
+            if is_non_simulated_ct400(self.ct400):
+                try:
+                    laser_input: LaserInput | None = LaserInput(settings.input_port)
+                except (TypeError, ValueError):
+                    laser_input = None
+                safety_issue = CT400SafetyIssue(
+                    device=self.ct400,
+                    laser_input=laser_input,
+                    reason=f"Auto-Alignment could not confirm completion of its final laser-disable command: {exc}",
+                    failed_stages=("alignment_laser_disable",),
+                    cleanup_failed=True,
+                    source="alignment",
+                )
         finally:
+            self._last_safety_issue = safety_issue
+            self.recovery_required = safety_issue is not None
             self._is_running = False
+            if safety_issue is not None:
+                self.safety_uncertain.emit(safety_issue)
+            if disable_error is not None:
+                self.error_occurred.emit(
+                    f"Laser disable could not be confirmed for input {settings.input_port}: {disable_error}"
+                )
             self.operation_finished.emit()
 
     @Slot(AlignmentSettings, SpiralSearchSettings)
@@ -244,34 +298,44 @@ class AlignmentWorker(QObject):
         self._is_running = False
 
     def _get_laser_power_mw(self, power: float, unit: str) -> float:
-        """Helper to convert power to mW."""
-        if unit.lower() == "dbm":
-            return 1.0 * (10 ** (power / 10.0))
-        return power
+        """Validate and convert laser power to bounded finite mW."""
+        return laser_power_to_mw(power, unit)
 
     def _prepare_laser(self, settings: AlignmentSettings | MappingSettings):
         """Turns the laser on with the specified settings."""
         logger.info("Worker preparing laser for operation...")
+        min_wl = self.config.scan_defaults.min_wavelength_nm if self.config is not None else DEFAULT_MIN_WAVELENGTH_NM
+        max_wl = self.config.scan_defaults.max_wavelength_nm if self.config is not None else DEFAULT_MAX_WAVELENGTH_NM
+        wavelength_nm = validate_wavelength_nm(
+            settings.laser_wavelength_nm,
+            min_wavelength_nm=min_wl,
+            max_wavelength_nm=max_wl,
+            field_name="Alignment laser wavelength",
+        )
         power_mw = self._get_laser_power_mw(settings.laser_power, settings.power_unit)
+        laser_input = LaserInput(settings.input_port)
         self.ct400.cmd_laser(
-            laser_input=LaserInput(settings.input_port),
+            laser_input=laser_input,
             enable=Enable.ENABLE,
-            wavelength=settings.laser_wavelength_nm,
+            wavelength=wavelength_nm,
             power=power_mw,
         )
         # Give the laser a moment to stabilize after enabling
         QThread.msleep(200)
-        logger.info(f"Laser enabled at {settings.laser_wavelength_nm} nm, {power_mw:.2f} mW.")
+        logger.info(f"Laser enabled at {wavelength_nm} nm, {power_mw:.2f} mW.")
 
     def _shutdown_laser(self, settings: AlignmentSettings | MappingSettings):
-        """Turns the laser off."""
+        """Turns the laser off using validated safe parking parameters."""
         logger.info("Worker shutting down laser...")
-        power_mw = self._get_laser_power_mw(settings.laser_power, settings.power_unit)
+        disable_params = resolve_safe_disable_parameters(
+            self.config.scan_defaults if self.config is not None else None,
+            active_wavelength_nm=settings.laser_wavelength_nm,
+        )
         self.ct400.cmd_laser(
             laser_input=LaserInput(settings.input_port),
             enable=Enable.DISABLE,
-            wavelength=settings.laser_wavelength_nm,
-            power=power_mw,  # Power/wavelength args are often required even for disable
+            wavelength=disable_params.wavelength_nm,
+            power=disable_params.power_mw,  # Power/wavelength args are often required even for disable
         )
         logger.info("Laser disabled.")
 

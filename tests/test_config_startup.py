@@ -125,3 +125,71 @@ def test_main_stops_on_config_validation_or_semantic_failure_before_window(
     assert app.main() == 1 and len(messages) == 1 and constructed_windows == []
     assert expected_title in messages[0][1] and str(config_path) in messages[0][-1]
     assert expected_msg in messages[0][-1] and unexpected_msg not in messages[0][-1]
+
+
+def test_is_simulation_smoke_config_rejects_physical_pm5020_edfa_and_piezo_bindings():
+    sim_template = AppConfig.from_ini_dict(app.load_raw_config_from_ini(Path("packaging/config.simulation.ini")))
+    assert app.is_simulation_smoke_config(sim_template) is True
+
+    base_instruments = {"ct400_backend": "simulation"}
+    for extra in (
+        {"pm5020_backend": "physical"},
+        {"edfa_backend": "physical"},
+        {"piezo_dll_path": "C:/vendor/MDT_COMMAND_LIB_x64.dll"},
+        {"piezo_left_serial": "COM3"},
+        {"piezo_right_serial": "COM4"},
+        {"piezo_left_usb_serial": "FTDI_LEFT"},
+        {"piezo_right_usb_serial": "FTDI_RIGHT"},
+    ):
+        hybrid = AppConfig.from_ini_dict({"Instruments": {**base_instruments, **extra}})
+        assert app.is_simulation_smoke_config(hybrid) is False, f"Expected smoke guard rejection for {extra}"
+
+
+def test_whitespace_piezo_bindings_aligned_between_smoke_guard_and_lazy_init():
+    from ui.main_window import MainWindow
+
+    cfg = AppConfig.from_ini_dict(
+        {
+            "Instruments": {
+                "ct400_backend": "simulation",
+                "piezo_dll_path": "   ",
+                "piezo_left_serial": "  ",
+                "piezo_right_serial": "\t",
+                "piezo_left_usb_serial": " ",
+                "piezo_right_usb_serial": " ",
+            }
+        }
+    )
+    assert cfg.instruments.piezo_dll_path == ""
+    assert cfg.instruments.piezo_left_serial == ""
+    assert app.is_simulation_smoke_config(cfg) is True
+
+    calls: list[str] = []
+
+    class DummyWindow:
+        _shutdown_requested = False
+        _lazy_init_started = False
+        config = cfg
+
+        def _init_piezos_lazy(self) -> None:
+            calls.append("_init_piezos_lazy")
+
+        def _init_ct400_lazy(self) -> None:
+            calls.append("_init_ct400_lazy")
+
+        def _start_vimbasystem(self) -> None:
+            calls.append("_start_vimbasystem")
+
+        def _init_cameras_lazy(self) -> None:
+            calls.append("_init_cameras_lazy")
+
+    MainWindow._begin_lazy_init(DummyWindow())  # type: ignore[arg-type]
+    assert "_init_piezos_lazy" not in calls
+
+    # Even if mutated in-memory to whitespace after validation, smoke guard fails closed
+    # and _begin_lazy_init still refuses to launch piezo discovery.
+    cfg.instruments.piezo_left_serial = "   "
+    assert app.is_simulation_smoke_config(cfg) is False
+    calls.clear()
+    MainWindow._begin_lazy_init(DummyWindow())  # type: ignore[arg-type]
+    assert "_init_piezos_lazy" not in calls

@@ -115,16 +115,16 @@ def test_mainwindow_scan_updates_real_plot_while_camera_frames_continue(qtbot, m
     try:
         assert "SIMULATED" in window.ct400_status_label.text() and "[SIMULATED]" in camera_panel.title_label.text()
         control.motor_speed.setText("7")
-        control.laser_power.setText("3")
         control.power_unit.setCurrentText("dBm")
+        control.laser_power.setText("3")
         set_scan_calls = []
         original_set_scan = dummy.set_scan
         dummy.set_scan = lambda *a: (set_scan_calls.append(a), original_set_scan(*a))[1]
         _start_scan_during_stream(qtbot, window, frame_spy)
         control.resolution.setText("999")
         control.motor_speed.setText("99")
-        control.laser_power.setText("42")
         control.power_unit.setCurrentText("mW")
+        control.laser_power.setText("42")
         assert not dialog_messages and dummy._is_scanning
         assert np.isclose(dummy._scan_min_wavelength, 1550.0) and np.isclose(dummy._scan_max_wavelength, 1550.004)
         assert dummy._sampling_resolution_pm == 1

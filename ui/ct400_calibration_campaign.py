@@ -8,7 +8,6 @@ which retains the normal scan worker, ownership and cleanup lifecycle.
 from __future__ import annotations
 
 import logging
-import math
 import os
 import tempfile
 from dataclasses import asdict
@@ -37,6 +36,7 @@ from logic.ct400_calibration import (
     append_calibration_record,
     build_calibration_matrix,
 )
+from logic.laser_power import validate_laser_power_mw
 
 logger = logging.getLogger("LabApp.ct400_calibration_campaign")
 
@@ -70,7 +70,10 @@ class CT400SupervisedCampaignDialog(QDialog):
         self.state = "ready"
         self._stop_requested = False
         self._close_after_stop = False
+        self._in_close_deferral = False
+        self._closing_or_closed = False
         self._shutdown_requested = False
+        self._resume_window_close_on_finish = False
         self._speed_checkpoint_approved: float | None = None
 
         self.setWindowTitle("CT400 ETA Campaign — Operator Supervised")
@@ -144,11 +147,26 @@ class CT400SupervisedCampaignDialog(QDialog):
     def active(self) -> bool:
         return self._owns_panel
 
+    def _is_closing_or_shutting_down(self) -> bool:
+        return bool(
+            self._shutdown_requested
+            or self._close_after_stop
+            or self._closing_or_closed
+            or getattr(self.window, "_shutdown_requested", False)
+            or getattr(self.window, "_shutdown_complete", False)
+            or getattr(self.window, "_pending_init_close", False)
+            or getattr(self.window, "_pending_ct400_operation_close", False)
+        )
+
     def _physical_ready(self, required_speed: float) -> bool:
-        """Fail closed on loss of connection, device identity, speed or input."""
+        """Fail closed on shutdown, loss of connection, handle, device identity, speed or input."""
+        if self._is_closing_or_shutting_down():
+            return False
         window = self.window
         device = window.ct400_device
         if not isinstance(device, CT400):
+            return False
+        if getattr(device, "handle", None) is None:
             return False
         if self._device is not None and device is not self._device:
             return False
@@ -176,6 +194,8 @@ class CT400SupervisedCampaignDialog(QDialog):
         return window._ct400_connected_laser_input is selected_input
 
     def _validate_preflight(self) -> None:
+        if self._is_closing_or_shutting_down():
+            raise ValueError("Application shutdown is pending")
         if not self.confirm_safe.isChecked():
             raise ValueError("Operator must confirm physical laboratory readiness")
         if not self._physical_ready(self.runs[self.next_index].speed_block_nm_s):
@@ -186,9 +206,7 @@ class CT400SupervisedCampaignDialog(QDialog):
             raise ValueError("The configured laser wavelength limits do not cover the campaign")
         if self.window._pending_init_close or self.window._pending_ct400_operation_close:
             raise ValueError("Application shutdown is pending")
-        power = self.panel._get_laser_power_mw()
-        if not math.isfinite(power) or power <= 0:
-            raise ValueError("Laser power must be a positive finite value")
+        power = validate_laser_power_mw(self.panel._get_laser_power_mw())
         directory = Path(self.export_directory.text().strip())
         if not str(self.export_directory.text()).strip():
             raise ValueError("An export directory is required")
@@ -219,7 +237,7 @@ class CT400SupervisedCampaignDialog(QDialog):
         self._device = self.window.ct400_device
 
     def _start(self) -> None:
-        if self.state != "ready":
+        if self.state != "ready" or self._is_closing_or_shutting_down():
             return
         try:
             self._validate_preflight()
@@ -237,6 +255,18 @@ class CT400SupervisedCampaignDialog(QDialog):
             QMessageBox.StandardButton.No,
         )
         if question != QMessageBox.StandardButton.Yes:
+            return
+        # Re-check campaign state, shutdown flags, and live CT400 handle after the modal
+        # confirmation returns: request_shutdown() or MainWindow.close() may have fired while open.
+        if (
+            self.state != "ready"
+            or self._stop_requested
+            or self._is_closing_or_shutting_down()
+            or not self.confirm_safe.isChecked()
+            or not self._physical_ready(self.runs[self.next_index].speed_block_nm_s)
+        ):
+            if self.state == "ready":
+                self._status("Campaign start cancelled: shutdown requested or CT400 is no longer ready.")
             return
         self._original_fields = {
             "start": self.panel.initial_wl.text(),
@@ -270,7 +300,13 @@ class CT400SupervisedCampaignDialog(QDialog):
         self._dispatch_next()
 
     def _dispatch_next(self) -> None:
-        if self.state != "running" or not self._owns_panel or self.active_run is not None:
+        if (
+            self.state != "running"
+            or not self._owns_panel
+            or self.active_run is not None
+            or self._stop_requested
+            or self._is_closing_or_shutting_down()
+        ):
             return
         if not self.confirm_safe.isChecked():
             self.state = "paused"
@@ -299,7 +335,7 @@ class CT400SupervisedCampaignDialog(QDialog):
             if self.state == "failed":
                 return
             self.next_index += 1
-            QTimer.singleShot(0, self._dispatch_next)
+            QTimer.singleShot(0, self, self._dispatch_next)
             return
         self.active_run = run
         self._timing = None
@@ -314,6 +350,8 @@ class CT400SupervisedCampaignDialog(QDialog):
                 self.panel._stop_scan(cancelled=True)
                 self._status(f"Dispatch failed after worker creation; Stop requested: {exc}")
             else:
+                self.active_run = None
+                self._timing = None
                 self._finish("failed", f"Scan dispatch failed before worker ownership: {exc}")
 
     def _receive_timing(self, summary: object) -> None:
@@ -330,7 +368,7 @@ class CT400SupervisedCampaignDialog(QDialog):
             return
         # A queued callback on the GUI thread checks ownership after the panel
         # has cleaned up its worker and MainWindow has released CT400 SCANNING.
-        QTimer.singleShot(0, self._finalize_active_run)
+        QTimer.singleShot(0, self, self._finalize_active_run)
 
     def _finalize_active_run(self) -> None:
         run = self.active_run
@@ -343,7 +381,7 @@ class CT400SupervisedCampaignDialog(QDialog):
         ):
             self._stop_requested = True
             self._status("Waiting for CT400 worker cleanup/operation ownership")
-            QTimer.singleShot(100, self._finalize_active_run)
+            QTimer.singleShot(100, self, self._finalize_active_run)
             return
         summary = self._timing
         if summary is None or summary.get("scan_id") != run.run_id:
@@ -419,7 +457,12 @@ class CT400SupervisedCampaignDialog(QDialog):
             self._finish("failed", f"Journal write failed; inspect JSONL before any new scan: {exc}")
 
     def _continue(self) -> None:
-        if self.state != "paused" or self.active_run is not None:
+        if (
+            self.state != "paused"
+            or self.active_run is not None
+            or self._stop_requested
+            or self._is_closing_or_shutting_down()
+        ):
             return
         if not self.confirm_safe.isChecked():
             self._status("Reconfirm the approved optical setup before continuing")
@@ -437,7 +480,7 @@ class CT400SupervisedCampaignDialog(QDialog):
         self._refresh_controls()
 
     def _stop(self) -> None:
-        if self.state in ("completed", "failed", "stopped"):
+        if self.state in ("stopping", "completed", "failed", "stopped"):
             return
         self._next_timer.stop()
         self._stop_requested = True
@@ -454,10 +497,14 @@ class CT400SupervisedCampaignDialog(QDialog):
         if self._shutdown_requested:
             return
         self._shutdown_requested = True
+        self._close_after_stop = True
+        self._resume_window_close_on_finish = self._owns_panel
         self._stop()
+        if not self._owns_panel and not self._closing_or_closed:
+            self.close()
 
     def _prepare_initial_connect_speed(self) -> None:
-        if self.state != "ready":
+        if self.state != "ready" or self._is_closing_or_shutting_down():
             return
         if (
             self.window._ct400_operation_state.name != "IDLE"
@@ -476,12 +523,22 @@ class CT400SupervisedCampaignDialog(QDialog):
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
-        if answer == QMessageBox.StandardButton.Yes:
-            self.window.config.scan_defaults.speed_nm_s = 10
-            self._status("Next Connect configured to 10 nm/s, not instrument readback. Connect normally.")
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        if (
+            self.state != "ready"
+            or self._is_closing_or_shutting_down()
+            or self.window._ct400_operation_state.name != "IDLE"
+            or self.window._ct400_connected_laser_input is not None
+            or self.window._ct400_connection_configured
+            or self.window._ct400_scan_state_uncertain
+        ):
+            return
+        self.window.config.scan_defaults.speed_nm_s = 10
+        self._status("Next Connect configured to 10 nm/s, not instrument readback. Connect normally.")
 
     def _prepare_next_connect_speed(self) -> None:
-        if self.state != "checkpoint":
+        if self.state != "checkpoint" or self._stop_requested or self._is_closing_or_shutting_down():
             return
         if (
             self.window._ct400_operation_state.name != "IDLE"
@@ -503,11 +560,24 @@ class CT400SupervisedCampaignDialog(QDialog):
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
+        if (
+            self.state != "checkpoint"
+            or self._stop_requested
+            or self._is_closing_or_shutting_down()
+            or self.window._ct400_operation_state.name != "IDLE"
+            or self.window._ct400_connected_laser_input is not None
+            or self.window._ct400_connection_configured
+            or self.window._ct400_scan_state_uncertain
+            or self.window._ct400_recovery_disconnect_completed
+        ):
+            return
         self.window.config.scan_defaults.speed_nm_s = 5
         self._status("Next Connect configured to 5 nm/s (not instrument readback). Use normal Connect, then confirm.")
 
     def _acknowledge_speed_checkpoint(self) -> None:
-        if self.state != "checkpoint" or not self.confirm_safe.isChecked():
+        if self.state != "checkpoint" or self._stop_requested or self._is_closing_or_shutting_down():
+            return
+        if not self.confirm_safe.isChecked():
             self._status("Fresh operator optical safety confirmation required for the new speed block")
             return
         run = self.runs[self.next_index]
@@ -524,6 +594,14 @@ class CT400SupervisedCampaignDialog(QDialog):
             QMessageBox.StandardButton.No,
         )
         if answer != QMessageBox.StandardButton.Yes:
+            return
+        if (
+            self.state != "checkpoint"
+            or self._stop_requested
+            or self._is_closing_or_shutting_down()
+            or not self.confirm_safe.isChecked()
+            or not self._physical_ready(run.speed_block_nm_s)
+        ):
             return
         self._speed_checkpoint_approved = run.speed_block_nm_s
         self.state = "running"
@@ -542,15 +620,24 @@ class CT400SupervisedCampaignDialog(QDialog):
             self.window.histogram_control.set_calibration_blocked(False)
             self._owns_panel = False
             self._restore_fields()
+        if not self._owns_panel:
+            self.active_run = None
+            self._timing = None
         self._status(
             f"Campaign {state}: {self.next_index}/{len(self.runs)} results recorded. "
             f"{reason} Files: {self.export_directory.text()}"
         )
         self._refresh_controls()
-        if self._close_after_stop and not self._owns_panel:
-            QTimer.singleShot(0, self.close)
-        if self._shutdown_requested and not self._owns_panel:
-            QTimer.singleShot(0, self.window.close)
+        if (
+            self._close_after_stop
+            and not self._owns_panel
+            and not self._closing_or_closed
+            and not self._in_close_deferral
+        ):
+            self.close()
+        if self._resume_window_close_on_finish and not self._owns_panel:
+            self._resume_window_close_on_finish = False
+            QTimer.singleShot(0, self.window, self.window.close)
 
     def _restore_fields(self) -> None:
         fields = self._original_fields
@@ -560,8 +647,7 @@ class CT400SupervisedCampaignDialog(QDialog):
         self.panel.final_wl.setText(fields["end"])
         self.panel.resolution.setText(fields["resolution"])
         self.panel.motor_speed.setText(fields["speed"])
-        self.panel.laser_power.setText(fields["power"])
-        self.panel.power_unit.setCurrentText(fields["power_unit"])
+        self.panel.set_laser_power_input(fields["power"], fields["power_unit"])
         index = self.panel.input_port.findData(fields["input_port"])
         if index >= 0:
             self.panel.input_port.setCurrentIndex(index)
@@ -573,22 +659,50 @@ class CT400SupervisedCampaignDialog(QDialog):
         logger.info("CT400 calibration: %s", message)
 
     def _refresh_controls(self, *_args) -> None:
-        self.start_button.setEnabled(self.state == "ready" and self.confirm_safe.isChecked())
-        self.continue_button.setEnabled(self.state == "paused" and self.confirm_safe.isChecked())
-        self.pause_button.setEnabled(self.state in ("running", "in_run"))
-        self.stop_button.setEnabled(self.state not in ("ready", "completed", "failed", "stopped"))
-        self.prepare_initial_speed_button.setEnabled(self.state == "ready")
-        self.prepare_speed_button.setEnabled(self.state == "checkpoint")
-        self.ack_speed_button.setEnabled(self.state == "checkpoint" and self.confirm_safe.isChecked())
-        self.export_directory.setEnabled(self.state == "ready")
-        self.confirm_extra.setEnabled(self.state == "ready")
-        self.auto_next.setEnabled(self.state not in ("in_run", "stopping", "completed", "failed", "stopped"))
+        closing = self._is_closing_or_shutting_down()
+        self.start_button.setEnabled(not closing and self.state == "ready" and self.confirm_safe.isChecked())
+        self.continue_button.setEnabled(not closing and self.state == "paused" and self.confirm_safe.isChecked())
+        self.pause_button.setEnabled(not closing and self.state in ("running", "in_run"))
+        self.stop_button.setEnabled(self.state not in ("ready", "stopping", "completed", "failed", "stopped"))
+        self.prepare_initial_speed_button.setEnabled(not closing and self.state == "ready")
+        self.prepare_speed_button.setEnabled(not closing and self.state == "checkpoint")
+        self.ack_speed_button.setEnabled(not closing and self.state == "checkpoint" and self.confirm_safe.isChecked())
+        self.export_directory.setEnabled(not closing and self.state == "ready")
+        self.confirm_extra.setEnabled(not closing and self.state == "ready")
+        self.auto_next.setEnabled(
+            not closing and self.state not in ("in_run", "stopping", "completed", "failed", "stopped")
+        )
 
-    def closeEvent(self, event: QCloseEvent) -> None:
-        if self._owns_panel:
-            event.ignore()
-            self._close_after_stop = True
+    def _defer_close_for_owned_panel(self) -> bool:
+        """Abort any active campaign and keep the dialog alive until CT400 ownership releases."""
+        if not self._owns_panel:
+            return False
+        self._close_after_stop = True
+        self._in_close_deferral = True
+        try:
             self._stop()
+        finally:
+            self._in_close_deferral = False
+        return self._owns_panel
+
+    def reject(self) -> None:
+        if self._defer_close_for_owned_panel():
             return
         self._next_timer.stop()
+        self._closing_or_closed = True
+        super().reject()
+
+    def done(self, result: int) -> None:
+        if self._defer_close_for_owned_panel():
+            return
+        self._next_timer.stop()
+        self._closing_or_closed = True
+        super().done(result)
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if self._defer_close_for_owned_panel():
+            event.ignore()
+            return
+        self._next_timer.stop()
+        self._closing_or_closed = True
         super().closeEvent(event)

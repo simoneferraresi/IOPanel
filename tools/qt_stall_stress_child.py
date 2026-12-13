@@ -8,6 +8,7 @@ import sys
 import time
 import traceback
 from pathlib import Path
+from typing import Any
 
 import shiboken6
 from PySide6.QtCore import QCoreApplication, QEvent, QSettings
@@ -27,8 +28,39 @@ def _config() -> AppConfig:
     return AppConfig.from_ini_dict(app.load_raw_config_from_ini(config_path))
 
 
+CLOSE_DRAIN_TIMEOUT_S = 5.0
+
+
 def _emit(event: str, **fields: object) -> None:
     print(json.dumps({"event": event, "monotonic": time.monotonic(), **fields}), flush=True)
+
+
+def _has_active_init_tasks(window: Any) -> bool:
+    """Return True if any still-valid init task worker QThread is running."""
+    for task in getattr(window, "_init_tasks", ()):
+        thread = getattr(task, "worker_thread", None)
+        if thread is not None and shiboken6.isValid(thread) and thread.isRunning():
+            return True
+    return False
+
+
+def _drain_window_close(window: Any, app_instance: Any, *, timeout_s: float = CLOSE_DRAIN_TIMEOUT_S) -> bool:
+    """Close the window and pump Qt events until async workers and shutdown complete."""
+    if not shiboken6.isValid(window):
+        return True
+    window.close()
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        app_instance.processEvents()
+        if not shiboken6.isValid(window):
+            return True
+        if not _has_active_init_tasks(window) and getattr(window, "_shutdown_complete", False):
+            return True
+        time.sleep(0.01)
+    app_instance.processEvents()
+    if not shiboken6.isValid(window):
+        return True
+    return not _has_active_init_tasks(window) and bool(getattr(window, "_shutdown_complete", False))
 
 
 def main() -> int:
@@ -66,15 +98,8 @@ def main() -> int:
             assert isinstance(window.ct400_device, DummyCT400), "safe DummyCT400 initialization did not complete"
             assert window.piezo_left is None and window.piezo_right is None, "unexpected piezo initialization"
             assert not window.vmb_instance, "unexpected Vimba system initialization"
-            window.close()
-            deadline = time.monotonic() + 5
-            while time.monotonic() < deadline:
-                app_instance.processEvents()
-                active = [task for task in window._init_tasks if task.worker_thread.isRunning()]
-                if not active and window._shutdown_complete:
-                    break
-                time.sleep(0.01)
-            if any(task.worker_thread.isRunning() for task in window._init_tasks):
+            _drain_window_close(window, app_instance, timeout_s=CLOSE_DRAIN_TIMEOUT_S)
+            if _has_active_init_tasks(window):
                 raise AssertionError("initialization task remained active after close")
             assert window._shutdown_complete, "window did not finish asynchronous shutdown"
             window.deleteLater()
@@ -83,8 +108,16 @@ def main() -> int:
             _emit("cycle_completed", cycle=cycle)
         except Exception as exc:  # noqa: BLE001 - retain the failure and shut down this diagnostic cycle.
             _emit("cycle_failed", cycle=cycle, error=repr(exc), traceback=traceback.format_exc())
-            if window is not None:
-                window.close()
+            if window is not None and shiboken6.isValid(window):
+                try:
+                    closed = _drain_window_close(window, app_instance, timeout_s=CLOSE_DRAIN_TIMEOUT_S)
+                    if closed and shiboken6.isValid(window):
+                        delete_later = getattr(window, "deleteLater", None)
+                        if callable(delete_later):
+                            delete_later()
+                        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+                except Exception as cleanup_exc:  # noqa: BLE001 - preserve original failure exit code.
+                    _emit("cycle_cleanup_failed", cycle=cycle, error=repr(cleanup_exc))
             return 1
 
     _emit("stress_completed", cycles=cycles)

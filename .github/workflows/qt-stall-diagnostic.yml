@@ -55,6 +55,12 @@ jobs:
         uses: actions/upload-artifact@v7.0.2
         with:
           name: qt-stall-${{ github.run_id }}-${{ github.run_attempt }}
-          path: qt-stall-artifacts/
+          # Process memory dumps contain in-memory data and are NOT uploaded.
+          path: |
+            qt-stall-artifacts/manifest.json
+            qt-stall-artifacts/progress.jsonl
+            qt-stall-artifacts/pytest.stdout.log
+            qt-stall-artifacts/pytest.stderr.log
+            !qt-stall-artifacts/**/*.dmp
           if-no-files-found: error
           retention-days: 30

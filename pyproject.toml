@@ -99,6 +99,7 @@ include = [
     "hardware/edfa_gpib.py",
     "hardware/ipg_ead2kc.py",
     "logic/edfa_monitor.py",
+    "logic/laser_power.py",
     "logic/trigger_sync_alignment.py",
     "logic/device_lease_registry.py",
     "logic/simulated_synchronized_acquisition.py",

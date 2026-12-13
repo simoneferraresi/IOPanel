@@ -6,6 +6,7 @@ import argparse
 import ctypes
 import datetime as dt
 import json
+import logging
 import os
 import re
 import subprocess
@@ -21,6 +22,13 @@ if __package__ in {None, ""}:
         sys.path.insert(0, _repo_root)
 
 from tools.ci_pytest_partition import FATAL_QT_STDERR_TOKENS, GROUPS
+
+logger = logging.getLogger(__name__)
+
+_TH32CS_SNAPPROCESS = 0x00000002
+_PROCESS_TERMINATE = 0x0001
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_SYNCHRONIZE = 0x00100000
 
 PROCESS_QUERY = r"""
 $ErrorActionPreference = 'Stop'
@@ -99,26 +107,199 @@ def _native_pytest_identity(pid: int, launcher: dict[str, Any]) -> tuple[int, di
     return candidates[0] if candidates else (pid, launcher)
 
 
+def _windows_process_creation_time(kernel: Any, pid: int) -> int | None:
+    """Return a Windows process creation FILETIME as an int, or None if inaccessible."""
+    from ctypes import wintypes
+
+    handle = kernel.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return None
+    try:
+        creation = wintypes.FILETIME()
+        exit_time = wintypes.FILETIME()
+        kernel_time = wintypes.FILETIME()
+        user_time = wintypes.FILETIME()
+        if not kernel.GetProcessTimes(
+            handle,
+            ctypes.byref(creation),
+            ctypes.byref(exit_time),
+            ctypes.byref(kernel_time),
+            ctypes.byref(user_time),
+        ):
+            return None
+        return (creation.dwHighDateTime << 32) | creation.dwLowDateTime
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def _windows_kernel32() -> Any:
+    """Configure kernel32 prototypes for Windows process-tree fallback termination."""
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.GetProcessTimes.restype = wintypes.BOOL
+    kernel.GetProcessTimes.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+    ]
+    kernel.TerminateProcess.restype = wintypes.BOOL
+    kernel.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel.WaitForSingleObject.restype = wintypes.DWORD
+    kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    return kernel
+
+
+def _snapshot_windows_descendants(root_pid: int) -> tuple[list[int], int | None]:
+    """Capture descendant PIDs of root_pid via Toolhelp32 while root_pid is still live."""
+    if os.name != "nt":
+        return [], None
+    from ctypes import wintypes
+
+    class _ProcessEntry32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", wintypes.LONG),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    kernel = _windows_kernel32()
+    kernel.Process32FirstW.restype = wintypes.BOOL
+    kernel.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ProcessEntry32W)]
+    kernel.Process32NextW.restype = wintypes.BOOL
+    kernel.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ProcessEntry32W)]
+
+    invalid_handle = wintypes.HANDLE(-1).value
+    snapshot = kernel.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
+    if not snapshot or snapshot == invalid_handle:
+        return [], None
+
+    children_by_parent: dict[int, list[int]] = {}
+    try:
+        entry = _ProcessEntry32W()
+        entry.dwSize = ctypes.sizeof(_ProcessEntry32W)
+        has_entry = kernel.Process32FirstW(snapshot, ctypes.byref(entry))
+        while has_entry:
+            children_by_parent.setdefault(int(entry.th32ParentProcessID), []).append(int(entry.th32ProcessID))
+            has_entry = kernel.Process32NextW(snapshot, ctypes.byref(entry))
+    finally:
+        kernel.CloseHandle(snapshot)
+
+    current_pid = os.getpid()
+    descendants: list[int] = []
+    queue = [root_pid]
+    seen = {root_pid, current_pid}
+    while queue:
+        parent_pid = queue.pop(0)
+        for child_pid in children_by_parent.get(parent_pid, ()):
+            if child_pid not in seen:
+                seen.add(child_pid)
+                descendants.append(child_pid)
+                queue.append(child_pid)
+    root_creation_time = _windows_process_creation_time(kernel, root_pid) if descendants else None
+    return descendants, root_creation_time
+
+
+def _terminate_windows_pids(pids: list[int], root_creation_time: int | None) -> None:
+    """Terminate snapshotted Windows descendant PIDs bottom-up with creation-time guarding."""
+    if os.name != "nt" or not pids:
+        return
+    kernel = _windows_kernel32()
+    current_pid = os.getpid()
+    for pid in reversed(pids):
+        if pid == current_pid:
+            continue
+        if root_creation_time is not None:
+            desc_creation = _windows_process_creation_time(kernel, pid)
+            if desc_creation is not None and desc_creation < root_creation_time:
+                continue
+        handle = kernel.OpenProcess(_PROCESS_TERMINATE | _SYNCHRONIZE, False, pid)
+        if not handle:
+            continue
+        try:
+            kernel.TerminateProcess(handle, 1)
+            kernel.WaitForSingleObject(handle, 5000)
+        finally:
+            kernel.CloseHandle(handle)
+
+
 def _terminate_process_tree(process: subprocess.Popen[bytes]) -> None:
     """A venv launcher is not the interpreter: reap its descendants as well."""
     if process.poll() is not None:
         return
     if os.name == "nt":
+        descendants: list[int] = []
+        root_creation_time: int | None = None
+        try:
+            descendants, root_creation_time = _snapshot_windows_descendants(process.pid)
+        except OSError as exc:
+            logger.warning("Failed to snapshot Windows descendants for PID %s: %r", process.pid, exc)
+
+        taskkill_failure: str | None = None
         try:
             result = subprocess.run(
                 ["taskkill.exe", "/PID", str(process.pid), "/T", "/F"],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 timeout=10,
                 check=False,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
-            taskkill_failed = result.returncode != 0
-        except (OSError, subprocess.TimeoutExpired):
-            taskkill_failed = True
-        if taskkill_failed and process.poll() is None:
-            process.kill()
+            if result.returncode:
+                stderr_text = _decode_tool_output(result.stderr).strip()
+                taskkill_failure = f"returncode={result.returncode}" + (f" ({stderr_text})" if stderr_text else "")
+        except (OSError, subprocess.SubprocessError) as exc:
+            taskkill_failure = repr(exc)
+
+        if taskkill_failure is not None:
+            logger.warning(
+                "taskkill.exe failed for PID %s (%s); falling back to process.kill() and Win32 descendant cleanup",
+                process.pid,
+                taskkill_failure,
+            )
+            if process.poll() is None:
+                try:
+                    late_descendants, late_creation_time = _snapshot_windows_descendants(process.pid)
+                    if root_creation_time is None:
+                        root_creation_time = late_creation_time
+                    seen = set(descendants)
+                    for pid in late_descendants:
+                        if pid not in seen:
+                            seen.add(pid)
+                            descendants.append(pid)
+                except OSError as exc:
+                    logger.warning("Failed to refresh Windows descendants for PID %s: %r", process.pid, exc)
+                try:
+                    process.kill()
+                except OSError:
+                    if process.poll() is None:
+                        raise
+            try:
+                _terminate_windows_pids(descendants, root_creation_time)
+            except OSError as exc:
+                logger.warning("Failed to terminate Windows descendants for PID %s: %r", process.pid, exc)
     else:
         process.terminate()
+        try:
+            process.wait(timeout=10)
+            return
+        except subprocess.TimeoutExpired:
+            process.kill()
     process.wait(timeout=10)
 
 
@@ -318,6 +499,7 @@ def supervise(
     last_progress: str | None = None
     timed_out = False
     process: subprocess.Popen[bytes] | None = None
+    returncode = 2
     try:
         with stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:
             process = subprocess.Popen(command, cwd=Path.cwd(), env=env, stdout=stdout, stderr=stderr)
@@ -379,46 +561,57 @@ def supervise(
             returncode = process.wait(timeout=10)
     except BaseException:  # noqa: BLE001 - terminate the child even when the supervisor is interrupted.
         manifest["supervisor_error"] = traceback.format_exc()
+        returncode = 2
+    finally:
         if process is not None and process.poll() is None:
             try:
                 _terminate_process_tree(process)
-            except Exception as cleanup_exc:  # noqa: BLE001
-                manifest["termination_error"] = repr(cleanup_exc)
-        returncode = 2
-    stdout_offset, lines = _tail(stdout_path, stdout_offset)
-    stderr_offset, err_lines = _tail(stderr_path, stderr_offset)
-    if lines or err_lines:
-        with progress_path.open("a", encoding="utf-8") as progress:
-            for line in lines:
-                progress.write(json.dumps({"stream": "stdout", "line": line}) + "\n")
-                last_progress = line
-                if _is_progress_event_line(line):
-                    progress_count += 1
-            for line in err_lines:
-                progress.write(json.dumps({"stream": "stderr", "line": line}) + "\n")
-    qt_lifecycle_errors: list[str] = []
-    for log_file in (stderr_path, stdout_path):
-        if log_file.is_file():
-            for raw_line in log_file.read_text(encoding="utf-8", errors="replace").splitlines():
-                if any(token in raw_line for token in FATAL_QT_STDERR_TOKENS):
-                    qt_lifecycle_errors.append(raw_line.strip())
-    if qt_lifecycle_errors:
-        manifest["qt_lifecycle_stderr_errors"] = qt_lifecycle_errors
-        if returncode == 0:
-            returncode = 1
-    manifest.update(
-        {
-            "finished_utc": dt.datetime.now(dt.UTC).isoformat(),
-            "returncode": returncode,
-            "timed_out": timed_out,
-            "last_progress": last_progress,
-            "progress_events": progress_count,
-            "stack_capture": capture,
-            "stdout_path": str(stdout_path),
-            "stderr_path": str(stderr_path),
-        }
-    )
-    _write_json(output / "manifest.json", manifest)
+            except BaseException as cleanup_exc:  # noqa: BLE001 - always write manifest even if teardown fails.
+                logger.warning("Failed to terminate supervised process %s during cleanup: %r", process.pid, cleanup_exc)
+                manifest["cleanup_error"] = repr(cleanup_exc)
+                if "supervisor_error" not in manifest:
+                    manifest["supervisor_error"] = traceback.format_exc()
+                    returncode = 2
+        if stdout_path.is_file():
+            stdout_offset, lines = _tail(stdout_path, stdout_offset)
+        else:
+            lines = []
+        if stderr_path.is_file():
+            stderr_offset, err_lines = _tail(stderr_path, stderr_offset)
+        else:
+            err_lines = []
+        if lines or err_lines:
+            with progress_path.open("a", encoding="utf-8") as progress:
+                for line in lines:
+                    progress.write(json.dumps({"stream": "stdout", "line": line}) + "\n")
+                    last_progress = line
+                    if _is_progress_event_line(line):
+                        progress_count += 1
+                for line in err_lines:
+                    progress.write(json.dumps({"stream": "stderr", "line": line}) + "\n")
+        qt_lifecycle_errors: list[str] = []
+        for log_file in (stderr_path, stdout_path):
+            if log_file.is_file():
+                for raw_line in log_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if any(token in raw_line for token in FATAL_QT_STDERR_TOKENS):
+                        qt_lifecycle_errors.append(raw_line.strip())
+        if qt_lifecycle_errors:
+            manifest["qt_lifecycle_stderr_errors"] = qt_lifecycle_errors
+            if returncode == 0:
+                returncode = 1
+        manifest.update(
+            {
+                "finished_utc": dt.datetime.now(dt.UTC).isoformat(),
+                "returncode": returncode,
+                "timed_out": timed_out,
+                "last_progress": last_progress,
+                "progress_events": progress_count,
+                "stack_capture": capture,
+                "stdout_path": str(stdout_path),
+                "stderr_path": str(stderr_path),
+            }
+        )
+        _write_json(output / "manifest.json", manifest)
     if suite:
         print(
             f"Supervised pytest suite: returncode={returncode} timed_out={timed_out} "
