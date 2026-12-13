@@ -11,7 +11,13 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
-import PyInstaller
+
+def _pyinstaller_version() -> str | None:
+    try:
+        import PyInstaller
+    except ImportError:
+        return None
+    return PyInstaller.__version__
 
 
 def classify(path: Path) -> str:
@@ -26,7 +32,7 @@ def classify(path: Path) -> str:
         return "Qt/PySide6"
     if name.startswith("python3") and path.suffix.lower() == ".dll":
         return "Python runtime"
-    if name == "base_library.zip" or parts[:1] == ("_internal", "encodings"):
+    if name == "base_library.zip" or parts[:2] == ("_internal", "encodings"):
         return "Python standard library"
     if parts[:1] == ("_internal",) and parts[1:2] == ("cv2",):
         return "OpenCV"
@@ -34,8 +40,6 @@ def classify(path: Path) -> str:
         return "NumPy"
     if parts[:1] == ("_internal",) and parts[1:2] in (("scipy",), ("scipy.libs",)):
         return "SciPy"
-    if parts[:1] == ("_internal",) and parts[1:2] == ("PySide6",):
-        return "Qt/PySide6"
     if parts[:1] == ("_internal",) and parts[1:2] == ("shiboken6",):
         return "Qt/PySide6"
     if path.suffix.lower() in (".dll", ".pyd", ".exe"):
@@ -79,7 +83,7 @@ def build_inventory(distribution: Path, archive: Path | None = None) -> dict[str
         "git_revision": git_revision(root),
         "python": platform.python_version(),
         "platform": platform.platform(),
-        "pyinstaller": PyInstaller.__version__,
+        "pyinstaller": _pyinstaller_version(),
         "uv_lock_sha256": lock_sha256,
         "distribution": distribution.name,
         "extracted_bytes": sum(item["bytes"] for item in files),

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from collections.abc import Callable, Iterable
@@ -36,6 +37,18 @@ class CameraDiscoveryCancelled(CameraDiscoveryError):
     """Raised when a caller cancels a pending discovery wait."""
 
 
+def _validate_poll_bounds(timeout_s: float, poll_interval_s: float) -> None:
+    if (
+        isinstance(timeout_s, bool)
+        or isinstance(poll_interval_s, bool)
+        or not math.isfinite(timeout_s)
+        or not math.isfinite(poll_interval_s)
+        or timeout_s < 0
+        or poll_interval_s <= 0
+    ):
+        raise ValueError("timeout_s must be finite and non-negative and poll_interval_s must be finite and positive")
+
+
 def wait_for_cameras_by_id(
     system: Any,
     camera_ids: Iterable[str],
@@ -57,8 +70,7 @@ def wait_for_cameras_by_id(
     requested = tuple(dict.fromkeys(camera_ids))
     if not requested or any(not camera_id for camera_id in requested):
         raise ValueError("At least one non-empty exact camera ID is required")
-    if timeout_s < 0 or poll_interval_s <= 0:
-        raise ValueError("timeout_s must be non-negative and poll_interval_s must be positive")
+    _validate_poll_bounds(timeout_s, poll_interval_s)
 
     deadline = clock() + timeout_s
     did_wait = False
@@ -110,8 +122,7 @@ def poll_camera_list(
     This is intended for the manual discovery dialog, which has no requested
     exact ID and can display early results while waiting for later devices.
     """
-    if timeout_s < 0 or poll_interval_s <= 0:
-        raise ValueError("timeout_s must be non-negative and poll_interval_s must be positive")
+    _validate_poll_bounds(timeout_s, poll_interval_s)
     deadline = clock() + timeout_s
     last_ids: tuple[str, ...] | None = None
     cameras: list[Any] = []

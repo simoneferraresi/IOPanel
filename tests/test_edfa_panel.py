@@ -3,13 +3,24 @@
 from __future__ import annotations
 
 import threading
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
+import shiboken6
+from PySide6.QtCore import QCoreApplication, QEvent
 from PySide6.QtWidgets import QMessageBox
 
 from hardware.dummy_edfa import DummyEDFA
-from hardware.edfa_types import EDFAOpticalPower, EDFAState, PowerUnit
+from hardware.edfa_types import (
+    EDFAConfiguration,
+    EDFAOpticalPower,
+    EDFAState,
+    EDFAStatus,
+    EDFATelemetry,
+    PowerUnit,
+)
 from logic.edfa_monitor import EDFAMonitorWorker
+from logic.task_runner import TaskRunner
 from tests.qt_helpers import build_test_mainwindow, close_and_delete_widget, make_in_memory_config
 from ui.edfa_panel import EDFAReadOnlyPanel, format_edfa_power
 
@@ -220,3 +231,147 @@ def test_physical_gui_requires_separate_confirmation_for_extended_readback(phys_
     p.configuration_requested.connect(lambda: requested.append(True))
     p.request_configuration()
     assert requested == [] and not p.task.worker_thread.isRunning()
+
+
+def test_format_edfa_power_displays_dark_offset_distinct_from_true_zero():
+    clamped = EDFAOpticalPower.from_measured_linear_or_dbm(-0.01, PowerUnit.MW)
+    assert format_edfa_power(clamped) == "0 mW (dark offset: -0.01 mW)"
+    assert format_edfa_power(EDFAOpticalPower(0.0, PowerUnit.MW)) == "0 mW"
+
+
+def test_emission_starting_and_three_second_startup_bits_are_prominently_displayed(qtbot):
+    panel = EDFAReadOnlyPanel()
+    qtbot.addWidget(panel)
+    panel._backend_state = EDFAState.IDLE
+    observations: list[str] = []
+    panel.observations_changed.connect(observations.append)
+
+    now = datetime.now(UTC)
+    base_word = (1 << 0) | (1 << 21)
+
+    # Clear startup bits: banner stays hidden and labels show clear state.
+    panel._on_telemetry(
+        EDFATelemetry(
+            status=EDFAStatus(base_word),
+            output_power=None,
+            output_power_non_numeric_reply="Off",
+            diode_current_a=0.0,
+            case_temperature_c=25.0,
+            acquired_at_utc=now,
+        )
+    )
+    assert panel.startup_banner_label.isHidden()
+    assert "Clear" in panel.reading_labels["edfaEmissionStartingLabel"].text()
+    assert panel.reading_labels["edfaThreeSecondStartupLabel"].text() == "Clear"
+
+    # Bit 5 (emission_starting) + bit 14 (three_second_startup) asserted: banner visible and observations flagged.
+    panel._on_telemetry(
+        EDFATelemetry(
+            status=EDFAStatus(base_word | (1 << 5) | (1 << 14)),
+            output_power=EDFAOpticalPower(0.1, PowerUnit.W),
+            diode_current_a=0.5,
+            case_temperature_c=26.0,
+            acquired_at_utc=now,
+        )
+    )
+    assert not panel.startup_banner_label.isHidden()
+    assert "bit 5" in panel.startup_banner_label.text().lower()
+    assert "bit 14" in panel.startup_banner_label.text().lower()
+    assert "ASSERTED" in panel.reading_labels["edfaEmissionStartingLabel"].text()
+    assert "ASSERTED" in panel.reading_labels["edfaThreeSecondStartupLabel"].text()
+    assert "Emission starting" in observations[-1]
+    assert "3-second startup" in observations[-1]
+
+    # Clearing telemetry resets labels and hides startup banner.
+    panel._clear_telemetry()
+    assert panel.startup_banner_label.isHidden()
+    assert panel.reading_labels["edfaEmissionStartingLabel"].text() == "—"
+    assert panel.reading_labels["edfaThreeSecondStartupLabel"].text() == "—"
+    panel.request_shutdown()
+
+
+def test_edfa_panel_converts_non_utc_timestamps_with_astimezone_utc(qtbot):
+    panel = EDFAReadOnlyPanel()
+    qtbot.addWidget(panel)
+    cest = timezone(timedelta(hours=2))
+    dt_cest = datetime(2026, 12, 5, 14, 30, 0, tzinfo=cest)
+    status = EDFAStatus((1 << 0) | (1 << 20) | (1 << 21))
+    panel._on_telemetry(
+        EDFATelemetry(
+            status=status,
+            output_power=None,
+            output_power_non_numeric_reply="Off",
+            diode_current_a=0.02,
+            case_temperature_c=24.0,
+            acquired_at_utc=dt_cest,
+        )
+    )
+    panel._on_configuration(
+        EDFAConfiguration(
+            status=status,
+            power_limit=EDFAOpticalPower(2.0, PowerUnit.W),
+            diode_current_setpoint_a=0.5,
+            diode_current_limit_a=1.2,
+            gain_setpoint_db=15.0,
+            gain_limit_db=30.0,
+            acquired_at_utc=dt_cest,
+        )
+    )
+    assert panel.reading_labels["edfaUpdatedLabel"].text() == "2026-12-05 12:30:00 UTC"
+    assert panel.reading_labels["edfaConfigUpdatedLabel"].text() == "2026-12-05 12:30:00 UTC"
+    panel.request_shutdown()
+
+
+def test_edfa_panel_handles_dark_offset_telemetry_without_error_state(qtbot):
+    panel = EDFAReadOnlyPanel(
+        worker=EDFAMonitorWorker(simulator_factory=lambda: DummyEDFA(output_off=True, input_dark_offset_mw=-0.01))
+    )
+    qtbot.addWidget(panel)
+    panel.request_connect()
+    qtbot.waitUntil(lambda: panel._backend_state is EDFAState.IDLE, timeout=3000)
+    panel.read_button.click()
+    qtbot.waitUntil(lambda: panel.reading_labels["edfaRawStatusLabel"].text() != "—", timeout=3000)
+    assert panel._backend_state is EDFAState.IDLE
+    assert panel.error_label.text() == ""
+    assert "dark offset: -0.01 mW" in panel.reading_labels["edfaInputLabel"].text()
+    assert panel.reading_labels["edfaOutputLabel"].text().startswith("Off")
+    panel.request_disconnect()
+    qtbot.waitUntil(lambda: panel._backend_state is EDFAState.DISCONNECTED, timeout=3000)
+    panel.request_shutdown()
+    qtbot.waitUntil(lambda: panel.shutdown_finished, timeout=3000)
+
+
+def test_unstarted_edfa_panel_does_not_leak_task_runner_under_qapp(qapp, qtbot):
+    before = set(qapp.findChildren(TaskRunner))
+    panel = EDFAReadOnlyPanel(backend_mode="simulation")
+    runner = panel.task
+    panel.request_shutdown()
+    assert panel.shutdown_finished
+    assert not runner.worker_thread.isRunning()
+    panel.close()
+    panel.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    qapp.processEvents()
+    qtbot.waitUntil(lambda: not shiboken6.isValid(runner), timeout=3000)
+    after = set(qapp.findChildren(TaskRunner))
+    assert after == before
+
+
+def test_standalone_visible_edfa_panel_recloses_after_async_shutdown(qtbot):
+    panel = EDFAReadOnlyPanel(backend_mode="simulation")
+    qtbot.addWidget(panel)
+    panel.show()
+    qtbot.waitUntil(panel.isVisible, timeout=3000)
+
+    panel.request_connect()
+    qtbot.waitUntil(lambda: panel._backend_state is EDFAState.IDLE, timeout=3000)
+    assert panel.task.worker_thread.isRunning()
+
+    panel.close()
+    assert not panel.shutdown_finished
+    assert panel._pending_widget_close
+    assert panel.isVisible()
+
+    qtbot.waitUntil(lambda: panel.shutdown_finished, timeout=3000)
+    qtbot.waitUntil(lambda: not panel.isVisible(), timeout=3000)
+    assert not panel._pending_widget_close

@@ -54,6 +54,8 @@ EXTENDED_READ_QUERIES = frozenset(
     }
 )
 _INTEGER = re.compile(r"(?:STA:\s*)?([0-9]+)", flags=re.IGNORECASE)
+# Strict ASCII SCPI/GPIB floating-point literal (rejects Python PEP 515 underscores like '1_000').
+_NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 
 
 class GPIBQuerySession(Protocol):
@@ -78,25 +80,41 @@ def parse_identity(response: str) -> str:
 
 def parse_number(response: str) -> float:
     cleaned = _text(response)
-    try:
-        value = float(cleaned)
-    except ValueError as exc:
-        raise EDFAProtocolError(f"Expected a bare numeric GPIB response; got {cleaned!r}") from exc
+    if _NUMBER.fullmatch(cleaned) is None:
+        raise EDFAProtocolError(f"Expected a bare numeric GPIB response; got {cleaned!r}")
+    value = float(cleaned)
     if not math.isfinite(value):
         raise EDFAProtocolError("Nonfinite GPIB response")
-    return value
+    return 0.0 if value == 0.0 else value
+
+
+def parse_optical_power(
+    response: str,
+    unit: PowerUnit,
+    *,
+    allow_dark_offset: bool = False,
+) -> EDFAOpticalPower:
+    """Decode a numeric optical-power reply, classifying invalid linear values as EDFAProtocolError."""
+    value = parse_number(response)
+    try:
+        if allow_dark_offset:
+            return EDFAOpticalPower.from_measured_linear_or_dbm(value, unit)
+        return EDFAOpticalPower(value, unit)
+    except (TypeError, ValueError) as exc:
+        raise EDFAProtocolError(f"Invalid optical power reply {response!r} ({unit.value}): {exc}") from exc
 
 
 def parse_output_power(response: str, unit: PowerUnit) -> tuple[EDFAOpticalPower | None, str | None]:
     """Decode the observed 'Off' output reply without converting it to 0 W.
 
-    Only SOUR:POW? is known to return this token. Other telemetry fields
-    retain strict numeric parsing until separately qualified on hardware.
+    Only SOUR:POW? is known to return this token. Small negative linear dark-offset
+    readings are clamped cleanly while retaining the raw offset; larger negative
+    values raise EDFAProtocolError.
     """
     cleaned = _text(response)
     if cleaned.casefold() == "off":
         return None, "Off"
-    return EDFAOpticalPower(parse_number(cleaned), unit), None
+    return parse_optical_power(cleaned, unit, allow_dark_offset=True), None
 
 
 def parse_status(response: str) -> EDFAStatus:
@@ -156,21 +174,26 @@ class GPIBReadOnlyReader:
             return value
 
         power_unit = PowerUnit.DBM if status.logarithmic_power_units else PowerUnit.W
-        power_limit = EDFAOpticalPower(numeric("SOUR:POW:LIM:HIGH?"), power_unit)
+        raw_power_limit = _text(self._query("SOUR:POW:LIM:HIGH?"))
+        power_limit = parse_optical_power(raw_power_limit, power_unit, allow_dark_offset=False)
+        raw_replies.append(("SOUR:POW:LIM:HIGH?", raw_power_limit))
         current_setpoint = numeric("SOUR:CURR:SPO?")
         current_limit = numeric("SOUR:CURR:LIM:HIGH?")
         gain_setpoint = numeric("SOUR:GAIN:SPO?") if status.agc_available else None
         gain_limit = numeric("SOUR:GAIN:LIM:HIGH?") if status.agc_available else None
-        return EDFAConfiguration(
-            status=status,
-            power_limit=power_limit,
-            diode_current_setpoint_a=current_setpoint,
-            diode_current_limit_a=current_limit,
-            gain_setpoint_db=gain_setpoint,
-            gain_limit_db=gain_limit,
-            acquired_at_utc=datetime.now(UTC),
-            raw_replies=tuple(raw_replies),
-        )
+        try:
+            return EDFAConfiguration(
+                status=status,
+                power_limit=power_limit,
+                diode_current_setpoint_a=current_setpoint,
+                diode_current_limit_a=current_limit,
+                gain_setpoint_db=gain_setpoint,
+                gain_limit_db=gain_limit,
+                acquired_at_utc=datetime.now(UTC),
+                raw_replies=tuple(raw_replies),
+            )
+        except ValueError as exc:
+            raise EDFAProtocolError(f"Invalid EDFA configuration readback: {exc}") from exc
 
     def read_telemetry(self) -> EDFATelemetry:
         status = parse_status(self._query("SOUR:POW:STAT?"))
@@ -179,27 +202,32 @@ class GPIBReadOnlyReader:
 
         # Sequential reads are NOT a coherent time-synchronized sample.
         output, output_non_numeric_reply = parse_output_power(self._query("SOUR:POW?"), power_unit)
-        setpoint = EDFAOpticalPower(parse_number(self._query("SOUR:POW:SPO?")), power_unit)
+        setpoint = parse_optical_power(self._query("SOUR:POW:SPO?"), power_unit, allow_dark_offset=False)
         current = parse_number(self._query("SOUR:CURR?"))
         temperature = parse_number(self._query("SOUR:TEMP:LEV?"))
         input_power = (
-            EDFAOpticalPower(parse_number(self._query("INP?")), input_unit) if status.input_monitor_available else None
+            parse_optical_power(self._query("INP?"), input_unit, allow_dark_offset=True)
+            if status.input_monitor_available
+            else None
         )
         threshold = (
-            EDFAOpticalPower(parse_number(self._query("INP:LIM:LOW?")), input_unit)
+            parse_optical_power(self._query("INP:LIM:LOW?"), input_unit, allow_dark_offset=False)
             if status.input_monitor_available
             else None
         )
         reflection = parse_number(self._query("SOUR:POW:BACK?")) if status.back_reflection_monitor_available else None
-        return EDFATelemetry(
-            status=status,
-            output_power=output,
-            output_power_non_numeric_reply=output_non_numeric_reply,
-            diode_current_a=current,
-            case_temperature_c=temperature,
-            acquired_at_utc=datetime.now(UTC),
-            input_power=input_power,
-            minimum_input_power=threshold,
-            power_setpoint=setpoint,
-            back_reflection_percent_of_max=reflection,
-        )
+        try:
+            return EDFATelemetry(
+                status=status,
+                output_power=output,
+                output_power_non_numeric_reply=output_non_numeric_reply,
+                diode_current_a=current,
+                case_temperature_c=temperature,
+                acquired_at_utc=datetime.now(UTC),
+                input_power=input_power,
+                minimum_input_power=threshold,
+                power_setpoint=setpoint,
+                back_reflection_percent_of_max=reflection,
+            )
+        except ValueError as exc:
+            raise EDFAProtocolError(f"Invalid EDFA telemetry readback: {exc}") from exc

@@ -557,14 +557,15 @@ class MainWindow(QMainWindow):
         # A QRunnable may be released in a pool thread. Its GUI-affine signal
         # QObject needs native GUI ownership until the queued result is read.
         worker.signals.setParent(self)
-        worker.signals.connection_succeeded.connect(worker.signals.deleteLater)
-        worker.signals.disconnection_succeeded.connect(worker.signals.deleteLater)
-        worker.signals.connection_failed.connect(worker.signals.deleteLater)
-
-        # Connect signals to the main thread's *slots*
+        # Connect signals to the main thread's *slots* BEFORE deleteLater so
+        # cross-thread QObject::doActivate never lets DeferredDelete destroy
+        # worker.signals before the handler MetaCall is queued.
         worker.signals.connection_succeeded.connect(self.piezo_connection_succeeded)
         worker.signals.disconnection_succeeded.connect(self._on_piezo_disconnection_success)
         worker.signals.connection_failed.connect(self.piezo_connection_failed)
+        worker.signals.connection_succeeded.connect(worker.signals.deleteLater)
+        worker.signals.disconnection_succeeded.connect(worker.signals.deleteLater)
+        worker.signals.connection_failed.connect(worker.signals.deleteLater)
 
         # Reserve the controller before dispatch so Refresh cannot replace it.
         self._piezo_operations_in_flight.add(side)
@@ -2780,12 +2781,14 @@ class MainWindow(QMainWindow):
             connect_speed_nm_s=connect_speed,
         )
         worker.signals.setParent(self)
-        worker.signals.finished.connect(worker.signals.deleteLater)
+        # Connect handlers BEFORE deleteLater so cross-thread QObject::doActivate
+        # cannot process DeferredDelete on worker.signals before queuing finished.
         worker.signals.connection_succeeded.connect(self._handle_ct400_connection_success)
         worker.signals.connection_failed.connect(self._handle_ct400_connection_failure)
         worker.signals.disconnection_succeeded.connect(self._handle_ct400_disconnection_success)
         worker.signals.disconnection_failed.connect(self._handle_ct400_disconnection_failure)
         worker.signals.finished.connect(self._handle_ct400_connection_operation_finished)
+        worker.signals.finished.connect(worker.signals.deleteLater)
 
         self._set_ct400_operation_state(
             CT400OperationState.CONNECTING if checked else CT400OperationState.DISCONNECTING
@@ -3317,6 +3320,12 @@ class MainWindow(QMainWindow):
         if camera is None or panel is None:
             return
 
+        if not panel._recovery_active:
+            panel.recovery_started()
+        cancel_event = getattr(camera, "_discovery_cancel_event", None)
+        if cancel_event is not None and hasattr(cancel_event, "clear"):
+            cancel_event.clear()
+
         worker = CameraRecoveryWorker(camera, identifier)
         task = TaskRunner(worker)
         self._camera_recovery_tasks[identifier] = task
@@ -3361,6 +3370,19 @@ class MainWindow(QMainWindow):
     @Slot()
     def _on_camera_auto_operation_finished(self):
         self._resume_close_after_camera_lifecycle_if_ready()
+
+    def _cancel_active_camera_recoveries(self) -> None:
+        """Signal any in-flight camera recovery discovery waits to abort promptly."""
+        for task in tuple(self._camera_recovery_tasks.values()):
+            worker = getattr(task, "worker", None)
+            camera = getattr(worker, "camera", None)
+            cancel_event = getattr(camera, "_discovery_cancel_event", None)
+            if cancel_event is not None and hasattr(cancel_event, "set"):
+                cancel_event.set()
+        for camera in tuple(self.cameras):
+            cancel_event = getattr(camera, "_discovery_cancel_event", None)
+            if cancel_event is not None and hasattr(cancel_event, "set"):
+                cancel_event.set()
 
     def _camera_lifecycle_busy(self) -> bool:
         return bool(self._camera_recovery_tasks) or any(
@@ -3714,6 +3736,7 @@ class MainWindow(QMainWindow):
             shg.request_shutdown()
         for dialog in self._all_camera_discovery_dialogs():
             dialog.request_shutdown()
+        self._cancel_active_camera_recoveries()
         for action_name in (
             "ct400_connect_action",
             "ct400_retry_action",
@@ -3961,6 +3984,7 @@ class MainWindow(QMainWindow):
         if self._camera_lifecycle_busy():
             event.ignore()
             self._pending_camera_lifecycle_close = True
+            self._cancel_active_camera_recoveries()
             self.statusBar().showMessage("Waiting for camera operation to finish…", 0)
             logger.info("Deferring application close until camera recovery/auto operations finish.")
             return True

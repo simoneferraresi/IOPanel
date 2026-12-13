@@ -1575,3 +1575,129 @@ def test_histogram_widget_rejects_python_and_numpy_bool_values_as_nan(qtbot):
     assert not widget.current_texts[2].isVisible()
     assert widget.current_texts[3].isVisible()
     widget.close()
+
+
+def test_output_power_and_reference_plot_items_enable_clip_and_peak_downsampling(qtbot):
+    import warnings
+
+    widget = PlotWidget(ScanSettings())
+    qtbot.addWidget(widget)
+    widget.resize(1100, 650)
+    widget.show()
+    QCoreApplication.processEvents()
+
+    # reference_plot_item is optimized immediately upon showEvent().
+    assert widget.reference_plot_item.opts["clipToView"] is True
+    assert widget.reference_plot_item.opts["autoDownsample"] is True
+    assert widget.reference_plot_item.opts["autoDownsampleFactor"] == 1.0
+    assert widget.reference_plot_item.opts["downsampleMethod"] == "peak"
+    assert widget.reference_plot_item.opts["connect"] == "finite"
+
+    # Lazily allocated output_power_curve receives clipToView + peak downsampling immediately on toggle after show().
+    wavelengths = np.linspace(1500.0, 1600.0, 20_000)
+    powers = np.vstack([-20.0 + np.sin(wavelengths * 0.2), -25.0 + np.cos(wavelengths * 0.3)])
+    pout = 2.0 + 0.1 * np.sin(wavelengths * 0.1)
+    measurement = replace(
+        _meas(wavelengths, powers, (Detector.DE_1, Detector.DE_2)),
+        laser_output_power_dbm=pout,
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        widget.set_measurement(measurement)
+        widget.output_power_btn.setChecked(True)
+        QCoreApplication.processEvents()
+
+    curve = widget.output_power_curve
+    assert curve is not None
+    assert curve.opts["clipToView"] is True
+    assert curve.opts["autoDownsample"] is True
+    assert curve.opts["autoDownsampleFactor"] == 1.0
+    assert curve.opts["downsampleMethod"] == "peak"
+    assert curve.opts["connect"] == "finite"
+    assert widget.output_power_axis.autoSIPrefix is False
+    assert np.shares_memory(curve.xData, measurement.wavelengths_nm)
+    assert np.shares_memory(curve.yData, measurement.laser_output_power_dbm)
+    widget.close()
+
+    # Toggling output_power_btn BEFORE show() still activates optimizations once showEvent() runs, with zero warnings.
+    pre_show = PlotWidget(ScanSettings())
+    qtbot.addWidget(pre_show)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        pre_show.set_measurement(measurement)
+        pre_show.output_power_btn.setChecked(True)
+        pre_show.resize(1100, 650)
+        pre_show.show()
+        QCoreApplication.processEvents()
+
+    assert pre_show.output_power_curve is not None
+    assert pre_show.output_power_curve.opts["clipToView"] is True
+    assert pre_show.output_power_curve.opts["autoDownsample"] is True
+    assert pre_show.output_power_curve.opts["downsampleMethod"] == "peak"
+    assert pre_show.reference_plot_item.opts["clipToView"] is True
+    assert pre_show.reference_plot_item.opts["autoDownsample"] is True
+    pre_show.close()
+
+
+def test_wavelength_lookup_caches_negated_descending_array_and_avoids_hover_allocations():
+    import tracemalloc
+
+    descending = np.linspace(1640.0, 1440.0, 50_000)
+    descending.setflags(write=False)
+    desc_lookup = plot_widgets._build_wavelength_lookup(descending)
+    assert desc_lookup.direction == -1
+    assert desc_lookup.negated_wavelengths is not None
+    assert not desc_lookup.negated_wavelengths.flags.writeable
+    assert desc_lookup.minimum == pytest.approx(1440.0)
+    assert desc_lookup.maximum == pytest.approx(1640.0)
+    assert np.shares_memory(desc_lookup.finite_wavelengths, descending)
+
+    # Accuracy across endpoints, interior, and out-of-range targets.
+    assert plot_widgets._nearest_wavelength_index(desc_lookup, 1640.0) == 0
+    assert plot_widgets._nearest_wavelength_index(desc_lookup, 1440.0) == 49_999
+    assert plot_widgets._nearest_wavelength_index(desc_lookup, 1540.0) == int(np.abs(descending - 1540.0).argmin())
+    assert plot_widgets._nearest_wavelength_index(desc_lookup, 1700.0) == 0
+    assert plot_widgets._nearest_wavelength_index(desc_lookup, 1400.0) == 49_999
+
+    # Repeated hover lookups must not allocate a 50k-float (~400 KiB) negated array per call.
+    tracemalloc.start()
+    try:
+        for step in range(50):
+            plot_widgets._nearest_wavelength_index(desc_lookup, 1450.0 + step * 3.0)
+        _current, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak_bytes < 128 * 1024
+
+    ascending = np.linspace(1440.0, 1640.0, 1_000)
+    ascending.setflags(write=False)
+    asc_lookup = plot_widgets._build_wavelength_lookup(ascending)
+    assert asc_lookup.direction == 1
+    assert asc_lookup.negated_wavelengths is None
+    assert np.shares_memory(asc_lookup.finite_wavelengths, ascending)
+
+
+def test_set_measurement_and_freeze_share_readonly_arrays_and_lookup(qtbot):
+    widget = PlotWidget(ScanSettings())
+    qtbot.addWidget(widget)
+    wavelengths = np.linspace(1500.0, 1600.0, 10_000)
+    powers = np.vstack([-20.0 + i + np.sin(wavelengths * 0.1) for i in range(4)])
+    measurement = _meas(
+        wavelengths,
+        powers,
+        (Detector.DE_1, Detector.DE_2, Detector.DE_3, Detector.DE_4),
+    )
+
+    assert widget.set_measurement(measurement)
+    for detector in measurement.detectors:
+        item = widget.detector_plot_items[detector]
+        assert np.shares_memory(item.xData, measurement.wavelengths_nm)
+        assert np.shares_memory(item.yData, measurement.detector_data)
+
+    widget.freeze_current_trace()
+    assert widget._reference_wavelength_lookup is widget._current_wavelength_lookup
+    for detector in measurement.detectors:
+        ref_item = widget.reference_detector_plot_items[detector]
+        assert np.shares_memory(ref_item.xData, measurement.wavelengths_nm)
+        assert np.shares_memory(ref_item.yData, measurement.detector_data)
+    widget.close()

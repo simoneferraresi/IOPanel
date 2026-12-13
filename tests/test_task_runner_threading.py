@@ -1,6 +1,9 @@
+from __future__ import annotations
+
 import threading
 
-from PySide6.QtCore import QCoreApplication, QMetaObject, Qt, QThread, Signal, Slot
+import shiboken6
+from PySide6.QtCore import QCoreApplication, QEvent, QMetaObject, QObject, Qt, QThread, Signal, Slot
 from PySide6.QtTest import QSignalSpy
 
 from logic.task_runner import BaseWorker, TaskRunner
@@ -128,3 +131,136 @@ def test_stop_before_start_completes_once_and_prevents_late_run(qtbot):
     task.start()
     assert stopped.count() == 1 and not task.worker_thread.isRunning() and worker.run_count == 0
     task.deleteLater()
+
+
+class _CountingWorker(BaseWorker):
+    ran = Signal()
+    service_pinged = Signal(int)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.run_count = 0
+
+    @Slot()
+    def run(self) -> None:
+        self.run_count += 1
+        self.ran.emit()
+        self.finished.emit()
+
+    @Slot()
+    def ping_and_finish(self) -> None:
+        self.service_pinged.emit(threading.get_ident())
+        self.finished.emit()
+
+
+def test_unstarted_task_runner_stop_deletes_runner_and_prevents_qapp_leak(qapp, qtbot) -> None:
+    before = set(qapp.findChildren(TaskRunner))
+    worker = _CountingWorker()
+    runner = TaskRunner(worker, auto_start_run=False)
+    stopped = QSignalSpy(runner.stopped)
+    assert runner in qapp.findChildren(TaskRunner)
+
+    runner.stop()
+    runner.stop()
+    runner.start()
+    assert stopped.count() == 1
+    assert worker.run_count == 0
+    assert not runner.worker_thread.isRunning()
+
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    qapp.processEvents()
+    qtbot.waitUntil(lambda: not shiboken6.isValid(runner), timeout=3000)
+    assert not shiboken6.isValid(worker)
+    assert set(qapp.findChildren(TaskRunner)) == before
+
+
+def test_task_runner_duplicate_start_is_idempotent_and_runs_worker_once(qapp, qtbot) -> None:
+    before = set(qapp.findChildren(TaskRunner))
+    worker = _CountingWorker()
+    runner = TaskRunner(worker, auto_start_run=True)
+    stopped = QSignalSpy(runner.stopped)
+
+    runner.start()
+    runner.start()
+
+    qtbot.waitUntil(lambda: stopped.count() == 1, timeout=3000)
+    qtbot.waitUntil(lambda: not shiboken6.isValid(runner), timeout=3000)
+    assert worker.run_count == 1
+    assert set(qapp.findChildren(TaskRunner)) == before
+
+
+def test_task_runner_duplicate_start_on_service_worker_starts_single_thread(qapp, qtbot) -> None:
+    before = set(qapp.findChildren(TaskRunner))
+    worker = _CountingWorker()
+    runner = TaskRunner(worker, auto_start_run=False)
+    pinged = QSignalSpy(worker.service_pinged)
+    stopped = QSignalSpy(runner.stopped)
+
+    runner.start()
+    runner.start()
+    QMetaObject.invokeMethod(worker, "ping_and_finish", Qt.ConnectionType.QueuedConnection)
+
+    qtbot.waitUntil(lambda: pinged.count() == 1, timeout=3000)
+    qtbot.waitUntil(lambda: stopped.count() == 1, timeout=3000)
+    qtbot.waitUntil(lambda: not shiboken6.isValid(runner), timeout=3000)
+    assert pinged.at(0)[0] != threading.get_ident()
+    assert worker.run_count == 0
+    assert set(qapp.findChildren(TaskRunner)) == before
+
+
+def test_unstarted_stop_tolerates_slot_deleting_runner(qapp, qtbot) -> None:
+    worker = _CountingWorker()
+    runner = TaskRunner(worker, auto_start_run=False)
+    observed: list[QThread] = []
+
+    def _on_stopped() -> None:
+        observed.append(runner.worker_thread)
+        runner.deleteLater()
+
+    runner.stopped.connect(_on_stopped)
+    runner.stop()
+    assert len(observed) == 1
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    qapp.processEvents()
+    qtbot.waitUntil(lambda: not shiboken6.isValid(runner), timeout=3000)
+
+
+class _ThreadFinishedObserver(QObject):
+    def __init__(self, expected_thread: QThread) -> None:
+        super().__init__()
+        self._expected_thread = expected_thread
+        self.called = False
+        self.sender_is_thread = False
+        self.thread_valid_in_slot = False
+
+    @Slot()
+    def on_thread_finished(self) -> None:
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        self.called = True
+        self.sender_is_thread = self.sender() is self._expected_thread
+        self.thread_valid_in_slot = shiboken6.isValid(self._expected_thread)
+
+
+def test_finished_slot_connected_before_start_runs_before_thread_delete_later(qapp, qtbot) -> None:
+    before = set(qapp.findChildren(TaskRunner))
+    worker = _CountingWorker()
+    task = TaskRunner(worker, auto_start_run=True)
+    thread = task.worker_thread
+    observer = _ThreadFinishedObserver(thread)
+
+    def _flush_deferred_delete() -> None:
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+    task.worker_thread.finished.connect(_flush_deferred_delete)
+    task.worker_thread.finished.connect(observer.on_thread_finished)
+    task.start()
+
+    qtbot.waitUntil(lambda: observer.called, timeout=3000)
+    assert observer.sender_is_thread is True
+    assert observer.thread_valid_in_slot is True
+
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    qapp.processEvents()
+    qtbot.waitUntil(lambda: not shiboken6.isValid(thread), timeout=3000)
+    qtbot.waitUntil(lambda: not shiboken6.isValid(task), timeout=3000)
+    assert set(qapp.findChildren(TaskRunner)) == before

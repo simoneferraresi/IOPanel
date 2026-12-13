@@ -60,25 +60,75 @@ def _region(frame_shape: tuple[int, ...], region: tuple[int, int, int, int] | No
     return slice(y, y + h), slice(x, x + w)
 
 
+def _default_saturation_threshold(dtype: np.dtype, bit_depth: int | None) -> float:
+    if bit_depth is not None:
+        if isinstance(bit_depth, bool) or not isinstance(bit_depth, int) or not 1 <= bit_depth <= 32:
+            raise ValueError("bit_depth must be an integer between 1 and 32")
+        if bit_depth == 8:
+            return 250.0
+        return float((1 << bit_depth) - 1) * (250.0 / 255.0)
+    if dtype == np.uint8:
+        return 250.0
+    if np.issubdtype(dtype, np.integer):
+        return float(np.iinfo(dtype).max) * (250.0 / 255.0)
+    return 250.0
+
+
+def _to_2d_intensity(view: np.ndarray) -> np.ndarray:
+    """Normalize a 2D or 3D (single/color channel) ROI view to a 2D scalar array."""
+    if view.ndim == 2:
+        return view
+    if view.ndim == 3:
+        channels = view.shape[2]
+        if channels == 1:
+            return view[..., 0]
+        if channels == 3:
+            return view.astype(np.float64, copy=False).mean(axis=2)
+        if channels == 4:
+            return view[..., :3].astype(np.float64, copy=False).mean(axis=2)
+    raise ValueError(f"Unsupported frame view shape for 2D intensity analysis: {view.shape}")
+
+
 def analyze_frames(
     frames: Iterable[np.ndarray],
     *,
     signal_roi: tuple[int, int, int, int] | None = None,
     background_roi: tuple[int, int, int, int] | None = None,
-    saturation_threshold: float = 250.0,
+    saturation_threshold: float | None = None,
     near_zero_threshold: float = 2.0,
     centroid: bool = False,
+    bit_depth: int | None = None,
 ) -> dict[str, float | int | None]:
     """Compute temporal intensity/noise, clipping, contrast, and optional centroid metrics."""
     # Retain source frame dtype to keep a 200–500 frame Mono8 run bounded in
     # memory; NumPy performs reductions in floating point without a full-size
     # float64 copy of the entire acquisition stack.
     stack = np.asarray(tuple(np.asarray(frame) for frame in frames))
-    if stack.ndim < 3 or stack.shape[0] == 0:
+    if stack.ndim not in (3, 4) or stack.shape[0] == 0 or stack.size == 0:
         raise ValueError("at least one non-empty 2D frame is required")
+    if stack.ndim == 4:
+        channels = stack.shape[3]
+        if channels == 1:
+            # Zero-copy view for VmbPy (H, W, 1) Mono8/Mono16 frames.
+            stack = stack[..., 0]
+        elif channels == 4:
+            # Exclude alpha channel from intensity/saturation reductions.
+            stack = stack[..., :3]
+        elif channels != 3:
+            raise ValueError(f"Unsupported frame channel count: {channels}")
     if np.any(~np.isfinite(stack)):
         raise ValueError("frames must contain only finite values")
-    if not np.isfinite(saturation_threshold) or not np.isfinite(near_zero_threshold):
+    effective_saturation = (
+        _default_saturation_threshold(stack.dtype, bit_depth)
+        if saturation_threshold is None
+        else float(saturation_threshold)
+    )
+    if (
+        isinstance(saturation_threshold, bool)
+        or isinstance(near_zero_threshold, bool)
+        or not np.isfinite(effective_saturation)
+        or not np.isfinite(near_zero_threshold)
+    ):
         raise ValueError("intensity thresholds must be finite")
     sy, sx = _region(stack.shape[1:], signal_roi)
     signal = stack[:, sy, sx]
@@ -93,7 +143,7 @@ def analyze_frames(
         "coefficient_of_variation": sigma_img / abs(mean_img) if mean_img else None,
         "temporal_snr": temporal_snr,
         "near_zero_fraction": float(np.mean(signal <= near_zero_threshold)),
-        "near_saturated_fraction": float(np.mean(signal >= saturation_threshold)),
+        "near_saturated_fraction": float(np.mean(signal >= effective_saturation)),
         "full_frame_temporal_sigma": float(stack.std(axis=0, ddof=0).mean()),
     }
     if background_roi is not None:
@@ -110,10 +160,14 @@ def analyze_frames(
         integrated = []
         yy, xx = np.mgrid[sy, sx]
         for frame in stack:
-            view = frame[sy, sx]
-            weights = np.maximum(view - float(view.min()), 0.0)
+            view_2d = _to_2d_intensity(frame[sy, sx])
+            if view_2d.shape != xx.shape or view_2d.shape != yy.shape:
+                raise ValueError(
+                    f"Normalized 2D centroid view shape {view_2d.shape} does not match grid shape {xx.shape}"
+                )
+            weights = np.maximum(view_2d - float(view_2d.min()), 0.0)
             total = float(weights.sum())
-            integrated.append(float(view.sum()))
+            integrated.append(float(view_2d.sum()))
             centroids.append(
                 (None, None)
                 if total == 0

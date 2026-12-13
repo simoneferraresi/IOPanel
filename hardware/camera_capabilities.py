@@ -84,6 +84,16 @@ def feature_capability_to_report(capability: FeatureCapability) -> dict[str, Any
     return result
 
 
+def resolve_feature_aliases(feature_name: str) -> tuple[str, ...]:
+    """Return ordered GenICam feature aliases for either a canonical key or a concrete alias."""
+    if feature_name in FEATURE_ALIASES:
+        return FEATURE_ALIASES[feature_name]
+    for aliases in FEATURE_ALIASES.values():
+        if feature_name in aliases:
+            return (feature_name, *(alias for alias in aliases if alias != feature_name))
+    return (feature_name,)
+
+
 def find_feature(device: Any, aliases: tuple[str, ...] | list[str]) -> tuple[str | None, Any | None]:
     """Return the first named feature that the device exposes."""
     for name in aliases:
@@ -210,13 +220,36 @@ def validate_roi(roi: ROI, capabilities: dict[str, FeatureCapability]) -> None:
             raise ValueError(f"ROI extent {dim + offset} exceeds {max_name}={maximum}")
 
 
+def inspect_view_mode_geometry(device: Any) -> dict[str, dict[str, Any]]:
+    """Query only the four static ROI bounds required for view-mode preset matching."""
+    geometry: dict[str, dict[str, Any]] = {}
+    for key in ("width_max", "height_max"):
+        _, feature = find_feature(device, FEATURE_ALIASES[key])
+        value = _safe_call(feature, "get") if feature is not None else None
+        geometry[key] = {"value": report_value(value)}
+    for key in ("offset_x", "offset_y"):
+        _, feature = find_feature(device, FEATURE_ALIASES[key])
+        minimum = None
+        increment = None
+        if feature is not None:
+            bounds = _safe_call(feature, "get_range")
+            if isinstance(bounds, (tuple, list)) and len(bounds) == 2:
+                minimum = report_value(bounds[0])
+            increment = report_value(_safe_call(feature, "get_increment"))
+        geometry[key] = {"minimum": minimum, "increment": increment}
+    return geometry
+
+
 def read_roi(device: Any) -> ROI:
     values = []
     for field in ("width", "height", "offset_x", "offset_y"):
-        cap = inspect_feature(device, FEATURE_ALIASES[field])
-        if not cap.readable:
-            raise RuntimeError(f"Cannot read ROI feature {cap.name}")
-        values.append(int(cap.value))
+        name, feature = find_feature(device, FEATURE_ALIASES[field])
+        if feature is None or name is None or not bool(_safe_call(feature, "is_readable", True)):
+            raise RuntimeError(f"Cannot read ROI feature {name or FEATURE_ALIASES[field][0]}")
+        value = _safe_call(feature, "get")
+        if value is None:
+            raise RuntimeError(f"Cannot read ROI feature {name}")
+        values.append(int(value))
     return ROI(*values)
 
 

@@ -236,3 +236,107 @@ def test_lab_dependency_group_is_default_windows_amd64_and_out_of_core():
     assert any(req.lower().startswith("vmbpy") for req in lab)
     assert any(req.lower().startswith("matlabengine") for req in lab)
     assert all("sys_platform == 'win32'" in req and "platform_machine == 'AMD64'" in req for req in lab)
+
+
+def test_inventory_frozen_classifies_encodings_and_qt_subtrees(tmp_path):
+    from tools import inventory_frozen
+
+    assert inventory_frozen.classify(Path("_internal/encodings/utf_8.pyc")) == "Python standard library"
+    assert inventory_frozen.classify(Path("_internal/base_library.zip")) == "Python standard library"
+    assert inventory_frozen.classify(Path("_internal/PySide6/Qt6Core.dll")) == "Qt/PySide6"
+    assert inventory_frozen.classify(Path("_internal/PySide6/plugins/platforms/qwindows.dll")) == "Qt plugins"
+    assert inventory_frozen.classify(Path("_internal/PySide6/translations/qt_en.qm")) == "Qt translations"
+    assert inventory_frozen.classify(Path("_internal/shiboken6/shiboken6.pyd")) == "Qt/PySide6"
+    assert inventory_frozen.classify(Path("_internal/cv2/cv2.pyd")) == "OpenCV"
+    assert inventory_frozen.classify(Path("_internal/numpy/core.pyd")) == "NumPy"
+    assert inventory_frozen.classify(Path("_internal/scipy/io.pyd")) == "SciPy"
+    assert inventory_frozen.classify(Path("python312.dll")) == "Python runtime"
+    assert inventory_frozen.classify(Path("IOPanel.exe")) == "Other native binaries"
+    assert inventory_frozen.classify(Path("README.txt")) == "Other files"
+
+    dist = tmp_path / "dist" / "IOPanel"
+    enc_file = dist / "_internal" / "encodings" / "utf_8.pyc"
+    enc_file.parent.mkdir(parents=True)
+    enc_file.write_bytes(b"0123456789")
+    qt_file = dist / "_internal" / "PySide6" / "Qt6Core.dll"
+    qt_file.parent.mkdir(parents=True)
+    qt_file.write_bytes(b"abcdefghij12345")
+
+    report = inventory_frozen.build_inventory(dist)
+    assert report["file_count"] == 2
+    assert report["extracted_bytes"] == 25
+    assert report["categories_bytes"] == {
+        "Python standard library": 10,
+        "Qt/PySide6": 15,
+    }
+
+
+def test_measure_frozen_startup_handles_fast_exit_and_timeout(tmp_path, monkeypatch):
+    from tools import measure_frozen_startup
+
+    fake_exe = tmp_path / "IOPanel.exe"
+    fake_exe.write_bytes(b"")
+
+    # 1) Fast-exiting process emits READY_MARKER + EXIT_MARKER and exits BEFORE first poll.
+    class FastExitProcess:
+        def __init__(self, args, **_kwargs):
+            log_file = Path(args[args.index("--log-file") + 1])
+            log_file.parent.mkdir(parents=True, exist_ok=True)
+            log_file.write_text(
+                f"{measure_frozen_startup.READY_MARKER}\n{measure_frozen_startup.EXIT_MARKER}\n",
+                encoding="utf-8",
+            )
+            self.returncode = 0
+
+        def poll(self):
+            return self.returncode
+
+        def kill(self):
+            raise AssertionError("fast-exiting process should not be killed")
+
+        def wait(self, timeout=None):
+            return self.returncode
+
+    monkeypatch.setattr(measure_frozen_startup.subprocess, "Popen", FastExitProcess)
+    fast_report = measure_frozen_startup.measure(fake_exe, runs=2, root=tmp_path, timeout_seconds=5.0)
+    assert len(fast_report["runs"]) == 2
+    assert all(item["ready_seconds"] >= 0.0 for item in fast_report["runs"])
+
+    # 2) Hanging process hits timeout_seconds, is killed cleanly, and raises TimeoutError.
+    killed = []
+
+    class HangingProcess:
+        def __init__(self, _args, **_kwargs):
+            self.returncode = None
+
+        def poll(self):
+            return self.returncode
+
+        def kill(self):
+            killed.append(True)
+            self.returncode = -9
+
+        def wait(self, timeout=None):
+            return self.returncode
+
+    monkeypatch.setattr(measure_frozen_startup.subprocess, "Popen", HangingProcess)
+    with pytest.raises(TimeoutError, match="timed out"):
+        measure_frozen_startup.measure(fake_exe, runs=1, root=tmp_path, timeout_seconds=0.05)
+    assert killed == [True]
+
+    # 3) Missing READY_MARKER still fails closed.
+    class MissingMarkerProcess(FastExitProcess):
+        def __init__(self, args, **_kwargs):
+            log_file = Path(args[args.index("--log-file") + 1])
+            log_file.parent.mkdir(parents=True, exist_ok=True)
+            log_file.write_text(f"{measure_frozen_startup.EXIT_MARKER}\n", encoding="utf-8")
+            self.returncode = 0
+
+    monkeypatch.setattr(measure_frozen_startup.subprocess, "Popen", MissingMarkerProcess)
+    with pytest.raises(RuntimeError, match="missed startup or shutdown evidence"):
+        measure_frozen_startup.measure(fake_exe, runs=1, root=tmp_path, timeout_seconds=5.0)
+
+    # 4) Non-finite or non-positive timeout_seconds fails fast.
+    for bad_timeout in (0.0, -1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="timeout_seconds"):
+            measure_frozen_startup.measure(fake_exe, runs=1, root=tmp_path, timeout_seconds=bad_timeout)

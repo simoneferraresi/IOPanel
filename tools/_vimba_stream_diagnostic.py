@@ -7,6 +7,8 @@ session. This script never changes camera features or saves image data.
 from __future__ import annotations
 
 import argparse
+import math
+import os
 import sys
 import threading
 import time
@@ -59,16 +61,34 @@ def managed_context(resource, result: dict, closed_key: str, label: str):
             result[closed_key] = True
 
 
-def run_stream_diagnostic(approved_camera_id: str, camera_label: str, *, description: str) -> int:
+def run_stream_diagnostic(
+    approved_camera_id: str | None,
+    camera_label: str,
+    *,
+    description: str,
+    approved_camera_id_env: str | None = None,
+    argv: list[str] | None = None,
+) -> int:
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument(
         "--camera-id",
         required=True,
-        help=f"Exact approved camera ID; this run only permits the approved {camera_label} camera.",
+        help=f"Exact approved camera ID for the {camera_label} camera.",
     )
-    args = parser.parse_args()
-    if args.camera_id != approved_camera_id:
-        parser.error(f"this script is restricted to {approved_camera_id}")
+    args = parser.parse_args(argv)
+    camera_id = args.camera_id.strip()
+    if not camera_id:
+        parser.error("--camera-id must be non-empty")
+    expected_camera_id = approved_camera_id
+    if not expected_camera_id and approved_camera_id_env:
+        expected_camera_id = os.environ.get(approved_camera_id_env, "").strip() or None
+    if expected_camera_id and camera_id != expected_camera_id:
+        parser.error(f"this script is restricted to {expected_camera_id}")
+    if not math.isfinite(MAX_ACQUISITION_SECONDS) or MAX_ACQUISITION_SECONDS < 0:
+        raise ValueError(f"MAX_ACQUISITION_SECONDS must be finite and non-negative, got {MAX_ACQUISITION_SECONDS!r}")
+    if not math.isfinite(DISCOVERY_WAIT_SECONDS) or DISCOVERY_WAIT_SECONDS < 0:
+        raise ValueError(f"DISCOVERY_WAIT_SECONDS must be finite and non-negative, got {DISCOVERY_WAIT_SECONDS!r}")
+    args.camera_id = camera_id
 
     # Import the native SDK only after the caller explicitly selects the allowed device.
     import numpy as np
@@ -141,7 +161,8 @@ def run_stream_diagnostic(approved_camera_id: str, camera_label: str, *, descrip
                     if len(result["other_frames"]) < 10:
                         result["other_frames"].append(display_value(status))
         except Exception as exc:  # noqa: BLE001  # Diagnostic probe captures vendor API failures across SDK versions.
-            result["callback_errors"].append(f"frame callback: {type(exc).__name__}: {exc}")
+            with callback_lock:
+                result["callback_errors"].append(f"frame callback: {type(exc).__name__}: {exc}")
             callback_failed = True
         finally:
             # VmbPy 1.0.5 documents queue_frame() as the final operation on a
@@ -149,7 +170,8 @@ def run_stream_diagnostic(approved_camera_id: str, camera_label: str, *, descrip
             try:
                 camera.queue_frame(frame)
             except Exception as exc:  # noqa: BLE001  # Diagnostic probe captures vendor API failures across SDK versions.
-                result["callback_errors"].append(f"frame requeue: {type(exc).__name__}: {exc}")
+                with callback_lock:
+                    result["callback_errors"].append(f"frame requeue: {type(exc).__name__}: {exc}")
                 callback_failed = True
             if reached_target or callback_failed:
                 done.set()

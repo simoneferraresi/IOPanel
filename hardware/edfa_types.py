@@ -8,8 +8,15 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import Enum, auto
+
+# Bounded photodiode dark-offset tolerance for linear optical-power readbacks
+# (INP? in mW, SOUR:POW? in W). Replies strictly below these floors remain
+# protocol errors; replies within [floor, 0) are clamped to 0.0 while retaining
+# raw_negative_offset so small dark-noise offsets never latch EDFAState.ERROR.
+LINEAR_DARK_OFFSET_FLOOR_W = -0.05
+LINEAR_DARK_OFFSET_FLOOR_MW = -0.05
 
 
 class EDFAState(Enum):
@@ -46,14 +53,51 @@ class EDFAProtocolError(ValueError):
 class EDFAOpticalPower:
     value: float
     unit: PowerUnit
+    raw_negative_offset: float | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.unit, PowerUnit):
             raise TypeError("unit must be a PowerUnit")
+        if type(self.value) is bool or not isinstance(self.value, (int, float)):
+            raise TypeError("optical power must be a finite real number")
         if not math.isfinite(self.value):
             raise ValueError("optical power must be finite")
         if self.unit is not PowerUnit.DBM and self.value < 0:
             raise ValueError("linear optical power cannot be negative")
+        if self.raw_negative_offset is not None:
+            if type(self.raw_negative_offset) is bool or not isinstance(self.raw_negative_offset, (int, float)):
+                raise TypeError("raw_negative_offset must be a finite real number")
+            if not math.isfinite(self.raw_negative_offset):
+                raise ValueError("raw_negative_offset must be finite")
+            if self.unit is PowerUnit.DBM:
+                raise ValueError("raw_negative_offset only applies to linear optical power units")
+            if self.raw_negative_offset >= 0:
+                raise ValueError("raw_negative_offset must be strictly negative")
+            if self.value != 0.0:
+                raise ValueError("dark-offset readings must report clamped linear value 0.0")
+
+    @property
+    def is_dark_offset_clamped(self) -> bool:
+        return self.raw_negative_offset is not None
+
+    @classmethod
+    def from_measured_linear_or_dbm(cls, value: float, unit: PowerUnit) -> EDFAOpticalPower:
+        """Construct optical power from a monitor readback, clamping tiny negative dark offsets."""
+        if not isinstance(unit, PowerUnit):
+            raise TypeError("unit must be a PowerUnit")
+        if type(value) is bool or not isinstance(value, (int, float)):
+            raise TypeError("optical power must be a finite real number")
+        if not math.isfinite(value):
+            raise ValueError("optical power must be finite")
+        normalized = 0.0 if value == 0.0 else float(value)
+        if unit is PowerUnit.DBM or normalized >= 0.0:
+            return cls(normalized, unit)
+        floor = LINEAR_DARK_OFFSET_FLOOR_MW if unit is PowerUnit.MW else LINEAR_DARK_OFFSET_FLOOR_W
+        if normalized >= floor:
+            return cls(0.0, unit, raw_negative_offset=normalized)
+        raise ValueError(
+            f"linear optical power {normalized} {unit.value} is below the dark-offset floor ({floor} {unit.value})"
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,10 +203,14 @@ class EDFATelemetry:
             raise ValueError("A numeric output-power reading cannot also report 'Off'")
         if self.acquired_at_utc.tzinfo is None or self.acquired_at_utc.utcoffset() is None:
             raise ValueError("acquired_at_utc must be timezone-aware")
+        object.__setattr__(self, "acquired_at_utc", self.acquired_at_utc.astimezone(UTC))
         for name in ("diode_current_a", "case_temperature_c", "back_reflection_percent_of_max"):
             value = getattr(self, name)
-            if value is not None and not math.isfinite(value):
-                raise ValueError(f"{name} must be finite")
+            if value is not None:
+                if type(value) is bool or not isinstance(value, (int, float)):
+                    raise TypeError(f"{name} must be a real number")
+                if not math.isfinite(value):
+                    raise ValueError(f"{name} must be finite")
         if self.diode_current_a < 0:
             raise ValueError("diode_current_a cannot be negative")
         if self.back_reflection_percent_of_max is not None and self.back_reflection_percent_of_max < 0:
@@ -190,14 +238,20 @@ class EDFAConfiguration:
     def __post_init__(self) -> None:
         if self.acquired_at_utc.tzinfo is None or self.acquired_at_utc.utcoffset() is None:
             raise ValueError("acquired_at_utc must be timezone-aware")
+        object.__setattr__(self, "acquired_at_utc", self.acquired_at_utc.astimezone(UTC))
         for name in ("diode_current_setpoint_a", "diode_current_limit_a"):
             value = getattr(self, name)
+            if type(value) is bool or not isinstance(value, (int, float)):
+                raise TypeError(f"{name} must be a real number")
             if not math.isfinite(value) or value < 0:
                 raise ValueError(f"{name} must be finite and non-negative")
         for name in ("gain_setpoint_db", "gain_limit_db"):
             value = getattr(self, name)
-            if value is not None and not math.isfinite(value):
-                raise ValueError(f"{name} must be finite when present")
+            if value is not None:
+                if type(value) is bool or not isinstance(value, (int, float)):
+                    raise TypeError(f"{name} must be a real number")
+                if not math.isfinite(value):
+                    raise ValueError(f"{name} must be finite when present")
         if (self.gain_setpoint_db is None) != (self.gain_limit_db is None):
             raise ValueError("gain setpoint and limit must both be available or both absent")
         if not self.status.agc_available and self.gain_setpoint_db is not None:

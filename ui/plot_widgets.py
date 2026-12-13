@@ -152,6 +152,7 @@ class _WavelengthLookup:
     direction: int
     minimum: float | None
     maximum: float | None
+    negated_wavelengths: np.ndarray | None = None
 
 
 @dataclass
@@ -182,6 +183,18 @@ class _SafeTextItem(pg.TextItem):
         super().updateTransform(force=force)
 
 
+def _interpolate_nonfinite_x(x_values: np.ndarray, finite_x_mask: np.ndarray) -> np.ndarray:
+    """Build monotonic interpolated X coordinates so clipToView stays valid across non-finite X."""
+    finite_indices = np.flatnonzero(finite_x_mask)
+    if finite_indices.size == 0:
+        return np.empty(0, dtype=float)
+    return np.interp(
+        np.arange(x_values.size, dtype=float),
+        finite_indices.astype(float),
+        x_values[finite_indices],
+    )
+
+
 def _mask_nonfinite_x_for_plot(
     x_values: np.ndarray,
     y_values: np.ndarray,
@@ -190,23 +203,27 @@ def _mask_nonfinite_x_for_plot(
     """Preserve connect='finite' gaps and monotonic X for clipToView when X contains non-finite entries."""
     if np.all(finite_x_mask):
         return x_values, y_values
-    finite_indices = np.flatnonzero(finite_x_mask)
-    if finite_indices.size == 0:
-        return np.empty(0, dtype=float), np.empty(0, dtype=float)
-    plot_x = np.interp(
-        np.arange(x_values.size, dtype=float),
-        finite_indices.astype(float),
-        x_values[finite_indices],
-    )
+    plot_x = _interpolate_nonfinite_x(x_values, finite_x_mask)
+    if plot_x.size == 0:
+        return plot_x, np.empty(0, dtype=float)
     return plot_x, np.where(finite_x_mask, y_values, np.nan)
 
 
-def _build_wavelength_lookup(wavelengths: np.ndarray | None) -> _WavelengthLookup:
+def _build_wavelength_lookup(
+    wavelengths: np.ndarray | None,
+    *,
+    finite_mask: np.ndarray | None = None,
+) -> _WavelengthLookup:
     if wavelengths is None or wavelengths.size == 0:
-        return _WavelengthLookup(np.array([], dtype=int), np.array([], dtype=float), 0, None, None)
+        return _WavelengthLookup(np.array([], dtype=int), np.array([], dtype=float), 0, None, None, None)
 
-    indices = np.flatnonzero(np.isfinite(wavelengths))
-    finite = wavelengths[indices]
+    mask = np.isfinite(wavelengths) if finite_mask is None else finite_mask
+    if np.all(mask):
+        indices = np.arange(wavelengths.size, dtype=int)
+        finite = wavelengths if not wavelengths.flags.writeable else wavelengths.copy()
+    else:
+        indices = np.flatnonzero(mask)
+        finite = wavelengths[indices]
     if finite.size < 2:
         direction = 1
     else:
@@ -219,9 +236,18 @@ def _build_wavelength_lookup(wavelengths: np.ndarray | None) -> _WavelengthLooku
             direction = 0
     if finite.size == 0:
         minimum = maximum = None
+        negated: np.ndarray | None = None
+    elif direction == 1:
+        minimum, maximum = float(finite[0]), float(finite[-1])
+        negated = None
+    elif direction == -1:
+        minimum, maximum = float(finite[-1]), float(finite[0])
+        negated = -finite
+        negated.setflags(write=False)
     else:
         minimum, maximum = float(np.min(finite)), float(np.max(finite))
-    return _WavelengthLookup(indices, finite, direction, minimum, maximum)
+        negated = None
+    return _WavelengthLookup(indices, finite, direction, minimum, maximum, negated)
 
 
 def _nearest_wavelength_index(lookup: _WavelengthLookup, wavelength: float) -> int | None:
@@ -233,8 +259,12 @@ def _nearest_wavelength_index(lookup: _WavelengthLookup, wavelength: float) -> i
     if lookup.direction == 0:
         return int(indices[np.abs(values - wavelength).argmin()])
 
-    ordered = values if lookup.direction > 0 else -values
-    target = wavelength if lookup.direction > 0 else -wavelength
+    if lookup.direction > 0:
+        ordered = values
+        target = wavelength
+    else:
+        ordered = lookup.negated_wavelengths if lookup.negated_wavelengths is not None else -values
+        target = -wavelength
     position = int(np.searchsorted(ordered, target, side="left"))
     candidates: list[int] = []
     for candidate_position in (position - 1, position):
@@ -1647,6 +1677,7 @@ class PlotWidget(QWidget):
         self.reference_plot_item = self.plot_widget.plot(
             pen=pg.mkPen(color="#A0A0A0", width=1.5),
             name="Reference",
+            autoDownsampleFactor=_SCAN_AUTO_DOWNSAMPLE_FACTOR,
             connect="finite",
             skipFiniteCheck=False,
         )
@@ -1833,6 +1864,7 @@ class PlotWidget(QWidget):
             self.plot_widget.getViewBox().sigResized.connect(self._sync_output_power_viewbox_geometry)
             view.hide()
             self._sync_output_power_viewbox_geometry()
+            self._configure_detector_display_item(curve)
         assert curve is not None
         return view, curve
 
@@ -1845,14 +1877,27 @@ class PlotWidget(QWidget):
         view.setGeometry(main_view.sceneBoundingRect())
         view.linkedViewChanged(main_view, view.XAxis)
 
-    def _refresh_output_power_display(self, _checked: bool = False) -> None:
+    def _refresh_output_power_display(
+        self,
+        _checked: bool = False,
+        *,
+        finite_wavelength_mask: np.ndarray | None = None,
+        all_wavelengths_finite: bool | None = None,
+        interpolated_x: np.ndarray | None = None,
+    ) -> None:
         """Toggle only the current scan's laser reference, never its detector data."""
         measurement = self.current_measurement
         values = measurement.laser_output_power_dbm if measurement is not None else None
         wavelengths = measurement.wavelengths_nm if measurement is not None else None
-        finite = (
-            np.isfinite(wavelengths) & np.isfinite(values) if values is not None and wavelengths is not None else None
-        )
+        wl_finite: np.ndarray | None = None
+        finite: np.ndarray | None = None
+        if values is not None and wavelengths is not None:
+            wl_finite = np.isfinite(wavelengths) if finite_wavelength_mask is None else finite_wavelength_mask
+            all_wl_finite = bool(np.all(wl_finite)) if all_wavelengths_finite is None else all_wavelengths_finite
+            values_finite = np.isfinite(values)
+            finite = values_finite if all_wl_finite else (wl_finite & values_finite)
+        else:
+            all_wl_finite = True
         available = finite is not None and bool(np.any(finite))
         self.output_power_btn.setEnabled(available)
         if not available:
@@ -1860,9 +1905,14 @@ class PlotWidget(QWidget):
                 self.output_power_btn.setChecked(False)
 
         show = available and self.output_power_btn.isChecked()
-        if show and values is not None and wavelengths is not None and finite is not None:
+        if show and values is not None and wavelengths is not None and finite is not None and wl_finite is not None:
             view, curve = self._ensure_output_power_viewbox()
-            plot_x, plot_y = _mask_nonfinite_x_for_plot(wavelengths, values, np.isfinite(wavelengths))
+            self._configure_detector_display_item(curve)
+            if all_wl_finite:
+                plot_x, plot_y = wavelengths, values
+            else:
+                plot_x = _interpolate_nonfinite_x(wavelengths, wl_finite) if interpolated_x is None else interpolated_x
+                plot_y = np.where(wl_finite, values, np.nan) if plot_x.size > 0 else np.empty(0, dtype=float)
             curve.setData(plot_x, plot_y, connect="finite", skipFiniteCheck=False)
             visible_values = values[finite]
             view.setYRange(float(np.min(visible_values)), float(np.max(visible_values)), padding=0.05)
@@ -2348,7 +2398,7 @@ class PlotWidget(QWidget):
 
             logger.debug(f"Updating plot. Points: {len(x_data_np)}. Pout: {output_power}")
             self.current_wavelengths = x_data_np
-            self._current_wavelength_lookup = _build_wavelength_lookup(x_data_np)
+            self._current_wavelength_lookup = _build_wavelength_lookup(x_data_np, finite_mask=finite_x_mask)
             self.current_powers = y_data_np
             self.current_output_power = output_power
 
@@ -2406,6 +2456,7 @@ class PlotWidget(QWidget):
         overlay_items = [item for overlay in self.scan_overlays for item in overlay.items.values()]
         for item in (
             self.plot_data_item,
+            self.reference_plot_item,
             *([self.output_power_curve] if self.output_power_curve is not None else []),
             *self.detector_plot_items.values(),
             *self.reference_detector_plot_items.values(),
@@ -2667,10 +2718,14 @@ class PlotWidget(QWidget):
         self.plot_widget.setLabel("left", f"Transfer function ({unit})", siPrefixEnableRanges=())
         self.plot_widget.getAxis("left").enableAutoSIPrefix(False)
         self.plot_widget.setToolTip("")
+        wavelengths = measurement.wavelengths_nm
+        finite_wavelength_mask = np.isfinite(wavelengths)
+        all_wavelengths_finite = bool(wavelengths.size == 0 or np.all(finite_wavelength_mask))
+        has_nonfinite_wavelengths = not all_wavelengths_finite
         self.current_measurement = measurement
         self.current_imported_scan = None
-        self.current_wavelengths = measurement.wavelengths_nm
-        self._current_wavelength_lookup = _build_wavelength_lookup(measurement.wavelengths_nm)
+        self.current_wavelengths = wavelengths
+        self._current_wavelength_lookup = _build_wavelength_lookup(wavelengths, finite_mask=finite_wavelength_mask)
         self.current_powers = measurement.detector_data[0] if measurement.detectors else np.array([])
         self.current_output_power = measurement.final_pout
         self.plot_data_item.setData([], [])
@@ -2678,34 +2733,52 @@ class PlotWidget(QWidget):
         self.save_btn.setEnabled(False)
 
         finite_live_items: list[pg.PlotDataItem] = []
-        wavelengths = measurement.wavelengths_nm
-        finite_wavelength_mask = np.isfinite(wavelengths)
-        has_nonfinite_wavelengths = bool(wavelengths.size > 0 and not np.all(finite_wavelength_mask))
         has_nonfinite_detectors = False
+        interpolated_x: np.ndarray | None = None
         if has_nonfinite_wavelengths:
             nonfinite_wl_count = int(np.count_nonzero(~finite_wavelength_mask))
             logger.warning(
                 "PlotWidget: Wavelength array contains %d non-finite value(s); breaking plotted segments.",
                 nonfinite_wl_count,
             )
+            interpolated_x = _interpolate_nonfinite_x(wavelengths, finite_wavelength_mask)
         for row_index, detector in enumerate(measurement.detectors):
             row = measurement.detector_data[row_index]
             finite_row_mask = np.isfinite(row)
-            if row.size > 0 and not np.all(finite_row_mask):
-                has_nonfinite_detectors = True
-            finite_mask = finite_wavelength_mask & finite_row_mask
             item = self._detector_item(detector)
-            if np.any(finite_mask):
-                plot_x, plot_y = _mask_nonfinite_x_for_plot(wavelengths, row, finite_wavelength_mask)
-                item.setData(plot_x, plot_y, connect="finite", skipFiniteCheck=False)
-                item.setVisible(True)
-                finite_live_items.append(item)
+            if all_wavelengths_finite:
+                finite_count = int(np.count_nonzero(finite_row_mask))
+                if finite_count < row.size:
+                    has_nonfinite_detectors = True
+                if finite_count > 0:
+                    item.setData(wavelengths, row, connect="finite", skipFiniteCheck=False)
+                    item.setVisible(True)
+                    finite_live_items.append(item)
+                else:
+                    item.setData([], [])
+                    item.setVisible(False)
             else:
-                item.setData([], [])
-                item.setVisible(False)
+                if row.size > 0 and not np.all(finite_row_mask):
+                    has_nonfinite_detectors = True
+                if (
+                    interpolated_x is not None
+                    and interpolated_x.size > 0
+                    and np.any(finite_wavelength_mask & finite_row_mask)
+                ):
+                    plot_y = np.where(finite_wavelength_mask, row, np.nan)
+                    item.setData(interpolated_x, plot_y, connect="finite", skipFiniteCheck=False)
+                    item.setVisible(True)
+                    finite_live_items.append(item)
+                else:
+                    item.setData([], [])
+                    item.setVisible(False)
 
         self._refresh_scan_legend()
-        self._refresh_output_power_display()
+        self._refresh_output_power_display(
+            finite_wavelength_mask=finite_wavelength_mask,
+            all_wavelengths_finite=all_wavelengths_finite,
+            interpolated_x=interpolated_x,
+        )
 
         if finite_live_items:
             self.plot_widget.getViewBox().autoRange(items=finite_live_items)
@@ -2844,6 +2917,7 @@ class PlotWidget(QWidget):
             self.reference_measurement = None
             self._reference_wavelength_lookup = _build_wavelength_lookup(None)
             self._clear_detector_reference_items()
+            self._configure_detector_display_item(self.reference_plot_item)
             plot_x, plot_y = _mask_nonfinite_x_for_plot(
                 self.current_wavelengths,
                 self.current_powers,
@@ -2857,21 +2931,43 @@ class PlotWidget(QWidget):
             )
         else:
             self.reference_measurement = measurement
-            self._reference_wavelength_lookup = _build_wavelength_lookup(measurement.wavelengths_nm)
+            wavelengths = measurement.wavelengths_nm
+            finite_wavelength_mask = np.isfinite(wavelengths)
+            all_wavelengths_finite = bool(wavelengths.size == 0 or np.all(finite_wavelength_mask))
+            if self.current_wavelengths is wavelengths:
+                self._reference_wavelength_lookup = self._current_wavelength_lookup
+            else:
+                self._reference_wavelength_lookup = _build_wavelength_lookup(
+                    wavelengths, finite_mask=finite_wavelength_mask
+                )
             self.reference_plot_item.setData([], [])
             self._clear_detector_reference_items()
-            finite_wavelength_mask = np.isfinite(measurement.wavelengths_nm)
+            interpolated_x = (
+                None if all_wavelengths_finite else _interpolate_nonfinite_x(wavelengths, finite_wavelength_mask)
+            )
             for row_index, detector in enumerate(measurement.detectors):
                 row = measurement.detector_data[row_index]
-                finite_mask = finite_wavelength_mask & np.isfinite(row)
+                finite_row_mask = np.isfinite(row)
                 item = self._reference_detector_item(detector)
-                if np.any(finite_mask):
-                    plot_x, plot_y = _mask_nonfinite_x_for_plot(measurement.wavelengths_nm, row, finite_wavelength_mask)
-                    item.setData(plot_x, plot_y, connect="finite", skipFiniteCheck=False)
-                    item.setVisible(True)
+                if all_wavelengths_finite:
+                    if np.any(finite_row_mask):
+                        item.setData(wavelengths, row, connect="finite", skipFiniteCheck=False)
+                        item.setVisible(True)
+                    else:
+                        item.setData([], [])
+                        item.setVisible(False)
                 else:
-                    item.setData([], [])
-                    item.setVisible(False)
+                    if (
+                        interpolated_x is not None
+                        and interpolated_x.size > 0
+                        and np.any(finite_wavelength_mask & finite_row_mask)
+                    ):
+                        plot_y = np.where(finite_wavelength_mask, row, np.nan)
+                        item.setData(interpolated_x, plot_y, connect="finite", skipFiniteCheck=False)
+                        item.setVisible(True)
+                    else:
+                        item.setData([], [])
+                        item.setVisible(False)
 
         # Visual feedback (Optional but nice)
         logger.info("Current trace frozen as reference.")

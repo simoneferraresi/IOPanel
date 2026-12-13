@@ -10,12 +10,15 @@ from __future__ import annotations
 import argparse
 import configparser
 import json
+import logging
 from pathlib import Path
 
 from config_model import AppConfig
 from hardware.edfa_gpib import EXTENDED_READ_QUERIES
 from hardware.edfa_types import EDFAConfiguration, EDFAOpticalPower, EDFATelemetry
 from hardware.ipg_ead2kc import IPGEAD2KCGPIB
+
+logger = logging.getLogger(__name__)
 
 
 def read_configuration(path: Path) -> AppConfig:
@@ -26,7 +29,12 @@ def read_configuration(path: Path) -> AppConfig:
 
 
 def _power(power: EDFAOpticalPower | None) -> dict[str, str | float] | None:
-    return None if power is None else {"value": power.value, "unit": power.unit.value}
+    if power is None:
+        return None
+    payload: dict[str, str | float] = {"value": power.value, "unit": power.unit.value}
+    if power.raw_negative_offset is not None:
+        payload["raw_negative_offset"] = power.raw_negative_offset
+    return payload
 
 
 def summarize_telemetry(report: EDFATelemetry) -> dict[str, object]:
@@ -103,6 +111,7 @@ def run(
         write_termination=profile.edfa_gpib_write_termination,
         read_termination=profile.edfa_gpib_read_termination,
     )
+    primary_error: BaseException | None = None
     try:
         device.connect()
         identity = device.identify()
@@ -135,8 +144,16 @@ def run(
         elif extended_configuration:
             result["configuration"] = summarize_configuration(device.read_configuration())
         return result
+    except BaseException as exc:
+        primary_error = exc
+        raise
     finally:
-        device.close()
+        try:
+            device.close()
+        except Exception as close_exc:
+            if primary_error is None:
+                raise
+            logger.warning("EDFA close failed after %s: %s", type(primary_error).__name__, close_exc)
 
 
 def main() -> int:

@@ -2054,11 +2054,13 @@ class HistogramControlPanel(BaseControlPanel):
         self.power_fetch_worker.stop_completed.connect(self._finish_monitor_stop)
         self.power_fetch_thread.started.connect(lambda: logger.info("Power fetch worker thread started."))
         retire_worker_on_thread_finish(self.power_fetch_thread, self.power_fetch_worker)
-        self.power_fetch_thread.finished.connect(self.power_fetch_thread.deleteLater)
         self.power_fetch_thread.finished.connect(self._finish_worker_shutdown)
         self.power_fetch_thread.finished.connect(
             lambda: logger.info("Power fetch worker thread finished and cleaned up.")
         )
+        # Connect deleteLater LAST so cross-thread QObject::doActivate never
+        # destroys power_fetch_thread before queuing _finish_worker_shutdown.
+        self.power_fetch_thread.finished.connect(self.power_fetch_thread.deleteLater)
         self.timer.setInterval(MONITOR_TIMER_INTERVAL_MS)
         self.timer.timeout.connect(self._request_power_fetch_from_worker)
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 import threading
 import time
@@ -25,6 +26,7 @@ from hardware.camera_capabilities import (
     FEATURE_ALIASES,
     ROI,
     apply_roi,
+    centered_offset,
     find_feature,
     inspect_camera,
     inspect_feature,
@@ -184,6 +186,7 @@ def _capture_simultaneous(cameras: list[Any], duration_s: float) -> dict[str, An
         return handler
 
     started = []
+    stop_errors: list[tuple[str, Exception]] = []
     try:
         for camera in cameras:
             camera.start_streaming(make_handler(camera.get_id()), buffer_count=5)
@@ -192,7 +195,14 @@ def _capture_simultaneous(cameras: list[Any], duration_s: float) -> dict[str, An
             raise TimeoutError("simultaneous stream test exceeded its timeout")
     finally:
         for camera in reversed(started):
-            camera.stop_streaming()
+            try:
+                camera.stop_streaming()
+            except Exception as exc:  # noqa: BLE001 - always attempt stopping every started camera.
+                camera_id = camera.get_id()
+                states[camera_id]["errors"].append(f"stream stop failed: {exc}")
+                stop_errors.append((camera_id, exc))
+    if stop_errors:
+        raise stop_errors[0][1]
 
     results = {}
     camera_by_id = {camera.get_id(): camera for camera in cameras}
@@ -286,6 +296,54 @@ def _numeric_frame_rate(capability: Any, *, writable: bool = False) -> float:
     return float(capability.value)
 
 
+def _feature_is_enabled(value: Any) -> bool:
+    """Interpret GenICam bools and semantic enum readbacks without identity assumptions."""
+    value = report_value(value)
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value == 1
+    return str(value).casefold() in {"on", "enabled", "true", "1", "basic"}
+
+
+def _enabled_feature_value(capability: Any) -> Any:
+    """Choose an enabled value matching the feature's exposed representation."""
+    current = capability.value
+    if isinstance(report_value(current), bool):
+        return True
+    for value in getattr(capability, "values", ()):
+        if _feature_is_enabled(value):
+            return value
+    return "On" if isinstance(report_value(current), str) else True
+
+
+def _restore_exposure_and_gain(camera: Any, snapshot: dict[str, Any]) -> dict[str, Any]:
+    """Disable auto modes first so manual exposure/gain are writable, then restore auto modes."""
+    errors: list[str] = []
+    # Step 1: ensure auto modes are Off before writing manual exposure/gain values.
+    for auto_logical in ("exposure_auto", "gain_auto"):
+        try:
+            _set(camera, auto_logical, "Off")
+        except Exception as exc:  # noqa: BLE001 - continue attempting remaining restorations.
+            errors.append(f"{auto_logical} (disable before manual restore): {exc}")
+    # Step 2: restore saved manual exposure/gain values.
+    for value_logical in ("exposure", "gain"):
+        try:
+            _set(camera, value_logical, snapshot[value_logical])
+        except Exception as exc:  # noqa: BLE001 - report each restoration failure.
+            errors.append(f"{value_logical}: {exc}")
+    # Step 3: restore original auto modes when they were not Off.
+    for auto_logical in ("exposure_auto", "gain_auto"):
+        saved_mode = snapshot[auto_logical]
+        if str(report_value(saved_mode)).casefold() == "off":
+            continue
+        try:
+            _set(camera, auto_logical, saved_mode)
+        except Exception as exc:  # noqa: BLE001 - report each restoration failure.
+            errors.append(f"{auto_logical}: {exc}")
+    return {"confirmed": not errors, "errors": errors}
+
+
 def _roi_stream_test(camera: Any, args: argparse.Namespace) -> dict[str, Any]:
     """Measure a centered ROI and optionally its maximum supported frame rate."""
     width, height = _parse_roi_size(args.roi)
@@ -313,10 +371,10 @@ def _roi_stream_test(camera: Any, args: argparse.Namespace) -> dict[str, Any]:
             if original_enable.available:
                 if not original_enable.readable:
                     raise RuntimeError("Acquisition frame-rate enable state is not readable")
-                if report_value(original_enable.value) is not True:
+                if not _feature_is_enabled(original_enable.value):
                     if not original_enable.writable:
                         raise RuntimeError("Acquisition frame-rate enable feature is not writable")
-                    _set(camera, "frame_rate_enable", True)
+                    _set(camera, "frame_rate_enable", _enabled_feature_value(original_enable))
                 # Some cameras expose the writable frame-rate range only while enabled.
                 reduced_rate = inspect_feature(camera, FEATURE_ALIASES["frame_rate"])
             _numeric_frame_rate(reduced_rate, writable=True)
@@ -351,9 +409,14 @@ def _roi_stream_test(camera: Any, args: argparse.Namespace) -> dict[str, Any]:
         # Enable rate control before restoring a rate, lower it to a value legal
         # for the reduced ROI, restore the original ROI, then restore the exact
         # original rate and finally its original enable state.
-        if args.maximize_frame_rate_for_roi and original_enable.available and original_enable_value is False:
+        if (
+            args.maximize_frame_rate_for_roi
+            and original_enable.available
+            and original_enable_value is not None
+            and not _feature_is_enabled(original_enable_value)
+        ):
             try:
-                _set(camera, "frame_rate_enable", True)
+                _set(camera, "frame_rate_enable", _enabled_feature_value(original_enable))
             except Exception as exc:  # noqa: BLE001 - report every restoration problem.
                 errors.append(f"enable frame-rate control for restoration: {exc}")
         if restore_rate and original_rate_value is not None:
@@ -409,6 +472,21 @@ def _roi_stream_test(camera: Any, args: argparse.Namespace) -> dict[str, Any]:
     return results
 
 
+def _sensor_extent(camera: Any, max_logical: str, dim_logical: str, fallback: int) -> tuple[int, bool]:
+    max_cap = inspect_feature(camera, FEATURE_ALIASES[max_logical])
+    if (
+        max_cap.available
+        and max_cap.readable
+        and isinstance(max_cap.value, (int, float))
+        and not isinstance(max_cap.value, bool)
+    ):
+        return int(max_cap.value), True
+    dim_cap = inspect_feature(camera, FEATURE_ALIASES[dim_logical])
+    if dim_cap.available and isinstance(dim_cap.maximum, (int, float)) and not isinstance(dim_cap.maximum, bool):
+        return int(dim_cap.maximum), True
+    return fallback, False
+
+
 def _centered_roi(camera: Any, original: ROI, width: int, height: int) -> ROI:
     for logical in ("binning_horizontal", "binning_vertical"):
         cap = inspect_feature(camera, FEATURE_ALIASES[logical])
@@ -416,11 +494,17 @@ def _centered_roi(camera: Any, original: ROI, width: int, height: int) -> ROI:
             raise ValueError(f"Centered ROI characterization requires {logical} to be readable and equal to 1")
     x_cap = inspect_feature(camera, FEATURE_ALIASES["offset_x"])
     y_cap = inspect_feature(camera, FEATURE_ALIASES["offset_y"])
+    sensor_width, width_known = _sensor_extent(camera, "width_max", "width", original.width + original.offset_x)
+    sensor_height, height_known = _sensor_extent(camera, "height_max", "height", original.height + original.offset_y)
+    if width_known and width > sensor_width:
+        raise ValueError(f"Requested ROI width {width} exceeds sensor width {sensor_width}")
+    if height_known and height > sensor_height:
+        raise ValueError(f"Requested ROI height {height} exceeds sensor height {sensor_height}")
     return ROI(
         width,
         height,
-        _center_offset(x_cap, original.width + original.offset_x, width),
-        _center_offset(y_cap, original.height + original.offset_y, height),
+        centered_offset(x_cap, sensor_width if width_known else max(sensor_width, width), width),
+        centered_offset(y_cap, sensor_height if height_known else max(sensor_height, height), height),
     )
 
 
@@ -444,7 +528,12 @@ def main() -> int:
         help="After applying --roi, set the queried maximum frame rate (requires explicit authorization)",
     )
     parser.add_argument("--frames", type=int, default=200, help="Complete frames per quality operating point")
-    parser.add_argument("--saturation-threshold", type=float, default=250.0)
+    parser.add_argument(
+        "--saturation-threshold",
+        type=float,
+        default=None,
+        help="Saturation threshold (default: auto-scaled to frame bit depth)",
+    )
     parser.add_argument("--near-zero-threshold", type=float, default=2.0)
     parser.add_argument("--gain-values", help="Comma-separated queried-range Gain values")
     parser.add_argument("--exposure-values-us", help="Comma-separated queried-range exposure values in microseconds")
@@ -454,8 +543,12 @@ def main() -> int:
     parser.add_argument("--centroid", action="store_true", help="Enable intensity-weighted centroid metrics")
     parser.add_argument("--output", help="Optional JSON output path")
     args = parser.parse_args()
-    if args.duration <= 0 or not 1 <= args.frames <= 500:
+    if not math.isfinite(args.duration) or args.duration <= 0 or not 1 <= args.frames <= 500:
         parser.error("duration must be positive and frames must be between 1 and 500")
+    if args.saturation_threshold is not None and not math.isfinite(args.saturation_threshold):
+        parser.error("--saturation-threshold must be finite")
+    if not math.isfinite(args.near_zero_threshold):
+        parser.error("--near-zero-threshold must be finite")
     if args.maximize_frame_rate_for_roi and not args.stream_test:
         parser.error("--maximize-frame-rate-for-roi requires --stream-test")
     if args.maximize_frame_rate_for_roi and not args.roi:
@@ -517,140 +610,134 @@ def main() -> int:
         camera = cameras[0]
         results["camera_model"] = camera.get_model()
         results["camera_models"] = {candidate.get_id(): candidate.get_model() for candidate in cameras}
-        if args.stream_test:
-            for candidate in cameras:
-                _verify_continuous_untriggered(candidate)
-            if len(cameras) == 2:
-                results["measurement_mode"] = "two-camera simultaneous"
-                original_rois: dict[str, tuple[Any, ROI]] = {}
-                try:
-                    if args.roi:
-                        width, height = _parse_roi_size(args.roi)
-                        planned = []
-                        for candidate in cameras:
-                            original = read_roi(candidate)
-                            proposed = _centered_roi(candidate, original, width, height)
-                            original_rois[candidate.get_id()] = (candidate, original)
-                            planned.append((candidate, proposed))
-                        for candidate, proposed in planned:
-                            print(f"Planned ROI write for {candidate.get_id()}: {proposed}")
-                        for candidate, proposed in planned:
-                            apply_roi(candidate, proposed)
-                    results["simultaneous_measurements"] = _capture_simultaneous(cameras, args.duration)
-                finally:
-                    if original_rois:
-                        restore_errors = []
-                        for camera_id, (candidate, original) in original_rois.items():
-                            try:
-                                apply_roi(candidate, original)
-                                if read_roi(candidate) != original:
-                                    raise RuntimeError("ROI readback did not match original")
-                            except Exception as exc:  # noqa: BLE001 - report each camera restore failure.
-                                restore_errors.append(f"{camera_id}: {exc}")
-                        results["roi_restoration_confirmed"] = not restore_errors
-                        if restore_errors:
-                            results["roi_restoration_errors"] = restore_errors
-            else:
-                results["measurement_mode"] = "single-camera"
-                results.update(_single_stream_test(camera, args))
-        elif args.quality_sweep:
-            _verify_continuous_untriggered(camera)
-            for value in gains:
-                _validate_requested(camera, "gain", value)
-            for value in exposures:
-                _validate_requested(camera, "exposure", value)
-            names = {}
-            snapshot = {}
-            for logical in ("gain", "exposure", "gain_auto", "exposure_auto"):
-                names[logical], value = _read(camera, logical)
-                snapshot[logical] = _restorable_value(value)
-            print("Planned writes (after validation against actual queried ranges):")
-            for exposure in exposures:
-                for gain in gains:
-                    print(f"  Exposure={exposure:g} us, Gain={gain:g}")
-            restoration_ok = False
-            try:
+        try:
+            if args.stream_test:
+                for candidate in cameras:
+                    _verify_continuous_untriggered(candidate)
+                if len(cameras) == 2:
+                    results["measurement_mode"] = "two-camera simultaneous"
+                    original_rois: dict[str, tuple[Any, ROI]] = {}
+                    try:
+                        if args.roi:
+                            width, height = _parse_roi_size(args.roi)
+                            planned = []
+                            for candidate in cameras:
+                                original = read_roi(candidate)
+                                proposed = _centered_roi(candidate, original, width, height)
+                                original_rois[candidate.get_id()] = (candidate, original)
+                                planned.append((candidate, proposed))
+                            for candidate, proposed in planned:
+                                print(f"Planned ROI write for {candidate.get_id()}: {proposed}")
+                            for candidate, proposed in planned:
+                                apply_roi(candidate, proposed)
+                        results["simultaneous_measurements"] = _capture_simultaneous(cameras, args.duration)
+                    finally:
+                        if original_rois:
+                            restore_errors = []
+                            for camera_id, (candidate, original) in original_rois.items():
+                                try:
+                                    apply_roi(candidate, original)
+                                    if read_roi(candidate) != original:
+                                        raise RuntimeError("ROI readback did not match original")
+                                except Exception as exc:  # noqa: BLE001 - report each camera restore failure.
+                                    restore_errors.append(f"{camera_id}: {exc}")
+                            results["roi_restoration_confirmed"] = not restore_errors
+                            if restore_errors:
+                                results["roi_restoration_errors"] = restore_errors
+                else:
+                    results["measurement_mode"] = "single-camera"
+                    results.update(_single_stream_test(camera, args))
+            elif args.quality_sweep:
+                _verify_continuous_untriggered(camera)
+                for value in gains:
+                    _validate_requested(camera, "gain", value)
+                for value in exposures:
+                    _validate_requested(camera, "exposure", value)
+                names = {}
+                snapshot = {}
+                for logical in ("gain", "exposure", "gain_auto", "exposure_auto"):
+                    names[logical], value = _read(camera, logical)
+                    snapshot[logical] = _restorable_value(value)
+                print("Planned writes (after validation against actual queried ranges):")
                 for exposure in exposures:
                     for gain in gains:
-                        _set(camera, "exposure_auto", "Off")
-                        _set(camera, "gain_auto", "Off")
-                        _set(camera, "exposure", exposure)
-                        _set(camera, "gain", gain)
-                        captured, timestamps, ids, incomplete = _capture(
-                            camera, args.frames, max(60.0, args.frames * 0.2)
-                        )
-                        record = {
-                            "exposure_us": exposure,
-                            "gain": gain,
-                            "image": analyze_frames(
-                                captured,
-                                signal_roi=_parse_roi(args.signal_roi),
-                                background_roi=_parse_roi(args.background_roi),
-                                saturation_threshold=args.saturation_threshold,
-                                near_zero_threshold=args.near_zero_threshold,
-                                centroid=args.centroid,
-                            ),
-                            "timing": frame_timing_metrics(timestamps, ids).__dict__,
-                            "reported_frame_rate": inspect_feature(camera, FEATURE_ALIASES["frame_rate"]).value,
-                            "incomplete_frames": incomplete,
-                        }
-                        results["measurements"].append(record)
-            finally:
-                errors = []
-                for logical in ("exposure", "gain", "exposure_auto", "gain_auto"):
-                    try:
-                        _set(camera, logical, snapshot[logical])
-                    except Exception as exc:  # noqa: BLE001 - report each restoration failure.
-                        errors.append(f"{logical}: {exc}")
-                restoration_ok = not errors
-                results["restoration"] = {"confirmed": restoration_ok, "errors": errors}
-        elif args.auto_once:
-            _verify_continuous_untriggered(camera)
-            snapshot = {}
-            for logical in ("gain", "exposure", "gain_auto", "exposure_auto"):
-                _, value = _read(camera, logical)
-                snapshot[logical] = _restorable_value(value)
-            results["initial_settings"] = {"gain": snapshot["gain"], "exposure_us": snapshot["exposure"]}
-            selected_auto = "exposure_auto" if args.auto_once == "exposure" else "gain_auto"
-            print(
-                f"Planned write: {FEATURE_ALIASES[selected_auto][0]}=Once; "
-                f"initial Exposure={snapshot['exposure']}, Gain={snapshot['gain']}"
-            )
-            try:
-                _set(camera, selected_auto, "Once")
-                _capture(camera, 30, 60.0, collect_images=False)
-                captured, timestamps, ids, incomplete = _capture(camera, args.frames, max(60.0, args.frames * 0.2))
-                _, final_exposure = _read(camera, "exposure")
-                _, final_gain = _read(camera, "gain")
-                results["auto_result"] = {
-                    "exposure_us": final_exposure,
-                    "gain": final_gain,
-                    "image": analyze_frames(
-                        captured,
-                        saturation_threshold=args.saturation_threshold,
-                        near_zero_threshold=args.near_zero_threshold,
-                        centroid=args.centroid,
-                    ),
-                    "timing": frame_timing_metrics(timestamps, ids).__dict__,
-                    "reported_frame_rate": inspect_feature(camera, FEATURE_ALIASES["frame_rate"]).value,
-                    "incomplete_frames": incomplete,
-                }
-            finally:
-                errors = []
-                for logical in ("exposure", "gain", "exposure_auto", "gain_auto"):
-                    try:
-                        _set(camera, logical, snapshot[logical])
-                    except Exception as exc:  # noqa: BLE001 - report each restoration failure.
-                        errors.append(f"{logical}: {exc}")
-                results["restoration"] = {"confirmed": not errors, "errors": errors}
-        else:
-            results["capabilities"] = inspect_camera(camera)
-            results["acquisition_started"] = False
+                        print(f"  Exposure={exposure:g} us, Gain={gain:g}")
+                try:
+                    for exposure in exposures:
+                        for gain in gains:
+                            _set(camera, "exposure_auto", "Off")
+                            _set(camera, "gain_auto", "Off")
+                            _set(camera, "exposure", exposure)
+                            _set(camera, "gain", gain)
+                            captured, timestamps, ids, incomplete = _capture(
+                                camera, args.frames, max(60.0, args.frames * 0.2)
+                            )
+                            record = {
+                                "exposure_us": exposure,
+                                "gain": gain,
+                                "image": analyze_frames(
+                                    captured,
+                                    signal_roi=_parse_roi(args.signal_roi),
+                                    background_roi=_parse_roi(args.background_roi),
+                                    saturation_threshold=args.saturation_threshold,
+                                    near_zero_threshold=args.near_zero_threshold,
+                                    centroid=args.centroid,
+                                ),
+                                "timing": frame_timing_metrics(timestamps, ids).__dict__,
+                                "reported_frame_rate": inspect_feature(camera, FEATURE_ALIASES["frame_rate"]).value,
+                                "incomplete_frames": incomplete,
+                            }
+                            results["measurements"].append(record)
+                finally:
+                    results["restoration"] = _restore_exposure_and_gain(camera, snapshot)
+            elif args.auto_once:
+                _verify_continuous_untriggered(camera)
+                snapshot = {}
+                for logical in ("gain", "exposure", "gain_auto", "exposure_auto"):
+                    _, value = _read(camera, logical)
+                    snapshot[logical] = _restorable_value(value)
+                results["initial_settings"] = {"gain": snapshot["gain"], "exposure_us": snapshot["exposure"]}
+                selected_auto = "exposure_auto" if args.auto_once == "exposure" else "gain_auto"
+                print(
+                    f"Planned write: {FEATURE_ALIASES[selected_auto][0]}=Once; "
+                    f"initial Exposure={snapshot['exposure']}, Gain={snapshot['gain']}"
+                )
+                try:
+                    _set(camera, selected_auto, "Once")
+                    _capture(camera, 30, 60.0, collect_images=False)
+                    captured, timestamps, ids, incomplete = _capture(camera, args.frames, max(60.0, args.frames * 0.2))
+                    _, final_exposure = _read(camera, "exposure")
+                    _, final_gain = _read(camera, "gain")
+                    results["auto_result"] = {
+                        "exposure_us": final_exposure,
+                        "gain": final_gain,
+                        "image": analyze_frames(
+                            captured,
+                            saturation_threshold=args.saturation_threshold,
+                            near_zero_threshold=args.near_zero_threshold,
+                            centroid=args.centroid,
+                        ),
+                        "timing": frame_timing_metrics(timestamps, ids).__dict__,
+                        "reported_frame_rate": inspect_feature(camera, FEATURE_ALIASES["frame_rate"]).value,
+                        "incomplete_frames": incomplete,
+                    }
+                finally:
+                    results["restoration"] = _restore_exposure_and_gain(camera, snapshot)
+            else:
+                results["capabilities"] = inspect_camera(camera)
+                results["acquisition_started"] = False
+        except Exception as exc:
+            results["error"] = str(exc)
+            if args.output:
+                Path(args.output).parent.mkdir(parents=True, exist_ok=True)
+                Path(args.output).write_text(json.dumps(results, indent=2, default=str) + "\n", encoding="utf-8")
+            raise
     output = json.dumps(results, indent=2, default=str)
     print(output)
     if args.output:
-        with open(args.output, "w", encoding="utf-8") as stream:
-            stream.write(output + "\n")
+        output_path = Path(args.output)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(output + "\n", encoding="utf-8")
     restoration = results.get("restoration", {})
     restoration_confirmed = restoration.get(
         "confirmed",
@@ -680,13 +767,6 @@ def _parse_roi_size(text: str) -> tuple[int, int]:
     except (ValueError, TypeError) as exc:
         raise ValueError("ROI must use WIDTHxHEIGHT, for example 1292x480") from exc
     return width, height
-
-
-def _center_offset(cap, current_extent: int, requested_extent: int) -> int:
-    minimum = int(cap.minimum or 0)
-    increment = max(1, int(cap.increment or 1))
-    target = minimum + (current_extent - requested_extent) // 2
-    return minimum + round((target - minimum) / increment) * increment
 
 
 if __name__ == "__main__":

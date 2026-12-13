@@ -9,7 +9,11 @@ import pytest
 
 from hardware.pm5020_types import ChannelConfig, PowerChannel, PowerReading
 from logic.pm5020_trace_export import (
+    MAX_PM5020_TRACE_SAMPLES,
+    PM5020TraceColumns,
     PM5020TraceRecording,
+    PM5020TraceSampleBuffer,
+    build_pm5020_trace_export_from_columns,
     build_pm5020_trace_export_v1,
     default_pm5020_trace_export_name,
     derive_pm5020_trace_export_targets,
@@ -132,6 +136,133 @@ def test_pm5020_trace_recording_still_rejects_naive_utc_timestamps():
             samples=source.samples,
             channel_configs=source.channel_configs,
             started_at_utc=source.started_at_utc.replace(tzinfo=None),
+            completed_at_utc=source.completed_at_utc,
+            backend="simulation",
+            initial_poll_interval_ms=250,
+            final_poll_interval_ms=250,
+        )
+
+
+def test_trace_sample_buffer_bounds_capacity_preserves_order_and_channel_removal():
+    assert MAX_PM5020_TRACE_SAMPLES >= 10_000
+    buf = PM5020TraceSampleBuffer(maxlen=5)
+    t0 = datetime(2026, 10, 29, 10, 0, 0, 123456, tzinfo=UTC)
+    evicted_flags = []
+    for index in range(8):
+        ch = PowerChannel.CH1 if index % 2 == 0 else PowerChannel.CH2
+        evicted_flags.append(
+            buf.append((PowerReading(ch, (index + 1) * 1e-3, t0 + timedelta(milliseconds=10 * index)), index * 0.01))
+        )
+
+    assert evicted_flags == [False, False, False, False, False, True, True, True]
+    assert len(buf) == 5
+    assert buf.dropped_count == 3
+    materialized = tuple(buf)
+    assert [elapsed for _r, elapsed in materialized] == pytest.approx([0.03, 0.04, 0.05, 0.06, 0.07])
+    assert materialized[0][0].acquired_at_utc == t0 + timedelta(milliseconds=30)
+    assert [reading.channel for reading, _e in materialized] == [
+        PowerChannel.CH2,
+        PowerChannel.CH1,
+        PowerChannel.CH2,
+        PowerChannel.CH1,
+        PowerChannel.CH2,
+    ]
+
+    # Column snapshot is immutable and decoupled from later mutations.
+    snap = buf.snapshot_columns()
+    assert len(snap) == 5
+    assert snap.dropped_count == 3
+    assert not snap.elapsed_s.flags.writeable
+    assert not snap.acquired_at_us.flags.writeable
+    assert not snap.power_w.flags.writeable
+    assert not snap.channel_ids.flags.writeable
+
+    # Removing CH1 preserves CH2 chronological order; removing CH2 empties and releases backing arrays.
+    assert buf.has_channel(PowerChannel.CH1)
+    assert buf.remove_channel(PowerChannel.CH1) == 2
+    assert not buf.has_channel(PowerChannel.CH1)
+    assert len(buf) == 3
+    assert [elapsed for _r, elapsed in buf] == pytest.approx([0.03, 0.05, 0.07])
+    assert buf.remove_channel(PowerChannel.CH2) == 3
+    assert len(buf) == 0
+    assert not buf
+    # Original snapshot remains intact.
+    assert len(snap) == 5
+
+
+def test_trace_export_uses_zero_copy_mat_views_and_matches_column_builder(tmp_path):
+    from scipy.io import loadmat, savemat
+
+    recording = _recording()
+    buf = PM5020TraceSampleBuffer(maxlen=16)
+    for item in recording.samples:
+        buf.append(item)
+
+    payload_from_rec = build_pm5020_trace_export_v1(recording, comment="parity\r\ncheck")
+    payload_from_cols = build_pm5020_trace_export_from_columns(
+        buf.snapshot_columns(),
+        channel_configs=recording.channel_configs,
+        started_at_utc=recording.started_at_utc,
+        completed_at_utc=recording.completed_at_utc,
+        backend=recording.backend,
+        initial_poll_interval_ms=recording.initial_poll_interval_ms,
+        final_poll_interval_ms=recording.final_poll_interval_ms,
+        comment="parity\r\ncheck",
+    )
+
+    assert payload_from_cols.csv_header == payload_from_rec.csv_header
+    np.testing.assert_allclose(payload_from_cols.csv_data, payload_from_rec.csv_data, equal_nan=True)
+    for payload in (payload_from_rec, payload_from_cols):
+        for key in ("elapsed_s", "acquired_at_unix_s", "power_ch1_w", "power_ch2_w"):
+            col = payload.mat_data[key]
+            assert isinstance(col, np.ndarray)
+            assert np.shares_memory(col, payload.csv_data)
+            assert col.flags.c_contiguous
+            assert not col.flags.writeable
+        ch_ids = payload.mat_data["sample_channel_id"]
+        assert isinstance(ch_ids, np.ndarray)
+        assert not ch_ids.flags.writeable
+        mat_path = tmp_path / f"zero_copy_{id(payload)}.mat"
+        savemat(mat_path, payload.mat_data, do_compression=True)
+        loaded = loadmat(mat_path, simplify_cells=True)
+        np.testing.assert_allclose(loaded["elapsed_s"], (0.01, 0.023, 0.26))
+        np.testing.assert_array_equal(loaded["sample_channel_id"], [1, 2, 1])
+
+
+def test_column_export_records_dropped_samples_with_ntp_step_and_rejects_invalid():
+    source = _recording()
+    buf = PM5020TraceSampleBuffer(maxlen=2)
+    for item in source.samples:
+        buf.append(item)
+    cols = buf.snapshot_columns()
+    assert cols.dropped_count == 1
+
+    payload = build_pm5020_trace_export_from_columns(
+        cols,
+        channel_configs=source.channel_configs,
+        started_at_utc=source.started_at_utc,
+        completed_at_utc=source.started_at_utc - timedelta(seconds=1),
+        backend="simulation",
+        initial_poll_interval_ms=250,
+        final_poll_interval_ms=500,
+    )
+    assert "# DroppedSampleCount: 1" in payload.csv_header
+    assert "# WallClockStepDetected: True" in payload.csv_header
+    assert payload.mat_data["dropped_sample_count"] == 1
+    assert payload.mat_data["wall_clock_step_detected"] is True
+    assert all(len(key) <= 31 for key in payload.mat_data)
+
+    bad_cols = PM5020TraceColumns(
+        elapsed_s=np.array([0.5, 0.1], dtype=np.float64),
+        acquired_at_us=np.array([1_000_000, 2_000_000], dtype=np.int64),
+        power_w=np.array([1e-3, 1e-3], dtype=np.float64),
+        channel_ids=np.array([1, 1], dtype=np.int8),
+    )
+    with pytest.raises(ValueError, match="monotonic"):
+        build_pm5020_trace_export_from_columns(
+            bad_cols,
+            channel_configs=source.channel_configs,
+            started_at_utc=source.started_at_utc,
             completed_at_utc=source.completed_at_utc,
             backend="simulation",
             initial_poll_interval_ms=250,
