@@ -1,78 +1,90 @@
-import os
-import subprocess
-import sys
-from pathlib import Path
+"""CT400 power monitor worker retirement, blocked native read shutdown, and PowerFetchWorker tests."""
+
+from __future__ import annotations
+
 from threading import Event
+from types import SimpleNamespace
 
 import pytest
 import shiboken6
 from PySide6.QtCore import QMetaObject, Qt
 from PySide6.QtGui import QCloseEvent
+from PySide6.QtTest import QSignalSpy
 
-from config_model import AppConfig
 from hardware.ct400 import CT400Error
 from hardware.ct400_types import Enable, LaserInput, PowerData
 from hardware.dummy_ct400 import DummyCT400
-from tools.qt_stall_stress_supervisor import _terminate_process_tree
-from ui.control_panel import HistogramControlPanel
+from tests.qt_helpers import build_test_mainwindow, make_in_memory_config
+from ui.control_panel import HistogramControlPanel, PowerFetchWorker, QMessageBox
+
+
+def _wait(ev: Event) -> None:
+    assert ev.wait(5), "test did not release fake native read"
+
+
+def _make_panel(qtbot) -> HistogramControlPanel:
+    p = HistogramControlPanel(DummyCT400(scan_duration=0), make_in_memory_config())
+    qtbot.addWidget(p)
+    p.wavelength_input.setText("1550")
+    p.laser_power.setText("1")
+    return p
+
+
+def test_missing_ct400_does_not_suppress_later_power_fetch():
+    w = PowerFetchWorker(None)
+    errors, data_ready = QSignalSpy(w.error_occurred), QSignalSpy(w.data_ready)
+    w.fetch_power()
+    assert errors.count() == 1 and errors.at(0)[0] == "CT400 device is not available in worker."
+    exp, calls = PowerData(pout=1.25, detectors={}), []
+    w.ct400 = SimpleNamespace(get_all_powers=lambda: (calls.append(1), exp)[1])
+    w.fetch_power()
+    assert len(calls) == 1 and data_ready.count() == 1 and data_ready.at(0)[0] == exp
 
 
 def test_stop_is_visible_during_blocked_read_and_discards_queued_fetch(qtbot, monkeypatch):
-    entered, release = Event(), Event()
-    device = DummyCT400(scan_duration=0)
-    panel = HistogramControlPanel(device, AppConfig())
-    qtbot.addWidget(panel)
-    panel.wavelength_input.setText("1550")
-    panel.laser_power.setText("1")
-    calls, delivered, finished = [], [], []
+    entered, release, calls, delivered, finished = Event(), Event(), [], [], []
+    p = _make_panel(qtbot)
 
-    def read():
+    def blocked_read():
         calls.append("read")
         entered.set()
-        assert release.wait(5), "test did not release fake native read"
+        _wait(release)
         calls.append("returned")
         return PowerData(1.0, {})
 
-    def laser(port, enabled, *_args):
-        if enabled == Enable.DISABLE:
+    def checked_cmd(_p, en, *_a):
+        if en == Enable.DISABLE:
             assert release.is_set()
             calls.append("disable")
 
-    monkeypatch.setattr(device, "get_all_powers", read)
-    monkeypatch.setattr(device, "cmd_laser", laser)
-    panel.power_data_ready.connect(delivered.append)
-    panel.operation_finished.connect(lambda: finished.append(True))
-    panel._start_monitoring()
-    panel.timer.stop()
-    panel._request_power_fetch_from_worker()
+    monkeypatch.setattr(p.ct400, "get_all_powers", blocked_read)
+    monkeypatch.setattr(p.ct400, "cmd_laser", checked_cmd)
+    p.power_data_ready.connect(delivered.append)
+    p.operation_finished.connect(lambda: finished.append(True))
+    p._start_monitoring()
+    p.timer.stop()
+    p._request_power_fetch_from_worker()
     qtbot.waitUntil(entered.is_set)
-    QMetaObject.invokeMethod(panel.power_fetch_worker, "fetch_power", Qt.ConnectionType.QueuedConnection)
+    QMetaObject.invokeMethod(p.power_fetch_worker, "fetch_power", Qt.ConnectionType.QueuedConnection)
     try:
-        panel._stop_monitoring()
-        panel._stop_monitoring()
-        assert not panel.power_fetch_worker.is_worker_running()
-        assert calls == ["read"]
-        assert finished == []
-        panel._start_monitoring()
-        assert not panel.monitoring
+        p._stop_monitoring()
+        p._stop_monitoring()
+        assert not p.power_fetch_worker.is_worker_running() and calls == ["read"] and finished == []
+        p._start_monitoring()
+        assert not p.monitoring
     finally:
         release.set()
-        qtbot.waitUntil(lambda: not panel._monitor_stop_pending)
-    assert calls == ["read", "returned", "disable"]
-    assert delivered == []
-    assert finished == [True]
-    panel._start_monitoring()
-    assert panel.monitoring
-    panel._stop_monitoring()
-    qtbot.waitUntil(lambda: not panel._monitor_stop_pending)
+        qtbot.waitUntil(lambda: not p._monitor_stop_pending)
+    assert calls == ["read", "returned", "disable"] and delivered == [] and finished == [True]
+    p._start_monitoring()
+    assert p.monitoring
+    p._stop_monitoring()
+    qtbot.waitUntil(lambda: not p._monitor_stop_pending)
 
 
 @pytest.mark.parametrize("active", [False, True])
 def test_panel_close_waits_for_native_retirement(qtbot, active):
-    panel = HistogramControlPanel(DummyCT400(scan_duration=0), AppConfig())
-    qtbot.addWidget(panel)
-    panel.wavelength_input.setText("1550")
-    panel.laser_power.setText("1")
+    panel = _make_panel(qtbot)
     if active:
         panel._start_monitoring()
     event = QCloseEvent()
@@ -85,109 +97,52 @@ def test_panel_close_waits_for_native_retirement(qtbot, active):
     assert event.isAccepted()
 
 
-def test_mainwindow_close_retains_device_until_blocked_read_retires(qtbot, monkeypatch):
-    from ui import main_window as module
+def test_mainwindow_close_retains_device_until_blocked_read_retires(qtbot, monkeypatch, tmp_path):
+    kw = {"settings_path": tmp_path / "m.ini", "stub_histogram": True, "stub_log_console": True, "show": True}
+    w = build_test_mainwindow(qtbot, monkeypatch, **kw)
+    dev = DummyCT400(scan_duration=0)
+    w._on_ct400_initialized(dev)
+    w.is_ct400_connected_state = True
+    p = w.histogram_control
+    p.wavelength_input.setText("1550")
+    p.laser_power.setText("1")
+    p.input_port.setCurrentIndex(p.input_port.findData(LaserInput.LI_4))
+    entered, release, evs = Event(), Event(), []
 
-    monkeypatch.setattr(module.MainWindow, "_begin_lazy_init", lambda _self: None)
-    window = module.MainWindow(AppConfig(instruments={"ct400_backend": "simulation"}))
-    qtbot.addWidget(window)
-    device = DummyCT400(scan_duration=0)
-    window._on_ct400_initialized(device)
-    window.is_ct400_connected_state = True
-    panel = window.histogram_control
-    panel.wavelength_input.setText("1550")
-    panel.laser_power.setText("1")
-    panel.input_port.setCurrentIndex(panel.input_port.findData(LaserInput.LI_4))
-    entered, release = Event(), Event()
-    events = []
+    def on_cmd(port, en, *_a):
+        if en == Enable.DISABLE:
+            assert evs == ["r"] and port == LaserInput.LI_4
+            evs.append("d")
 
-    def read():
-        entered.set()
-        assert release.wait(5)
-        events.append("read-returned")
-        return PowerData(1, {})
-
-    def laser(port, enable, *_args):
-        if enable == Enable.DISABLE:
-            assert events == ["read-returned"]
-            assert port == LaserInput.LI_4
-            events.append("disable")
-
-    def close():
-        assert panel.shutdown_finished
-        events.append("device-close")
-
-    monkeypatch.setattr(device, "get_all_powers", read)
-    monkeypatch.setattr(device, "cmd_laser", laser)
-    monkeypatch.setattr(device, "close", close)
-    panel._start_monitoring()
-    panel.timer.stop()
-    panel._request_power_fetch_from_worker()
+    monkeypatch.setattr(
+        dev, "get_all_powers", lambda: (entered.set(), _wait(release), evs.append("r"), PowerData(1, {}))[3]
+    )
+    monkeypatch.setattr(dev, "cmd_laser", on_cmd)
+    monkeypatch.setattr(dev, "close", lambda: evs.append("c") if p.shutdown_finished else pytest.fail("not finished"))
+    p._start_monitoring()
+    p.timer.stop()
+    p._request_power_fetch_from_worker()
     qtbot.waitUntil(entered.is_set)
-    window.show()
     try:
-        assert not window.close()
-        assert not window.close()
-        assert window.isVisible()
-        assert not window._shutdown_complete
-        assert events == []
-        assert panel.power_fetch_thread.isRunning()
+        assert not w.close() and not w.close() and w.isVisible() and not w._shutdown_complete
+        assert evs == [] and p.power_fetch_thread.isRunning()
     finally:
         release.set()
-        qtbot.waitUntil(lambda: window._shutdown_complete)
-    assert events == ["read-returned", "disable", "device-close"]
-    assert not window.isVisible()
+        qtbot.waitUntil(lambda: w._shutdown_complete)
+    assert evs == ["r", "d", "c"] and not w.isVisible()
 
 
 @pytest.mark.parametrize("error", [CT400Error("disconnected"), RuntimeError("read failed")])
 def test_read_error_releases_monitor_ownership_once(qtbot, monkeypatch, error):
-    from ui.control_panel import QMessageBox
-
-    panel = HistogramControlPanel(DummyCT400(scan_duration=0), AppConfig())
-    qtbot.addWidget(panel)
-    panel.wavelength_input.setText("1550")
-    panel.laser_power.setText("1")
+    p = _make_panel(qtbot)
     finished, messages = [], []
-    panel.operation_finished.connect(lambda: finished.append(True))
+    p.operation_finished.connect(lambda: finished.append(True))
     monkeypatch.setattr(QMessageBox, "critical", lambda *_args: messages.append(_args))
-
-    def fail():
-        raise error
-
-    monkeypatch.setattr(panel.ct400, "get_all_powers", fail)
-    panel._start_monitoring()
-    panel.timer.stop()
-    panel._request_power_fetch_from_worker()
+    monkeypatch.setattr(p.ct400, "get_all_powers", lambda: (_ for _ in ()).throw(error))
+    p._start_monitoring()
+    p.timer.stop()
+    p._request_power_fetch_from_worker()
     qtbot.waitUntil(lambda: finished == [True])
-    assert len(messages) == 1
-    assert not panel.monitoring
-    panel._stop_monitoring()
+    assert len(messages) == 1 and not p.monitoring
+    p._stop_monitoring()
     assert finished == [True]
-
-
-def test_monitor_shutdown_process_exits_after_unblocking(tmp_path):
-    env = os.environ.copy()
-    env["QT_QPA_PLATFORM"] = "windows"
-    command = [
-        sys.executable,
-        "-m",
-        "pytest",
-        str(Path(__file__).resolve()),
-        "-q",
-        "-k",
-        "not process_exits",
-        "--basetemp",
-        str(tmp_path / "child"),
-    ]
-    with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as child:
-        try:
-            stdout, stderr = child.communicate(timeout=45)
-        except subprocess.TimeoutExpired:
-            _terminate_process_tree(child)
-            child.communicate(timeout=5)
-            raise
-    result = subprocess.CompletedProcess(command, child.returncode, stdout, stderr)
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "6 passed" in result.stdout
-    assert "QThread: Destroyed" not in result.stderr
-    assert "QMutex: destroying locked mutex" not in result.stderr

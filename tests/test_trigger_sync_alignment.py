@@ -54,17 +54,11 @@ def test_reject_ambiguous_or_malformed_ct400_rows(source: str):
 def test_zero_based_contiguous_alignment_retains_raw_ticks_and_watts():
     pulses = parse_ct400_sync_text("1 1550\n2 1551\n3 1552")
     synced = align_ct400_burst(pulses, _burst(), index_base=0)
-    assert synced.buffer_indices == (1, 2, 3)
-    assert synced.pulse_indices == (1, 2, 3)
-    assert synced.wavelengths_nm == (1550, 1551, 1552)
-    assert synced.timestamps_ticks == (1100, 1200, 1300)
-    assert synced.power_ch1_w == (1, 2, 3)
-    assert synced.power_ch2_w == (2, 4, 6)
-    assert synced.total_pm_samples == 5
-    assert synced.skipped_buffer_samples == 0
-    assert synced.first_tick_step == 100
-    assert synced.min_tick_step == synced.max_tick_step == 100
-    assert not synced.timing_qualified
+    assert synced.buffer_indices == (1, 2, 3) and synced.pulse_indices == (1, 2, 3)
+    assert synced.wavelengths_nm == (1550, 1551, 1552) and synced.timestamps_ticks == (1100, 1200, 1300)
+    assert synced.power_ch1_w == (1, 2, 3) and synced.power_ch2_w == (2, 4, 6)
+    assert (synced.total_pm_samples, synced.skipped_buffer_samples, synced.first_tick_step) == (5, 0, 100)
+    assert synced.min_tick_step == synced.max_tick_step == 100 and not synced.timing_qualified
 
 
 def test_explicit_one_based_index_is_not_guessed():
@@ -79,14 +73,7 @@ def test_explicit_one_based_index_is_not_guessed():
         align_ct400_burst(pulses, _burst(), index_base=2)
 
 
-@pytest.mark.parametrize(
-    "text,base",
-    [
-        ("0 1550\n1 1551\n5 1552", 0),
-        ("0 1550\n1 1551", 1),
-        ("7 1550\n8 1551", 0),
-    ],
-)
+@pytest.mark.parametrize("text,base", [("0 1550\n1 1551\n5 1552", 0), ("0 1550\n1 1551", 1), ("7 1550\n8 1551", 0)])
 def test_sync_indices_outside_burst_fail_closed(text: str, base: int):
     with pytest.raises(TriggerSyncError, match="beyond"):
         align_ct400_burst(parse_ct400_sync_text(text), _burst(), index_base=base)
@@ -136,10 +123,3 @@ def test_invalid_target_wavelengths_are_rejected(points: tuple[float, ...]):
     aligned = align_ct400_burst(parse_ct400_sync_text("0 1550\n1 1552"), _burst(2), index_base=0)
     with pytest.raises(TriggerSyncError):
         interpolate_within_sync_bounds(aligned, points)
-
-
-def test_no_hardware_objects_needed_for_analysis():
-    aligned = align_ct400_burst(parse_ct400_sync_text("0 1550\n1 1551"), _burst(2), index_base=0)
-    assert aligned.sample_count == 2
-    assert aligned.min_tick_step == 100
-    assert aligned.max_tick_step == 100

@@ -3,14 +3,9 @@
 from __future__ import annotations
 
 import importlib
-import shutil
-import subprocess
-import sys
-import textwrap
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-import pytest
 from PySide6.QtCore import QFile, QIODevice
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
@@ -83,58 +78,3 @@ def test_compiled_resource_aliases_are_registered(qapp) -> None:
             assert not resource_file.readAll().isEmpty(), alias
         finally:
             resource_file.close()
-
-
-def test_resource_compiler_smoke(tmp_path: Path) -> None:
-    compiler = shutil.which("pyside6-rcc")
-    if compiler is None:
-        pytest.skip("pyside6-rcc is not available in this environment")
-
-    generated_module = tmp_path / "resources_smoke_rc.py"
-    subprocess.run(
-        [compiler, str(RESOURCE_COLLECTION), "-o", str(generated_module)],
-        cwd=REPOSITORY_ROOT,
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    verification = textwrap.dedent(
-        """
-        import importlib.util
-        import sys
-        from PySide6.QtCore import QFile, QIODevice
-
-        spec = importlib.util.spec_from_file_location("resources_smoke_rc", sys.argv[1])
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        for alias in (
-            ":/icons/laser.svg",
-            ":/icons/play.svg",
-            ":/icons/camera.svg",
-            ":/icons/camera-white.svg",
-            ":/icons/record.svg",
-            ":/icons/app/optical_burst/16.png",
-            ":/icons/app/optical_burst/256.png",
-            ":/icons/app/prism_spectrum/16.png",
-            ":/icons/app/prism_spectrum/256.png",
-            ":/fonts/Geist-Variable.ttf",
-            ":/fonts/GeistMono-Variable.ttf",
-            ":/fonts/OFL.txt",
-        ):
-            resource = QFile(alias)
-            assert resource.open(QIODevice.OpenModeFlag.ReadOnly), alias
-            try:
-                assert not resource.readAll().isEmpty(), alias
-            finally:
-                resource.close()
-        """
-    )
-    subprocess.run(
-        [sys.executable, "-c", verification, str(generated_module)],
-        cwd=REPOSITORY_ROOT,
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )

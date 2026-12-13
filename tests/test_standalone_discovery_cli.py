@@ -87,11 +87,7 @@ def test_piezo_import_and_help_never_load_vendor_dll(monkeypatch, capsys):
 
 
 def test_missing_piezo_dll_returns_error_without_loading_library(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(
-        find_piezos.cdll,
-        "LoadLibrary",
-        lambda _path: pytest.fail("Absent DLL must never be loaded"),
-    )
+    monkeypatch.setattr(find_piezos.cdll, "LoadLibrary", lambda _p: pytest.fail("Absent DLL must never be loaded"))
     assert find_piezos.main(["--dll", str(tmp_path / "not-installed.dll")]) == 1
     assert "DLL was not found" in capsys.readouterr().out
 
@@ -114,8 +110,7 @@ def test_piezo_inventory_only_calls_vendor_list(
     calls = []
 
     class VendorList:
-        argtypes = None
-        restype = None
+        argtypes = restype = None
 
         def __call__(self, buffer, size):
             calls.append(("List", size))
@@ -123,16 +118,12 @@ def test_piezo_inventory_only_calls_vendor_list(
             return result_code
 
     vendor_list = VendorList()
-
-    def fake_load(path):
-        calls.append(("LoadLibrary", path))
-        return SimpleNamespace(List=vendor_list)
-
-    monkeypatch.setattr(find_piezos.cdll, "LoadLibrary", fake_load)
-
+    monkeypatch.setattr(
+        find_piezos.cdll,
+        "LoadLibrary",
+        lambda p: (calls.append(("LoadLibrary", p)), SimpleNamespace(List=vendor_list))[1],
+    )
     assert find_piezos.main(["--dll", str(dll_path)]) == exit_code
-    output = capsys.readouterr().out
-    assert message in output
+    assert message in capsys.readouterr().out
     assert calls == [("LoadLibrary", str(dll_path)), ("List", 10240)]
-    assert vendor_list.argtypes is not None
-    assert vendor_list.restype is not None
+    assert vendor_list.argtypes is not None and vendor_list.restype is not None

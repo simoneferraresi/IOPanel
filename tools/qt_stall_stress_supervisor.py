@@ -15,6 +15,13 @@ import traceback
 from pathlib import Path
 from typing import Any
 
+if __package__ in {None, ""}:
+    _repo_root = str(Path(__file__).resolve().parents[1])
+    if _repo_root not in sys.path:
+        sys.path.insert(0, _repo_root)
+
+from tools.ci_pytest_partition import FATAL_QT_STDERR_TOKENS, GROUPS
+
 PROCESS_QUERY = r"""
 $ErrorActionPreference = 'Stop'
 $target = [int]$env:IOPANEL_QT_TARGET_PID
@@ -80,7 +87,8 @@ def _native_pytest_identity(pid: int, launcher: dict[str, Any]) -> tuple[int, di
             continue
         if (
             identity.get("ParentPID") == pid
-            and str(identity.get("ExecutablePath", "")).casefold() == sys._base_executable.casefold()
+            and str(identity.get("ExecutablePath", "")).casefold()
+            == str(getattr(sys, "_base_executable", sys.executable)).casefold()
             and _windows_command_arguments(str(identity.get("CommandLine") or ""))[1:]
             == _windows_command_arguments(str(launcher.get("CommandLine") or ""))[1:]
             and identity.get("CreationDate", "") >= launcher.get("CreationDate", "")
@@ -96,15 +104,19 @@ def _terminate_process_tree(process: subprocess.Popen[bytes]) -> None:
     if process.poll() is not None:
         return
     if os.name == "nt":
-        result = subprocess.run(
-            ["taskkill.exe", "/PID", str(process.pid), "/T", "/F"],
-            capture_output=True,
-            timeout=10,
-            check=False,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        if result.returncode and process.poll() is None:
-            raise RuntimeError(f"Failed to terminate owned pytest process tree: {result.returncode}")
+        try:
+            result = subprocess.run(
+                ["taskkill.exe", "/PID", str(process.pid), "/T", "/F"],
+                capture_output=True,
+                timeout=10,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            taskkill_failed = result.returncode != 0
+        except (OSError, subprocess.TimeoutExpired):
+            taskkill_failed = True
+        if taskkill_failed and process.poll() is None:
+            process.kill()
     else:
         process.terminate()
     process.wait(timeout=10)
@@ -145,6 +157,21 @@ def _parse_process_identity(output: str) -> dict[str, Any] | None:
 
 def _write_json(path: Path, value: Any) -> None:
     path.write_text(json.dumps(value, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
+
+
+def _is_progress_event_line(line: str) -> bool:
+    if not line.startswith("{"):
+        return False
+    try:
+        event = json.loads(line)
+    except json.JSONDecodeError:
+        return False
+    return isinstance(event, dict) and event.get("event") in {
+        "cycle_started",
+        "cycle_completed",
+        "cycle_failed",
+        "stress_completed",
+    }
 
 
 def _tail(path: Path, offset: int) -> tuple[int, list[str]]:
@@ -219,11 +246,12 @@ def _pytest_command(suite: bool, *, suite_group: str | None = None) -> list[str]
         if suite_group is not None:
             from tools.ci_pytest_partition import paths_for_group
 
-            return [*command, *paths_for_group(suite_group)]
+            extra = ["-p", "no:pytest-qt"] if suite_group == "pure" else []
+            return [*command, *extra, *paths_for_group(suite_group)]
         return [*command, "tests"]
     if suite_group is not None:
         raise ValueError("A pytest partition requires --suite")
-    return [*command, "-s", "tests/test_qt_stall_stress.py"]
+    return [sys.executable, "-u", "-X", "faulthandler", "-m", "tools.qt_stall_stress_child"]
 
 
 def supervise(
@@ -266,6 +294,8 @@ def supervise(
         # The full suite must not accidentally enable manual-only Qt stress.
         env.pop("IOPANEL_QT_STRESS_CONFIG", None)
         env.pop("IOPANEL_QT_STRESS_CYCLES", None)
+        if suite_group == "pure":
+            env.pop("QT_QPA_PLATFORM", None)
     if procdump_path:
         env["PROCDUMP_PATH"] = procdump_path
     command = _pytest_command(suite, suite_group=suite_group)
@@ -279,7 +309,7 @@ def supervise(
         "cycles": cycles,
         "mode": "suite" if suite else "stress",
         "suite_group": suite_group,
-        "qt_qpa_platform": env["QT_QPA_PLATFORM"],
+        "qt_qpa_platform": env.get("QT_QPA_PLATFORM", "none"),
         "stack_tool": procdump_path or os.environ.get("PROCDUMP_PATH"),
     }
     capture: dict[str, Any] = {"status": "not_needed"}
@@ -299,15 +329,23 @@ def supervise(
             except subprocess.TimeoutExpired as exc:
                 identity = None
                 manifest["child_identity_probe_error"] = f"timeout after {exc.timeout}s"
+            except (OSError, RuntimeError) as exc:
+                identity = None
+                manifest["child_identity_probe_error"] = str(exc)
             manifest["child_identity"] = identity
+            expected_tokens = ("pytest",) if suite else ("qt_stall_stress_child", "pytest")
+            command_line_cf = str(identity.get("CommandLine", "")).casefold() if identity is not None else ""
             if identity is not None and (
                 identity.get("ExecutablePath", "").casefold() != sys.executable.casefold()
-                or "pytest" not in str(identity.get("CommandLine", "")).casefold()
+                or not any(token in command_line_cf for token in expected_tokens)
             ):
-                raise RuntimeError(f"pytest process identity did not match launched pytest: {identity!r}")
+                raise RuntimeError(f"Supervised child process identity did not match launched command: {identity!r}")
             deadline = time.monotonic() + timeout_s
             while process.poll() is None:
-                time.sleep(1)
+                try:
+                    process.wait(timeout=0.2)
+                except subprocess.TimeoutExpired:
+                    pass
                 stdout_offset, lines = _tail(stdout_path, stdout_offset)
                 stderr_offset, err_lines = _tail(stderr_path, stderr_offset)
                 if err_lines:
@@ -319,18 +357,8 @@ def supervise(
                         for line in lines:
                             progress.write(json.dumps({"stream": "stdout", "line": line}) + "\n")
                             last_progress = line
-                            if line.startswith("{"):
-                                try:
-                                    event = json.loads(line)
-                                    if event.get("event") in {
-                                        "cycle_started",
-                                        "cycle_completed",
-                                        "cycle_failed",
-                                        "stress_completed",
-                                    }:
-                                        progress_count += 1
-                                except json.JSONDecodeError:
-                                    pass
+                            if _is_progress_event_line(line):
+                                progress_count += 1
                 if process.poll() is None and time.monotonic() >= deadline:
                     timed_out = True
                     if identity is None:
@@ -352,7 +380,10 @@ def supervise(
     except BaseException:  # noqa: BLE001 - terminate the child even when the supervisor is interrupted.
         manifest["supervisor_error"] = traceback.format_exc()
         if process is not None and process.poll() is None:
-            _terminate_process_tree(process)
+            try:
+                _terminate_process_tree(process)
+            except Exception as cleanup_exc:  # noqa: BLE001
+                manifest["termination_error"] = repr(cleanup_exc)
         returncode = 2
     stdout_offset, lines = _tail(stdout_path, stdout_offset)
     stderr_offset, err_lines = _tail(stderr_path, stderr_offset)
@@ -361,8 +392,20 @@ def supervise(
             for line in lines:
                 progress.write(json.dumps({"stream": "stdout", "line": line}) + "\n")
                 last_progress = line
+                if _is_progress_event_line(line):
+                    progress_count += 1
             for line in err_lines:
                 progress.write(json.dumps({"stream": "stderr", "line": line}) + "\n")
+    qt_lifecycle_errors: list[str] = []
+    for log_file in (stderr_path, stdout_path):
+        if log_file.is_file():
+            for raw_line in log_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                if any(token in raw_line for token in FATAL_QT_STDERR_TOKENS):
+                    qt_lifecycle_errors.append(raw_line.strip())
+    if qt_lifecycle_errors:
+        manifest["qt_lifecycle_stderr_errors"] = qt_lifecycle_errors
+        if returncode == 0:
+            returncode = 1
     manifest.update(
         {
             "finished_utc": dt.datetime.now(dt.UTC).isoformat(),
@@ -394,7 +437,7 @@ def main() -> int:
     parser.add_argument(
         "--suite", action="store_true", help="supervise the normal pytest suite rather than opt-in stress"
     )
-    parser.add_argument("--suite-group", choices=("core", "camera", "plot"))
+    parser.add_argument("--suite-group", choices=GROUPS)
     parser.add_argument("--procdump", type=str)
     args = parser.parse_args()
     return supervise(

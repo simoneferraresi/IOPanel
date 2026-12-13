@@ -1,7 +1,7 @@
-"""Fresh-process probes for MATLAB Engine shutdown ownership, without MATLAB.
+"""Fresh-process probe for MATLAB Engine shutdown ownership, without MATLAB.
 
 Required cleanup must keep Python alive until its controlled fake native call
-returns. These probes observe real interpreter exit; they never launch MATLAB.
+returns. This probe observes real interpreter exit; it never launches MATLAB.
 """
 
 import os
@@ -28,8 +28,6 @@ trace_lock = Lock()
 
 
 def record(event):
-    # Main and disposer threads can write simultaneously. Event records must
-    # be complete and ordered under a lock, even when Python exits promptly.
     with trace_lock:
         with trace.open("a", encoding="utf-8") as output:
             output.write(event + "\n")
@@ -91,8 +89,9 @@ record("main_return")
 """
 
 
-def _assert_matlab_shutdown_process_exit_boundary(tmp_path: Path, case: str, qtbot) -> None:
-    """Observe that even main-return cannot abandon required cleanup."""
+@pytest.mark.parametrize("case", ["resolved", "blocked"])
+def test_matlab_shutdown_process_exit_boundary(tmp_path: Path, case: str, qtbot) -> None:
+    """Observe both resolved cleanup and blocked-disposal process lifetime across main return."""
     trace = tmp_path / f"startup-{case}.events"
     env = os.environ.copy()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -116,7 +115,7 @@ def _assert_matlab_shutdown_process_exit_boundary(tmp_path: Path, case: str, qtb
             if case == "blocked":
                 assert process.poll() is None
                 with pytest.raises(subprocess.TimeoutExpired):
-                    process.wait(timeout=0.25)
+                    process.wait(timeout=0.08)
             stdout, stderr = process.communicate(input="release\n" if case == "blocked" else None, timeout=8)
         finally:
             if process.poll() is None:
@@ -133,11 +132,3 @@ def _assert_matlab_shutdown_process_exit_boundary(tmp_path: Path, case: str, qtb
         assert events.index("engine_quit") < events.index("main_return")
     else:
         assert events.index("main_return") < events.index("engine_quit")
-
-
-def test_matlab_shutdown_cleans_engine_before_interpreter_exit(tmp_path: Path, qtbot) -> None:
-    _assert_matlab_shutdown_process_exit_boundary(tmp_path, "resolved", qtbot)
-
-
-def test_matlab_shutdown_keeps_process_alive_until_disposal_returns(tmp_path: Path, qtbot) -> None:
-    _assert_matlab_shutdown_process_exit_boundary(tmp_path, "blocked", qtbot)

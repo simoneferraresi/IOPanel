@@ -15,6 +15,21 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
+if __package__ in {None, ""}:
+    _repo_root = str(Path(__file__).resolve().parents[1])
+    if _repo_root not in sys.path:
+        sys.path.insert(0, _repo_root)
+
+from tools.ci_pytest_partition import GROUPS
+
+_DEFAULT_GROUP_RUNS: dict[str, int] = {
+    "pure": 1,
+    "core": 3,
+    "instruments": 3,
+    "camera": 30,
+    "plot": 20,
+}
+
 
 def run_campaign(
     repository: Path,
@@ -115,7 +130,7 @@ def run_campaign(
         manifest = target / "manifest.json"
         details = json.loads(manifest.read_text(encoding="utf-8")) if manifest.is_file() else {}
         passed = result.returncode == 0 and details.get("returncode") == 0 and not details.get("timed_out")
-        passed = passed and "supervisor_error" not in details
+        passed = passed and "supervisor_error" not in details and "qt_lifecycle_stderr_errors" not in details
         row = {
             "group": group,
             "number": number,
@@ -142,16 +157,16 @@ def main() -> int:
     parser.add_argument("--repository", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--python", type=Path, default=Path(sys.executable))
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--core-runs", type=int, default=3)
-    parser.add_argument("--camera-runs", type=int, default=30)
-    parser.add_argument("--plot-runs", type=int, default=20)
+    for group in GROUPS:
+        parser.add_argument(f"--{group}-runs", type=int, default=_DEFAULT_GROUP_RUNS.get(group, 3))
     parser.add_argument("--stress-cycles", type=int, default=100)
     args = parser.parse_args()
+    counts = {group: int(getattr(args, f"{group}_runs")) for group in GROUPS}
     return run_campaign(
         args.repository,
         args.output,
         args.python,
-        {"core": args.core_runs, "camera": args.camera_runs, "plot": args.plot_runs},
+        counts,
         args.stress_cycles,
     )
 

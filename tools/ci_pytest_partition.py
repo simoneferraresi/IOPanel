@@ -1,55 +1,348 @@
-"""Disjoint Windows CI pytest partitions with an exact collected-test coverage gate.
+"""Disjoint Windows CI pytest partitions, single-pass collection gate, and local parallel runner.
 
 Partition by *module* so all parametrizations and fixtures within a file stay
-together. A newly added test module is always assigned to core by default.
-The verification step collects the original suite and each partition in
-fresh processes, then compares the exact pytest node IDs.
+together:
+- ``pure``: AST-verified zero-Qt test modules (no PySide6/pyqtgraph/ui/app/app_settings
+  imports anywhere in their transitive local import closure and no pytest-qt fixtures),
+  executed with ``-p no:pytest-qt``.
+- ``camera``: Qt camera widget, recovery, MainWindow camera, and concurrent camera tests.
+- ``plot``: Qt pyqtgraph plot, power-monitor trace, and async scan import/export GUI tests.
+- ``instruments``: Qt CT400, piezo, PM5020, EDFA, and SHG synchronized lifecycle tests.
+- ``core``: catch-all for all remaining Qt application, MainWindow, MATLAB, chrome, and
+  packaging tests (any newly added Qt test module defaults here automatically).
 """
 
 from __future__ import annotations
 
 import argparse
+import ast
 import os
 import subprocess
 import sys
+import tempfile
+import time
+from collections import deque
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 from pathlib import Path
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
-GROUPS = ("core", "camera", "plot")
+GROUPS = ("pure", "core", "instruments", "camera", "plot")
 
-# Keep full MainWindow camera lifecycle, recovery, and concurrent acquisition
-# tests together in a dedicated Python/Qt process.
-CAMERA_PREFIXES = ("test_camera", "test_mainwindow_camera", "test_qt_camera")
-CAMERA_FILES = frozenset({"test_mainwindow_concurrent_simulated_acquisition.py"})
+FATAL_QT_STDERR_TOKENS = (
+    "QThread: Destroyed",
+    "QMutex: destroying locked mutex",
+)
+
+_FORBIDDEN_PURE_IMPORT_ROOTS = frozenset(
+    {
+        "PySide6",
+        "pyqtgraph",
+        "shiboken6",
+        "pytestqt",
+        "OpenGL",
+        "ui",
+        "app",
+        "app_settings",
+    }
+)
+_QT_FIXTURE_NAMES = frozenset(
+    {
+        "qapp",
+        "qtbot",
+        "qtlog",
+        "qtmodeltester",
+        "qapp_args",
+        "qapp_cls",
+        "preserved_application_font",
+    }
+)
+
+# Keep full MainWindow camera lifecycle, recovery, concurrent acquisition, and
+# CT400/SHG MainWindow lifecycle shards balanced in dedicated Python/Qt processes.
+CAMERA_PREFIXES = ("test_camera", "test_mainwindow_camera", "test_qt_camera", "test_async_vimba")
+CAMERA_FILES = frozenset(
+    {
+        "test_mainwindow_concurrent_simulated_acquisition.py",
+        "test_mainwindow_ct400_shg_lifecycle.py",
+    }
+)
 
 # Isolate native pyqtgraph creation and scan/monitor plotting regressions.
-PLOT_PREFIXES = ("test_plot", "test_power_monitor", "test_scan_overlay", "test_scan_import_async_gui")
-PLOT_FILES = frozenset({"test_scan_export_async.py"})
+PLOT_PREFIXES = ("test_plot", "test_power_monitor", "test_scan_overlay", "test_scan_import_async")
+PLOT_FILES = frozenset(
+    {
+        "test_scan_export_async.py",
+        "test_pm5020_monitor.py",
+    }
+)
+
+# Group Qt instrument panels, monitors, and piezo/EDFA/SHG lifecycles.
+INSTRUMENT_PREFIXES = ("test_ct400", "test_piezo", "test_pm5020", "test_edfa", "test_shg")
+
+# Tests requiring Win32 native window activation/focus, desktop OpenGL, or native resize geometry.
+# Run serialized in a single QT_QPA_PLATFORM=windows worker during --run-parallel
+# while offscreen-safe Qt shards execute concurrently with QT_QPA_PLATFORM=offscreen.
+NATIVE_WINDOWS_FOCUS_FILES = frozenset(
+    {
+        "test_mainwindow_camera_integration.py",
+        "test_ui_chrome.py",
+        "test_lazy_alignment_viewer.py",
+        "test_plot_scan_output_power.py",
+    }
+)
+_OFFSCREEN_SHARD_COUNT = 4
+_DEFAULT_MODULE_WEIGHT = 0.15
+_MODULE_RUNTIME_WEIGHTS: dict[str, float] = {
+    "test_startup_import_boundaries.py": 2.1,
+    "test_mainwindow_camera_integration.py": 1.9,
+    "test_mainwindow_ct400_shg_lifecycle.py": 1.6,
+    "test_windows_packaging.py": 1.5,
+    "test_plot_widget_lifetime.py": 1.4,
+    "test_pm5020_monitor.py": 1.4,
+    "test_ci_pytest_partition.py": 1.2,
+    "test_power_monitor_trace_widget.py": 1.0,
+    "test_plot_widgets.py": 1.0,
+    "test_mainwindow_navigation.py": 1.0,
+    "test_scan_export_async.py": 0.75,
+    "test_camera_qt_lifecycle.py": 0.7,
+    "test_matlab_engine_manager.py": 0.65,
+    "test_camera_driver.py": 0.65,
+    "test_mainwindow_concurrent_simulated_acquisition.py": 0.6,
+    "test_matlab_startup_process_lifetime.py": 0.6,
+    "test_mainwindow_physical_camera_failures.py": 0.55,
+    "test_scan_import_async_gui.py": 0.5,
+    "test_ct400_connection_state.py": 0.5,
+    "test_piezo_replacement_ownership.py": 0.5,
+    "test_check_environment.py": 0.45,
+    "test_ct400_supervised_campaign.py": 0.4,
+    "test_control_panel_scan.py": 0.35,
+    "test_edfa_panel.py": 0.35,
+    "test_mainwindow_init_lifecycle.py": 0.3,
+    "test_shg_owner_integration_qt.py": 0.25,
+    "test_log_console.py": 0.25,
+    "test_scan_worker.py": 0.25,
+    "test_histogram_control_panel.py": 0.25,
+    "test_scan_detector_selection.py": 0.20,
+}
 
 
-def group_for_module(path: Path) -> str:
-    name = path.name
+@dataclass(frozen=True)
+class ParallelShard:
+    """Disjoint execution shard for local multi-process parallel pytest runs."""
+
+    name: str
+    paths: tuple[str, ...]
+    qt_qpa_platform: str | None
+    extra_pytest_args: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ShardRunResult:
+    """Outcome of executing one parallel pytest shard."""
+
+    shard: ParallelShard
+    returncode: int
+    duration_s: float
+    stdout: str
+    stderr: str
+    qt_lifecycle_errors: tuple[str, ...]
+
+
+_AST_IMPORT_CACHE: dict[tuple[str, int, int], tuple[frozenset[str], bool]] = {}
+_PURE_MODULE_CACHE: dict[tuple[str, int, int], bool] = {}
+_REPO_MODULE_INDEX_CACHE: dict[Path, dict[str, Path]] = {}
+
+
+def _repo_module_index(root: Path) -> dict[str, Path]:
+    is_default_repo = root == REPOSITORY_ROOT
+    resolved_root = REPOSITORY_ROOT if is_default_repo else root.resolve()
+    cached = _REPO_MODULE_INDEX_CACHE.get(resolved_root)
+    if cached is not None and is_default_repo:
+        return cached
+
+    candidates: list[Path] = [*resolved_root.glob("*.py")]
+    for subdir in ("hardware", "logic", "ui", "tools", "tests"):
+        folder = resolved_root / subdir
+        if folder.is_dir():
+            candidates.extend(folder.rglob("*.py"))
+
+    mapping: dict[str, Path] = {}
+    for file_path in candidates:
+        try:
+            if not file_path.is_file():
+                continue
+        except OSError:
+            continue
+        rel = file_path.relative_to(resolved_root)
+        if rel.name == "__init__.py":
+            mod_name = rel.parent.as_posix().replace("/", ".")
+        else:
+            mod_name = rel.with_suffix("").as_posix().replace("/", ".")
+        if mod_name and mod_name != ".":
+            mapping[mod_name] = file_path
+
+    if is_default_repo:
+        _REPO_MODULE_INDEX_CACHE[resolved_root] = mapping
+    return mapping
+
+
+def _parse_module_imports_and_qt_fixtures(path: Path) -> tuple[frozenset[str], bool]:
+    key_path = os.path.abspath(path)
+    st = os.stat(key_path)
+    cache_key = (key_path, st.st_mtime_ns, st.st_size)
+    cached = _AST_IMPORT_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    with open(key_path, encoding="utf-8") as stream:
+        source = stream.read()
+    tree = ast.parse(source, filename=key_path)
+    imports: set[str] = set()
+    uses_qt_fixture = False
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imports.add(alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imports.add(node.module)
+            for alias in node.names:
+                if alias.name != "*":
+                    imports.add(f"{node.module}.{alias.name}")
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            arg_names = {
+                *(arg.arg for arg in node.args.posonlyargs),
+                *(arg.arg for arg in node.args.args),
+                *(arg.arg for arg in node.args.kwonlyargs),
+            }
+            if _QT_FIXTURE_NAMES.intersection(arg_names):
+                uses_qt_fixture = True
+            for decorator in node.decorator_list:
+                if isinstance(decorator, ast.Call) and "usefixtures" in ast.unparse(decorator.func):
+                    for arg in decorator.args:
+                        if (
+                            isinstance(arg, ast.Constant)
+                            and isinstance(arg.value, str)
+                            and arg.value in _QT_FIXTURE_NAMES
+                        ):
+                            uses_qt_fixture = True
+
+    result = (frozenset(imports), uses_qt_fixture)
+    _AST_IMPORT_CACHE[cache_key] = result
+    return result
+
+
+def is_pure_zero_qt_module(path: Path, root: Path = REPOSITORY_ROOT) -> bool:
+    """Return True iff the test module has zero Qt/UI/AppSettings imports or pytest-qt fixtures."""
+    full_path = path if path.is_absolute() else (root / path)
+    key_path = os.path.abspath(full_path)
+    try:
+        st = os.stat(key_path)
+    except OSError:
+        return False
+
+    is_default_repo = root == REPOSITORY_ROOT or os.path.abspath(root) == str(REPOSITORY_ROOT)
+    pure_cache_key = (key_path, st.st_mtime_ns, st.st_size)
+    if is_default_repo:
+        cached_pure = _PURE_MODULE_CACHE.get(pure_cache_key)
+        if cached_pure is not None:
+            return cached_pure
+
+    try:
+        direct_imports, uses_qt_fixture = _parse_module_imports_and_qt_fixtures(Path(key_path))
+    except (OSError, SyntaxError):
+        return False
+
+    if uses_qt_fixture:
+        if is_default_repo:
+            _PURE_MODULE_CACHE[pure_cache_key] = False
+        return False
+
+    module_index = _repo_module_index(REPOSITORY_ROOT if is_default_repo else root)
+    visited: set[str] = set()
+    expanded_files: set[Path] = set()
+    queue: deque[str] = deque(direct_imports)
+
+    while queue:
+        target = queue.popleft()
+        if target in visited:
+            continue
+        visited.add(target)
+
+        top_root = target.split(".", 1)[0]
+        if top_root in _FORBIDDEN_PURE_IMPORT_ROOTS:
+            if is_default_repo:
+                _PURE_MODULE_CACHE[pure_cache_key] = False
+            return False
+
+        parts = target.split(".")
+        for length in range(1, len(parts) + 1):
+            candidate = ".".join(parts[:length])
+            local_file = module_index.get(candidate)
+            if local_file is not None and local_file not in expanded_files:
+                expanded_files.add(local_file)
+                try:
+                    sub_imports, _ = _parse_module_imports_and_qt_fixtures(local_file)
+                except (OSError, SyntaxError):
+                    if is_default_repo:
+                        _PURE_MODULE_CACHE[pure_cache_key] = False
+                    return False
+                for sub in sub_imports:
+                    if sub not in visited:
+                        queue.append(sub)
+
+    if is_default_repo:
+        _PURE_MODULE_CACHE[pure_cache_key] = True
+    return True
+
+
+def _qt_domain_group_for_name(name: str) -> str:
     if name in CAMERA_FILES or name.startswith(CAMERA_PREFIXES):
         return "camera"
     if name in PLOT_FILES or name.startswith(PLOT_PREFIXES):
         return "plot"
+    if name.startswith(INSTRUMENT_PREFIXES):
+        return "instruments"
     return "core"
+
+
+def group_for_module(path: Path, root: Path = REPOSITORY_ROOT) -> str:
+    full_path = path if path.is_absolute() else (root / path)
+    if full_path.is_file() and is_pure_zero_qt_module(full_path, root=root):
+        return "pure"
+    return _qt_domain_group_for_name(path.name)
 
 
 def discover_modules(root: Path = REPOSITORY_ROOT) -> list[str]:
     """Use pytest's default test-module filename patterns under tests/."""
     directory = root / "tests"
-    modules = set(directory.rglob("test_*.py")) | set(directory.rglob("*_test.py"))
+    candidates = set(directory.rglob("test_*.py")) | set(directory.rglob("*_test.py"))
+    modules: list[str] = []
+    for path in candidates:
+        try:
+            if path.is_file():
+                modules.append(path.relative_to(root).as_posix())
+        except OSError:
+            continue
     if not modules:
         raise ValueError(f"No test modules found under {directory}")
-    return sorted(path.relative_to(root).as_posix() for path in modules if path.is_file())
+    return sorted(modules)
 
 
-def paths_for_group(group: str, root: Path = REPOSITORY_ROOT) -> list[str]:
+def paths_for_group(
+    group: str,
+    root: Path = REPOSITORY_ROOT,
+    *,
+    allow_empty: bool = False,
+    modules: Sequence[str] | None = None,
+) -> list[str]:
     if group not in GROUPS:
         raise ValueError(f"Unknown pytest group: {group!r}")
-    paths = [path for path in discover_modules(root) if group_for_module(Path(path)) == group]
-    if not paths:
+    discovered = list(modules) if modules is not None else discover_modules(root)
+    paths = [path for path in discovered if group_for_module(Path(path), root=root) == group]
+    if not paths and not allow_empty:
         raise ValueError(f"No modules assigned to required pytest group {group!r}")
     return paths
 
@@ -64,14 +357,24 @@ def parse_nodeids(output: str) -> list[str]:
     return nodes
 
 
-def collect_nodeids(paths: list[str]) -> list[str]:
-    command = [sys.executable, "-m", "pytest", "--collect-only", "-q", "--disable-warnings", *paths]
+def collect_nodeids(paths: list[str], root: Path = REPOSITORY_ROOT) -> list[str]:
+    command = [
+        sys.executable,
+        "-m",
+        "pytest",
+        "--collect-only",
+        "-q",
+        "--disable-warnings",
+        "-p",
+        "no:cacheprovider",
+        *paths,
+    ]
     env = os.environ.copy()
     env.pop("IOPANEL_QT_STRESS_CONFIG", None)
     env.pop("IOPANEL_QT_STRESS_CYCLES", None)
     result = subprocess.run(
         command,
-        cwd=REPOSITORY_ROOT,
+        cwd=root,
         env=env,
         capture_output=True,
         text=True,
@@ -91,42 +394,259 @@ def collect_nodeids(paths: list[str]) -> list[str]:
     return nodes
 
 
-def verify_partition_coverage() -> dict[str, int]:
-    modules = discover_modules()
-    grouped = {group: paths_for_group(group) for group in GROUPS}
+def verify_partition_coverage(root: Path = REPOSITORY_ROOT) -> dict[str, int]:
+    """Single-pass collection verification ensuring exact bijection and >=1 node per module (TEST-007)."""
+    modules = discover_modules(root)
+    grouped = {group: paths_for_group(group, root=root, modules=modules) for group in GROUPS}
     assigned = [name for group in GROUPS for name in grouped[group]]
     if len(assigned) != len(set(assigned)) or set(assigned) != set(modules):
         raise AssertionError("CI module partitions contain duplicates or do not cover the tests directory")
 
-    original = set(collect_nodeids(["tests"]))
-    collected = {group: set(collect_nodeids(grouped[group])) for group in GROUPS}
-    combined = set().union(*collected.values())
-    duplicated = set()
-    for i, group in enumerate(GROUPS):
-        for other in GROUPS[i + 1 :]:
-            duplicated.update(collected[group] & collected[other])
-    missing = original - combined
-    unexpected = combined - original
-    if duplicated or missing or unexpected:
+    all_nodes = collect_nodeids(["tests"], root=root)
+    nodes_by_module: dict[str, list[str]] = {}
+    for nodeid in all_nodes:
+        module_rel = nodeid.split("::", 1)[0]
+        nodes_by_module.setdefault(module_rel, []).append(nodeid)
+
+    empty_or_skipped_modules = sorted(set(modules) - set(nodes_by_module))
+    unexpected_modules = sorted(set(nodes_by_module) - set(modules))
+    if empty_or_skipped_modules or unexpected_modules:
         raise AssertionError(
-            f"CI pytest partitions differ from original collection: "
-            f"duplicates={sorted(duplicated)[:10]}, "
-            f"missing={sorted(missing)[:10]}, "
-            f"unexpected={sorted(unexpected)[:10]}"
+            f"CI pytest collection module mismatch: "
+            f"empty_or_skipped_modules={empty_or_skipped_modules[:10]}, "
+            f"unexpected_modules={unexpected_modules[:10]}"
         )
-    counts = {group: len(collected[group]) for group in GROUPS}
-    print(f"Exact pytest collection preserved: {len(original)} items; per process: {counts}", flush=True)
+
+    counts = {group: sum(len(nodes_by_module[module]) for module in grouped[group]) for group in GROUPS}
+    if sum(counts.values()) != len(all_nodes):
+        raise AssertionError(f"Partition item count sum {sum(counts.values())} != collected {len(all_nodes)}")
+
+    print(
+        f"Exact pytest collection preserved: {len(all_nodes)} items across {len(modules)} modules; "
+        f"per process: {counts}",
+        flush=True,
+    )
     return counts
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser()
+def _module_runtime_weight(mod_path: str) -> float:
+    return _MODULE_RUNTIME_WEIGHTS.get(Path(mod_path).name, _DEFAULT_MODULE_WEIGHT)
+
+
+def _lpt_pack(paths: Sequence[str], max_shards: int) -> list[tuple[str, ...]]:
+    shard_count = min(max_shards, len(paths))
+    bins: list[list[str]] = [[] for _ in range(shard_count)]
+    loads = [0.0] * shard_count
+    for mod_path in sorted(paths, key=lambda p: (-_module_runtime_weight(p), p)):
+        target_bin = min(range(shard_count), key=lambda idx: (loads[idx], len(bins[idx]), idx))
+        bins[target_bin].append(mod_path)
+        loads[target_bin] += _module_runtime_weight(mod_path)
+    return [tuple(sorted(bucket)) for bucket in bins]
+
+
+def build_parallel_shards(root: Path = REPOSITORY_ROOT) -> list[ParallelShard]:
+    """Plan disjoint local parallel shards keeping Win32 focus/clipboard tests serialized in 1 worker."""
+    modules = discover_modules(root)
+    grouped = {group: paths_for_group(group, root=root, allow_empty=True, modules=modules) for group in GROUPS}
+
+    native_windows_paths: list[str] = []
+    offscreen_paths: list[str] = []
+    for qt_group in ("core", "instruments", "camera", "plot"):
+        for mod_path in grouped[qt_group]:
+            if Path(mod_path).name in NATIVE_WINDOWS_FOCUS_FILES:
+                native_windows_paths.append(mod_path)
+            else:
+                offscreen_paths.append(mod_path)
+
+    planned: list[ParallelShard] = []
+    if native_windows_paths:
+        planned.append(
+            ParallelShard(
+                name="native-windows",
+                paths=tuple(sorted(native_windows_paths)),
+                qt_qpa_platform="windows",
+            )
+        )
+    if offscreen_paths:
+        for index, bucket in enumerate(_lpt_pack(offscreen_paths, _OFFSCREEN_SHARD_COUNT), start=1):
+            planned.append(
+                ParallelShard(
+                    name=f"offscreen-{index}",
+                    paths=bucket,
+                    qt_qpa_platform="offscreen",
+                )
+            )
+    if grouped["pure"]:
+        for index, bucket in enumerate(_lpt_pack(grouped["pure"], 2), start=1):
+            planned.append(
+                ParallelShard(
+                    name="pure" if index == 1 else f"pure-{index}",
+                    paths=bucket,
+                    qt_qpa_platform=None,
+                    extra_pytest_args=("-p", "no:pytest-qt"),
+                )
+            )
+
+    covered = [path for shard in planned for path in shard.paths]
+    if len(covered) != len(set(covered)) or set(covered) != set(modules):
+        raise AssertionError("Parallel execution shards contain duplicates or do not cover all test modules")
+    return planned
+
+
+def _extract_fatal_qt_lines(*streams: str) -> tuple[str, ...]:
+    bad: list[str] = []
+    for text in streams:
+        for line in text.splitlines():
+            if any(token in line for token in FATAL_QT_STDERR_TOKENS):
+                bad.append(line.strip())
+    return tuple(bad)
+
+
+def _execute_shard(
+    shard: ParallelShard,
+    *,
+    root: Path,
+    basetemp_root: Path,
+    pytest_args: tuple[str, ...],
+    timeout_s: int,
+) -> ShardRunResult:
+    env = os.environ.copy()
+    env.pop("IOPANEL_QT_STRESS_CONFIG", None)
+    env.pop("IOPANEL_QT_STRESS_CYCLES", None)
+    env["PYTHONUNBUFFERED"] = "1"
+    if shard.qt_qpa_platform is not None:
+        env["QT_QPA_PLATFORM"] = shard.qt_qpa_platform
+
+    shard_basetemp = basetemp_root / shard.name
+    command = [
+        sys.executable,
+        "-u",
+        "-m",
+        "pytest",
+        "-q",
+        "--tb=short",
+        "-p",
+        "no:cacheprovider",
+        "-o",
+        "faulthandler_timeout=30",
+        f"--basetemp={shard_basetemp}",
+        *shard.extra_pytest_args,
+        *pytest_args,
+        *shard.paths,
+    ]
+    started = time.perf_counter()
+    process = subprocess.Popen(
+        command,
+        cwd=root,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    try:
+        stdout, stderr = process.communicate(timeout=timeout_s)
+        returncode = process.returncode
+    except subprocess.TimeoutExpired:
+        process.kill()
+        stdout, stderr = process.communicate()
+        returncode = 124
+    duration_s = time.perf_counter() - started
+    qt_errors = _extract_fatal_qt_lines(stdout, stderr)
+    if qt_errors and returncode == 0:
+        returncode = 1
+    return ShardRunResult(
+        shard=shard,
+        returncode=returncode,
+        duration_s=duration_s,
+        stdout=stdout,
+        stderr=stderr,
+        qt_lifecycle_errors=qt_errors,
+    )
+
+
+def run_parallel_shards(
+    root: Path = REPOSITORY_ROOT,
+    *,
+    max_workers: int | None = None,
+    timeout_s: int = 300,
+    pytest_args: tuple[str, ...] = (),
+) -> int:
+    """Execute all repository tests across isolated concurrent pure/offscreen/native-Windows workers."""
+    shards = build_parallel_shards(root)
+    worker_count = min(len(shards), max_workers) if max_workers is not None else len(shards)
+    if worker_count < 1:
+        raise ValueError("max_workers must be at least 1")
+
+    wall_started = time.perf_counter()
+    results_by_name: dict[str, ShardRunResult] = {}
+    with tempfile.TemporaryDirectory(prefix="iopanel-parallel-pytest-") as temp_root_str:
+        basetemp_root = Path(temp_root_str)
+        with ThreadPoolExecutor(max_workers=worker_count) as pool:
+            future_map = {
+                pool.submit(
+                    _execute_shard,
+                    shard,
+                    root=root,
+                    basetemp_root=basetemp_root,
+                    pytest_args=pytest_args,
+                    timeout_s=timeout_s,
+                ): shard
+                for shard in shards
+            }
+            for future in as_completed(future_map):
+                res = future.result()
+                results_by_name[res.shard.name] = res
+                qpa_label = res.shard.qt_qpa_platform or "no-qt"
+                status = "PASS" if res.returncode == 0 else f"FAIL(rc={res.returncode})"
+                non_empty = [line.strip() for line in res.stdout.splitlines() if line.strip()]
+                summary = non_empty[-1] if non_empty else ""
+                print(
+                    f"[{status}] shard={res.shard.name:<14} qpa={qpa_label:<9} "
+                    f"files={len(res.shard.paths):>2} duration={res.duration_s:6.2f}s | {summary}",
+                    flush=True,
+                )
+
+    ordered_results = [results_by_name[shard.name] for shard in shards]
+    wall_s = time.perf_counter() - wall_started
+    failed = [res for res in ordered_results if res.returncode != 0]
+    for res in failed:
+        print(f"\n=== FAILED SHARD: {res.shard.name} (rc={res.returncode}) ===", flush=True)
+        if res.qt_lifecycle_errors:
+            print(f"Fatal Qt lifecycle stderr: {list(res.qt_lifecycle_errors)}", flush=True)
+        if res.stdout.strip():
+            print(res.stdout[-4000:], flush=True)
+        if res.stderr.strip():
+            print(res.stderr[-4000:], file=sys.stderr, flush=True)
+
+    total_files = sum(len(shard.paths) for shard in shards)
+    print(
+        f"Parallel pytest complete: {len(shards) - len(failed)}/{len(shards)} shards passed "
+        f"({total_files} modules) in {wall_s:.2f}s wall time.",
+        flush=True,
+    )
+    return 1 if failed else 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--verify", action="store_true", help="Compare exact pytest node IDs with full collection")
+    parser.add_argument(
+        "--run-parallel",
+        action="store_true",
+        help="Run pure, offscreen Qt, and serialized native-Windows focus shards in parallel",
+    )
+    parser.add_argument("--max-workers", type=int, default=None, help="Cap concurrent parallel shard subprocesses")
+    parser.add_argument("--timeout-seconds", type=int, default=300, help="Per-shard wall-clock timeout in seconds")
     args = parser.parse_args()
-    if not args.verify:
-        parser.error("Use --verify to check that every test is covered once")
-    verify_partition_coverage()
+    if args.verify == args.run_parallel:
+        parser.error("Specify exactly one of --verify or --run-parallel")
+    if args.verify:
+        verify_partition_coverage()
+        return 0
+    return run_parallel_shards(max_workers=args.max_workers, timeout_s=args.timeout_seconds)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

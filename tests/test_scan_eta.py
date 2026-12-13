@@ -47,9 +47,9 @@ def test_duration_format_rejects_invalid_values(seconds):
 )
 def test_empirical_ct400_calibration_matches_physical_case_medians(start, end, speed, resolution, expected):
     estimate = estimate_scan_duration(start, end, speed, resolution, 1)
-    assert estimate is not None
-    assert estimate.calibrated is True
-    assert estimate.seconds == pytest.approx(expected, abs=0.001)
+    assert (
+        estimate is not None and estimate.calibrated is True and estimate.seconds == pytest.approx(expected, abs=0.001)
+    )
 
 
 @pytest.mark.parametrize(
@@ -69,18 +69,12 @@ def test_empirical_ct400_calibration_matches_physical_case_medians(start, end, s
 )
 def test_unsupported_calibration_settings_fall_back_to_nominal(span, speed, resolution, detectors):
     estimate = estimate_scan_duration(1530, 1530 + span, speed, resolution, detectors)
-    assert estimate is not None
-    assert estimate.calibrated is False
-    assert estimate.seconds == pytest.approx(span / speed)
+    assert estimate is not None and estimate.calibrated is False and estimate.seconds == pytest.approx(span / speed)
 
 
-def test_invalid_nominal_scan_has_no_empirical_eta():
-    assert estimate_scan_duration(1530, 1565, None, 1, 1) is None
-    assert estimate_scan_duration(1530, 1565, 0, 1, 1) is None
-
-
-def test_empirical_eta_does_not_extrapolate_to_untested_absolute_wavelengths():
+def test_invalid_nominal_and_extrapolation_eta():
+    assert (
+        estimate_scan_duration(1530, 1565, None, 1, 1) is None and estimate_scan_duration(1530, 1565, 0, 1, 1) is None
+    )
     estimate = estimate_scan_duration(1570, 1605, 10, 1, 1)
-    assert estimate is not None
-    assert not estimate.calibrated
-    assert estimate.seconds == pytest.approx(3.5)
+    assert estimate is not None and not estimate.calibrated and estimate.seconds == pytest.approx(3.5)

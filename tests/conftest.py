@@ -1,95 +1,377 @@
-"""One owned Qt application and explicit deferred destruction between tests."""
+"""Lazy single-QApplication test harness with HKCU-safe session QSettings and native lifecycle guards."""
 
+from __future__ import annotations
+
+import ast
 import gc
+import sys
+import threading
+from pathlib import Path
+from typing import Any, override
 
 import pytest
-import shiboken6
-from PySide6.QtCore import QCoreApplication, QEvent, QSettings, QThread, QThreadPool
-from PySide6.QtWidgets import QApplication
-from pytestqt.qtbot import QtBot
 
-from tools.qt_test_lifecycle import close_native_widget, native_window_roots, release_native_windows
+_FATAL_QT_STDERR_TOKENS = (
+    "QThread: Destroyed",
+    "QMutex: destroying locked mutex",
+)
+_QT_FIXTURE_NAMES = frozenset(
+    {
+        "qapp",
+        "qtbot",
+        "qtlog",
+        "qtmodeltester",
+        "qapp_args",
+        "qapp_cls",
+        "preserved_application_font",
+    }
+)
 
-
-class _OwnedQtBot(QtBot):
-    def __init__(self, request):
-        self.owned_widgets = []
-        super().__init__(request)
-
-    def addWidget(self, widget, *, before_close_func=None):
-        super().addWidget(widget, before_close_func=before_close_func)
-        # pytest-qt registers only a weakref. A native child paint callback
-        # does not keep its Python-owned window alive: cyclic GC can destroy
-        # the entire graph while that callback is still using its children.
-        self.owned_widgets.append(widget)
-
-
-@pytest.fixture
-def qtbot(qapp, request):
-    bot = _OwnedQtBot(request)
-    yield bot
-    # The teardown hook has already accepted close and drained native deletion.
-    # Retaining wrappers until here also covers pytest-qt's post-call events.
-    bot.owned_widgets.clear()
+_QT_MESSAGE_LOCK = threading.Lock()
+_QT_LIFECYCLE_ERRORS: list[str] = []
+_SESSION_QAPP: Any = None
+_PREVIOUS_QT_MESSAGE_HANDLER: Any = None
+_ORIGINAL_APP_NEW: dict[type[Any], Any] = {}
+_MODULE_TIER_CACHE: dict[Path, int] = {}
 
 
-def _drain_qt(app):
+def _classify_module_tier(path: Path) -> int:
+    """Order pure zero-Qt modules first, then Qt modules from lightest to heaviest import graph."""
+    cached = _MODULE_TIER_CACHE.get(path)
+    if cached is not None:
+        return cached
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    except (OSError, SyntaxError):
+        _MODULE_TIER_CACHE[path] = 5
+        return 5
+
+    imported: set[str] = set()
+    constructs_mainwindow = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imported.add(alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module)
+            for alias in node.names:
+                if alias.name == "MainWindow":
+                    constructs_mainwindow = True
+        elif isinstance(node, ast.Call) and (
+            (isinstance(node.func, ast.Name) and node.func.id == "MainWindow")
+            or (isinstance(node.func, ast.Attribute) and node.func.attr == "MainWindow")
+        ):
+            constructs_mainwindow = True
+
+    roots = {name.split(".")[0] for name in imported}
+    if not (roots & {"PySide6", "pyqtgraph", "shiboken6", "pytestqt", "OpenGL", "ui", "app", "app_settings"}):
+        tier = 0
+    elif constructs_mainwindow or "ui.main_window" in imported:
+        tier = 5
+    elif "ui.camera_widgets" in imported:
+        tier = 4
+    elif "pyqtgraph" in roots or "ui.plot_widgets" in imported or "ui.plot_3d_widget" in imported:
+        tier = 3
+    elif "PySide6.QtWidgets" in imported or "ui" in roots:
+        tier = 2
+    else:
+        tier = 1
+
+    _MODULE_TIER_CACHE[path] = tier
+    return tier
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Run all zero-Qt pure-Python tests before initializing QApplication, preserving intra-file order."""
+    del config
+
+    def sort_key(item: pytest.Item) -> int:
+        path = Path(str(item.path))
+        tier = _classify_module_tier(path)
+        if tier == 0 and _QT_FIXTURE_NAMES.intersection(getattr(item, "fixturenames", ())):
+            return 2
+        return tier
+
+    items.sort(key=sort_key)
+
+
+def _drain_qt(app: Any) -> None:
+    from PySide6.QtCore import QCoreApplication, QEvent
+
     app.processEvents()
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
+def _qt_message_handler(mode: Any, context: Any, message: str) -> None:
+    # Never raise inside a C++ Qt message callback; record under lock and fail in Python teardown.
+    if any(token in message for token in _FATAL_QT_STDERR_TOKENS):
+        with _QT_MESSAGE_LOCK:
+            _QT_LIFECYCLE_ERRORS.append(message)
+    previous = _PREVIOUS_QT_MESSAGE_HANDLER
+    if previous is not None:
+        previous(mode, context, message)
+    elif message and sys.__stderr__ is not None:
+        try:
+            sys.__stderr__.write(f"{message}\n")
+        except (OSError, ValueError):
+            pass
+
+
+def _install_double_qapp_guard() -> None:
+    from PySide6.QtCore import QCoreApplication
+    from PySide6.QtGui import QGuiApplication
+    from PySide6.QtWidgets import QApplication
+
+    if _ORIGINAL_APP_NEW:
+        return
+
+    for cls in (QCoreApplication, QGuiApplication, QApplication):
+        original_new = cls.__new__
+        _ORIGINAL_APP_NEW[cls] = original_new
+
+        def guarded_new(target_cls: type[Any], *args: Any, **kwargs: Any) -> Any:
+            raise RuntimeError(
+                f"Never construct {target_cls.__name__} directly in the pytest process; "
+                "use pytest-qt's qapp/qtbot fixtures or a bounded, driver-free subprocess."
+            )
+
+        cls.__new__ = staticmethod(guarded_new)  # type: ignore[method-assign]
+
+
+def _uninstall_double_qapp_guard() -> None:
+    for cls, original_new in list(_ORIGINAL_APP_NEW.items()):
+        cls.__new__ = original_new  # type: ignore[method-assign]
+    _ORIGINAL_APP_NEW.clear()
+
+
+def _activate_qt_session(app: Any) -> None:
+    global _SESSION_QAPP, _PREVIOUS_QT_MESSAGE_HANDLER
+    if _SESSION_QAPP is not None:
+        return
+    from PySide6.QtCore import qInstallMessageHandler
+
+    _SESSION_QAPP = app
+    with _QT_MESSAGE_LOCK:
+        _QT_LIFECYCLE_ERRORS.clear()
+    _PREVIOUS_QT_MESSAGE_HANDLER = qInstallMessageHandler(_qt_message_handler)
+    _install_double_qapp_guard()
+
+
+def _find_leaked_qthreads(app: Any) -> list[str]:
+    import shiboken6
+    from PySide6.QtCore import QThread
+
+    current = QThread.currentThread()
+    discovered: dict[int, QThread] = {}
+    for thread in app.findChildren(QThread):
+        if shiboken6.isValid(thread):
+            discovered[id(thread)] = thread
+    for widget in app.topLevelWidgets():
+        if shiboken6.isValid(widget):
+            for thread in widget.findChildren(QThread):
+                if shiboken6.isValid(thread):
+                    discovered[id(thread)] = thread
+    for obj in gc.get_objects():
+        if isinstance(obj, QThread) and shiboken6.isValid(obj):
+            discovered[id(obj)] = obj
+
+    active: list[str] = []
+    for thread in discovered.values():
+        if thread is not current and shiboken6.isValid(thread) and thread.isRunning():
+            active.append(thread.objectName() or repr(thread))
+    return active
+
+
+def _finalize_qt_session(app: Any) -> None:
+    global _SESSION_QAPP, _PREVIOUS_QT_MESSAGE_HANDLER
+    from PySide6.QtCore import QThreadPool, qInstallMessageHandler
+
+    from tools.qt_test_lifecycle import native_window_roots
+
+    try:
+        pool_done = QThreadPool.globalInstance().waitForDone(5000)
+        _drain_qt(app)
+        gc.collect()
+        _drain_qt(app)
+        active_threads = _find_leaked_qthreads(app)
+        surviving_windows = native_window_roots(app)
+        with _QT_MESSAGE_LOCK:
+            qt_errors = list(_QT_LIFECYCLE_ERRORS)
+            _QT_LIFECYCLE_ERRORS.clear()
+        assert pool_done, "Qt pool work survived the test session"
+        assert not active_threads, f"Native QThreads survived the test session: {active_threads}"
+        assert not surviving_windows, f"Python-owned native windows survived the test session: {surviving_windows}"
+        assert not qt_errors, f"Unsafe Qt native lifecycle warnings during session: {qt_errors}"
+    finally:
+        _uninstall_double_qapp_guard()
+        qInstallMessageHandler(_PREVIOUS_QT_MESSAGE_HANDLER)
+        _PREVIOUS_QT_MESSAGE_HANDLER = None
+        _SESSION_QAPP = None
+
+
 @pytest.fixture(scope="session", autouse=True)
-def qt_application_lifetime(qapp):
-    # Qt helpers must reuse pytest-qt's application. Creating a temporary app
-    # before qapp, then leaving cyclic widgets for PySide's atexit visitor,
-    # reproduced post-summary native heap failures in the camera characterizer.
-    yield
-    assert QThreadPool.globalInstance().waitForDone(5000), "Qt pool work survived the test session"
-    _drain_qt(qapp)
-    gc.collect()
-    _drain_qt(qapp)
-    active = [thread.objectName() for thread in qapp.findChildren(QThread) if thread.isRunning()]
-    assert not active, f"Native QThreads survived the test session: {active}"
-    assert not native_window_roots(qapp), "Python-owned native windows survived the test session"
+def qt_settings_session_isolation(tmp_path_factory: pytest.TempPathFactory):
+    """Redirect default QSettings to a session INI directory before test #1 without booting QApplication."""
+    from PySide6.QtCore import QCoreApplication, QSettings
+
+    settings_dir = tmp_path_factory.mktemp("qt-settings")
+    original_format = QSettings.defaultFormat()
+    original_org = QCoreApplication.organizationName()
+    original_app = QCoreApplication.applicationName()
+    QCoreApplication.setOrganizationName("IOPLab-Test")
+    QCoreApplication.setApplicationName("IOPanel-Test")
+    QSettings.setDefaultFormat(QSettings.Format.IniFormat)
+    for scope in (QSettings.Scope.UserScope, QSettings.Scope.SystemScope):
+        QSettings.setPath(QSettings.Format.IniFormat, scope, str(settings_dir))
+    try:
+        yield settings_dir
+    finally:
+        QSettings.setDefaultFormat(original_format)
+        QCoreApplication.setOrganizationName(original_org)
+        QCoreApplication.setApplicationName(original_app)
+        qt_core = sys.modules.get("PySide6.QtCore")
+        rogue_app = qt_core.QCoreApplication.instance() if qt_core is not None else None
+        if rogue_app is not None and _SESSION_QAPP is not None:
+            _uninstall_double_qapp_guard()
+
+
+@pytest.fixture(scope="session")
+def qapp(qapp: Any):
+    """Wrap pytest-qt's session QApplication with lifecycle, thread-leak, and message guards."""
+    _activate_qt_session(qapp)
+    yield qapp
+    _finalize_qt_session(qapp)
+
+
+@pytest.fixture
+def qtbot(qapp: Any, request: pytest.FixtureRequest):
+    from pytestqt.qtbot import QtBot
+
+    class _OwnedQtBot(QtBot):
+        @override
+        def __init__(self, req: pytest.FixtureRequest):
+            self.owned_widgets: list[Any] = []
+            super().__init__(req)
+
+        @override
+        def addWidget(self, widget: Any, *, before_close_func: Any = None) -> None:
+            super().addWidget(widget, before_close_func=before_close_func)
+            # pytest-qt registers only a weakref. Retain a strong Python wrapper
+            # through post-call paint events until accepted native teardown finishes.
+            self.owned_widgets.append(widget)
+
+    bot = _OwnedQtBot(request)
+    yield bot
+    bot.owned_widgets.clear()
+
+
+def _clear_dirty_session_qsettings(settings_dir: Path) -> None:
+    if next(settings_dir.iterdir(), None) is None:
+        return
+    from PySide6.QtCore import QSettings
+
+    for store in (
+        QSettings(),
+        QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope, "IOPLab", "IOPanel"),
+        QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope, "IOPLab-Test", "IOPanel-Test"),
+    ):
+        if store.allKeys():
+            store.clear()
+            store.sync()
+    for ini_file in list(settings_dir.rglob("*.ini")):
+        store = QSettings(str(ini_file), QSettings.Format.IniFormat)
+        if store.allKeys():
+            store.clear()
+            store.sync()
+        try:
+            ini_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+    for child in sorted(settings_dir.rglob("*"), reverse=True):
+        try:
+            if child.is_file() or child.is_symlink():
+                child.unlink(missing_ok=True)
+            elif child.is_dir():
+                child.rmdir()
+        except OSError:
+            pass
+
+
+def _make_qtbot(request: pytest.FixtureRequest):
+    from pytestqt.qtbot import QtBot
+
+    return QtBot(request)
 
 
 @pytest.fixture(autouse=True)
-def qt_test_scope(qapp, qt_application_lifetime, tmp_path, request):
-    previous_windows = native_window_roots(qapp)
-    # Default AppSettings() must never read/write the operator's registry.
-    original_format = QSettings.defaultFormat()
-    QSettings.setDefaultFormat(QSettings.Format.IniFormat)
-    for scope in (QSettings.Scope.UserScope, QSettings.Scope.SystemScope):
-        QSettings.setPath(QSettings.Format.IniFormat, scope, str(tmp_path / "qt-settings"))
+def qt_test_scope(
+    qt_settings_session_isolation: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+):
+    """Zero-overhead pass-through for pure tests; full native window/settings cleanup once Qt is active."""
+    # Lazily shorten fixed hardware/campaign sleeps ONLY when those UI modules are already loaded.
+    control_panel_mod = sys.modules.get("ui.control_panel")
+    if control_panel_mod is not None and hasattr(control_panel_mod, "ScanWorker"):
+        monkeypatch.setattr(control_panel_mod.ScanWorker, "_LASER_COMMAND_DELAY_MS", 0)
+    campaign_mod = sys.modules.get("ui.ct400_calibration_campaign")
+    if campaign_mod is not None and hasattr(campaign_mod, "CT400SupervisedCampaignDialog"):
+        monkeypatch.setattr(campaign_mod.CT400SupervisedCampaignDialog, "_INTER_RUN_DELAY_MS", 1)
+
+    qt_widgets = sys.modules.get("PySide6.QtWidgets")
+    app = qt_widgets.QApplication.instance() if qt_widgets is not None else None
+    if app is None:
+        qt_core = sys.modules.get("PySide6.QtCore")
+        core_app = qt_core.QCoreApplication.instance() if qt_core is not None else None
+        assert core_app is None, (
+            "Test constructed a QCoreApplication before session qapp; use qapp/qtbot or a subprocess."
+        )
+        yield
+        qt_core_after = sys.modules.get("PySide6.QtCore")
+        rogue = qt_core_after.QCoreApplication.instance() if qt_core_after is not None else None
+        assert rogue is None, (
+            "Test constructed a QCoreApplication/QApplication without requesting qapp/qtbot; use fixtures or a subprocess."
+        )
+        _clear_dirty_session_qsettings(qt_settings_session_isolation)
+        return
+
+    assert _SESSION_QAPP is app, "A QApplication exists that was not created by pytest-qt's qapp fixture."
+    from tools.qt_test_lifecycle import native_window_roots, release_native_windows
+
+    previous_windows = native_window_roots(app)
     yield
-    # pytest-qt closes registered widgets and posts deleteLater before fixture
-    # finalization. processEvents alone does not drain DeferredDelete here.
-    release_native_windows(qapp, previous_windows, QtBot(request))
-    QSettings.setDefaultFormat(original_format)
+    release_native_windows(app, previous_windows, lambda: _make_qtbot(request))
+    _clear_dirty_session_qsettings(qt_settings_session_isolation)
+    with _QT_MESSAGE_LOCK:
+        qt_errors = list(_QT_LIFECYCLE_ERRORS)
+        _QT_LIFECYCLE_ERRORS.clear()
+    assert not qt_errors, f"Unsafe Qt native lifecycle warning(s) emitted during test: {qt_errors}"
 
 
 @pytest.hookimpl(wrapper=True, tryfirst=True)
-def pytest_runtest_teardown(item):
-    # Run before pytest-qt's unconditional close/delete pass. A deferred close
-    # can finish by destroying the widget itself, so check validity again after
-    # waiting instead of calling close on an already invalid native wrapper.
-    app = QApplication.instance()
+def pytest_runtest_teardown(item: pytest.Item):
+    """Accept deferred closes and drain DeferredDelete before pytest-qt's unconditional pass."""
+    qt_widgets = sys.modules.get("PySide6.QtWidgets")
+    app = qt_widgets.QApplication.instance() if qt_widgets is not None else None
     if app is not None:
-        bot = QtBot(item._request)
         registrations = getattr(item, "qt_widgets", ())
-        # Consume these registrations: pytest-qt's pass checks only whether
-        # the Python weakref exists, not whether its C++ widget still exists.
-        # Retained Python wrappers are expected after our native teardown.
-        item.qt_widgets = []
-        for reference, before_close in registrations:
-            widget = reference()
-            if widget is None or not shiboken6.isValid(widget):
-                continue
-            if before_close is not None:
-                before_close(widget)
-            if shiboken6.isValid(widget):
-                close_native_widget(widget, bot)
-            if shiboken6.isValid(widget):
-                widget.deleteLater()
+        if registrations:
+            import shiboken6
+            from pytestqt.qtbot import QtBot
+
+            from tools.qt_test_lifecycle import close_native_widget
+
+            bot = QtBot(item._request)  # type: ignore[attr-defined]
+            item.qt_widgets = []  # type: ignore[attr-defined]
+            for reference, before_close in registrations:
+                widget = reference()
+                if widget is None or not shiboken6.isValid(widget):
+                    continue
+                if before_close is not None:
+                    before_close(widget)
+                if shiboken6.isValid(widget):
+                    close_native_widget(widget, bot)
+                if shiboken6.isValid(widget):
+                    widget.deleteLater()
         _drain_qt(app)
     yield
