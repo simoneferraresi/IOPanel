@@ -2,21 +2,26 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
 import hardware.ipg_ead2kc as edfa_backend_module
+from config_model import AppConfig, InstrumentsConfig
 from hardware.dummy_edfa import DummyEDFA
 from hardware.edfa_gpib import (
+    _READ_QUERIES,
     EXTENDED_READ_QUERIES,
     GPIBReadOnlyReader,
     parse_identity,
     parse_number,
+    parse_optical_power,
     parse_output_power,
     parse_status,
 )
 from hardware.edfa_types import (
+    LINEAR_DARK_OFFSET_FLOOR_MW,
+    LINEAR_DARK_OFFSET_FLOOR_W,
     EDFACommunicationError,
     EDFAConfiguration,
     EDFAControlMode,
@@ -28,7 +33,14 @@ from hardware.edfa_types import (
     EDFATelemetry,
     PowerUnit,
 )
-from hardware.ipg_ead2kc import IPGEAD2KCGPIB
+from hardware.ipg_ead2kc import (
+    IPGEAD2KCGPIB,
+    VI_GPIB_REN_ADDRESS_GTL,
+    VI_GPIB_REN_DEASSERT_GTL,
+    GPIBLocalOnCloseMode,
+)
+from tools.edfa_readonly_probe import run as run_edfa_probe
+from tools.edfa_readonly_probe import summarize_telemetry
 
 RESOURCE = "GPIB0::10::INSTR"
 GOOD_STATUS = (1 << 0) | (1 << 21) | (1 << 22)
@@ -256,6 +268,156 @@ def test_observed_edfa_2026_10_20_readonly_snapshot_without_seed_safety_inferenc
     )
     assert snapshot.input_power.value < snapshot.minimum_input_power.value
     assert all(c.endswith("?") for c in session.calls)
+
+
+@pytest.mark.parametrize("raw", ["1_000", "0.1_5", "2_5", "1e1_0", "1_000.0", "+1_0", "1e999"])
+def test_number_parser_rejects_python_underscores_and_overflow(raw: str) -> None:
+    with pytest.raises(EDFAProtocolError):
+        parse_number(raw)
+    with pytest.raises(EDFAProtocolError):
+        parse_output_power(raw, PowerUnit.DBM)
+
+
+def test_small_negative_linear_dark_offset_is_clamped_with_raw_offset_preserved() -> None:
+    session = _make_session(_replies(), **{"INP?": "-0.01", "SOUR:POW?": "-0.001"})
+    report = GPIBReadOnlyReader(session).read_telemetry()
+    assert report.input_power is not None
+    assert report.input_power.value == 0.0
+    assert report.input_power.unit is PowerUnit.MW
+    assert report.input_power.raw_negative_offset == pytest.approx(-0.01)
+    assert report.input_power.is_dark_offset_clamped
+    assert report.output_power is not None
+    assert report.output_power.value == 0.0
+    assert report.output_power.unit is PowerUnit.W
+    assert report.output_power.raw_negative_offset == pytest.approx(-0.001)
+    assert report.output_power.is_dark_offset_clamped
+
+
+def test_out_of_bounds_negative_linear_replies_raise_protocol_error_not_bare_value_error() -> None:
+    with pytest.raises(EDFAProtocolError):
+        parse_output_power(str(LINEAR_DARK_OFFSET_FLOOR_W - 0.5), PowerUnit.W)
+    with pytest.raises(EDFAProtocolError):
+        parse_optical_power(str(LINEAR_DARK_OFFSET_FLOOR_MW - 0.5), PowerUnit.MW, allow_dark_offset=True)
+
+    # Configured setpoints and limits are not photodiode dark offsets; any negative linear value is a protocol error.
+    for command in ("SOUR:POW:SPO?", "INP:LIM:LOW?", "SOUR:CURR?", "SOUR:POW:BACK?"):
+        session = _make_session(_replies(), **{command: "-0.01"})
+        with pytest.raises(EDFAProtocolError):
+            GPIBReadOnlyReader(session).read_telemetry()
+
+
+def test_edfa_parser_fuzz_only_raises_protocol_error() -> None:
+    import random
+    import string
+
+    rng = random.Random(7)
+    alphabet = string.printable + "\x00\x7f\u00e9\u0661"
+    samples = ["-0.001", "-0.05", "-0.051", "-1.0", "-50", "1_000", "0.1_5", "-0.0", "Off", "off"]
+    samples.extend("".join(rng.choice(alphabet) for _ in range(rng.randint(0, 12))) for _ in range(2500))
+    for text in samples:
+        for parser in (parse_number, parse_status, lambda s: parse_output_power(s, PowerUnit.W)):
+            try:
+                parser(text)
+            except EDFAProtocolError:
+                pass
+
+
+def test_optical_power_model_rejects_bool_and_invalid_dark_offset_metadata() -> None:
+    with pytest.raises(TypeError):
+        EDFAOpticalPower(True, PowerUnit.W)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="linear"):
+        EDFAOpticalPower(0.0, PowerUnit.DBM, raw_negative_offset=-0.01)
+    with pytest.raises(ValueError, match="strictly negative"):
+        EDFAOpticalPower(0.0, PowerUnit.MW, raw_negative_offset=0.0)
+    with pytest.raises(ValueError, match="0.0"):
+        EDFAOpticalPower(1.0, PowerUnit.MW, raw_negative_offset=-0.01)
+
+
+def test_edfa_models_normalize_non_utc_aware_timestamps_to_utc() -> None:
+    cest = timezone(timedelta(hours=2))
+    dt_cest = datetime(2026, 12, 5, 14, 30, 0, tzinfo=cest)
+    tel = EDFATelemetry(EDFAStatus(0), EDFAOpticalPower(0.0, PowerUnit.W), 0.0, 25.0, dt_cest)
+    assert tel.acquired_at_utc.tzinfo is UTC
+    assert tel.acquired_at_utc.strftime("%Y-%m-%d %H:%M:%S") == "2026-12-05 12:30:00"
+    cfg = EDFAConfiguration(
+        status=EDFAStatus(0),
+        power_limit=EDFAOpticalPower(2.0, PowerUnit.W),
+        diode_current_setpoint_a=0.5,
+        diode_current_limit_a=1.0,
+        acquired_at_utc=dt_cest,
+    )
+    assert cfg.acquired_at_utc.tzinfo is UTC
+    assert cfg.acquired_at_utc.strftime("%Y-%m-%d %H:%M:%S") == "2026-12-05 12:30:00"
+
+
+def test_readonly_allowlist_contains_only_documented_queries() -> None:
+    expected = frozenset(
+        {
+            "*IDN?",
+            "SOUR:POW:STAT?",
+            "INP?",
+            "INP:LIM:LOW?",
+            "SOUR:POW?",
+            "SOUR:POW:SPO?",
+            "SOUR:POW:BACK?",
+            "SOUR:CURR?",
+            "SOUR:TEMP:LEV?",
+            "SOUR:CURR:SPO?",
+            "SOUR:CURR:LIM:HIGH?",
+            "SOUR:GAIN:SPO?",
+            "SOUR:GAIN:LIM:HIGH?",
+            "SOUR:POW:LIM:HIGH?",
+        }
+    )
+    assert _READ_QUERIES == expected
+    assert all(cmd.endswith("?") for cmd in _READ_QUERIES)
+
+
+def test_dummy_edfa_parity_off_reply_dark_offset_mid_snapshot_and_close_fault() -> None:
+    edfa = DummyEDFA(output_off=True, input_dark_offset_mw=-0.01)
+    edfa.connect()
+    report = edfa.read_telemetry()
+    assert report.output_power is None
+    assert report.output_power_non_numeric_reply == "Off"
+    assert report.input_power is not None
+    assert report.input_power.value == 0.0
+    assert report.input_power.raw_negative_offset == pytest.approx(-0.01)
+
+    # Non-consistency transient bit change mid-snapshot succeeds cleanly.
+    edfa.inject_mid_snapshot_status_word(report.status.raw_word | (1 << 5))
+    report2 = edfa.read_telemetry()
+    assert edfa.state is EDFAState.IDLE
+    assert report2.output_power is None
+
+    # Consistency-bit mutation mid-snapshot raises EDFAProtocolError and latches ERROR.
+    edfa.inject_mid_snapshot_status_word(report.status.raw_word | (1 << 18))
+    with pytest.raises(EDFAProtocolError, match="changed"):
+        edfa.read_telemetry()
+    assert edfa.state is EDFAState.ERROR
+
+    # Close fault hook matches IPGEAD2KCGPIB failure & retry semantics.
+    edfa.set_fail_operations({"close"})
+    with pytest.raises(EDFACommunicationError, match="close"):
+        edfa.close()
+    assert edfa.state is EDFAState.ERROR
+    edfa.set_fail_operations(())
+    edfa.close()
+    assert edfa.state is EDFAState.DISCONNECTED
+    # Idempotent close when already disconnected never raises even if 'close' fault is re-enabled.
+    edfa.set_fail_operations({"close"})
+    edfa.close()
+    assert edfa.state is EDFAState.DISCONNECTED
+
+
+def test_dummy_edfa_mid_snapshot_configuration_mutation_requires_recovery() -> None:
+    edfa = DummyEDFA(status_word=(1 << 0) | (1 << 20) | (1 << 21))
+    edfa.connect()
+    edfa.inject_mid_snapshot_status_word(1 << 0)  # Drops AGC capability bit 20 mid-readback.
+    with pytest.raises(EDFAProtocolError, match="changed"):
+        edfa.read_configuration()
+    assert edfa.state is EDFAState.ERROR
+    edfa.close()
+    assert edfa.state is EDFAState.DISCONNECTED
 
 
 # =============================================================================
@@ -498,6 +660,142 @@ def test_termination_configuration_is_allowlisted(bad: str) -> None:
         IPGEAD2KCGPIB(RESOURCE, write_termination=bad)
 
 
+@pytest.mark.parametrize("bad_case", ["gpib0::10::instr", "Gpib0::10::INSTR", "GPIB0::10::instr"])
+def test_gpib_resource_regex_is_strictly_case_sensitive_matching_config_model(bad_case: str) -> None:
+    with pytest.raises(ValueError, match="GPIB"):
+        IPGEAD2KCGPIB(bad_case)
+
+
+def test_small_negative_linear_dark_offset_keeps_transport_idle() -> None:
+    session = FakeSession()
+    session.response_overrides["INP?"] = "-0.01"
+    session.response_overrides["SOUR:POW?"] = "-0.001"
+    edfa = IPGEAD2KCGPIB(RESOURCE, manager_factory=lambda: FakeManager(session))
+    edfa.connect()
+    report = edfa.read_telemetry()
+    assert edfa.state is EDFAState.IDLE
+    assert report.input_power is not None
+    assert report.input_power.value == 0.0
+    assert report.input_power.unit is PowerUnit.MW
+    assert report.input_power.raw_negative_offset == pytest.approx(-0.01)
+    assert report.output_power is not None
+    assert report.output_power.value == 0.0
+    assert report.output_power.unit is PowerUnit.W
+    assert report.output_power.raw_negative_offset == pytest.approx(-0.001)
+    assert session.calls.count("SOUR:POW:STAT?") == 2
+    edfa.close()
+
+
+def test_large_negative_linear_power_raises_protocol_error_not_communication_error() -> None:
+    session = FakeSession()
+    session.response_overrides["INP?"] = "-1.0"
+    edfa = IPGEAD2KCGPIB(RESOURCE, manager_factory=lambda: FakeManager(session))
+    edfa.connect()
+    with pytest.raises(EDFAProtocolError):
+        edfa.read_telemetry()
+    assert edfa.state is EDFAState.ERROR
+    edfa.close()
+
+
+def test_configurable_go_to_local_on_close_defaults_disabled_and_supports_modes() -> None:
+    class RenSession(FakeSession):
+        def __init__(self, *, fail_ren: bool = False) -> None:
+            super().__init__()
+            self.ren_calls: list[int] = []
+            self.fail_ren = fail_ren
+            self.events: list[str] = []
+
+        def control_ren(self, mode: int) -> None:
+            self.ren_calls.append(mode)
+            self.events.append(f"ren:{mode}")
+            if self.fail_ren:
+                raise OSError("simulated VI_ERROR_INV_OBJECT")
+
+        def close(self) -> None:
+            self.events.append("close")
+            super().close()
+
+    # Default (NONE): never invokes control_ren() prior to Gate Q3-B qualification.
+    s_none = RenSession()
+    edfa_none = IPGEAD2KCGPIB(RESOURCE, manager_factory=lambda: FakeManager(s_none))
+    assert edfa_none.go_to_local_on_close is GPIBLocalOnCloseMode.NONE
+    edfa_none.connect()
+    edfa_none.close()
+    assert s_none.ren_calls == []
+    assert s_none.closed
+
+    # ADDRESS_GTL: issues VI_GPIB_REN_ADDRESS_GTL (6) immediately before close().
+    s_addr = RenSession()
+    edfa_addr = IPGEAD2KCGPIB(
+        RESOURCE,
+        go_to_local_on_close="address_gtl",
+        manager_factory=lambda: FakeManager(s_addr),
+    )
+    edfa_addr.connect()
+    edfa_addr.close()
+    assert s_addr.ren_calls == [VI_GPIB_REN_ADDRESS_GTL]
+    assert s_addr.events == [f"ren:{VI_GPIB_REN_ADDRESS_GTL}", "close"]
+    assert edfa_addr.last_go_to_local_error is None
+    assert all(cmd.endswith("?") for cmd in s_addr.calls)
+
+    # DEASSERT_GTL: issues VI_GPIB_REN_DEASSERT_GTL (2) immediately before close().
+    s_deassert = RenSession()
+    edfa_deassert = IPGEAD2KCGPIB(
+        RESOURCE,
+        go_to_local_on_close=GPIBLocalOnCloseMode.DEASSERT_GTL,
+        manager_factory=lambda: FakeManager(s_deassert),
+    )
+    edfa_deassert.connect()
+    edfa_deassert.close()
+    assert s_deassert.ren_calls == [VI_GPIB_REN_DEASSERT_GTL]
+    assert s_deassert.events == [f"ren:{VI_GPIB_REN_DEASSERT_GTL}", "close"]
+
+    # control_ren() failure never prevents session/manager close.
+    s_fail = RenSession(fail_ren=True)
+    m_fail = FakeManager(s_fail)
+    edfa_fail = IPGEAD2KCGPIB(
+        RESOURCE,
+        go_to_local_on_close=GPIBLocalOnCloseMode.ADDRESS_GTL,
+        manager_factory=lambda: m_fail,
+    )
+    edfa_fail.connect()
+    edfa_fail.close()
+    assert s_fail.closed and m_fail.closed
+    assert edfa_fail.state is EDFAState.DISCONNECTED
+    assert edfa_fail.last_go_to_local_error is not None
+    assert "VI_ERROR_INV_OBJECT" in edfa_fail.last_go_to_local_error
+
+    # Missing control_ren() on session still closes cleanly and records diagnostic note.
+    s_plain = FakeSession()
+    m_plain = FakeManager(s_plain)
+    edfa_plain = IPGEAD2KCGPIB(
+        RESOURCE,
+        go_to_local_on_close="address_gtl",
+        manager_factory=lambda: m_plain,
+    )
+    edfa_plain.connect()
+    edfa_plain.close()
+    assert s_plain.closed and m_plain.closed
+    assert edfa_plain.last_go_to_local_error is not None
+    assert "control_ren" in edfa_plain.last_go_to_local_error
+
+    # Failed identity check on connect() never issues GTL to an unidentified device.
+    s_wrong = RenSession()
+    s_wrong.identity = "UNRELATED INSTRUMENT"
+    edfa_wrong = IPGEAD2KCGPIB(
+        RESOURCE,
+        go_to_local_on_close="deassert_gtl",
+        manager_factory=lambda: FakeManager(s_wrong),
+    )
+    with pytest.raises(EDFAProtocolError, match="identity"):
+        edfa_wrong.connect()
+    assert s_wrong.ren_calls == []
+    assert s_wrong.closed
+
+    with pytest.raises(ValueError, match="go_to_local_on_close"):
+        IPGEAD2KCGPIB(RESOURCE, go_to_local_on_close="invalid_mode")
+
+
 # =============================================================================
 # 3. Extended Configuration Readback & Qualification Allowlist
 # =============================================================================
@@ -630,3 +928,93 @@ def test_configuration_model_rejects_inconsistent_units_and_values(override: dic
     }
     with pytest.raises(ValueError, match=message):
         EDFAConfiguration(**{**fields, **override})
+
+
+# =============================================================================
+# 4. Read-Only Commissioning Probe CLI
+# =============================================================================
+
+
+def _probe_config(physical: bool = True) -> AppConfig:
+    return AppConfig(
+        instruments=InstrumentsConfig(
+            edfa_backend="physical" if physical else "simulation",
+            edfa_gpib_resource_name=RESOURCE if physical else "",
+        )
+    )
+
+
+def test_probe_preserves_primary_telemetry_error_when_close_also_fails(caplog) -> None:
+    closed = []
+
+    class DualFaultEDFA:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def connect(self):
+            pass
+
+        def identify(self):
+            return "IPG EAD-2K-C"
+
+        def read_telemetry(self):
+            raise EDFACommunicationError("ROOT CAUSE: GPIB telemetry query timed out")
+
+        def close(self):
+            closed.append(True)
+            raise OSError("SECONDARY: VISA close failed")
+
+    with (
+        caplog.at_level("WARNING", logger="tools.edfa_readonly_probe"),
+        pytest.raises(EDFACommunicationError, match="ROOT CAUSE"),
+    ):
+        run_edfa_probe(
+            _probe_config(True), connect_readonly=True, operator_confirmed=True, backend_factory=DualFaultEDFA
+        )
+
+    assert closed == [True]
+    assert any("SECONDARY: VISA close failed" in record.getMessage() for record in caplog.records)
+
+
+def test_probe_propagates_close_error_when_telemetry_succeeded() -> None:
+    class CloseOnlyFaultEDFA:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def connect(self):
+            pass
+
+        def identify(self):
+            return "IPG EAD-2K-C"
+
+        def read_telemetry(self):
+            return EDFATelemetry(
+                status=EDFAStatus(0),
+                output_power=EDFAOpticalPower(0.0, PowerUnit.W),
+                diode_current_a=0.0,
+                case_temperature_c=25.0,
+                acquired_at_utc=datetime.now(UTC),
+            )
+
+        def close(self):
+            raise OSError("close failed after healthy telemetry")
+
+    with pytest.raises(OSError, match="close failed after healthy telemetry"):
+        run_edfa_probe(
+            _probe_config(True), connect_readonly=True, operator_confirmed=True, backend_factory=CloseOnlyFaultEDFA
+        )
+
+
+def test_probe_json_includes_raw_negative_offset_only_when_present() -> None:
+    report = EDFATelemetry(
+        status=EDFAStatus(0),
+        output_power=EDFAOpticalPower(0.0, PowerUnit.W),
+        input_power=EDFAOpticalPower.from_measured_linear_or_dbm(-0.01, PowerUnit.MW),
+        diode_current_a=0.0,
+        case_temperature_c=25.0,
+        acquired_at_utc=datetime.now(UTC),
+    )
+    summary = summarize_telemetry(report)
+    assert summary["input_power"] == {"value": 0.0, "unit": "mW", "raw_negative_offset": -0.01}
+    assert summary["output_power"] == {"value": 0.0, "unit": "W"}
+    assert "raw_negative_offset" not in summary["output_power"]

@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import importlib.metadata
 import json
+import math
 import platform
 import re
 import subprocess
@@ -274,7 +275,10 @@ def build_summary(report: dict[str, Any]) -> str:
             lines.append("")
     if "network" in report:
         lines.extend(["## Network audit", "", f"Status: {report['network'].get('status')}", ""])
-    lines += ["", "No camera feature settings were modified by the baseline.", ""]
+    if report.get("settings_modified"):
+        lines += ["", "Camera feature settings were modified by an authorized characterization stage.", ""]
+    else:
+        lines += ["", "No camera feature settings were modified by the baseline.", ""]
     return "\n".join(lines)
 
 
@@ -333,121 +337,161 @@ def run_baseline(
 
     requested = [camera_id for camera_id, _ in cameras]
     report["resources"]["vmbsystem_exit"] = "IN PROGRESS"
-    with vmb_system_factory() as system:
-        discovery = discover_exact(system, requested)
-        report["discovery"] = {key: value for key, value in discovery.items() if key != "cameras"}
-        _write_json(output_dir / "discovery.json", report["discovery"])
-        report["stages"]["discovery"] = {"status": discovery["status"], "reason": ", ".join(discovery["missing_ids"])}
-        if discovery["status"] != "PASS":
-            report["resources"]["vmbsystem_exit"] = "PASS"
-            if audit_network:
-                report["network"] = network_audit()
-                _write_json(output_dir / "network.json", report["network"])
-                report["stages"]["network"] = {"status": report["network"]["status"]}
-            report["exit_code"] = 1
-            _write_json(output_dir / "summary.json", report)
-            (output_dir / "summary.md").write_text(build_summary(report), encoding="utf-8")
-            return report, 1
-
-        opened: dict[str, Any] = {}
-        capability_ok = True
-        for camera_id, label in cameras:
-            try:
-                with discovery["cameras"][camera_id] as camera:
-                    opened[camera_id] = camera
-                    capability = inspect_camera(camera)
-                    serialized = json.dumps(capability, allow_nan=False)
-                    filename = f"{_safe_name(label)}-capabilities.json"
-                    (output_dir / filename).write_text(
-                        json.dumps(json.loads(serialized), indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-                    )
-                    report.setdefault("capabilities", {})[camera_id] = capability
-                    report["stages"][f"capabilities:{camera_id}"] = {"status": "PASS", "file": filename}
-                    report["resources"]["camera_closes"][camera_id] = "PASS"
-            except Exception as exc:
-                capability_ok = False
-                report["stages"][f"capabilities:{camera_id}"] = {"status": "FAIL", "reason": str(exc)}
-                report["resources"]["camera_closes"][camera_id] = "FAIL OR CAMERA STAGE FAILED"
-                break
-        report["stages"]["capabilities"] = {"status": "PASS" if capability_ok else "FAIL"}
-
-        stream_results: dict[str, Any] = {}
-        if capability_ok:
-            for camera_id, label in cameras:
-                try:
-                    with discovery["cameras"][camera_id] as camera:
-                        _assert_stream_ready(camera)
-                        result = timing_capture(camera, duration)
-                    stream_results[camera_id] = result
-                    report["resources"]["camera_closes"][camera_id] = "PASS"
-                    _write_json(output_dir / f"{_safe_name(label)}-timing.json", result)
-                    report["stages"][f"single:{camera_id}"] = {"status": result["status"]}
-                    if result["status"] == "FAIL":
-                        break
-                except Exception as exc:
-                    stream_results[camera_id] = {"status": "FAIL", "reason": str(exc)}
-                    report["resources"]["camera_closes"][camera_id] = "FAIL OR CAMERA STAGE FAILED"
-                    report["stages"][f"single:{camera_id}"] = stream_results[camera_id]
-                    break
-            for camera_id, label in cameras:
-                if camera_id not in stream_results:
-                    stream_results[camera_id] = {"status": "NOT RUN", "reason": "earlier single-camera stage failed"}
-                    report["stages"][f"single:{camera_id}"] = stream_results[camera_id]
-            report["single_timing"] = stream_results
-            report["stages"]["single_timing"] = {
-                "status": "FAIL" if any(r["status"] == "FAIL" for r in stream_results.values()) else "PASS"
+    discovery_failed = False
+    system_entered = False
+    body_error: BaseException | None = None
+    exit_error: BaseException | None = None
+    try:
+        system_cm = vmb_system_factory()
+        system = system_cm.__enter__()
+        system_entered = True
+        try:
+            discovery = discover_exact(system, requested)
+            report["discovery"] = {key: value for key, value in discovery.items() if key != "cameras"}
+            _write_json(output_dir / "discovery.json", report["discovery"])
+            report["stages"]["discovery"] = {
+                "status": discovery["status"],
+                "reason": ", ".join(discovery["missing_ids"]),
             }
-            if len(cameras) == 2 and report["stages"]["single_timing"]["status"] == "PASS":
-                try:
-                    with ExitStack() as stack:
-                        selected = [stack.enter_context(discovery["cameras"][camera_id]) for camera_id in requested]
-                        for camera in selected:
-                            _assert_stream_ready(camera)
-                        report["dual_timing"] = dual_capture(selected, duration)
-                    _write_json(output_dir / "dual-timing.json", report["dual_timing"])
-                    report["stages"]["dual_timing"] = {
-                        "status": "FAIL"
-                        if any(v["status"] == "FAIL" for v in report["dual_timing"].values())
-                        else "PASS"
-                    }
-                except Exception as exc:
-                    report["stages"]["dual_timing"] = {"status": "FAIL", "reason": str(exc)}
-            short_stages = [
-                value["status"]
-                for key, value in report["stages"].items()
-                if key == "single_timing" or key == "dual_timing"
-            ]
-            if endurance_duration is not None:
-                if any(status == "FAIL" for status in short_stages):
-                    report["stages"]["endurance"] = {"status": "NOT RUN", "reason": "short timing stage failed"}
-                else:
-                    endurance_results = {}
+            if discovery["status"] != "PASS":
+                discovery_failed = True
+            else:
+                opened: dict[str, Any] = {}
+                capability_ok = True
+                for camera_id, label in cameras:
+                    try:
+                        with discovery["cameras"][camera_id] as camera:
+                            opened[camera_id] = camera
+                            capability = inspect_camera(camera)
+                            serialized = json.dumps(capability, allow_nan=False)
+                            filename = f"{_safe_name(label)}-capabilities.json"
+                            (output_dir / filename).write_text(
+                                json.dumps(json.loads(serialized), indent=2, ensure_ascii=False) + "\n",
+                                encoding="utf-8",
+                            )
+                            report.setdefault("capabilities", {})[camera_id] = capability
+                            report["stages"][f"capabilities:{camera_id}"] = {"status": "PASS", "file": filename}
+                            report["resources"]["camera_closes"][camera_id] = "PASS"
+                    except Exception as exc:
+                        capability_ok = False
+                        report["stages"][f"capabilities:{camera_id}"] = {"status": "FAIL", "reason": str(exc)}
+                        report["resources"]["camera_closes"][camera_id] = "FAIL OR CAMERA STAGE FAILED"
+                        break
+                report["stages"]["capabilities"] = {"status": "PASS" if capability_ok else "FAIL"}
+
+                stream_results: dict[str, Any] = {}
+                if capability_ok:
                     for camera_id, label in cameras:
                         try:
                             with discovery["cameras"][camera_id] as camera:
                                 _assert_stream_ready(camera)
-                                endurance_results[camera_id] = timing_capture(camera, endurance_duration)
-                            _write_json(
-                                output_dir / f"{_safe_name(label)}-endurance.json", endurance_results[camera_id]
-                            )
+                                result = timing_capture(camera, duration)
+                            stream_results[camera_id] = result
+                            report["resources"]["camera_closes"][camera_id] = "PASS"
+                            _write_json(output_dir / f"{_safe_name(label)}-timing.json", result)
+                            report["stages"][f"single:{camera_id}"] = {"status": result["status"]}
+                            if result["status"] == "FAIL":
+                                break
                         except Exception as exc:
-                            endurance_results[camera_id] = {"status": "FAIL", "reason": str(exc)}
-                    report["endurance"] = endurance_results
-                    report["stages"]["endurance"] = {
-                        "status": "FAIL"
-                        if any(result["status"] == "FAIL" for result in endurance_results.values())
-                        else "PASS"
+                            stream_results[camera_id] = {"status": "FAIL", "reason": str(exc)}
+                            report["resources"]["camera_closes"][camera_id] = "FAIL OR CAMERA STAGE FAILED"
+                            report["stages"][f"single:{camera_id}"] = stream_results[camera_id]
+                            break
+                    for camera_id, label in cameras:
+                        if camera_id not in stream_results:
+                            stream_results[camera_id] = {
+                                "status": "NOT RUN",
+                                "reason": "earlier single-camera stage failed",
+                            }
+                            report["stages"][f"single:{camera_id}"] = stream_results[camera_id]
+                    report["single_timing"] = stream_results
+                    report["stages"]["single_timing"] = {
+                        "status": "FAIL" if any(r["status"] == "FAIL" for r in stream_results.values()) else "PASS"
                     }
-        else:
-            report["stages"]["single_timing"] = {"status": "NOT RUN", "reason": "capability audit failed"}
-            report["stages"]["dual_timing"] = {"status": "NOT RUN", "reason": "capability audit failed"}
+                    if len(cameras) == 2 and report["stages"]["single_timing"]["status"] == "PASS":
+                        try:
+                            with ExitStack() as stack:
+                                selected = [
+                                    stack.enter_context(discovery["cameras"][camera_id]) for camera_id in requested
+                                ]
+                                for camera in selected:
+                                    _assert_stream_ready(camera)
+                                report["dual_timing"] = dual_capture(selected, duration)
+                            _write_json(output_dir / "dual-timing.json", report["dual_timing"])
+                            report["stages"]["dual_timing"] = {
+                                "status": "FAIL"
+                                if any(v["status"] == "FAIL" for v in report["dual_timing"].values())
+                                else "PASS"
+                            }
+                        except Exception as exc:
+                            report["stages"]["dual_timing"] = {"status": "FAIL", "reason": str(exc)}
+                    short_stages = [
+                        value["status"]
+                        for key, value in report["stages"].items()
+                        if key == "single_timing" or key == "dual_timing"
+                    ]
+                    if endurance_duration is not None:
+                        if any(status == "FAIL" for status in short_stages):
+                            report["stages"]["endurance"] = {
+                                "status": "NOT RUN",
+                                "reason": "short timing stage failed",
+                            }
+                        else:
+                            endurance_results = {}
+                            for camera_id, label in cameras:
+                                try:
+                                    with discovery["cameras"][camera_id] as camera:
+                                        _assert_stream_ready(camera)
+                                        endurance_results[camera_id] = timing_capture(camera, endurance_duration)
+                                    _write_json(
+                                        output_dir / f"{_safe_name(label)}-endurance.json",
+                                        endurance_results[camera_id],
+                                    )
+                                except Exception as exc:
+                                    endurance_results[camera_id] = {"status": "FAIL", "reason": str(exc)}
+                            report["endurance"] = endurance_results
+                            report["stages"]["endurance"] = {
+                                "status": "FAIL"
+                                if any(result["status"] == "FAIL" for result in endurance_results.values())
+                                else "PASS"
+                            }
+                else:
+                    report["stages"]["single_timing"] = {"status": "NOT RUN", "reason": "capability audit failed"}
+                    report["stages"]["dual_timing"] = {"status": "NOT RUN", "reason": "capability audit failed"}
+        except BaseException as exc:
+            body_error = exc
+            raise
+        finally:
+            try:
+                system_cm.__exit__(
+                    type(body_error) if body_error is not None else None,
+                    body_error,
+                    body_error.__traceback__ if body_error is not None else None,
+                )
+            except BaseException as exc:
+                exit_error = exc
+                report["resources"]["vmbsystem_exit"] = f"FAIL: {exc}"
+                raise
+            else:
+                report["resources"]["vmbsystem_exit"] = "PASS"
+    except Exception as exc:
+        if not system_entered:
+            report["resources"]["vmbsystem_exit"] = f"NOT STARTED (enter failed: {exc})"
+        elif exit_error is None:
+            report["error"] = str(exc)
+        report["exit_code"] = 1
+        try:
+            _write_json(output_dir / "summary.json", report)
+            (output_dir / "summary.md").write_text(build_summary(report), encoding="utf-8")
+        except Exception as write_exc:
+            print(f"Failed to write error summary: {write_exc}", file=sys.stderr)
+        raise
     if audit_network:
         report["network"] = network_audit()
         _write_json(output_dir / "network.json", report["network"])
         report["stages"]["network"] = {"status": report["network"]["status"]}
-    report["resources"]["vmbsystem_exit"] = "PASS"
     statuses = [stage["status"] for stage in report["stages"].values()]
-    exit_code = 1 if "FAIL" in statuses else 0
+    exit_code = 1 if discovery_failed or "FAIL" in statuses else 0
     report["exit_code"] = exit_code
     _write_json(output_dir / "summary.json", report)
     (output_dir / "summary.md").write_text(build_summary(report), encoding="utf-8")
@@ -587,7 +631,9 @@ def main() -> int:
     parser.add_argument("--frames", type=int, default=200, help="Frames per characterization operating point")
     args = parser.parse_args()
     if (
-        args.duration <= 0
+        not math.isfinite(args.duration)
+        or args.duration <= 0
+        or not math.isfinite(args.endurance_duration)
         or args.endurance_duration <= 0
         or not args.camera
         or len({camera_id for camera_id, _ in args.camera}) != len(args.camera)

@@ -20,7 +20,7 @@ from app_settings import AppSettings
 from hardware.dummy_pm5020 import DummyPM5020
 from hardware.pm5020_types import PM5020State, PowerChannel, PowerReading
 from logic.pm5020_monitor import PM5020MonitorWorker, convert_power, format_power
-from tests.qt_helpers import cleanup_module_widget, make_settings
+from tests.qt_helpers import build_test_mainwindow, cleanup_module_widget, make_in_memory_config, make_settings
 from tools.qt_test_lifecycle import native_window_roots
 from ui.pm5020_panel import PM5020Panel
 
@@ -69,6 +69,7 @@ def _reloaded(path) -> AppSettings:
 def _reset_pm5020_panel(panel: PM5020Panel) -> None:
     panel.hide()
     panel._configuration_timer.stop()
+    panel._redraw_timer.stop()
     for ch, default_wl, default_unit in ((panel.ch1, "1550.0", "mW"), (panel.ch2, "775.0", "nW")):
         with ExitStack() as stack:
             ctrls = (ch.enabled, ch.wavelength, ch.auto_range, ch.manual_range, ch.range_unit, ch.unit, ch.input_filter)
@@ -102,13 +103,18 @@ def _reset_pm5020_panel(panel: PM5020Panel) -> None:
     panel._configuration_dirty = True
     panel._requested_interval_ms = panel._acknowledged_interval_ms = panel._starting_interval_ms = 1000
     panel._last_elapsed, panel._pending_configuration = 0.0, None
-    panel._trace_samples, panel._trace_configs, panel._pending_start_configs = [], (), ()
+    panel._clear_trace_samples_buffer()
+    panel._trace_configs, panel._pending_start_configs = (), ()
     panel._trace_started_at_utc = panel._trace_completed_at_utc = None
     panel._trace_recording_active = False
     panel._trace_initial_poll_ms = panel._trace_final_poll_ms = 1000
+    panel._trace_session_generation = 0
+    panel._saved_trace_generation = panel._export_trace_generation = None
+    panel._last_save_tooltip_dropped = None
     panel.error_label.clear()
     panel.error_label.hide()
-    panel._redraw()
+    panel._redraw_now()
+    panel._redraw_pending = True
     panel._update_controls()
 
 
@@ -170,6 +176,7 @@ def test_simulator_panel_reads_channels_and_plots_independent_units(qtbot):
         simulator_factory=lambda: (created_on.append(threading.get_ident()), DummyPM5020(power_levels_w=lvls))[1]
     )
     p = _make_panel(qtbot, worker=worker)
+    p.show()
     readings = QSignalSpy(worker.reading_ready)
     _wait_ready(qtbot, p)
     assert created_on and created_on[0] != threading.get_ident()
@@ -188,6 +195,7 @@ def test_simulator_panel_reads_channels_and_plots_independent_units(qtbot):
     _edit(p.interval, "1500")
     _until(qtbot, lambda: p._acknowledged_interval_ms == 1500)
     assert (p.ch1.reading_label.text(), p.ch2.reading_label.text()) == ("10", "800")
+    _until(qtbot, lambda: not p._redraw_pending)
     assert p.ch1.curve.getData()[1][-1] == pytest.approx(10) and p.ch2.curve.getData()[1][-1] == pytest.approx(800)
     assert p.ch1.plot.getAxis("left").labelText == "Optical power" and p.ch1.plot.getAxis("left").labelUnits == "mW"
 
@@ -430,18 +438,21 @@ def test_pm5020_wavelength_fields_have_one_decimal_without_rounding_precision(sh
         assert ch.wavelength.text() == txt and ch.channel_config().wavelength_nm == pytest.approx(val)
 
 
-def test_display_units_match_initial_axes_and_rescale_existing_data(shared_panel):
-    p = shared_panel
+def test_display_units_match_initial_axes_and_rescale_existing_data(qtbot):
+    p = _make_panel(qtbot)
+    p.show()
     assert p.ch1.plot.getAxis("left").labelUnits == "mW" and p.ch2.plot.getAxis("left").labelUnits == "nW"
     p._on_reading(PowerReading.now(PowerChannel.CH1, 0.002), 0.3)
     p._on_reading(PowerReading.now(PowerChannel.CH2, 8e-9), 0.3)
     assert p.ch1.reading_label.text() == "2" and p.ch2.reading_label.text() == "8"
+    _until(qtbot, lambda: not p._redraw_pending)
     assert p.ch1.curve.getData()[1][-1] == pytest.approx(2) and p.ch2.curve.getData()[1][-1] == pytest.approx(8)
 
     p.ch1.unit.setCurrentText("µW")
     assert p.ch1.plot.getAxis("left").labelUnits == "µW" and p.ch1.reading_label.text() == "2e+03"
     assert p.ch1.curve.getData()[1][-1] == pytest.approx(2000) and p.ch2.plot.getAxis("left").labelUnits == "nW"
     assert p.ch2.curve.getData()[1][-1] == pytest.approx(8) and p.ch1._rows[-1][1] == pytest.approx(0.002)
+    p.close()
 
 
 def test_channel_clear_erasers_do_not_clear_the_other_channel(shared_panel):
@@ -596,13 +607,26 @@ def _record_offline(p: PM5020Panel, *samples: tuple[PowerChannel, float, float],
         p._on_activity_state("Connected / idle")
 
 
-def test_channel_history_clear_does_not_discard_exportable_session(shared_panel):
+def test_clear_plot_clears_channel_and_session_trace_samples_cleanly(shared_panel):
     p = shared_panel
     _record_offline(p, (PowerChannel.CH1, 1e-3, 0.12), (PowerChannel.CH2, 1e-9, 0.13), finish=False)
     assert all(not ch.save_traces_button.isEnabled() for ch in (p.ch1, p.ch2)) and len(p._trace_samples) == 2
-    p._clear_channel(p.ch1)
-    p._clear_history()
-    assert not p.ch1._rows and not p.ch2._rows and len(p._trace_samples) == 2
+
+    # Clearing CH1 clears CH1's plot and CH1's buffered trace samples while keeping CH2 intact.
+    assert p._clear_channel(p.ch1) is True
+    assert not p.ch1._rows
+    assert len(p.ch2._rows) == 1
+    assert len(p._trace_samples) == 1
+    assert next(iter(p._trace_samples))[0].channel is PowerChannel.CH2
+
+    # Clearing all history clears both plots and all retained trace samples.
+    assert p._clear_history() is True
+    assert not p.ch1._rows and not p.ch2._rows
+    assert len(p._trace_samples) == 0
+
+    # Subsequent readings during the active monitoring session continue recording cleanly.
+    p._on_reading(PowerReading.now(PowerChannel.CH1, 2e-3), 0.25)
+    assert len(p._trace_samples) == 1
     p._on_activity_state("Connected / idle")
     assert p._trace_completed_at_utc is not None and all(ch.save_traces_button.isEnabled() for ch in (p.ch1, p.ch2))
     p._on_monitoring_started(0, 2)
@@ -1579,7 +1603,7 @@ def test_pm5020_unsaved_traces_confirm_before_overwrite_and_clear(qtbot, monkeyp
         assert len(panel._trace_samples) == 1
 
         assert panel.clear_trace_recording() is True
-        assert panel._trace_samples == []
+        assert len(panel._trace_samples) == 0
         assert panel.has_unsaved_acquisition() is False
 
         # Once cleared (no unsaved traces), starting no longer prompts.
@@ -1589,3 +1613,314 @@ def test_pm5020_unsaved_traces_confirm_before_overwrite_and_clear(qtbot, monkeyp
 
     panel.request_shutdown()
     assert panel.shutdown_finished
+
+
+def test_pm5020_clear_plot_button_prompts_for_unsaved_trace_and_respects_cancel(qtbot, monkeypatch):
+    from ui.unsaved_prompts import suppress_unsaved_prompts
+
+    panel = PM5020Panel()
+    qtbot.addWidget(panel)
+    panel._on_monitoring_started(0, 1)
+    panel._on_reading(PowerReading.now(PowerChannel.CH1, 1e-3), 0.1)
+    panel._on_reading(PowerReading.now(PowerChannel.CH2, 2e-9), 0.2)
+    panel._on_activity_state("Connected / idle")
+    assert panel.has_unsaved_acquisition() is True
+    assert "captured CH1 trace samples" in panel.ch1.clear_button.toolTip()
+
+    prompts: list[str] = []
+    answers = [QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.Yes]
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda _parent, title, _msg, *_args: prompts.append(title) or answers.pop(0),
+    )
+
+    with suppress_unsaved_prompts(False):
+        panel.ch1.clear_button.click()
+        assert len(panel.ch1._rows) == 1
+        assert len(panel._trace_samples) == 2
+
+        panel.ch1.clear_button.click()
+        assert len(panel.ch1._rows) == 0
+        assert len(panel._trace_samples) == 1
+        assert panel.has_unsaved_acquisition() is True
+
+        panel.ch2.clear_button.click()
+        assert len(panel.ch2._rows) == 0
+        assert len(panel._trace_samples) == 0
+        assert panel.has_unsaved_acquisition() is False
+        assert not panel.ch1.save_traces_button.isEnabled()
+        assert len(prompts) == 3
+
+    panel.request_shutdown()
+    assert panel.shutdown_finished
+
+
+def test_pm5020_trace_buffer_is_bounded_and_exports_off_gui_thread_with_shutdown_deferral(qtbot, tmp_path, monkeypatch):
+    import ui.pm5020_panel as pm_mod
+
+    class Dialog:
+        DialogCode = QDialog.DialogCode
+
+        def __init__(self, _directory, _basename, _formats, _parent, *, title):
+            self.export_request = SimpleNamespace(
+                directory=tmp_path,
+                base_name="bounded_async",
+                csv=True,
+                mat=True,
+                comment="async test",
+            )
+
+        def exec(self):
+            return self.DialogCode.Accepted
+
+    builder_threads: list[int] = []
+    builder_entered = threading.Event()
+    release_builder = threading.Event()
+    original_builder = pm_mod.build_pm5020_trace_export_from_columns
+
+    def _blocked_builder(*args, **kwargs):
+        builder_threads.append(threading.get_ident())
+        builder_entered.set()
+        assert release_builder.wait(timeout=5.0)
+        return original_builder(*args, **kwargs)
+
+    info_calls: list[object] = []
+    monkeypatch.setattr(pm_mod, "PowerMonitorExportDialog", Dialog)
+    monkeypatch.setattr(pm_mod, "build_pm5020_trace_export_from_columns", _blocked_builder)
+    monkeypatch.setattr(QMessageBox, "information", lambda *args: info_calls.append(args))
+
+    gui_thread_id = threading.get_ident()
+    panel = PM5020Panel(max_trace_samples=6)
+    qtbot.addWidget(panel)
+    panel._on_monitoring_started(0, 1)
+    for index in range(10):
+        ch = PowerChannel.CH1 if index % 2 == 0 else PowerChannel.CH2
+        panel._on_reading(PowerReading.now(ch, (index + 1) * 1e-3), index * 0.25)
+    panel._on_activity_state("Connected / idle")
+
+    assert len(panel._trace_samples) == 6
+    assert panel._trace_dropped_count() == 4
+    assert "CH1 and CH2" in panel.ch1.save_traces_button.toolTip()
+    assert "4 older samples dropped" in panel.ch1.save_traces_button.toolTip()
+
+    panel.ch1.save_traces_button.click()
+    qtbot.waitUntil(builder_entered.is_set, timeout=5000)
+    assert builder_threads == [builder_threads[0]]
+    assert builder_threads[0] != gui_thread_id
+    assert panel._trace_export_lifecycle.busy is True
+
+    # Requesting close/shutdown while export is in flight defers cleanly until worker retirement.
+    assert panel.close() is False
+    assert panel._shutdown_requested is True
+    assert panel.shutdown_finished is False
+    assert panel._shutdown_complete is False
+
+    release_builder.set()
+    qtbot.waitUntil(lambda: panel.shutdown_finished and panel._shutdown_complete, timeout=10000)
+    assert not panel._trace_export_lifecycle.busy
+    assert info_calls == []
+    csv_text = (tmp_path / "bounded_async.csv").read_text(encoding="utf-8")
+    assert "# SampleCount: 6" in csv_text
+    assert "# DroppedSampleCount: 4" in csv_text
+    assert (tmp_path / "bounded_async.mat").is_file()
+
+
+def test_pm5020_skips_hidden_redraws_and_flushes_on_show(qtbot, monkeypatch):
+    panel = PM5020Panel()
+    panel._redraw_timer.setInterval(5)
+    qtbot.addWidget(panel)
+    panel.show()
+    _until(qtbot, lambda: not panel._redraw_pending)
+    panel.hide()
+
+    redraw_counts = {"ch1": 0, "ch2": 0}
+    orig_ch1 = panel.ch1.redraw
+    orig_ch2 = panel.ch2.redraw
+
+    def _count_ch1(*args, **kwargs):
+        redraw_counts["ch1"] += 1
+        return orig_ch1(*args, **kwargs)
+
+    def _count_ch2(*args, **kwargs):
+        redraw_counts["ch2"] += 1
+        return orig_ch2(*args, **kwargs)
+
+    monkeypatch.setattr(panel.ch1, "redraw", _count_ch1)
+    monkeypatch.setattr(panel.ch2, "redraw", _count_ch2)
+
+    for index in range(5):
+        t_s = (index + 1) * 0.25
+        panel._on_reading(PowerReading.now(PowerChannel.CH1, 0.003 + index * 1e-4), t_s)
+        panel._on_reading(PowerReading.now(PowerChannel.CH2, 5e-9 + index * 1e-10), t_s + 0.01)
+        panel._on_activity_state("Monitoring")
+    assert not panel._redraw_timer.isActive()
+    qtbot.wait(20)
+
+    assert redraw_counts == {"ch1": 0, "ch2": 0}
+    assert panel._redraw_pending is True
+
+    # Restoring visibility flushes once with the latest readings rendered.
+    panel.show()
+    assert redraw_counts == {"ch1": 1, "ch2": 1}
+    assert panel._redraw_pending is False
+    assert panel.ch1.curve.getData()[1][-1] == pytest.approx(3.4)
+    assert panel.ch2.curve.getData()[1][-1] == pytest.approx(5.4)
+    panel.close()
+
+
+def test_pm5020_coalesces_multichannel_updates_into_single_redraw_per_cycle(qtbot, monkeypatch):
+    panel = PM5020Panel()
+    qtbot.addWidget(panel)
+    panel.show()
+    _until(qtbot, lambda: not panel._redraw_pending)
+
+    redraw_counts = {"ch1": 0, "ch2": 0}
+    orig_ch1 = panel.ch1.redraw
+    orig_ch2 = panel.ch2.redraw
+
+    def _count_ch1(*args, **kwargs):
+        redraw_counts["ch1"] += 1
+        return orig_ch1(*args, **kwargs)
+
+    def _count_ch2(*args, **kwargs):
+        redraw_counts["ch2"] += 1
+        return orig_ch2(*args, **kwargs)
+
+    monkeypatch.setattr(panel.ch1, "redraw", _count_ch1)
+    monkeypatch.setattr(panel.ch2, "redraw", _count_ch2)
+
+    # 1) Full worker cycle: CH1 + CH2 followed by "Monitoring" activity flushes exactly once.
+    panel._on_reading(PowerReading.now(PowerChannel.CH1, 0.004), 0.25)
+    panel._on_reading(PowerReading.now(PowerChannel.CH2, 7e-9), 0.26)
+    assert redraw_counts == {"ch1": 0, "ch2": 0}
+    panel._on_activity_state("Monitoring")
+    assert redraw_counts == {"ch1": 1, "ch2": 1}
+
+    # 2) Back-to-back readings without activity transition coalesce through the single-shot timer.
+    panel._on_reading(PowerReading.now(PowerChannel.CH1, 0.005), 0.50)
+    panel._on_reading(PowerReading.now(PowerChannel.CH2, 8e-9), 0.51)
+    assert redraw_counts == {"ch1": 1, "ch2": 1}
+    _until(qtbot, lambda: not panel._redraw_pending)
+    assert redraw_counts == {"ch1": 2, "ch2": 2}
+    panel.close()
+
+
+def test_pm5020_update_controls_reuses_cached_icons_without_per_tick_regeneration(qtbot, monkeypatch):
+    import ui.pm5020_panel as pm_mod
+
+    panel = PM5020Panel()
+    qtbot.addWidget(panel)
+
+    icon_calls = 0
+
+    def _fail_qicon(*_args, **_kwargs):
+        nonlocal icon_calls
+        icon_calls += 1
+        raise AssertionError("PM5020Panel._update_controls() must reuse cached QIcons")
+
+    monkeypatch.setattr(pm_mod, "QIcon", _fail_qicon)
+    for step in range(10):
+        panel._paused = bool(step % 2)
+        panel._update_controls()
+        panel._update_controls()
+    assert icon_calls == 0
+    panel.close()
+
+
+def test_mainwindow_defers_close_for_active_pm5020_async_export(qtbot, monkeypatch, tmp_path):
+    import ui.pm5020_panel as pm_mod
+
+    class Dialog:
+        DialogCode = QDialog.DialogCode
+
+        def __init__(self, _directory, _basename, _formats, _parent, *, title):
+            self.export_request = SimpleNamespace(
+                directory=tmp_path,
+                base_name="mw_deferred",
+                csv=True,
+                mat=False,
+                comment="mw close test",
+            )
+
+        def exec(self):
+            return self.DialogCode.Accepted
+
+    entered = threading.Event()
+    release = threading.Event()
+    original_builder = pm_mod.build_pm5020_trace_export_from_columns
+
+    def _slow_builder(*args, **kwargs):
+        entered.set()
+        assert release.wait(timeout=5.0)
+        return original_builder(*args, **kwargs)
+
+    monkeypatch.setattr(pm_mod, "PowerMonitorExportDialog", Dialog)
+    monkeypatch.setattr(pm_mod, "build_pm5020_trace_export_from_columns", _slow_builder)
+    monkeypatch.setattr(QMessageBox, "information", lambda *_args: QMessageBox.StandardButton.Ok)
+
+    window = build_test_mainwindow(
+        qtbot,
+        monkeypatch,
+        config=make_in_memory_config(instruments_overrides={"pm5020_backend": "simulation"}),
+        settings_path=tmp_path / "mw-pm-export.ini",
+        stub_histogram=True,
+        stub_log_console=True,
+        stub_monitor_thread=True,
+    )
+    panel = window.pm5020_panel
+    panel._on_monitoring_started(0, 1)
+    panel._on_reading(PowerReading.now(PowerChannel.CH1, 1e-3), 0.1)
+    panel._on_activity_state("Connected / idle")
+
+    panel._save_traces()
+    qtbot.waitUntil(entered.is_set, timeout=5000)
+    assert panel.shutdown_finished is False
+
+    assert window.close() is False
+    assert window._pending_pm5020_close is True
+    assert window._shutdown_complete is False
+
+    release.set()
+    qtbot.waitUntil(lambda: window._shutdown_complete, timeout=10000)
+    assert panel.shutdown_finished is True
+    assert (tmp_path / "mw_deferred.csv").is_file()
+
+
+def test_unstarted_pm5020_panel_does_not_leak_task_runner_on_delete(qtbot) -> None:
+    """Closing/deleting an unstarted PM5020Panel must not leak TaskRunner under QCoreApplication (QT-010)."""
+    from PySide6.QtCore import QCoreApplication
+    from shiboken6 import isValid
+
+    from logic.task_runner import TaskRunner
+
+    core_app = QCoreApplication.instance()
+    assert core_app is not None
+
+    panel = PM5020Panel(backend_mode="simulation")
+    runner = panel.task
+    assert runner.parent() is panel
+    assert runner not in core_app.children()
+
+    panel.request_shutdown()
+    assert panel.shutdown_finished is True
+    assert isValid(runner)
+    assert not runner.worker_thread.isRunning()
+
+    panel.close()
+    panel.deleteLater()
+    qtbot.waitUntil(lambda: not isValid(runner), timeout=3000)
+    assert runner not in core_app.children()
+
+    # Starting a panel reparents its TaskRunner to QCoreApplication and retires cleanly.
+    started_panel = PM5020Panel(backend_mode="simulation")
+    qtbot.addWidget(started_panel)
+    started_runner = started_panel.task
+    assert started_runner.parent() is started_panel
+    started_panel.request_connect()
+    qtbot.waitUntil(lambda: started_panel._backend_state is PM5020State.IDLE, timeout=5000)
+    assert started_runner.parent() is core_app
+    assert isinstance(started_runner, TaskRunner)
+    started_panel.request_shutdown()
+    qtbot.waitUntil(lambda: started_panel.shutdown_finished and not isValid(started_runner), timeout=5000)
+    assert started_runner not in core_app.children()

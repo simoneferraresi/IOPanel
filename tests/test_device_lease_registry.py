@@ -14,6 +14,7 @@ from logic.device_lease_registry import (
     DeviceLeaseRegistry,
     DeviceRecoveryRequired,
     DeviceResource,
+    GPIBArbitrationPolicy,
     LeaseState,
 )
 from logic.synchronized_owner_leases import SynchronizedOwnerLeases
@@ -136,6 +137,121 @@ def test_parallel_claim_race_has_exactly_one_success():
     assert all(item.lease_sequence == winning[0].sequence for item in registry.snapshot())
     registry.release(winning[0], operations_complete=True)
     assert all(item.lease_sequence is None for item in registry.snapshot())
+
+
+def test_edfa_resource_lifecycle_and_snapshot_visibility():
+    registry = DeviceLeaseRegistry()
+    # Default snapshot keeps core CT400/PM5020 entries while snapshot_for / include_all expose EDFA.
+    assert tuple(item.resource for item in registry.snapshot()) == (DeviceResource.CT400, DeviceResource.PM5020)
+    assert tuple(item.resource for item in registry.snapshot(include_all=True)) == (
+        DeviceResource.CT400,
+        DeviceResource.PM5020,
+        DeviceResource.EDFA,
+    )
+    assert registry.snapshot_for(DeviceResource.EDFA).owner is None
+
+    edfa_lease = registry.acquire("edfa-readonly-monitor", (DeviceResource.EDFA,))
+    assert DeviceResource.EDFA in {item.resource for item in registry.snapshot()}
+    assert registry.snapshot_for(DeviceResource.EDFA).owner == "edfa-readonly-monitor"
+    assert registry.snapshot_for(DeviceResource.EDFA).state is LeaseState.RESERVED
+
+    # USB PM5020 remains independent of GPIB EDFA under every policy.
+    pm_lease = registry.acquire("pm5020-monitor", (DeviceResource.PM5020,))
+    registry.release(pm_lease, operations_complete=True)
+
+    registry.mark_uncertain(edfa_lease, "EDFA VISA session close unconfirmed")
+    assert registry.snapshot_for(DeviceResource.EDFA).state is LeaseState.UNCERTAIN
+    with pytest.raises(DeviceRecoveryRequired):
+        registry.release(edfa_lease, operations_complete=True)
+    registry.confirm_recovery(edfa_lease, operator_confirmed=True)
+    assert registry.snapshot_for(DeviceResource.EDFA).owner is None
+
+
+def test_gpib_arbitration_policy_unqualified_fails_closed_until_topology_configured():
+    registry = DeviceLeaseRegistry()
+    assert registry.gpib_arbitration_policy is GPIBArbitrationPolicy.UNQUALIFIED
+
+    with pytest.raises(DeviceBusyError, match="Q0-B"):
+        registry.acquire("combined", (DeviceResource.CT400, DeviceResource.EDFA))
+
+    ct = registry.acquire("ct400-scan", (DeviceResource.CT400,))
+    with pytest.raises(DeviceBusyError, match="Q0-B"):
+        registry.acquire("edfa-monitor", (DeviceResource.EDFA,))
+    with pytest.raises(DeviceBusyError, match="Cannot change GPIB arbitration policy"):
+        registry.configure_gpib_arbitration(GPIBArbitrationPolicy.ISOLATED)
+    registry.release(ct, operations_complete=True)
+
+    edfa = registry.acquire("edfa-monitor", (DeviceResource.EDFA,))
+    with pytest.raises(DeviceBusyError, match="Q0-B"):
+        registry.acquire("ct400-scan", (DeviceResource.CT400,))
+    registry.release(edfa, operations_complete=True)
+
+
+def test_gpib_arbitration_policy_isolated_topology1_and_shared_topology2():
+    # Topology 1 (ISOLATED): CT400 internal GPIB master is isolated from host GPIB0.
+    isolated = DeviceLeaseRegistry(gpib_arbitration_policy=GPIBArbitrationPolicy.ISOLATED)
+    ct_iso = isolated.acquire("ct400-scan", (DeviceResource.CT400,))
+    edfa_iso = isolated.acquire("edfa-monitor", (DeviceResource.EDFA,))
+    assert isolated.snapshot_for(DeviceResource.CT400).owner == "ct400-scan"
+    assert isolated.snapshot_for(DeviceResource.EDFA).owner == "edfa-monitor"
+    isolated.release(ct_iso, operations_complete=True)
+    isolated.release(edfa_iso, operations_complete=True)
+
+    # Reconfigure dynamically to Topology 2 (SHARED_GPIB0) once idle.
+    isolated.configure_gpib_arbitration(GPIBArbitrationPolicy.SHARED_GPIB0)
+    assert isolated.gpib_arbitration_policy is GPIBArbitrationPolicy.SHARED_GPIB0
+    ct_shared = isolated.acquire("ct400-scan", (DeviceResource.CT400,))
+    with pytest.raises(DeviceBusyError, match="shared GPIB0"):
+        isolated.acquire("edfa-monitor", (DeviceResource.EDFA,))
+    isolated.release(ct_shared, operations_complete=True)
+
+    edfa_shared = isolated.acquire("edfa-monitor", (DeviceResource.EDFA,))
+    isolated.mark_uncertain(edfa_shared, "GPIB0 bus recovery pending")
+    with pytest.raises(DeviceBusyError, match="shared GPIB0"):
+        isolated.acquire("ct400-scan", (DeviceResource.CT400,))
+    isolated.confirm_recovery(edfa_shared, operator_confirmed=True)
+
+    # Single atomic owner claiming both serializes its own GPIB0 operations cleanly.
+    serialized = isolated.acquire("gpib0-serialized", (DeviceResource.CT400, DeviceResource.EDFA))
+    isolated.release(serialized, operations_complete=True)
+
+
+def test_gpib_arbitration_custom_hook_receives_immutable_snapshots():
+    observed: list[tuple[frozenset[DeviceResource], str | None]] = []
+
+    def custom_hook(requested, snapshots):
+        observed.append((requested, snapshots[DeviceResource.CT400].owner))
+        with pytest.raises(TypeError):
+            snapshots[DeviceResource.EDFA] = snapshots[DeviceResource.CT400]  # type: ignore[index]
+        if DeviceResource.EDFA in requested and snapshots[DeviceResource.CT400].owner == "ct400-scan":
+            return "host GPIB0 busy with CT400 sweep"
+        return None
+
+    registry = DeviceLeaseRegistry(gpib_arbitration_hook=custom_hook, tracked_resources=DeviceResource)
+    assert tuple(item.resource for item in registry.snapshot()) == (
+        DeviceResource.CT400,
+        DeviceResource.PM5020,
+        DeviceResource.EDFA,
+    )
+    ct = registry.acquire("ct400-scan", (DeviceResource.CT400,))
+    with pytest.raises(DeviceBusyError, match="host GPIB0 busy"):
+        registry.acquire("edfa-monitor", (DeviceResource.EDFA,))
+    registry.release(ct, operations_complete=True)
+    edfa = registry.acquire("edfa-monitor", (DeviceResource.EDFA,))
+    registry.release(edfa, operations_complete=True)
+    assert any(res == frozenset({DeviceResource.EDFA}) and owner == "ct400-scan" for res, owner in observed)
+
+
+def test_gpib_arbitration_validates_types():
+    with pytest.raises(TypeError):
+        DeviceLeaseRegistry(gpib_arbitration_policy="isolated")  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        DeviceLeaseRegistry(gpib_arbitration_hook="not-callable")  # type: ignore[arg-type]
+    registry = DeviceLeaseRegistry()
+    with pytest.raises(TypeError):
+        registry.snapshot_for("edfa")  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        registry.configure_gpib_arbitration("shared_gpib0")  # type: ignore[arg-type]
 
 
 # =============================================================================

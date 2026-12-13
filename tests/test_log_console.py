@@ -9,7 +9,15 @@ from PySide6.QtWidgets import QApplication
 
 from tests.qt_helpers import close_and_delete_widget
 from ui import log_console as log_console_module
-from ui.log_console import LEVEL_COLORS, BoundedLogHandler, LogConsole, _gui_diagnostics_report, install_log_handler
+from ui.log_console import (
+    LEVEL_COLORS,
+    MAX_LOG_RECORDS,
+    BoundedLogHandler,
+    LogConsole,
+    LogEntry,
+    _gui_diagnostics_report,
+    install_log_handler,
+)
 
 _LOGGER_SEQ = itertools.count(1)
 _LEVELS = (logging.DEBUG, logging.INFO, logging.WARNING, logging.ERROR, logging.CRITICAL)
@@ -17,9 +25,8 @@ _LEVELS = (logging.DEBUG, logging.INFO, logging.WARNING, logging.ERROR, logging.
 
 def _reset_log_console(console: LogConsole) -> None:
     console.hide()
+    console._updates_stopped = False
     console._timer.setInterval(5)
-    if not console._timer.isActive():
-        console._timer.start()
     console._paused = False
     console.pause_button.setChecked(False)
     console.level_filter.setCurrentText("All")
@@ -217,8 +224,17 @@ def test_copy_visible_uses_qt_clipboard(qtbot, shared_console):
 def test_console_stops_gui_polling_during_teardown(qtbot):
     console = LogConsole(logging.Logger("LabApp.test.teardown"))  # noqa: LOG001
     qtbot.addWidget(console)
+    assert not console._timer.isActive()
+    console.show()
+    assert console._timer.isActive()
+    console.hide()
+    assert not console._timer.isActive()
+    console.show()
     assert console._timer.isActive()
     console.stop_updates()
+    assert not console._timer.isActive()
+    console.hide()
+    console.show()
     assert not console._timer.isActive()
 
 
@@ -233,6 +249,7 @@ def test_diagnostics_action_uses_api_and_displays_report(qtbot, shared_console, 
     )
     monkeypatch.setattr(check_environment, "collect_diagnostics", lambda: calls.append("collect") or {"checks": []})
     monkeypatch.setattr(check_environment, "render_report", lambda _r: calls.append("render") or rendered)
+    c.show()
     c.tabs.setCurrentWidget(c.diagnostics_page)
     c.run_diagnostics_button.click()
     assert calls == ["collect", "render"]
@@ -257,3 +274,136 @@ def test_diagnostics_failure_is_visible_and_logged(shared_console, monkeypatch):
     shared_console.run_diagnostics()
     assert "static inspection failed" in shared_console.diagnostics_text.toPlainText()
     assert "Environment diagnostics failed" in shared_console.handler.snapshot()[0][-1].formatted_text
+
+
+def test_hidden_console_pauses_timer_and_flushes_queued_entries_on_show(qtbot):
+    logger = _make_logger("LabApp.test.hidden.flush")
+    console = LogConsole(logger)
+    console._timer.setInterval(5)
+    qtbot.addWidget(console)
+
+    assert not console._timer.isActive()
+    logger.info("queued while hidden 1")
+    qtbot.wait(25)
+    assert console.text.toPlainText() == ""
+
+    console.show()
+    assert console._timer.isActive()
+    assert "queued while hidden 1" in console.text.toPlainText()
+
+    console.hide()
+    assert not console._timer.isActive()
+    logger.warning("queued while hidden 2")
+    qtbot.wait(25)
+    assert "queued while hidden 2" not in console.text.toPlainText()
+
+    console.show()
+    assert console._timer.isActive()
+    assert "queued while hidden 2" in console.text.toPlainText()
+
+    console.close()
+    assert not console._timer.isActive()
+
+
+def test_empty_filter_fast_path_skips_casefold_and_preserves_filtering(shared_console):
+    class _ForbiddenCasefoldStr(str):
+        def casefold(self) -> str:
+            raise AssertionError("Empty search query must not casefold log fields")
+
+    console = shared_console
+    entry = LogEntry(
+        sequence=1,
+        timestamp="12:00:00",
+        levelno=logging.WARNING,
+        levelname="WARNING",
+        logger_name="LabApp.test.fastpath",
+        message=_ForbiddenCasefoldStr("fast path probe"),
+    )
+    assert console._matches(entry) is True
+
+    console.level_filter.setCurrentText("ERROR+")
+    assert console._matches(entry) is False
+    console.level_filter.setCurrentText("WARNING+")
+    assert console._matches(entry) is True
+
+    normal_entry = LogEntry(
+        sequence=2,
+        timestamp="12:00:01",
+        levelno=logging.ERROR,
+        levelname="ERROR",
+        logger_name="LabApp.test.fastpath",
+        message="detector saturation",
+        exception_text="ValueError: overflow",
+    )
+    console.search.setText("VALUEERROR")
+    assert console._matches(normal_entry) is True
+    console.search.setText("nonexistent-token")
+    assert console._matches(normal_entry) is False
+
+
+def test_overflow_appends_incrementally_with_maximum_block_count_and_idle_short_circuit(qtbot, monkeypatch):
+    logger = _make_logger("LabApp.test.overflow.incremental")
+    console = LogConsole(logger)
+    qtbot.addWidget(console)
+    try:
+        assert console.text.maximumBlockCount() == MAX_LOG_RECORDS
+
+        # Fill to exact capacity first.
+        for index in range(MAX_LOG_RECORDS):
+            logger.info("seed entry %d", index)
+        console._drain()
+        assert len(console._visible_entries) == MAX_LOG_RECORDS
+        assert console.text.blockCount() == MAX_LOG_RECORDS
+        assert console.overflow_notice.isHidden()
+
+        # Idle _drain() with no new logs must short-circuit via latest_sequence without snapshotting.
+        def _fail_snapshot(*_args, **_kwargs):
+            raise AssertionError("Idle drain must not snapshot ring buffer when sequence has not advanced")
+
+        monkeypatch.setattr(console.handler, "snapshot", _fail_snapshot)
+        monkeypatch.setattr(console.handler, "snapshot_since", _fail_snapshot)
+        console._drain()
+        monkeypatch.undo()
+
+        # Post-overflow unfiltered drains must append incrementally via QTextCursor without setPlainText rebuilds.
+        set_plain_calls = 0
+        original_set_plain = console.text.setPlainText
+
+        def _counted_set_plain(text: str) -> None:
+            nonlocal set_plain_calls
+            set_plain_calls += 1
+            original_set_plain(text)
+
+        monkeypatch.setattr(console.text, "setPlainText", _counted_set_plain)
+
+        for index in range(25):
+            logger.info("overflow entry %d", index)
+            console._drain()
+
+        assert set_plain_calls == 0
+        assert len(console._visible_entries) == MAX_LOG_RECORDS
+        assert console.text.blockCount() == MAX_LOG_RECORDS
+        displayed = console.text.toPlainText()
+        assert "seed entry 0\n" not in displayed
+        assert "overflow entry 24" in displayed
+        assert "older records were dropped (25)" in console.overflow_notice.text()
+
+        # Filtered overflow skips rebuild when evicted entry did not match, and rebuilds when it did.
+        console.level_filter.setCurrentText("ERROR+")
+        assert set_plain_calls == 1
+        assert console.text.toPlainText() == ""
+        logger.info("non-matching info after filter")
+        console._drain()
+        assert set_plain_calls == 1
+        logger.error("matching error after filter")
+        console._drain()
+        assert set_plain_calls == 1
+        assert "matching error after filter" in console.text.toPlainText()
+
+        # Restoring "All" rebuilds the full bounded history cleanly.
+        console.level_filter.setCurrentText("All")
+        assert set_plain_calls == 2
+        assert console.text.blockCount() == MAX_LOG_RECORDS
+        assert "matching error after filter" in console.text.toPlainText()
+    finally:
+        console.stop_updates()

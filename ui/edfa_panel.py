@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import logging
+from datetime import UTC
 from typing import override
 
-from PySide6.QtCore import Qt, QTimer, Signal, Slot
+from PySide6.QtCore import QCoreApplication, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QCloseEvent, QFont, QIcon
 from PySide6.QtWidgets import (
     QComboBox,
@@ -19,6 +20,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from shiboken6 import isValid
 
 from hardware.edfa_types import EDFAConfiguration, EDFAOpticalPower, EDFAState, EDFATelemetry
 from logic.edfa_monitor import EDFAMonitorWorker
@@ -31,6 +33,8 @@ logger = logging.getLogger("LabApp.edfa_panel")
 def format_edfa_power(value: EDFAOpticalPower | None, *, nonnumeric_reply: str | None = None) -> str:
     if value is None:
         return f"{nonnumeric_reply} (instrument reply; not a measurement)" if nonnumeric_reply else "—"
+    if value.raw_negative_offset is not None:
+        return f"{value.value:.5g} {value.unit.value} (dark offset: {value.raw_negative_offset:.5g} {value.unit.value})"
     return f"{value.value:.5g} {value.unit.value}"
 
 
@@ -74,6 +78,7 @@ class EDFAReadOnlyPanel(QWidget):
         self._monitoring = False
         self._shutdown_requested = False
         self._shutdown_complete = False
+        self._pending_widget_close = False
         self._thread_started = False
         self._connect_started = False
         self._identity_text = ""
@@ -84,6 +89,11 @@ class EDFAReadOnlyPanel(QWidget):
 
         self.worker = worker if worker is not None else EDFAMonitorWorker()
         self.task = TaskRunner(self.worker, auto_start_run=False)
+        # Keep an unstarted runner panel-owned so closing/destroying an unused
+        # EDFA tab never leaks a QCoreApplication child while preserving live
+        # wrapper validity while the panel exists; reparent to QCoreApplication
+        # on start() for thread retirement.
+        self.task.setParent(self)
         self.task.worker_thread.setObjectName("EDFA-readonly-monitor")
         self.task.worker_thread.started.connect(self.worker.initialize)
         self.task.worker_thread.finished.connect(self._on_thread_finished, Qt.ConnectionType.QueuedConnection)
@@ -260,6 +270,17 @@ class EDFAReadOnlyPanel(QWidget):
         metric(health_grid, "edfaReflectionLabel", "Back-reflection (% of max.)", 1, 1, size=12)
         metric(health_grid, "edfaRawStatusLabel", "Raw status word", 2, 0, size=12)
         metric(health_grid, "edfaUpdatedLabel", "Sampled at (UTC)", 2, 1, size=12)
+        metric(health_grid, "edfaEmissionStartingLabel", "Emission starting (bit 5)", 3, 0, size=12)
+        metric(health_grid, "edfaThreeSecondStartupLabel", "3-second startup (bit 14)", 3, 1, size=12)
+        self.startup_banner_label = QLabel("")
+        self.startup_banner_label.setObjectName("edfaStartupBannerLabel")
+        self.startup_banner_label.setWordWrap(True)
+        self.startup_banner_label.setFont(make_font("sans", 10, QFont.Weight.DemiBold))
+        self.startup_banner_label.setStyleSheet(
+            "background-color: #fff3e0; color: #b71c1c; border: 1px solid #e65100; padding: 6px; border-radius: 3px;"
+        )
+        self.startup_banner_label.hide()
+        health_grid.addWidget(self.startup_banner_label, 4, 0, 1, 2)
         dashboard_layout.addWidget(health, stretch=1)
         root.addWidget(self.dashboard_panel, stretch=1)
 
@@ -282,8 +303,9 @@ class EDFAReadOnlyPanel(QWidget):
         )
 
     def _ensure_worker_started(self) -> None:
-        if not self._thread_started and not self._is_shutting_down():
+        if not self._thread_started and not self._is_shutting_down() and isValid(self.task):
             self._thread_started = True
+            self.task.setParent(QCoreApplication.instance())
             self.task.start()
 
     def request_connect(self) -> None:
@@ -381,13 +403,13 @@ class EDFAReadOnlyPanel(QWidget):
         self.configuration_requested.emit()
 
     def request_monitoring(self) -> None:
-        if self._shutdown_requested or self._operation_pending or self._monitoring:
+        if self._is_shutting_down() or self._operation_pending or self._monitoring:
             return
         if self._backend_state is EDFAState.IDLE:
             self.start_requested.emit(int(self.interval_combo.currentData()))
 
     def request_stop(self) -> None:
-        if not self._shutdown_requested and self._monitoring:
+        if not self._is_shutting_down() and self._monitoring:
             self.stop_requested.emit()
 
     @Slot(object, str)
@@ -426,6 +448,7 @@ class EDFAReadOnlyPanel(QWidget):
         relevant_bits = (1 << 0) | (1 << 9) | (1 << 16) | (1 << 18) | (1 << 20)
         if previous is not None and (previous.status.raw_word ^ report.status.raw_word) & relevant_bits:
             self._clear_configuration()
+        status = report.status
         data = {
             "edfaOutputLabel": format_edfa_power(
                 report.output_power, nonnumeric_reply=report.output_power_non_numeric_reply
@@ -440,14 +463,46 @@ class EDFAReadOnlyPanel(QWidget):
                 if report.back_reflection_percent_of_max is not None
                 else "Not available"
             ),
-            "edfaControlModeLabel": report.status.control_mode.name if report.status.control_mode else "Unknown",
-            "edfaRawStatusLabel": f"{report.status.raw_word} (0x{report.status.raw_word:08X})",
-            "edfaUpdatedLabel": report.acquired_at_utc.strftime("%Y-%m-%d %H:%M:%S"),
+            "edfaControlModeLabel": status.control_mode.name if status.control_mode else "Unknown",
+            "edfaRawStatusLabel": f"{status.raw_word} (0x{status.raw_word:08X})",
+            "edfaUpdatedLabel": report.acquired_at_utc.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S UTC"),
+            "edfaEmissionStartingLabel": (
+                "ASSERTED (bit 5 — startup in progress; not proof of steady emission)"
+                if status.emission_starting
+                else "Clear (not a safety check)"
+            ),
+            "edfaThreeSecondStartupLabel": (
+                "ASSERTED (bit 14 — 3 s startup delay active)" if status.three_second_startup else "Clear"
+            ),
         }
         for key, value in data.items():
             self.reading_labels[key].setText(value)
-        status = report.status
+        self.reading_labels["edfaEmissionStartingLabel"].setStyleSheet(
+            "color: #b71c1c;" if status.emission_starting else ""
+        )
+        self.reading_labels["edfaThreeSecondStartupLabel"].setStyleSheet(
+            "color: #b71c1c;" if status.three_second_startup else ""
+        )
+        startup_flags: list[str] = []
+        if status.emission_starting:
+            startup_flags.append("Emission starting (bit 5)")
+        if status.three_second_startup:
+            startup_flags.append("3-second startup (bit 14)")
+        if startup_flags:
+            self.startup_banner_label.setText(
+                "TRANSIENT STARTUP STATE: "
+                + "; ".join(startup_flags)
+                + " — read-only indicator; not proof of steady emission or optical safety."
+            )
+            self.startup_banner_label.show()
+        else:
+            self.startup_banner_label.clear()
+            self.startup_banner_label.hide()
         alarms: list[str] = []
+        if status.emission_starting:
+            alarms.append("Emission starting (bit 5 — not proof of steady emission)")
+        if status.three_second_startup:
+            alarms.append("3-second startup active (bit 14)")
         if status.interlock_open:
             alarms.append("Interlock open")
         if status.overtemperature:
@@ -456,6 +511,8 @@ class EDFAReadOnlyPanel(QWidget):
             alarms.append("Input-low flag")
         if status.back_reflection_alarm:
             alarms.append("Back-reflection alarm")
+        if status.unassigned_bits:
+            alarms.append(f"Unassigned status bits set (0x{status.unassigned_bits:08X})")
         if (
             report.input_power is not None
             and report.minimum_input_power is not None
@@ -495,7 +552,7 @@ class EDFAReadOnlyPanel(QWidget):
                 if not gain_available
                 else "—"
             ),
-            "edfaConfigUpdatedLabel": report.acquired_at_utc.strftime("%Y-%m-%d %H:%M:%S"),
+            "edfaConfigUpdatedLabel": report.acquired_at_utc.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S UTC"),
         }
         for key, value in values.items():
             self.reading_labels[key].setText(value)
@@ -527,6 +584,10 @@ class EDFAReadOnlyPanel(QWidget):
     def _clear_telemetry(self) -> None:
         for label in self.reading_labels.values():
             label.setText("—")
+        self.reading_labels["edfaEmissionStartingLabel"].setStyleSheet("")
+        self.reading_labels["edfaThreeSecondStartupLabel"].setStyleSheet("")
+        self.startup_banner_label.clear()
+        self.startup_banner_label.hide()
         self._last_observations = None
         self._last_configuration = None
 
@@ -564,7 +625,12 @@ class EDFAReadOnlyPanel(QWidget):
         self._shutdown_requested = True
         self._monitoring = False
         self._update_controls()
-        if self.task.worker_thread.isRunning():
+        if (
+            self._thread_started
+            and isValid(self.task)
+            and isValid(self.task.worker_thread)
+            and self.task.worker_thread.isRunning()
+        ):
             self._shutdown_timer.start()
             self.shutdown_requested.emit()
         else:
@@ -578,6 +644,9 @@ class EDFAReadOnlyPanel(QWidget):
         self._shutdown_timer.stop()
         self._shutdown_complete = True
         self.shutdown_complete.emit()
+        if self._pending_widget_close:
+            self._pending_widget_close = False
+            QTimer.singleShot(0, self, self.close)
 
     @Slot()
     def _on_shutdown_timeout(self) -> None:
@@ -591,6 +660,8 @@ class EDFAReadOnlyPanel(QWidget):
     def closeEvent(self, event: QCloseEvent) -> None:
         self.request_shutdown()
         if not self.shutdown_finished:
+            self._pending_widget_close = True
             event.ignore()
             return
+        self._pending_widget_close = False
         super().closeEvent(event)

@@ -69,20 +69,23 @@ class TaskRunner(QObject):
         # Return the stopped worker before requesting GUI deferred destruction.
         retire_worker_on_thread_finish(self.worker_thread, self.worker)
         self.worker_thread.finished.connect(self._on_thread_finished)
-        self.worker_thread.finished.connect(self.worker_thread.deleteLater)
         self.worker_thread.destroyed.connect(self.deleteLater)
 
         # 3. Error Forwarding (Optional, but useful)
         self.worker.error.connect(self.error_occurred)
 
     def start(self) -> None:
-        """Starts the background thread."""
-        if self._stop_requested:
+        """Starts the background thread (idempotent if already started or stopped)."""
+        if self._stop_requested or self._started:
             return
         self._started = True
         logger.debug(f"Starting thread for worker: {self.worker.__class__.__name__}")
         self.worker.setParent(None)
         self.worker.moveToThread(self.worker_thread)
+        # Connect deleteLater after callers have connected finished slots
+        # between __init__ and start(), so those slots observe a live thread
+        # and valid sender() even if DeferredDelete is flushed during exit.
+        self.worker_thread.finished.connect(self.worker_thread.deleteLater)
         self.worker_thread.start()
         if self.auto_start_run:
             QMetaObject.invokeMethod(self.worker, "run", Qt.ConnectionType.QueuedConnection)
@@ -99,6 +102,8 @@ class TaskRunner(QObject):
         self._stop_requested = True
         if not self._started:
             self.stopped.emit()
+            if isValid(self):
+                self.deleteLater()
             return
         if isValid(self.worker_thread) and self.worker_thread.isRunning():
             self.worker_thread.requestInterruption()

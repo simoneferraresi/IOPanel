@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import logging
 from collections import deque
+from collections.abc import Callable
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import override
 
 import pyqtgraph as pg
-from PySide6.QtCore import QLocale, QSignalBlocker, QSize, Qt, QTimer, Signal, Slot
-from PySide6.QtGui import QCloseEvent, QDoubleValidator, QFont, QIcon
+from PySide6.QtCore import QCoreApplication, QLocale, QSignalBlocker, QSize, Qt, QTimer, Signal, Slot
+from PySide6.QtGui import QCloseEvent, QDoubleValidator, QFont, QHideEvent, QIcon, QShowEvent
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -27,20 +28,27 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from shiboken6 import isValid
 
 from app_settings import AppSettings
 from hardware.pm5020_types import ChannelConfig, PM5020State, PowerChannel, PowerReading
 from logic.device_lease_registry import DeviceLeaseRegistry, DeviceRecoveryRequired, LeaseState
+from logic.export_file_io import export_selected_formats, write_staged_csv_mat
 from logic.export_task_lifecycle import ExportTaskLifecycle
 from logic.pm5020_monitor import DISPLAY_UNITS, ConfigurationRequest, PM5020MonitorWorker, convert_power, format_power
 from logic.pm5020_trace_export import (
+    MAX_PM5020_TRACE_SAMPLES,
     PM5020TraceRecording,
+    PM5020TraceSampleBuffer,
+    build_pm5020_trace_export_from_columns,
     build_pm5020_trace_export_v1,
     default_pm5020_trace_export_name,
     derive_pm5020_trace_export_targets,
+    validate_pm5020_trace_metadata,
 )
-from logic.power_monitor_export_worker import PowerMonitorExportOutcome, PowerMonitorExportWorker
-from logic.task_runner import TaskRunner
+from logic.power_monitor_export import PowerMonitorExportPayload
+from logic.power_monitor_export_worker import PowerMonitorExportOutcome
+from logic.task_runner import BaseWorker, TaskRunner
 from ui.power_monitor_export_dialog import PowerMonitorExportDialog
 from ui.typography import make_font, pyqtgraph_title_style, style_group_box_title
 from ui.unsaved_prompts import confirm_discard_unsaved_acquisition
@@ -49,8 +57,60 @@ logger = logging.getLogger("LabApp.pm5020_panel")
 
 HISTORY_SECONDS = (10, 30, 60, 300, 600)
 MAX_HISTORY_POINTS = 2400
+MAX_TRACE_SAMPLES = MAX_PM5020_TRACE_SAMPLES
 POWER_RANGE_SCALES = {"W": 1.0, "mW": 1e-3, "µW": 1e-6, "nW": 1e-9}
 _POWER_RANGE_EXPONENTS = {"W": 0, "mW": -3, "µW": -6, "nW": -9}
+_DEFAULT_SAVE_TRACES_TOOLTIP = "Save complete PM5020 recording (CH1 and CH2), not only this plot"
+_REDRAW_COALESCE_INTERVAL_MS = 20
+
+
+class PM5020TraceExportWorker(BaseWorker):
+    """Build and atomically write PM5020 CSV/MAT exports entirely off the GUI thread."""
+
+    outcome = Signal(object)
+
+    def __init__(
+        self,
+        payload_builder: Callable[[], PowerMonitorExportPayload],
+        targets: dict[str, Path],
+        confirmed_overwrites: frozenset[Path],
+    ) -> None:
+        super().__init__()
+        self._payload_builder = payload_builder
+        self._targets = dict(targets)
+        self._confirmed_overwrites = confirmed_overwrites
+
+    @Slot()
+    @override
+    def run(self) -> None:
+        try:
+            try:
+                payload = self._payload_builder()
+            except Exception as exc:  # noqa: BLE001  # Report validation/build errors cleanly to the GUI.
+                logger.warning("PM5020 trace export payload build failed: %s", exc)
+                self.outcome.emit(PowerMonitorExportOutcome((), (str(exc),)))
+                return
+
+            def write_format(name: str, destination: Path, overwrite_confirmed: bool) -> None:
+                write_staged_csv_mat(
+                    name,
+                    destination,
+                    payload,
+                    overwrite_confirmed=overwrite_confirmed,
+                    temp_prefix=".iopanel-monitor-",
+                    error_context="PM5020",
+                )
+
+            saved, errors = export_selected_formats(
+                self._targets,
+                self._confirmed_overwrites,
+                write_format,
+                logger=logger,
+                error_log_template="PM5020 %s export failed: %s",
+            )
+            self.outcome.emit(PowerMonitorExportOutcome(saved, errors))
+        finally:
+            self.finished.emit()
 
 
 def _format_range_decimal(value: Decimal) -> str:
@@ -171,6 +231,7 @@ class PM5020ChannelControls(QGroupBox):
         self.plot.getAxis("bottom").enableAutoSIPrefix(False)
         self.plot.setLabel("left", "Optical power", units=default_unit, siPrefixEnableRanges=())
         self.plot.getAxis("left").enableAutoSIPrefix(False)
+        self._rendered_left_unit = default_unit
         self.plot.showGrid(x=True, y=True, alpha=0.2)
         # The two traces may shrink below their former 155 px floor; the
         # adjacent channel controls remain the actual minimum-height bound.
@@ -188,7 +249,9 @@ class PM5020ChannelControls(QGroupBox):
         self.clear_button = QToolButton(self.plot_host)
         self.clear_button.setObjectName(f"pm5020Ch{channel.value}ClearPlotButton")
         self.clear_button.setIcon(QIcon(":/icons/eraser.svg"))
-        self.clear_button.setToolTip(f"Clear CH{channel.value} history and latest reading only")
+        self.clear_button.setToolTip(
+            f"Clear CH{channel.value} plot history, latest reading, and captured CH{channel.value} trace samples"
+        )
         self.clear_button.setAccessibleName(f"Clear PM5020 channel {channel.value} plot")
         self.clear_button.setAutoRaise(True)
         self.clear_button.setFixedSize(28, 28)
@@ -197,7 +260,7 @@ class PM5020ChannelControls(QGroupBox):
         self.save_traces_button = QToolButton(self.plot_host)
         self.save_traces_button.setObjectName(f"pm5020Ch{channel.value}SaveTracesButton")
         self.save_traces_button.setIcon(QIcon(":/icons/save.svg"))
-        self.save_traces_button.setToolTip("Save complete PM5020 recording (CH1 and CH2), not only this plot")
+        self.save_traces_button.setToolTip(_DEFAULT_SAVE_TRACES_TOOLTIP)
         self.save_traces_button.setAccessibleName(f"Save PM5020 CH1 and CH2 traces from channel {channel.value} plot")
         self.save_traces_button.setAutoRaise(True)
         self.save_traces_button.setFixedSize(28, 28)
@@ -279,15 +342,22 @@ class PM5020ChannelControls(QGroupBox):
 
     @Slot()
     def refresh_reading(self) -> None:
+        unit = self.unit.currentText()
+        if unit != self._rendered_left_unit:
+            self.plot.setLabel("left", "Optical power", units=unit, siPrefixEnableRanges=())
+            self.plot.getAxis("left").enableAutoSIPrefix(False)
+            self._rendered_left_unit = unit
         if self._latest_power_w is not None:
-            formatted = format_power(self._latest_power_w, self.unit.currentText())
+            formatted = format_power(self._latest_power_w, unit)
             self.reading_label.setText(formatted.rsplit(" ", 1)[0] if formatted != "—" else formatted)
 
     def redraw(self, elapsed_now: float, window_s: float) -> None:
         visible = [(x, y) for x, y in self._rows if x >= elapsed_now - window_s]
         unit = self.unit.currentText()
-        self.plot.setLabel("left", "Optical power", units=unit, siPrefixEnableRanges=())
-        self.plot.getAxis("left").enableAutoSIPrefix(False)
+        if unit != self._rendered_left_unit:
+            self.plot.setLabel("left", "Optical power", units=unit, siPrefixEnableRanges=())
+            self.plot.getAxis("left").enableAutoSIPrefix(False)
+            self._rendered_left_unit = unit
         if visible:
             times, raw_powers = zip(*visible, strict=True)
             powers = [convert_power(power, unit) for power in raw_powers]
@@ -340,6 +410,7 @@ class PM5020Panel(QWidget):
         wrapper_sha256: str = "",
         settings: AppSettings | None = None,
         lease_registry: DeviceLeaseRegistry | None = None,
+        max_trace_samples: int = MAX_TRACE_SAMPLES,
     ):
         super().__init__(parent)
         if backend_mode not in {"physical", "simulation"}:
@@ -370,9 +441,14 @@ class PM5020Panel(QWidget):
         self._monitor_session = False
         self._paused = False
         self._last_elapsed = 0.0
-        # The plot deques are bounded; this independent buffer retains every
-        # acquired reading (including data hidden by plot clearing/windowing).
-        self._trace_samples: list[tuple[PowerReading, float]] = []
+        # Compact bounded ring buffer for exportable readings (capped to prevent
+        # unbounded long-session RAM growth and cleared on Clear Plot / new start).
+        self._max_trace_samples = max_trace_samples
+        self._trace_samples: PM5020TraceSampleBuffer | list[tuple[PowerReading, float]] = PM5020TraceSampleBuffer(
+            maxlen=max_trace_samples
+        )
+        self._trace_overflow_warned = False
+        self._last_save_tooltip_dropped: int | None = None
         self._trace_configs: tuple[tuple[PowerChannel, ChannelConfig], ...] = ()
         self._pending_start_configs: tuple[tuple[PowerChannel, ChannelConfig], ...] = ()
         self._trace_started_at_utc: datetime | None = None
@@ -388,7 +464,17 @@ class PM5020Panel(QWidget):
         self._shutdown_requested = False
         self._shutdown_dispatched = False
         self._shutdown_complete = False
+        self._pending_widget_close = False
         self._thread_started = False
+        self._redraw_pending = True
+        self._icon_play = QIcon(":/icons/play.svg")
+        self._icon_pause = QIcon(":/icons/pause.svg")
+        self._icon_stop = QIcon(":/icons/stop.svg")
+        self._pause_button_shows_resume: bool | None = None
+        self._redraw_timer = QTimer(self)
+        self._redraw_timer.setSingleShot(True)
+        self._redraw_timer.setInterval(_REDRAW_COALESCE_INTERVAL_MS)
+        self._redraw_timer.timeout.connect(self._flush_pending_redraw)
         self._shutdown_timer = QTimer(self)
         self._shutdown_timer.setSingleShot(True)
         self._shutdown_timer.setInterval(5000)
@@ -412,6 +498,11 @@ class PM5020Panel(QWidget):
         if self.backend_mode == "simulation":
             self.worker.allow_simulated_sync()
         self.task = TaskRunner(self.worker, auto_start_run=False)
+        # Keep an unstarted runner panel-owned so closing/destroying an unused
+        # PM5020 tab never leaks a QCoreApplication child while preserving live
+        # wrapper validity while the panel exists; reparent to QCoreApplication
+        # on start() for thread retirement.
+        self.task.setParent(self)
         self.task.worker_thread.setObjectName("PM5020-monitor")
         self.task.worker_thread.started.connect(self.worker.initialize)
         self.worker.instrument_state.connect(self._on_instrument_state)
@@ -496,16 +587,16 @@ class PM5020Panel(QWidget):
         self.start_button = QPushButton("Start")
         self.start_button.setObjectName("pm5020StartButton")
         self.start_button.setStyleSheet(PM5020_ACTION_BUTTON_STYLE)
-        self.start_button.setIcon(QIcon(":/icons/play.svg"))
+        self.start_button.setIcon(self._icon_play)
         self.start_button.setMinimumHeight(35)
         self.pause_resume_button = QPushButton("Pause")
         self.pause_resume_button.setObjectName("pm5020PauseResumeButton")
-        self.pause_resume_button.setIcon(QIcon(":/icons/pause.svg"))
+        self.pause_resume_button.setIcon(self._icon_pause)
         self.pause_resume_button.setMinimumHeight(35)
         self.stop_button = QPushButton("Stop")
         self.stop_button.setObjectName("pm5020StopButton")
         self.stop_button.setStyleSheet(PM5020_ACTION_BUTTON_STYLE)
-        self.stop_button.setIcon(QIcon(":/icons/stop.svg"))
+        self.stop_button.setIcon(self._icon_stop)
         self.stop_button.setMinimumHeight(35)
         for button in (self.start_button, self.pause_resume_button, self.stop_button):
             button.setEnabled(False)
@@ -591,6 +682,9 @@ class PM5020Panel(QWidget):
             controls.manual_range.setEnabled(not prefs["auto_range"])
             controls.range_unit.setEnabled(not prefs["auto_range"])
             controls.unit.setCurrentText(prefs["display_unit"])
+            controls.plot.setLabel("left", "Optical power", units=prefs["display_unit"], siPrefixEnableRanges=())
+            controls.plot.getAxis("left").enableAutoSIPrefix(False)
+            controls._rendered_left_unit = prefs["display_unit"]
             controls.input_filter.setChecked(prefs["input_filter_enabled"])
             del blockers
 
@@ -727,11 +821,19 @@ class PM5020Panel(QWidget):
             return
         self._shutdown_requested = True
         self._configuration_timer.stop()
+        self._redraw_timer.stop()
         self._update_controls()
 
     def _ensure_worker_started(self) -> None:
-        if not self.task.worker_thread.isRunning() and not self._is_shutting_down():
+        if (
+            not self._thread_started
+            and not self._is_shutting_down()
+            and isValid(self.task)
+            and isValid(self.task.worker_thread)
+            and not self.task.worker_thread.isRunning()
+        ):
             self._thread_started = True
+            self.task.setParent(QCoreApplication.instance())
             self.task.start()
 
     def begin_synchronized_handoff(self, token: int) -> int:
@@ -776,7 +878,10 @@ class PM5020Panel(QWidget):
             or self.worker._sync_lease is not None
             or self.worker._backend is not None
         )
-        if not self.task.worker_thread.isRunning() and not has_sync_state:
+        if (
+            not (isValid(self.task) and isValid(self.task.worker_thread) and self.task.worker_thread.isRunning())
+            and not has_sync_state
+        ):
             return
         self._ensure_worker_started()
         self.sync_recovery_requested.emit(True)
@@ -1248,32 +1353,137 @@ class PM5020Panel(QWidget):
         if activity in {"Connected / idle", "Disconnected", "Recovery required"}:
             self._connection_request_pending = False
             self._connection_operation_started = False
+        if (
+            self._redraw_pending
+            and activity in {"Monitoring", "Paused", "Connected / idle", "Disconnected", "Recovery required"}
+            and self.isVisible()
+            and not self._is_shutting_down()
+        ):
+            self._flush_pending_redraw()
         self.connection_status_changed.emit(self._backend_state, self._activity)
+
+    def _trace_dropped_count(self) -> int:
+        if isinstance(self._trace_samples, PM5020TraceSampleBuffer):
+            return self._trace_samples.dropped_count
+        return 0
+
+    def _trace_has_channel(self, channel: PowerChannel) -> bool:
+        if isinstance(self._trace_samples, PM5020TraceSampleBuffer):
+            return self._trace_samples.has_channel(channel)
+        return any(reading.channel is channel for reading, _elapsed in self._trace_samples)
+
+    def _remove_trace_channel(self, channel: PowerChannel) -> int:
+        if isinstance(self._trace_samples, PM5020TraceSampleBuffer):
+            return self._trace_samples.remove_channel(channel)
+        before = len(self._trace_samples)
+        self._trace_samples = [item for item in self._trace_samples if item[0].channel is not channel]
+        return before - len(self._trace_samples)
+
+    def _clear_trace_samples_buffer(self) -> None:
+        if isinstance(self._trace_samples, PM5020TraceSampleBuffer):
+            self._trace_samples.clear()
+        else:
+            self._trace_samples = PM5020TraceSampleBuffer(maxlen=self._max_trace_samples)
+        self._trace_overflow_warned = False
+
+    def _schedule_redraw(self) -> None:
+        self._redraw_pending = True
+        if self.isVisible() and not self._is_shutting_down() and not self._redraw_timer.isActive():
+            self._redraw_timer.start()
+
+    @Slot()
+    def _flush_pending_redraw(self) -> None:
+        self._redraw_timer.stop()
+        if not self._redraw_pending or not self.isVisible() or self._is_shutting_down():
+            return
+        self._redraw_pending = False
+        self._redraw_now()
 
     @Slot(object, float)
     def _on_reading(self, reading: PowerReading, elapsed_s: float) -> None:
         if self._trace_recording_active:
-            self._trace_samples.append((reading, elapsed_s))
+            if isinstance(self._trace_samples, PM5020TraceSampleBuffer):
+                evicted = self._trace_samples.append((reading, elapsed_s))
+                if evicted and not self._trace_overflow_warned:
+                    self._trace_overflow_warned = True
+                    logger.warning(
+                        "PM5020 trace buffer reached its %d-sample limit; oldest samples will be dropped.",
+                        self._max_trace_samples,
+                    )
+                    self._update_controls()
+            else:
+                if len(self._trace_samples) >= self._max_trace_samples:
+                    del self._trace_samples[: len(self._trace_samples) - self._max_trace_samples + 1]
+                self._trace_samples.append((reading, elapsed_s))
         (self.ch1 if reading.channel is PowerChannel.CH1 else self.ch2).set_reading(reading, elapsed_s)
         self._last_elapsed = max(self._last_elapsed, elapsed_s)
-        self._redraw()
+        self._schedule_redraw()
 
     @Slot(str)
     def _show_error(self, message: str) -> None:
         self.error_label.setText(message)
         self.error_label.setVisible(bool(message))
 
-    def _clear_channel(self, channel: PM5020ChannelControls) -> None:
-        """Clear only this channel; monitoring and the other channel continue."""
+    def _clear_channel(self, channel: PM5020ChannelControls, *, confirm: bool = True) -> bool:
+        """Clear this channel's plot and captured trace samples; monitoring and the other channel continue."""
+        has_channel_samples = self._trace_has_channel(channel.channel)
+        if confirm and has_channel_samples and not self._trace_export_lifecycle.busy and self.has_unsaved_acquisition():
+            if not confirm_discard_unsaved_acquisition(
+                self,
+                title=f"Clear Unsaved PM5020 CH{channel.channel.value} Trace?",
+                message=(
+                    f"The captured PM5020 CH{channel.channel.value} trace samples have not been saved.\n\n"
+                    f"Clear the CH{channel.channel.value} plot and discard its unsaved trace samples?"
+                ),
+                context="PM5020Panel._clear_channel",
+                message_box_cls=QMessageBox,
+            ):
+                return False
+            if self._is_shutting_down():
+                return False
         channel.clear_history()
+        if has_channel_samples and not self._trace_export_lifecycle.busy:
+            self._remove_trace_channel(channel.channel)
+            if not self._trace_samples:
+                self._trace_overflow_warned = False
+                if not self._trace_recording_active:
+                    self._trace_configs = ()
+                    self._trace_started_at_utc = None
+                    self._trace_completed_at_utc = None
+                    self._saved_trace_generation = None
+            self._update_controls()
         self._redraw()
+        return True
 
     @Slot()
-    def _clear_history(self) -> None:
+    def _clear_history(self, *, confirm: bool = False) -> bool:
+        if confirm and not self._trace_export_lifecycle.busy and self.has_unsaved_acquisition():
+            if not confirm_discard_unsaved_acquisition(
+                self,
+                title="Clear Unsaved PM5020 Traces?",
+                message=(
+                    "The captured PM5020 monitoring traces have not been saved.\n\n"
+                    "Clear both plots and discard the unsaved traces?"
+                ),
+                context="PM5020Panel._clear_history",
+                message_box_cls=QMessageBox,
+            ):
+                return False
+            if self._is_shutting_down():
+                return False
         self.ch1.clear_history()
         self.ch2.clear_history()
         self._last_elapsed = 0.0
+        if not self._trace_export_lifecycle.busy:
+            self._clear_trace_samples_buffer()
+            if not self._trace_recording_active:
+                self._trace_configs = ()
+                self._trace_started_at_utc = None
+                self._trace_completed_at_utc = None
+                self._saved_trace_generation = None
+            self._update_controls()
         self._redraw()
+        return True
 
     @Slot(int, int, int, bool, str)
     def _on_configuration_result(
@@ -1331,7 +1541,7 @@ class PM5020Panel(QWidget):
                 or self._is_shutting_down()
             ):
                 return False
-        self._trace_samples = []
+        self._clear_trace_samples_buffer()
         self._trace_configs = ()
         self._trace_started_at_utc = None
         self._trace_completed_at_utc = None
@@ -1351,7 +1561,7 @@ class PM5020Panel(QWidget):
         self._clear_history()
         self._trace_session_generation += 1
         self._saved_trace_generation = None
-        self._trace_samples = []
+        self._clear_trace_samples_buffer()
         self._trace_configs = self._pending_start_configs or tuple(
             (channel.channel, channel.channel_config())
             for channel in (self.ch1, self.ch2)
@@ -1375,10 +1585,31 @@ class PM5020Panel(QWidget):
         if self._requested_interval_ms != self._acknowledged_interval_ms:
             self._send_interval_update()
 
-    def _redraw(self) -> None:
+    @Slot()
+    def _redraw(self, *_args: object) -> None:
+        if not self.isVisible():
+            self._redraw_pending = True
+            self._redraw_timer.stop()
+            return
+        self._redraw_timer.stop()
+        self._redraw_pending = False
+        self._redraw_now()
+
+    def _redraw_now(self) -> None:
         window_s = int(self.history.currentData())
         self.ch1.redraw(self._last_elapsed, window_s)
         self.ch2.redraw(self._last_elapsed, window_s)
+
+    @override
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        if self._redraw_pending and not self._is_shutting_down():
+            self._flush_pending_redraw()
+
+    @override
+    def hideEvent(self, event: QHideEvent) -> None:
+        self._redraw_timer.stop()
+        super().hideEvent(event)
 
     @Slot()
     def _update_controls(self, *_args: object) -> None:
@@ -1413,8 +1644,10 @@ class PM5020Panel(QWidget):
             and not self._sync_active
         )
         self.start_button.setEnabled(can_start)
-        self.pause_resume_button.setText("Resume" if self._paused else "Pause")
-        self.pause_resume_button.setIcon(QIcon(":/icons/play.svg") if self._paused else QIcon(":/icons/pause.svg"))
+        if self._pause_button_shows_resume != self._paused:
+            self._pause_button_shows_resume = self._paused
+            self.pause_resume_button.setText("Resume" if self._paused else "Pause")
+            self.pause_resume_button.setIcon(self._icon_play if self._paused else self._icon_pause)
         self.pause_resume_button.setEnabled(
             self._monitor_session
             and not recovering
@@ -1431,6 +1664,17 @@ class PM5020Panel(QWidget):
             and not self._shutdown_requested
             and not self._trace_export_lifecycle.busy
         )
+        dropped_samples = self._trace_dropped_count()
+        if dropped_samples != self._last_save_tooltip_dropped:
+            self._last_save_tooltip_dropped = dropped_samples
+            tooltip = (
+                f"Save PM5020 recording (CH1 and CH2; ring buffer capped at "
+                f"{self._max_trace_samples:,} samples, {dropped_samples:,} older samples dropped)"
+                if dropped_samples > 0
+                else _DEFAULT_SAVE_TRACES_TOOLTIP
+            )
+            for channel in (self.ch1, self.ch2):
+                channel.save_traces_button.setToolTip(tooltip)
         for channel in (self.ch1, self.ch2):
             channel.save_traces_button.setEnabled(can_save_traces)
             for widget in (channel.wavelength, channel.auto_range, channel.input_filter, channel.enabled):
@@ -1469,31 +1713,33 @@ class PM5020Panel(QWidget):
             or not self._trace_samples
         ):
             return
-        if self._trace_started_at_utc is None or self._trace_completed_at_utc is None:
+        started_at = self._trace_started_at_utc
+        completed_at = self._trace_completed_at_utc
+        if started_at is None or completed_at is None:
             return
         try:
-            snapshot = PM5020TraceRecording(
-                samples=tuple(self._trace_samples),
+            validated_configs, wall_clock_step_detected, wall_clock_step_warning = validate_pm5020_trace_metadata(
                 channel_configs=self._trace_configs,
-                started_at_utc=self._trace_started_at_utc,
-                completed_at_utc=self._trace_completed_at_utc,
+                started_at_utc=started_at,
+                completed_at_utc=completed_at,
                 backend=self.backend_mode,
                 initial_poll_interval_ms=self._trace_initial_poll_ms,
                 final_poll_interval_ms=self._trace_final_poll_ms,
+                dropped_sample_count=self._trace_dropped_count(),
             )
         except ValueError as exc:
             self._show_error(f"Could not prepare PM5020 trace export: {exc}")
             if not self._is_shutting_down():
                 QMessageBox.warning(self, "Save PM5020 Traces", str(exc))
             return
-        if snapshot.wall_clock_step_detected:
-            logger.warning("PM5020: %s", snapshot.wall_clock_step_warning)
+        if wall_clock_step_detected and wall_clock_step_warning:
+            logger.warning("PM5020: %s", wall_clock_step_warning)
 
         directory = self.settings.pm5020_trace_export_directory() if self.settings else Path.cwd()
         formats = self.settings.pm5020_trace_export_formats() if self.settings else (True, True)
         dialog = PowerMonitorExportDialog(
             directory,
-            default_pm5020_trace_export_name(snapshot),
+            default_pm5020_trace_export_name(started_at),
             formats,
             self,
             title="Save PM5020 Channel Traces",
@@ -1506,6 +1752,7 @@ class PM5020Panel(QWidget):
             or self._monitor_session
             or self._sync_active
             or self._trace_export_lifecycle.busy
+            or not self._trace_samples
         ):
             logger.info("Aborting PM5020 trace export after dialog because shutdown or state change occurred.")
             return
@@ -1535,24 +1782,53 @@ class PM5020Panel(QWidget):
                 or self._monitor_session
                 or self._sync_active
                 or self._trace_export_lifecycle.busy
+                or not self._trace_samples
             ):
                 logger.info(
                     "Aborting PM5020 trace export after overwrite confirmation because shutdown or state change occurred."
                 )
                 return
-        try:
-            payload = build_pm5020_trace_export_v1(snapshot, comment=request.comment)
-        except (ValueError, TypeError) as exc:
-            if not self._is_shutting_down():
-                QMessageBox.warning(self, "Save PM5020 Traces", str(exc))
-            return
         if self.settings:
             self.settings.set_pm5020_trace_export_directory(request.directory)
             self.settings.set_pm5020_trace_export_formats(csv=request.csv, mat=request.mat)
             self.settings.sync()
+
+        backend = self.backend_mode
+        initial_poll_ms = self._trace_initial_poll_ms
+        final_poll_ms = self._trace_final_poll_ms
+        export_comment = request.comment
+        if isinstance(self._trace_samples, PM5020TraceSampleBuffer):
+            columns = self._trace_samples.snapshot_columns()
+
+            def _build_payload() -> PowerMonitorExportPayload:
+                return build_pm5020_trace_export_from_columns(
+                    columns,
+                    channel_configs=validated_configs,
+                    started_at_utc=started_at,
+                    completed_at_utc=completed_at,
+                    backend=backend,
+                    initial_poll_interval_ms=initial_poll_ms,
+                    final_poll_interval_ms=final_poll_ms,
+                    comment=export_comment,
+                )
+        else:
+            raw_samples = tuple(self._trace_samples)
+
+            def _build_payload() -> PowerMonitorExportPayload:
+                snapshot = PM5020TraceRecording(
+                    samples=raw_samples,
+                    channel_configs=validated_configs,
+                    started_at_utc=started_at,
+                    completed_at_utc=completed_at,
+                    backend=backend,
+                    initial_poll_interval_ms=initial_poll_ms,
+                    final_poll_interval_ms=final_poll_ms,
+                )
+                return build_pm5020_trace_export_v1(snapshot, comment=export_comment)
+
         self._export_trace_generation = self._trace_session_generation
         self._trace_export_lifecycle.start(
-            PowerMonitorExportWorker(payload, targets, conflicts),
+            PM5020TraceExportWorker(_build_payload, targets, conflicts),
             on_outcome=self._on_trace_export_outcome,
             on_thread_finished=self._on_trace_export_thread_finished,
             on_destroyed=self._on_trace_export_task_destroyed,
@@ -1603,6 +1879,9 @@ class PM5020Panel(QWidget):
         self._shutdown_complete = True
         self.connection_status_changed.emit(self._backend_state, "Disconnected")
         self.shutdown_complete.emit()
+        if self._pending_widget_close:
+            self._pending_widget_close = False
+            QTimer.singleShot(0, self, self.close)
 
     @Slot()
     def _on_thread_finished(self) -> None:
@@ -1630,9 +1909,10 @@ class PM5020Panel(QWidget):
         self._shutdown_requested = True
         self._shutdown_dispatched = True
         self._configuration_timer.stop()
+        self._redraw_timer.stop()
         self._update_controls()
         self.connection_status_changed.emit(self._backend_state, "Shutting down")
-        if self.task.worker_thread.isRunning():
+        if isValid(self.task) and isValid(self.task.worker_thread) and self.task.worker_thread.isRunning():
             self._shutdown_timer.start()
             self.shutdown_requested.emit()
         else:
@@ -1647,6 +1927,7 @@ class PM5020Panel(QWidget):
     def closeEvent(self, event: QCloseEvent) -> None:
         self.request_shutdown()
         if not self.shutdown_finished:
+            self._pending_widget_close = True
             event.ignore()
             return
         super().closeEvent(event)

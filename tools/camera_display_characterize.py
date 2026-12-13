@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import statistics
 import sys
+import threading
 import time
 from datetime import UTC, datetime
 from itertools import pairwise
@@ -19,7 +21,8 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Slot
+import shiboken6
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, Qt, QTimer, Slot
 from PySide6.QtWidgets import QApplication, QHBoxLayout, QWidget
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -114,17 +117,169 @@ class DiagnosticCameraWindow(QWidget):
     def __init__(self, panels: list[InstrumentedCameraPanel]):
         super().__init__()
         self.close_errors: list[str] = []
+        self._close_pending = False
+        self._connected_panels: set[int] = set()
         layout = QHBoxLayout(self)
         for panel in panels:
             layout.addWidget(panel)
 
+    @staticmethod
+    def _panel_shutdown_pending(panel: QWidget) -> bool:
+        if not shiboken6.isValid(panel):
+            return False
+        if hasattr(panel, "_conversion_shutdown_complete") and not panel._conversion_shutdown_complete:
+            return True
+        thread = getattr(panel, "conversion_thread", None)
+        return thread is not None and shiboken6.isValid(thread) and thread.isRunning()
+
+    def _connect_panel_shutdown_signal(self, panel: QWidget) -> None:
+        panel_id = id(panel)
+        if panel_id in self._connected_panels:
+            return
+        signal = getattr(panel, "conversion_shutdown_complete", None)
+        if signal is not None:
+            signal.connect(self._resume_close_if_ready)
+            self._connected_panels.add(panel_id)
+
+    @Slot()
+    def _resume_close_if_ready(self) -> None:
+        if not self._close_pending or not shiboken6.isValid(self):
+            return
+        panels = [panel for panel in self.findChildren(InstrumentedCameraPanel) if shiboken6.isValid(panel)]
+        if any(self._panel_shutdown_pending(panel) for panel in panels):
+            return
+        QTimer.singleShot(0, self, self.close)
+
     def closeEvent(self, event) -> None:
+        any_pending = False
         for panel in self.findChildren(InstrumentedCameraPanel):
+            if not shiboken6.isValid(panel):
+                continue
             try:
-                panel.close()
+                closed = panel.close()
             except Exception as exc:  # noqa: BLE001 - continue closing the other panel
                 self.close_errors.append(f"{panel.windowTitle()}: {exc}")
+                continue
+            if not closed or self._panel_shutdown_pending(panel):
+                any_pending = True
+                self._connect_panel_shutdown_signal(panel)
+        if any_pending:
+            self._close_pending = True
+            event.ignore()
+            return
+        self._close_pending = False
         super().closeEvent(event)
+
+
+def _panel_conversion_stopped(panel: Any) -> bool:
+    if not shiboken6.isValid(panel):
+        return True
+    if hasattr(panel, "_conversion_shutdown_complete") and not panel._conversion_shutdown_complete:
+        return False
+    thread = getattr(panel, "conversion_thread", None)
+    return thread is None or not shiboken6.isValid(thread) or not thread.isRunning()
+
+
+def _shutdown_display_pipelines(
+    app: QCoreApplication,
+    *,
+    panels: dict[str, Any],
+    cameras: dict[str, Any],
+    outer: DiagnosticCameraWindow | None = None,
+    timeout_seconds: float = 5.0,
+) -> tuple[dict[str, bool], dict[str, bool], list[str]]:
+    """Shut down panels and cameras in producer-before-consumer order with bounded draining."""
+    cleanup_errors: list[str] = []
+    cameras_closed: dict[str, bool] = {}
+    threads_stopped: dict[str, bool] = {}
+
+    # (a) Prepare every panel before stopping camera producers.
+    for camera_id, panel in panels.items():
+        if panel is None or not shiboken6.isValid(panel):
+            continue
+        prepare = getattr(panel, "prepare_camera_shutdown", None)
+        if callable(prepare):
+            try:
+                prepare()
+            except Exception as exc:  # noqa: BLE001 - continue tearing down remaining resources
+                cleanup_errors.append(f"{camera_id} panel prepare_camera_shutdown: {exc}")
+
+    # (b) Stop every camera producer BEFORE tearing down panel conversion consumers.
+    for camera_id, camera in cameras.items():
+        if camera is None:
+            continue
+        try:
+            camera.close()
+            closed = getattr(camera, "device", None) is None and not bool(getattr(camera, "is_streaming", False))
+            cameras_closed[camera_id] = closed
+            if not closed:
+                cleanup_errors.append(f"{camera_id}: VimbaCam remained open after close")
+        except Exception as exc:  # noqa: BLE001 - continue closing remaining cameras/panels
+            cameras_closed[camera_id] = False
+            cleanup_errors.append(f"{camera_id} VimbaCam cleanup: {exc}")
+
+    # (c) Close outer window (dual) or each standalone panel (single / partial dual),
+    # then pump the Qt event loop up to timeout_seconds until every converter retires.
+    failed_panel_close: set[str] = set()
+    outer_close_failed = False
+    if outer is not None and shiboken6.isValid(outer):
+        try:
+            outer.close()
+        except Exception as exc:  # noqa: BLE001
+            outer_close_failed = True
+            cleanup_errors.append(f"DiagnosticCameraWindow cleanup: {exc}")
+        for camera_id, panel in panels.items():
+            if panel is None or not shiboken6.isValid(panel) or panel.window() is outer:
+                continue
+            try:
+                panel.close()
+            except Exception as exc:  # noqa: BLE001
+                failed_panel_close.add(camera_id)
+                cleanup_errors.append(f"{camera_id} panel cleanup: {exc}")
+    else:
+        for camera_id, panel in panels.items():
+            if panel is None or not shiboken6.isValid(panel):
+                continue
+            try:
+                panel.close()
+            except Exception as exc:  # noqa: BLE001
+                failed_panel_close.add(camera_id)
+                cleanup_errors.append(f"{camera_id} panel cleanup: {exc}")
+
+    def _shutdown_drained() -> bool:
+        if not all(_panel_conversion_stopped(panel) for panel in panels.values() if panel is not None):
+            return False
+        if outer is not None and shiboken6.isValid(outer):
+            return outer_close_failed or not outer.isVisible()
+        for camera_id, panel in panels.items():
+            if camera_id in failed_panel_close or panel is None or not shiboken6.isValid(panel):
+                continue
+            if panel.isVisible():
+                return False
+        return True
+
+    app.processEvents()
+    deadline = time.monotonic() + max(0.0, timeout_seconds)
+    while not _shutdown_drained() and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(0.005)
+    app.processEvents()
+
+    if outer is not None and shiboken6.isValid(outer):
+        for err in getattr(outer, "close_errors", ()):
+            cleanup_errors.append(f"DiagnosticCameraWindow: {err}")
+        if not outer_close_failed and outer.isVisible():
+            cleanup_errors.append("DiagnosticCameraWindow remained visible after shutdown")
+
+    for camera_id, panel in panels.items():
+        if panel is None:
+            continue
+        stopped = _panel_conversion_stopped(panel)
+        threads_stopped[camera_id] = stopped
+        if not stopped:
+            cleanup_errors.append(f"{camera_id}: conversion thread did not stop")
+
+    return cameras_closed, threads_stopped, cleanup_errors
 
 
 class PaintCounter(QObject):
@@ -143,11 +298,22 @@ class AcquisitionCounter(QObject):
 
     def __init__(self):
         super().__init__()
+        self._lock = threading.Lock()
         self.timestamps: list[float] = []
 
     @Slot(np.ndarray)
     def record(self, _frame: np.ndarray) -> None:
-        self.timestamps.append(time.monotonic())
+        now = time.monotonic()
+        with self._lock:
+            self.timestamps.append(now)
+
+    def clear(self) -> None:
+        with self._lock:
+            self.timestamps.clear()
+
+    def snapshot(self) -> list[float]:
+        with self._lock:
+            return list(self.timestamps)
 
 
 def parse_size(value: str) -> tuple[int, int]:
@@ -206,7 +372,7 @@ def validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> 
         parser.error("--maximize-frame-rate-for-roi requires an ROI")
     if (args.authorize_settings_changes or args.maximize_frame_rate_for_roi) and not (args.roi or mappings):
         parser.error("settings-change options require an ROI")
-    if args.duration <= 0:
+    if not math.isfinite(args.duration) or args.duration <= 0:
         parser.error("--duration must be positive")
     if (args.roi or mappings) and not args.authorize_settings_changes:
         parser.error("--roi requires --authorize-settings-changes")
@@ -575,6 +741,7 @@ def _main_single(argv: list[str] | None = None) -> int:
         "restoration": restoration,
     }
     config_camera = None
+    timer: QTimer | None = None
     try:
         system.__enter__()
         system_entered = True
@@ -610,8 +777,8 @@ def _main_single(argv: list[str] | None = None) -> int:
                 cap = inspect_feature(config_camera, FEATURE_ALIASES["frame_rate"])
                 if not cap.available or not cap.writable or cap.maximum is None:
                     raise RuntimeError("ROI-dependent maximum frame rate is unavailable")
-                _set_feature(config_camera, "frame_rate", float(cap.maximum))
                 changed_rate = True
+                _set_feature(config_camera, "frame_rate", float(cap.maximum))
         configured_roi = read_roi(config_camera)
         configured_rate = inspect_feature(config_camera, FEATURE_ALIASES["frame_rate"])
         result["configuration_readback"] = {
@@ -663,7 +830,6 @@ def _main_single(argv: list[str] | None = None) -> int:
         }
         acquisition_counter = AcquisitionCounter()
         camera.new_frame.connect(acquisition_counter.record, Qt.ConnectionType.DirectConnection)
-        acquisition = acquisition_counter.timestamps
         panel.presentation_timestamps.clear()
         paint.timestamps.clear()
         heartbeat.clear()
@@ -681,7 +847,16 @@ def _main_single(argv: list[str] | None = None) -> int:
             "acquired_image_dimensions": [configured_roi.width, configured_roi.height],
         }
         result["metrics"] = _collect_metrics(
-            panel, paint, heartbeat, before, acquisition, fps_samples, wall_start, wall, cpu, dimensions
+            panel,
+            paint,
+            heartbeat,
+            before,
+            acquisition_counter.snapshot(),
+            fps_samples,
+            wall_start,
+            wall,
+            cpu,
+            dimensions,
         )
         timer.stop()
         try:
@@ -691,27 +866,18 @@ def _main_single(argv: list[str] | None = None) -> int:
     except Exception as exc:  # noqa: BLE001 - partial evidence is still serialized below
         result["measurement_error"] = str(exc)
     finally:
-        if panel is not None:
-            try:
-                if panel.conversion_thread is not None:
-                    panel.close()
-                    app.processEvents()
-                    thread_stopped = not panel.conversion_thread.isRunning()
-                else:
-                    panel.close()
-                    thread_stopped = True
-                if not thread_stopped:
-                    result.setdefault("cleanup_errors", []).append("CameraPanel conversion thread did not stop")
-            except Exception as exc:  # noqa: BLE001 - finish remaining cleanup steps
-                result.setdefault("cleanup_errors", []).append(f"CameraPanel: {exc}")
-        if camera is not None:
-            try:
-                camera.close()
-                camera_closed = camera.device is None and not camera.is_streaming
-                if not camera_closed:
-                    result.setdefault("cleanup_errors", []).append("VimbaCam remained open after close")
-            except Exception as exc:  # noqa: BLE001 - finish remaining cleanup steps
-                result.setdefault("cleanup_errors", []).append(f"VimbaCam: {exc}")
+        if timer is not None:
+            timer.stop()
+        cameras_closed, threads_stopped, shutdown_errors = _shutdown_display_pipelines(
+            app,
+            panels={args.camera_id: panel} if panel is not None else {},
+            cameras={args.camera_id: camera} if camera is not None else {},
+            outer=None,
+        )
+        camera_closed = cameras_closed.get(args.camera_id, False)
+        thread_stopped = threads_stopped.get(args.camera_id, False)
+        if shutdown_errors:
+            result.setdefault("cleanup_errors", []).extend(shutdown_errors)
         if config_camera is not None:
             try:
                 config_camera.__exit__(None, None, None)
@@ -785,7 +951,7 @@ def _main_dual(args: argparse.Namespace) -> int:
     counters: dict[str, AcquisitionCounter] = {}
     fps_samples: dict[str, list[float]] = {camera_id: [] for camera_id in ids}
     system_entered = False
-    outer: QWidget | None = None
+    outer: DiagnosticCameraWindow | None = None
     timer: QTimer | None = None
     try:
         system.__enter__()
@@ -908,7 +1074,7 @@ def _main_dual(args: argparse.Namespace) -> int:
             }
             panel.presentation_timestamps.clear()
             paints[camera_id].timestamps.clear()
-            counters[camera_id].timestamps.clear()
+            counters[camera_id].clear()
             fps_samples[camera_id].clear()
         heartbeat.clear()
         wall_start, cpu_start = time.monotonic(), time.process_time()
@@ -932,7 +1098,7 @@ def _main_dual(args: argparse.Namespace) -> int:
                 paints[camera_id],
                 heartbeat,
                 before[camera_id],
-                counters[camera_id].timestamps,
+                counters[camera_id].snapshot(),
                 fps_samples[camera_id],
                 wall_start,
                 wall,
@@ -981,31 +1147,20 @@ def _main_dual(args: argparse.Namespace) -> int:
     finally:
         if timer is not None:
             timer.stop()
+        cameras_closed, threads_stopped, shutdown_errors = _shutdown_display_pipelines(
+            app,
+            panels=panels,
+            cameras=cameras,
+            outer=outer,
+        )
         for camera_id in ids:
-            panel = panels.get(camera_id)
-            if panel is not None:
-                try:
-                    thread = panel.conversion_thread
-                    panel.close()
-                    app.processEvents()
-                    stopped = thread is None or not thread.isRunning()
-                    result["cameras"][camera_id]["cleanup"]["conversion_thread_stopped"] = stopped
-                    if not stopped:
-                        result.setdefault("cleanup_errors", []).append(f"{camera_id}: conversion thread did not stop")
-                except Exception as exc:  # noqa: BLE001
-                    result.setdefault("cleanup_errors", []).append(f"{camera_id} panel cleanup: {exc}")
-            camera = cameras.get(camera_id)
-            if camera is not None:
-                try:
-                    camera.close()
-                    closed = camera.device is None and not camera.is_streaming
-                    result["cameras"][camera_id]["cleanup"]["camera_closed"] = closed
-                    if not closed:
-                        result.setdefault("cleanup_errors", []).append(f"{camera_id}: VimbaCam remained open")
-                except Exception as exc:  # noqa: BLE001
-                    result.setdefault("cleanup_errors", []).append(f"{camera_id} VimbaCam cleanup: {exc}")
-        if outer is not None:
-            outer.close()
+            if camera_id in result["cameras"]:
+                if camera_id in cameras_closed:
+                    result["cameras"][camera_id]["cleanup"]["camera_closed"] = cameras_closed[camera_id]
+                if camera_id in threads_stopped:
+                    result["cameras"][camera_id]["cleanup"]["conversion_thread_stopped"] = threads_stopped[camera_id]
+        if shutdown_errors:
+            result.setdefault("cleanup_errors", []).extend(shutdown_errors)
         for camera_id in ids:
             if camera_id not in snapshots:
                 continue

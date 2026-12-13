@@ -16,7 +16,9 @@ from PySide6.QtGui import (
     QColor,
     QFont,
     QFontMetricsF,
+    QHideEvent,
     QIcon,
+    QShowEvent,
     QSyntaxHighlighter,
     QTextCharFormat,
     QTextCursor,
@@ -148,9 +150,34 @@ class BoundedLogHandler(logging.Handler):
         except Exception:  # noqa: BLE001
             self.handleError(record)
 
+    @property
+    def latest_sequence(self) -> int:
+        with self._data_lock:
+            return self._sequence
+
     def snapshot(self) -> tuple[list[LogEntry], int]:
         with self._data_lock:
             return list(self._entries), self._sequence
+
+    def snapshot_since(self, cursor: int) -> tuple[list[LogEntry], int, int]:
+        """Return only entries newer than ``cursor`` without copying unchanged history."""
+        with self._data_lock:
+            latest = self._sequence
+            if latest <= cursor:
+                return [], 0, latest
+            entries = self._entries
+            if not entries:
+                return [], 0, latest
+            first_available = entries[0].sequence
+            dropped = max(0, first_available - cursor - 1)
+            if dropped > 0 or cursor < first_available:
+                return list(entries), dropped, latest
+            count_new = latest - cursor
+            start_index = max(0, len(entries) - count_new)
+            new_entries = [
+                entries[index] for index in range(start_index, len(entries)) if entries[index].sequence > cursor
+            ]
+            return new_entries, 0, latest
 
 
 def install_log_handler(logger: logging.Logger | None = None) -> BoundedLogHandler:
@@ -249,8 +276,11 @@ class LogConsole(QWidget):
         self.handler = install_log_handler(self.logger)
         self._cursor = 0
         self._paused = False
+        self._updates_stopped = False
         self._visible_entries: deque[LogEntry] = deque(maxlen=MAX_LOG_RECORDS)
         self._dropped_records = 0
+        self._icon_pause = QIcon(":/icons/pause.svg")
+        self._icon_play = QIcon(":/icons/play.svg")
 
         font = make_font("sans", 10)
         self.setFont(font)
@@ -264,7 +294,7 @@ class LogConsole(QWidget):
         self.search.setFont(control_font)
         self.search.setPlaceholderText("Search logs…")
         self.search.setClearButtonEnabled(True)
-        self.pause_button = self._icon_button(":/icons/pause.svg", "Pause logging display")
+        self.pause_button = self._icon_button(self._icon_pause, "Pause logging display")
         self.clear_button = self._icon_button(":/icons/eraser.svg", "Clear displayed logs (file unaffected)")
         self.copy_button = self._icon_button(":/icons/copy.svg", "Copy visible logs")
         self.open_button = self._icon_button(":/icons/folder-open.svg", "Open application log file")
@@ -291,6 +321,7 @@ class LogConsole(QWidget):
         self.text = QPlainTextEdit(self.log_page)
         self.text.setReadOnly(True)
         self.text.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+        self.text.setMaximumBlockCount(MAX_LOG_RECORDS)
         self.text.document().setDocumentMargin(10)
         self.text.setStyleSheet(
             "QPlainTextEdit { background: #ffffff; color: #1f2937; border: 1px solid #e2e8f0; "
@@ -356,8 +387,6 @@ class LogConsole(QWidget):
         self._timer = QTimer(self)
         self._timer.setInterval(100)
         self._timer.timeout.connect(self._drain)
-        self._timer.start()
-        self._drain()
 
     def _set_log_tab_stops(self, font: QFont) -> None:
         """Align timestamp, centered level, and message using logical pixels."""
@@ -380,10 +409,10 @@ class LogConsole(QWidget):
         self.text.document().setDefaultTextOption(option)
 
     @staticmethod
-    def _icon_button(icon_path: str, accessible_name: str) -> QToolButton:
+    def _icon_button(icon: str | QIcon, accessible_name: str) -> QToolButton:
         button = QToolButton()
         button.setObjectName(accessible_name.replace(" ", ""))
-        button.setIcon(QIcon(icon_path))
+        button.setIcon(icon if isinstance(icon, QIcon) else QIcon(icon))
         button.setIconSize(QSize(18, 18))
         button.setFixedSize(32, 30)
         button.setAutoRaise(True)
@@ -392,53 +421,109 @@ class LogConsole(QWidget):
         button.setToolTip(accessible_name)
         return button
 
-    def _matches(self, entry: LogEntry) -> bool:
-        level = self.level_filter.currentText()
-        if level in LEVEL_THRESHOLDS and entry.levelno < LEVEL_THRESHOLDS[level]:
+    def _matches(self, entry: LogEntry, *, level: str | None = None, query: str | None = None) -> bool:
+        active_level = self.level_filter.currentText() if level is None else level
+        if active_level == "CRITICAL":
+            if entry.levelno != logging.CRITICAL:
+                return False
+        elif active_level in LEVEL_THRESHOLDS and entry.levelno < LEVEL_THRESHOLDS[active_level]:
             return False
-        if level == "CRITICAL" and entry.levelno != logging.CRITICAL:
-            return False
-        query = self.search.text().casefold()
+        active_query = self.search.text().casefold() if query is None else query
+        if not active_query:
+            return True
         searchable = (
             f"{entry.timestamp} {entry.levelname} {entry.logger_name} {entry.message} "
             f"{entry.exception_text} {entry.stack_text}"
         ).casefold()
-        return not query or query in searchable
+        return active_query in searchable
 
-    def _update_display(self, new_entries: list[LogEntry], *, rebuild: bool, at_bottom: bool) -> None:
+    def _append_lines(self, chunk: str) -> None:
+        if not chunk:
+            return
+        document = self.text.document()
+        cursor = QTextCursor(document)
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        cursor.beginEditBlock()
+        if document.isEmpty():
+            cursor.insertText(chunk)
+        else:
+            cursor.insertText("\n" + chunk)
+        cursor.endEditBlock()
+
+    def _update_display(
+        self,
+        new_entries: list[LogEntry],
+        *,
+        rebuild: bool,
+        at_bottom: bool,
+        level: str | None = None,
+        query: str | None = None,
+    ) -> None:
+        active_level = self.level_filter.currentText() if level is None else level
+        active_query = self.search.text().casefold() if query is None else query
+        unfiltered = active_level == "All" and not active_query
         if rebuild:
-            matches = [entry for entry in self._visible_entries if self._matches(entry)]
+            matches = (
+                list(self._visible_entries)
+                if unfiltered
+                else [
+                    entry
+                    for entry in self._visible_entries
+                    if self._matches(entry, level=active_level, query=active_query)
+                ]
+            )
             self.text.setPlainText("\n".join(entry.formatted_text for entry in matches))
         else:
-            matches = [entry for entry in new_entries if self._matches(entry)]
+            matches = (
+                new_entries
+                if unfiltered
+                else [entry for entry in new_entries if self._matches(entry, level=active_level, query=active_query)]
+            )
             if matches:
-                self.text.appendPlainText("\n".join(entry.formatted_text for entry in matches))
+                self._append_lines("\n".join(entry.formatted_text for entry in matches))
         if at_bottom:
             self.text.moveCursor(QTextCursor.MoveOperation.End)
 
     def _drain(self) -> None:
         if self._paused:
             return
-        entries, latest = self.handler.snapshot()
-        first_available = entries[0].sequence if entries else latest + 1
-        dropped = max(0, first_available - self._cursor - 1)
-        new_entries = [entry for entry in entries if entry.sequence > self._cursor]
+        if self.handler.latest_sequence <= self._cursor:
+            return
+        new_entries, dropped, latest = self.handler.snapshot_since(self._cursor)
         self._cursor = max(self._cursor, latest)
         if dropped:
             self._dropped_records += dropped
         if not new_entries:
+            if dropped:
+                self._show_overflow_notice()
             return
         at_bottom = self.text.verticalScrollBar().value() >= self.text.verticalScrollBar().maximum() - 1
+        active_level = self.level_filter.currentText()
+        active_query = self.search.text().casefold()
+        filter_active = active_level != "All" or bool(active_query)
         overflowed = False
+        evicted_visible_match = False
+        had_prior_entries = bool(self._visible_entries)
         for entry in new_entries:
             if len(self._visible_entries) == MAX_LOG_RECORDS:
                 overflowed = True
                 self._dropped_records += 1
+                if (
+                    filter_active
+                    and not evicted_visible_match
+                    and self._matches(self._visible_entries[0], level=active_level, query=active_query)
+                ):
+                    evicted_visible_match = True
             self._visible_entries.append(entry)
-        self._update_display(new_entries, rebuild=overflowed, at_bottom=at_bottom)
-        if dropped:
-            self._show_overflow_notice()
-        if overflowed:
+        needs_rebuild = evicted_visible_match or (dropped > 0 and had_prior_entries)
+        self._update_display(
+            new_entries,
+            rebuild=needs_rebuild,
+            at_bottom=at_bottom,
+            level=active_level,
+            query=active_query,
+        )
+        if dropped or overflowed:
             self._show_overflow_notice()
 
     def _show_overflow_notice(self) -> None:
@@ -452,15 +537,19 @@ class LogConsole(QWidget):
 
     def _toggle_pause(self) -> None:
         self._paused = not self._paused
-        self.pause_button.setIcon(QIcon(":/icons/play.svg" if self._paused else ":/icons/pause.svg"))
+        self.pause_button.setIcon(self._icon_play if self._paused else self._icon_pause)
         self.pause_button.setAccessibleName("Resume logging display" if self._paused else "Pause logging display")
         self.pause_button.setToolTip(self.pause_button.accessibleName())
-        if not self._paused:
+        if self._paused:
+            self._timer.stop()
+        else:
             self._drain()
+            if self.isVisible() and not self._updates_stopped and not self._timer.isActive():
+                self._timer.start()
 
     def clear_display(self) -> None:
         self._visible_entries.clear()
-        _entries, self._cursor = self.handler.snapshot()
+        self._cursor = self.handler.latest_sequence
         self._dropped_records = 0
         self.overflow_notice.clear()
         self.overflow_notice.hide()
@@ -502,10 +591,24 @@ class LogConsole(QWidget):
         self.tabs.setCurrentWidget(self.diagnostics_page)
 
     @override
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        if not self._updates_stopped and not self._paused:
+            self._drain()
+            if not self._timer.isActive():
+                self._timer.start()
+
+    @override
+    def hideEvent(self, event: QHideEvent) -> None:
+        self._timer.stop()
+        super().hideEvent(event)
+
+    @override
     def closeEvent(self, event: QCloseEvent) -> None:
         self._timer.stop()
         super().closeEvent(event)
 
     def stop_updates(self) -> None:
         """Stop GUI polling when the owning main window finishes closing."""
+        self._updates_stopped = True
         self._timer.stop()

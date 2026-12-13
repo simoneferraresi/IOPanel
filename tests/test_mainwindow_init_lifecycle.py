@@ -665,3 +665,91 @@ def test_stress_child_real_mainwindow_error_path_exits_cleanly_in_subprocess(tmp
         event.get("event") == "cycle_failed" and "injected post-show failure" in event.get("error", "")
         for event in events
     ), result.stdout
+
+
+@pytest.mark.parametrize("app_cls_name", ["QApplication", "QGuiApplication", "QCoreApplication"])
+def test_conftest_double_qapp_runtime_guard_blocks_second_application(qapp, app_cls_name):
+    from PySide6.QtCore import QCoreApplication
+    from PySide6.QtGui import QGuiApplication
+    from PySide6.QtWidgets import QApplication
+
+    app_cls = {
+        "QApplication": QApplication,
+        "QGuiApplication": QGuiApplication,
+        "QCoreApplication": QCoreApplication,
+    }[app_cls_name]
+    assert QApplication.instance() is qapp
+    with pytest.raises(RuntimeError, match=f"Never construct {app_cls_name} directly"):
+        app_cls()
+    with pytest.raises(RuntimeError, match=f"Never construct {app_cls_name} directly"):
+        app_cls([])
+    with pytest.raises(RuntimeError, match=f"Never construct {app_cls_name} directly"):
+        type.__call__(app_cls, [])
+
+
+def test_conftest_find_leaked_qthreads_detects_unparented_and_widget_threads(qapp, qtbot):
+    import sys
+
+    import shiboken6
+    from PySide6.QtCore import QObject, QThread
+    from PySide6.QtWidgets import QWidget
+
+    conftest_mod = sys.modules.get("tests.conftest")
+    if conftest_mod is None:
+        from tests import conftest as conftest_mod
+
+    class _HoldWorker(BaseWorker):
+        pass
+
+    owner = QWidget()
+    qtbot.addWidget(owner)
+
+    widget_thread = QThread(owner)
+    widget_thread.setObjectName("deliberate-widget-thread")
+
+    reparented_runner = TaskRunner(_HoldWorker(), auto_start_run=False)
+    reparented_runner.worker_thread.setObjectName("deliberate-reparented-runner")
+    reparented_runner.worker_thread.setParent(owner)
+
+    loose_parent = QObject()
+    loose_thread = QThread(loose_parent)
+    loose_thread.setObjectName("deliberate-loose-thread")
+
+    parentless_thread = QThread()
+    parentless_thread.setObjectName("deliberate-parentless-thread")
+
+    try:
+        widget_thread.start()
+        reparented_runner.start()
+        loose_thread.start()
+        parentless_thread.start()
+
+        # Confirm legacy qapp.findChildren(QThread) would have missed all four.
+        legacy_visible = {t.objectName() for t in qapp.findChildren(QThread) if t.isRunning()}
+        for expected_name in (
+            "deliberate-widget-thread",
+            "deliberate-reparented-runner",
+            "deliberate-loose-thread",
+            "deliberate-parentless-thread",
+        ):
+            assert expected_name not in legacy_visible
+
+        detected = conftest_mod._find_leaked_qthreads(qapp)
+        assert "deliberate-widget-thread" in detected
+        assert "deliberate-reparented-runner" in detected
+        assert "deliberate-loose-thread" in detected
+        assert "deliberate-parentless-thread" in detected
+    finally:
+        reparented_runner.stop()
+        for thread in (widget_thread, loose_thread, parentless_thread):
+            thread.quit()
+            assert thread.wait(2000), f"Failed to stop {thread.objectName()}"
+        qtbot.waitUntil(
+            lambda: (
+                not shiboken6.isValid(reparented_runner.worker_thread)
+                or not reparented_runner.worker_thread.isRunning()
+            ),
+            timeout=3000,
+        )
+
+    assert conftest_mod._find_leaked_qthreads(qapp) == []

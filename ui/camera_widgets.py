@@ -22,9 +22,10 @@ import os
 import tempfile
 import threading
 import time
+import weakref
 from collections.abc import Callable
 from pathlib import Path
-from typing import Literal, override
+from typing import Any, Literal, override
 
 import cv2
 import numpy as np
@@ -79,6 +80,26 @@ from ui.constants import (
 from ui.typography import make_font
 
 logger = logging.getLogger("LabApp.camera_widgets")
+
+
+def _is_finite_number(value: Any) -> bool:
+    if isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except (TypeError, ValueError):
+        return False
+
+
+def _to_finite_float(value: Any, default: float) -> float:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return default
+    return numeric if math.isfinite(numeric) else default
+
 
 VIEW_MODES = (
     (964, "Full", "1.34:1"),
@@ -189,23 +210,43 @@ class ImageConversionWorker(QObject):
                 return
 
         try:
+            if frame.ndim < 2 or frame.ndim > 3:
+                raise TypeError(f"Camera provided unsupported frame dimensions: {frame.shape}")
+            if frame.dtype not in (np.uint8, np.uint16):
+                raise TypeError(f"Camera provided unsupported frame dtype: {frame.dtype}")
+
             h, w = frame.shape[:2]
             q_img: QImage | None = None
 
-            # --- The conversion logic remains exactly the same ---
             if self.is_mono:
                 if frame.ndim == 3 and frame.shape[2] == 1:
                     frame = frame.reshape(h, w)
                 if frame.ndim == 2:
                     if not frame.flags["C_CONTIGUOUS"]:
                         frame = np.ascontiguousarray(frame)
-                    q_img = QImage(frame.data, w, h, frame.strides[0], QImage.Format.Format_Grayscale8)
+                    fmt = (
+                        QImage.Format.Format_Grayscale16
+                        if frame.dtype == np.uint16
+                        else QImage.Format.Format_Grayscale8
+                    )
+                    q_img = QImage(frame.data, w, h, frame.strides[0], fmt)
                 else:
                     raise TypeError(f"Mono camera provided unexpected frame shape: {frame.shape}")
             else:  # Color
                 if frame.ndim == 3 and frame.shape[2] == 3:
-                    frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                    frame_rgb = np.asarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+                    if frame_rgb.dtype == np.uint16:
+                        frame_rgb = np.right_shift(frame_rgb, 8).astype(np.uint8)
+                    if not frame_rgb.flags["C_CONTIGUOUS"]:
+                        frame_rgb = np.ascontiguousarray(frame_rgb)
                     q_img = QImage(frame_rgb.data, w, h, frame_rgb.strides[0], QImage.Format.Format_RGB888)
+                elif frame.ndim == 3 and frame.shape[2] == 4:
+                    frame_rgba = np.asarray(cv2.cvtColor(frame, cv2.COLOR_BGRA2RGBA))
+                    if frame_rgba.dtype == np.uint16:
+                        frame_rgba = np.right_shift(frame_rgba, 8).astype(np.uint8)
+                    if not frame_rgba.flags["C_CONTIGUOUS"]:
+                        frame_rgba = np.ascontiguousarray(frame_rgba)
+                    q_img = QImage(frame_rgba.data, w, h, frame_rgba.strides[0], QImage.Format.Format_RGBA8888)
                 else:
                     raise TypeError(f"Color camera provided unexpected frame shape: {frame.shape}")
 
@@ -257,11 +298,13 @@ class ParameterControl(QWidget):
             parent: The parent widget.
         """
         super().__init__(parent)
+        if not _is_finite_number(min_val) or not _is_finite_number(max_val) or float(min_val) > float(max_val):
+            raise ValueError(f"Invalid finite range for {name}: [{min_val!r}, {max_val!r}]")
         self.param_name = name
         # Logarithmic mapping requires a positive minimum. Linear ranges may
         # legitimately start at zero or below and must retain their endpoints.
-        self.min_val = max(1e-9, min_val) if scale == "log" else min_val
-        self.max_val = max_val
+        self.min_val = max(1e-9, float(min_val)) if scale == "log" else float(min_val)
+        self.max_val = float(max_val)
         self.scale = scale
         self.decimals = decimals
 
@@ -271,7 +314,8 @@ class ParameterControl(QWidget):
         self._feedback_timer.setSingleShot(True)
         self._feedback_timer.timeout.connect(self._restore_feedback_style)
         self._feedback_original_style = ""
-        self.setValue(initial_val, emit_signal=False)
+        safe_initial = float(initial_val) if _is_finite_number(initial_val) else self.min_val
+        self.setValue(safe_initial, emit_signal=False)
 
     def _init_ui(self):
         """Creates and arranges the label, slider, and line edit widgets."""
@@ -379,6 +423,22 @@ class ParameterControl(QWidget):
             current_value = self._slider_to_value(self.slider.value())
             self.edit.setText(f"{current_value:.{self.decimals}f}")
 
+    def setRange(self, min_val: float, max_val: float) -> None:
+        """Update parameter min/max range and keep the line-edit validator synchronized."""
+        if not _is_finite_number(min_val) or not _is_finite_number(max_val) or float(min_val) > float(max_val):
+            logger.warning("Ignoring invalid range [%r, %r] for %s", min_val, max_val, self.param_name)
+            return
+        new_min = max(1e-9, float(min_val)) if self.scale == "log" else float(min_val)
+        new_max = float(max_val)
+        if new_min > new_max:
+            logger.warning("Ignoring inverted range [%r, %r] for %s", new_min, new_max, self.param_name)
+            return
+        self.min_val = new_min
+        self.max_val = new_max
+        validator = self.edit.validator()
+        if isinstance(validator, QtGui.QDoubleValidator):
+            validator.setRange(self.min_val, self.max_val, self.decimals)
+
     def setValue(self, value: float, emit_signal: bool = False):
         """Programmatically sets the value of the control.
 
@@ -386,12 +446,15 @@ class ParameterControl(QWidget):
             value: The new value to set. It will be clamped to the min/max range.
             emit_signal: If True, the `valueChanged` signal will be emitted.
         """
-        value = max(self.min_val, min(self.max_val, value))
+        if not _is_finite_number(value):
+            logger.warning("Ignoring non-finite value %r for %s", value, self.param_name)
+            return
+        numeric = max(self.min_val, min(self.max_val, float(value)))
         with QtCore.QSignalBlocker(self.slider), QtCore.QSignalBlocker(self.edit):
-            self.slider.setValue(self._value_to_slider(value))
-            self.edit.setText(f"{value:.{self.decimals}f}")
+            self.slider.setValue(self._value_to_slider(numeric))
+            self.edit.setText(f"{numeric:.{self.decimals}f}")
         if emit_signal:
-            self.valueChanged.emit(value)
+            self.valueChanged.emit(numeric)
 
     def value(self) -> float:
         """Returns the current value of the control."""
@@ -399,7 +462,8 @@ class ParameterControl(QWidget):
 
     def visual_feedback(self, success: bool = True, duration_ms: int = 400):
         """Provides brief visual feedback on the line edit widget."""
-        self._feedback_original_style = self.edit.styleSheet()
+        if not self._feedback_timer.isActive():
+            self._feedback_original_style = self.edit.styleSheet()
         color = "#e0ffe0" if success else "#ffe0e0"  # Light green/red
         self.edit.setStyleSheet(f"background-color: {color};")
         self._feedback_timer.start(duration_ms)
@@ -662,9 +726,13 @@ class CameraPanel(QFrame):
 
         self.conversion_thread: QThread | None = None
         self.conversion_worker: ImageConversionWorker | None = None
+        self._conversion_thread_started = False
+        self._conversion_thread_finished = False
         self._conversion_shutdown_complete = False
         self._conversion_shutdown_requested = False
         self._conversion_close_pending = False
+        self._last_pixmap_size: tuple[int, int] | None = None
+        self._button_flash_states: dict[int, tuple[QTimer, weakref.ref[QWidget], str]] = {}
 
         self._last_resize_time: float = 0.0
         self._resize_timer = QTimer(self)
@@ -799,7 +867,8 @@ class CameraPanel(QFrame):
 
     def _arm_watchdog(self):
         if (
-            self.camera
+            not self._panel_closing
+            and self.camera
             and self.isVisible()
             and not self._recovery_active
             and not self._recovery_failed
@@ -810,7 +879,13 @@ class CameraPanel(QFrame):
 
     @Slot()
     def _on_watchdog_timeout(self):
-        if not self.camera or not self.isVisible() or self._recovery_active or self._auto_op_active:
+        if (
+            self._panel_closing
+            or not self.camera
+            or not self.isVisible()
+            or self._recovery_active
+            or self._auto_op_active
+        ):
             return
         if self._automatic_recovery_used:
             self._recovery_failed = True
@@ -841,6 +916,8 @@ class CameraPanel(QFrame):
     def recovery_succeeded(self):
         self._recovery_active = False
         self._recovery_failed = False
+        if self._panel_closing:
+            return
         self._camera_error_active = True
         self.video_label.setText("Camera reopened; waiting for frames…")
         self._refresh_view_mode_from_camera()
@@ -851,6 +928,8 @@ class CameraPanel(QFrame):
     def recovery_failed(self, message: str):
         self._recovery_active = False
         self._recovery_failed = True
+        if self._panel_closing:
+            return
         self._camera_error_active = True
         self.watchdog_timer.stop()
         self.video_label.setPixmap(QPixmap())
@@ -880,13 +959,13 @@ class CameraPanel(QFrame):
         self.conversion_worker.conversion_error.connect(self._handle_conversion_error)
 
         # 2. Thread management signals
-        self.conversion_thread.started.connect(
-            lambda: logger.info(f"Conversion thread started for {self._panel_title}.")
-        )
+        self.conversion_thread.started.connect(self._on_conversion_thread_started)
         retire_worker_on_thread_finish(self.conversion_thread, self.conversion_worker)
         self.conversion_thread.finished.connect(self._finish_conversion_shutdown)
 
         # Start the thread
+        self._conversion_thread_started = True
+        self._conversion_thread_finished = False
         self.conversion_thread.start()
         logger.info(f"Persistent conversion worker created for {self._panel_title}")
 
@@ -894,56 +973,96 @@ class CameraPanel(QFrame):
         # never touches widgets or performs conversion in the acquisition thread.
         self.camera.new_frame.connect(self.conversion_worker.submit_frame, Qt.ConnectionType.DirectConnection)
 
+    @Slot()
+    def _on_conversion_thread_started(self):
+        logger.info(f"Conversion thread started for {self._panel_title}.")
+        if (
+            self._conversion_shutdown_requested
+            and self.conversion_thread is not None
+            and shiboken6.isValid(self.conversion_thread)
+        ):
+            self.conversion_thread.quit()
+
     def _update_controls_from_camera(self):
         """Refreshes control widgets with values from the live camera."""
         if not self.camera:
             return
 
-        # --- REVISED LOGIC FOR GETTING RANGES ---
-        exposure_range = self.camera.get_feature_range("ExposureTimeAbs")
+        metadata_getter = getattr(self.camera, "get_control_metadata", None)
+        metadata = metadata_getter() if callable(metadata_getter) else None
+        if isinstance(metadata, dict):
+            exposure_range = metadata.get("exposure_range")
+            initial_exposure = metadata.get("exposure_us")
+            gamma_range = metadata.get("gamma_range")
+            initial_gamma = metadata.get("gamma")
+            gain_range = metadata.get("gain_range")
+            gain_writable = bool(metadata.get("gain_writable", False))
+            initial_gain = metadata.get("gain_db")
+            gain_unit = metadata.get("gain_unit")
+            gain_name = metadata.get("gain_name")
+        else:
+            exposure_range = self.camera.get_feature_range("exposure") or self.camera.get_feature_range(
+                "ExposureTimeAbs"
+            )
+            initial_exposure = self.camera.exposure_us
+            gamma_range = self.camera.get_feature_range("Gamma")
+            initial_gamma = self.camera.gamma
+            gain_range = self.camera.get_feature_range("gain")
+            gain_writable = self._gain_is_writable()
+            initial_gain = self.camera.get_gain() if gain_range else None
+            gain_capability_getter = getattr(self.camera, "get_feature_capability", None)
+            gain_capability = gain_capability_getter("gain") if callable(gain_capability_getter) else None
+            gain_unit = getattr(gain_capability, "unit", None)
+            gain_name = getattr(gain_capability, "name", None)
+
         if exposure_range:
             exposure_min_us, exposure_max_us = exposure_range
         else:
-            # Fallback values if the range can't be fetched
             exposure_min_us, exposure_max_us = 12.0, 8.45e7
 
-        initial_exposure = self.camera.exposure_us or 10000.0
+        self.exposure_control.setRange(exposure_min_us, exposure_max_us)
+        self.exposure_control.setValue(_to_finite_float(initial_exposure, 10000.0))
 
-        self.exposure_control.min_val = exposure_min_us
-        self.exposure_control.max_val = exposure_max_us
-        self.exposure_control.setValue(initial_exposure)
-
-        initial_gamma = self.camera.gamma or 1.0
-        self.gamma_control.setValue(initial_gamma)
-        # We can also update the gamma range if it's dynamic
-        gamma_range = self.camera.get_feature_range("Gamma")
+        # Update Gamma range BEFORE setting its value so slider mapping matches the live range.
         if gamma_range:
-            self.gamma_control.min_val, self.gamma_control.max_val = gamma_range
+            self.gamma_control.setRange(gamma_range[0], gamma_range[1])
+        self.gamma_control.setValue(_to_finite_float(initial_gamma, 1.0))
 
-        gain_range = self.camera.get_feature_range("gain")
-        self.gain_control.setEnabled(gain_range is not None and self._gain_is_writable())
+        if not gain_unit and gain_name == "GainRaw":
+            gain_unit = "raw"
+        if gain_unit:
+            self.gain_control.param_name = f"Gain ({gain_unit})"
+            self.gain_control.label.setText(f"{self.gain_control.param_name}:")
+
+        self.gain_control.setEnabled(gain_range is not None and gain_writable)
         if gain_range:
-            self.gain_control.min_val, self.gain_control.max_val = gain_range
-            self.gain_control.setValue(self.camera.get_gain())
+            self.gain_control.setRange(gain_range[0], gain_range[1])
+            self.gain_control.setValue(_to_finite_float(initial_gain, float(gain_range[0])))
 
-    def _refresh_view_mode_from_camera(self):
+    def _refresh_view_mode_from_camera(self, *, roi: ROI | None = None):
         if not self.camera or not callable(getattr(self.camera, "get_roi", None)):
             self._current_roi = None
             self._current_view_mode_height = None
             self._set_view_mode_selection(None)
             self._update_view_mode_availability()
             return
-        roi = self.camera.get_roi()
-        if roi is None:
+        resolved_roi: Any = roi
+        if resolved_roi is None:
+            cached_roi_getter = getattr(self.camera, "get_cached_roi", None)
+            resolved_roi = cached_roi_getter() if callable(cached_roi_getter) else self.camera.get_roi()
+        if resolved_roi is None:
             self._current_roi = None
             self._current_view_mode_height = None
             self._set_view_mode_selection(None)
             self._update_view_mode_availability()
             return
-        caps_report = (
-            self.camera.get_capabilities() if callable(getattr(self.camera, "get_capabilities", None)) else None
-        )
-        features = caps_report.get("features", {}) if isinstance(caps_report, dict) else {}
+        geometry_getter = getattr(self.camera, "get_view_mode_geometry", None)
+        features = geometry_getter() if callable(geometry_getter) else None
+        if not isinstance(features, dict):
+            caps_report = (
+                self.camera.get_capabilities() if callable(getattr(self.camera, "get_capabilities", None)) else None
+            )
+            features = caps_report.get("features", {}) if isinstance(caps_report, dict) else {}
 
         def centered_offset(extent: int, sensor_extent: int, feature_name: str) -> int:
             feature = features.get(feature_name, {})
@@ -952,17 +1071,17 @@ class CameraPanel(QFrame):
             raw = max(minimum, (sensor_extent - extent) // 2)
             return minimum + round((raw - minimum) / increment) * increment
 
-        sensor_width = int(features.get("width_max", {}).get("value") or roi.width)
-        sensor_height = int(features.get("height_max", {}).get("value") or roi.height)
+        sensor_width = int(features.get("width_max", {}).get("value") or resolved_roi.width)
+        sensor_height = int(features.get("height_max", {}).get("value") or resolved_roi.height)
         matches = [
             height
             for height, _label, _aspect in VIEW_MODES
-            if roi.width == 1292
-            and roi.height == height
-            and roi.offset_x == centered_offset(1292, sensor_width, "offset_x")
-            and roi.offset_y == centered_offset(height, sensor_height, "offset_y")
+            if resolved_roi.width == 1292
+            and resolved_roi.height == height
+            and resolved_roi.offset_x == centered_offset(1292, sensor_width, "offset_x")
+            and resolved_roi.offset_y == centered_offset(height, sensor_height, "offset_y")
         ]
-        self._current_roi = roi
+        self._current_roi = resolved_roi
         self._current_view_mode_height = matches[0] if matches else None
         self._set_view_mode_selection(self._current_view_mode_height)
         self._update_view_mode_availability()
@@ -1006,7 +1125,7 @@ class CameraPanel(QFrame):
             self.view_mode_apply.setEnabled(apply_enabled)
 
     def _apply_selected_view_mode(self):
-        if not self.camera or self._camera_mode_change_active:
+        if self._panel_closing or not self.camera or self._camera_mode_change_active:
             return
         height = self._selected_view_mode_height()
         if height is None or not self.view_mode_apply.isEnabled():
@@ -1035,26 +1154,37 @@ class CameraPanel(QFrame):
         self._update_control_availability()
         worker = ViewModeWorker(self.camera, int(height))
         worker.signals.setParent(self)
-        worker.signals.finished.connect(worker.signals.deleteLater)
+        # Connect handler BEFORE deleteLater so cross-thread QObject::doActivate
+        # cannot destroy worker.signals before queuing _finish_view_mode_change.
         worker.signals.finished.connect(self._finish_view_mode_change)
+        worker.signals.finished.connect(worker.signals.deleteLater)
         self._active_view_mode_worker = worker
         self._thread_pool.start(worker)
 
     @Slot(object, str)
     def _finish_view_mode_change(self, result, error: str):
         self._camera_mode_change_active = False
+        if hasattr(self, "_active_view_mode_worker"):
+            self._active_view_mode_worker = None
+        if self._panel_closing:
+            self.auto_operation_finished.emit()
+            return
         if result is not None:
             self._view_mode_changed = True
             self._camera_error_active = False
             self._latest_pixmap = None
+            self._last_pixmap_size = None
             self.video_label.setPixmap(QPixmap())
             self.video_label.setText("Waiting for fresh frames…")
-            self._refresh_view_mode_from_camera()
+            new_roi = result.get("roi") if isinstance(result, dict) else None
+            if isinstance(new_roi, ROI) and new_roi.width > 0 and new_roi.height > 0:
+                self.video_label.setAspectRatio(new_roi.width, new_roi.height)
+            self._refresh_view_mode_from_camera(roi=new_roi if isinstance(new_roi, ROI) else None)
         else:
             self.settings_button.setChecked(True)
             self._show_view_mode_feedback(f"Mode change failed: {error}")
             if self.camera and not self.camera.is_streaming:
-                self._recovery_failed = True
+                self.recovery_started()
                 self.recovery_requested.emit(self.camera.identifier)
         self._update_control_availability()
         self._arm_watchdog()
@@ -1150,17 +1280,28 @@ class CameraPanel(QFrame):
 
         # Exposure is the most frequently tuned camera parameter during
         # alignment, followed by gain. Gamma is kept available but secondary.
+        init_metadata_getter = getattr(self.camera, "get_control_metadata", None) if self.camera else None
+        init_metadata = init_metadata_getter() if callable(init_metadata_getter) else None
+
         exposure_min_us, exposure_max_us = 12.0, 8.45e7
-        if self.camera:
-            exposure_range = self.camera.get_feature_range("ExposureTimeAbs")
-            if exposure_range:
-                exposure_min_us, exposure_max_us = exposure_range
-        initial_exposure = self.camera.exposure_us if self.camera else 10000.0
+        if isinstance(init_metadata, dict):
+            exposure_range = init_metadata.get("exposure_range")
+            initial_exposure = init_metadata.get("exposure_us")
+        elif self.camera:
+            exposure_range = self.camera.get_feature_range("exposure") or self.camera.get_feature_range(
+                "ExposureTimeAbs"
+            )
+            initial_exposure = self.camera.exposure_us
+        else:
+            exposure_range = None
+            initial_exposure = 10000.0
+        if exposure_range:
+            exposure_min_us, exposure_max_us = exposure_range
         self.exposure_control = ParameterControl(
             name="Exposure (µs)",
             min_val=exposure_min_us,
             max_val=exposure_max_us,
-            initial_val=initial_exposure,
+            initial_val=_to_finite_float(initial_exposure, 10000.0),
             scale="log",
             decimals=0,
         )
@@ -1180,29 +1321,42 @@ class CameraPanel(QFrame):
         drawer_grid.addLayout(exposure_row, 0, 0, 1, 3)
 
         gain_min_db, gain_max_db = 0.0, 30.0
-        if self.camera:
+        if isinstance(init_metadata, dict):
+            gain_range = init_metadata.get("gain_range")
+            gain_writable = bool(init_metadata.get("gain_writable", False))
+            gain_unit = init_metadata.get("gain_unit")
+            gain_name = init_metadata.get("gain_name")
+            initial_gain = init_metadata.get("gain_db")
+        elif self.camera:
             gain_range = self.camera.get_feature_range("gain")
-            if gain_range:
-                gain_min_db, gain_max_db = gain_range
-        gain_capability_getter = getattr(self.camera, "get_feature_capability", None)
-        gain_capability = gain_capability_getter("gain") if callable(gain_capability_getter) else None
-        gain_unit = getattr(gain_capability, "unit", None)
-        if not gain_unit and getattr(gain_capability, "name", None) == "GainRaw":
+            gain_writable = self._gain_is_writable()
+            gain_capability_getter = getattr(self.camera, "get_feature_capability", None)
+            gain_capability = gain_capability_getter("gain") if callable(gain_capability_getter) else None
+            gain_unit = getattr(gain_capability, "unit", None)
+            gain_name = getattr(gain_capability, "name", None)
+            initial_gain = self.camera.get_gain() if gain_range else None
+        else:
+            gain_range = None
+            gain_writable = False
+            gain_unit = None
+            gain_name = None
+            initial_gain = 0.0
+        if gain_range:
+            gain_min_db, gain_max_db = gain_range
+        if not gain_unit and gain_name == "GainRaw":
             gain_unit = "raw"
         gain_label = f"Gain ({gain_unit})" if gain_unit else "Gain"
         self.gain_control = ParameterControl(
             name=gain_label,
             min_val=gain_min_db,
             max_val=gain_max_db,
-            initial_val=self.camera.get_gain() if self.camera else 0.0,
+            initial_val=_to_finite_float(initial_gain, gain_min_db),
             scale="linear",
             decimals=2,
         )
         self.gain_control.valueChanged.connect(lambda val: self._handle_parameter_changed("gain", val))
         self.gain_control.slider.sliderReleased.connect(self._flush_pending_parameter_updates)
-        self.gain_control.setEnabled(
-            bool(self.camera and self.camera.get_feature_range("gain") and self._gain_is_writable())
-        )
+        self.gain_control.setEnabled(bool(self.camera and gain_range and gain_writable))
         self.gain_btn = QPushButton("Auto")
         self.gain_btn.setToolTip("Run single-shot auto gain (if supported)")
         self.gain_btn.setMinimumWidth(56)
@@ -1216,17 +1370,23 @@ class CameraPanel(QFrame):
         gain_row.addWidget(self.gain_status)
         drawer_grid.addLayout(gain_row, 1, 0, 1, 3)
 
-        initial_gamma = self.camera.gamma if self.camera else 1.0
         gamma_min, gamma_max = 0.1, 4.0
-        if self.camera:
+        if isinstance(init_metadata, dict):
+            gamma_range = init_metadata.get("gamma_range")
+            initial_gamma = init_metadata.get("gamma")
+        elif self.camera:
             gamma_range = self.camera.get_feature_range("Gamma")
-            if gamma_range:
-                gamma_min, gamma_max = gamma_range
+            initial_gamma = self.camera.gamma
+        else:
+            gamma_range = None
+            initial_gamma = 1.0
+        if gamma_range:
+            gamma_min, gamma_max = gamma_range
         self.gamma_control = ParameterControl(
             name="Gamma",
             min_val=gamma_min,
             max_val=gamma_max,
-            initial_val=initial_gamma,
+            initial_val=_to_finite_float(initial_gamma, 1.0),
             scale="linear",
             decimals=2,
         )
@@ -1253,13 +1413,17 @@ class CameraPanel(QFrame):
         """Handles the valueChanged signal from any ParameterControl widget."""
         # --- FIX: Guard against calls before camera is set ---
         if (
-            not self.camera
+            self._panel_closing
+            or not self.camera
             or self._recovery_active
             or self._recovery_failed
             or self._auto_op_active
             or self._camera_mode_change_active
         ):
             logger.warning(f"Parameter '{name}' changed, but camera is not yet available.")
+            return
+        if not _is_finite_number(value):
+            logger.warning("Ignoring non-finite value %r for camera parameter '%s'.", value, name)
             return
 
         control_widget = {
@@ -1297,6 +1461,7 @@ class CameraPanel(QFrame):
             or self._recovery_failed
             or self._auto_op_active
             or self._camera_mode_change_active
+            or not _is_finite_number(value)
         ):
             return
 
@@ -1446,16 +1611,46 @@ class CameraPanel(QFrame):
                 stage.unlink(missing_ok=True)
 
     def _flash_button_feedback(self, button: QWidget, success: bool):
-        """Helper to flash the button green (success) or red (failure)."""
-        original_style = button.styleSheet()
+        """Helper to flash the button green (success) or red (failure) using one reusable QTimer."""
+        if not shiboken6.isValid(button):
+            return
+        key = id(button)
+        state = self._button_flash_states.get(key)
+        if state is None or state[1]() is not button:
+            if state is not None:
+                old_timer = state[0]
+                if shiboken6.isValid(old_timer):
+                    old_timer.stop()
+                    old_timer.deleteLater()
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._on_button_flash_timeout)
+            btn_ref = weakref.ref(button)
+            original_style = button.styleSheet()
+            self._button_flash_states[key] = (timer, btn_ref, original_style)
+        else:
+            timer, btn_ref, original_style = state
+            if not timer.isActive():
+                original_style = button.styleSheet()
+                self._button_flash_states[key] = (timer, btn_ref, original_style)
+
         color = "#ccffcc" if success else "#ffcccc"  # Light green vs Light red
         button.setStyleSheet(f"background-color: {color}; border: 1px solid {'green' if success else 'red'};")
+        timer.start(500)
 
-        # Revert after 500ms
-        feedback_timer = QTimer(button)
-        feedback_timer.setSingleShot(True)
-        feedback_timer.timeout.connect(lambda: button.setStyleSheet(original_style))
-        feedback_timer.start(500)
+    @Slot()
+    def _on_button_flash_timeout(self):
+        sender = self.sender()
+        for key, (timer, btn_ref, original_style) in list(self._button_flash_states.items()):
+            if timer is sender:
+                button = btn_ref()
+                if button is not None and shiboken6.isValid(button):
+                    button.setStyleSheet(original_style)
+                else:
+                    self._button_flash_states.pop(key, None)
+                    if shiboken6.isValid(timer):
+                        timer.deleteLater()
+                break
 
     # --- REFACTOR: All old slider/edit handler and helper methods are now removed ---
     # _exposure_to_slider, _slider_to_exposure, _handle_gamma_slider,
@@ -1472,6 +1667,7 @@ class CameraPanel(QFrame):
             or self._recovery_active
             or self._recovery_failed
             or self._auto_op_active
+            or self._camera_mode_change_active
         ):
             logger.warning(f"Cannot start '{op_type}': camera is not yet available.")
             return
@@ -1503,6 +1699,9 @@ class CameraPanel(QFrame):
     @Slot(str)
     def handle_auto_finished(self, op_type: str):
         self._auto_op_active = False
+        if self._panel_closing:
+            self.auto_operation_finished.emit()
+            return
         self.exposure_btn.setEnabled(True)
         self.gain_btn.setEnabled(True)
         self._update_control_availability()
@@ -1511,6 +1710,11 @@ class CameraPanel(QFrame):
 
     @Slot(str, float)
     def handle_auto_result(self, op_type: str, result_value: float):
+        if self._panel_closing:
+            return
+        if not _is_finite_number(result_value):
+            logger.warning("Ignoring non-finite auto result %r for '%s'.", result_value, op_type)
+            return
         logger.info(f"Auto operation '{op_type}' succeeded. Result: {result_value}")
         if op_type == "auto_exposure":
             # --- REFACTOR: Update ParameterControl directly ---
@@ -1526,6 +1730,8 @@ class CameraPanel(QFrame):
 
     @Slot(str, str)
     def handle_auto_error(self, op_type: str, error_str: str):
+        if self._panel_closing:
+            return
         logger.error(f"Auto operation '{op_type}' failed: {error_str}")
         if op_type == "auto_exposure":
             self.exposure_status.setText("✗")
@@ -1636,12 +1842,15 @@ class CameraPanel(QFrame):
                 self.video_label.setStyleSheet(active_style)
             pixmap = QPixmap.fromImage(q_img)  # This is a fast operation
 
-            # Set aspect ratio on the first valid frame
-            if self.video_label._aspect_ratio is None and not pixmap.isNull():
-                logger.debug(
-                    f"Panel {self._panel_title}: Setting aspect ratio from first pixmap W:{pixmap.width()} H:{pixmap.height()}"
-                )
-                self.video_label.setAspectRatio(pixmap.width(), pixmap.height())
+            # Update aspect ratio whenever incoming frame dimensions change (e.g. ROI switch)
+            if not pixmap.isNull():
+                pixmap_size = (pixmap.width(), pixmap.height())
+                if pixmap_size != self._last_pixmap_size or self.video_label._aspect_ratio is None:
+                    self._last_pixmap_size = pixmap_size
+                    logger.debug(
+                        f"Panel {self._panel_title}: Updating aspect ratio from pixmap W:{pixmap_size[0]} H:{pixmap_size[1]}"
+                    )
+                    self.video_label.setAspectRatio(pixmap_size[0], pixmap_size[1])
 
             self.set_frame_pixmap(pixmap)
         except Exception:
@@ -1718,10 +1927,15 @@ class CameraPanel(QFrame):
                     target_size = self._display_size_cache
                 else:
                     return
+            transform_mode = (
+                Qt.TransformationMode.FastTransformation
+                if self._current_fps > 30.0
+                else Qt.TransformationMode.SmoothTransformation
+            )
             scaled_pixmap = self._latest_pixmap.scaled(
                 target_size,
                 Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
+                transform_mode,
             )
             if self._show_fps:
                 painter = QPainter(scaled_pixmap)
@@ -1750,6 +1964,11 @@ class CameraPanel(QFrame):
         self._set_presentation_enabled(False)
         self.watchdog_timer.stop()
         self._resize_timer.stop()
+        for timer, _btn_ref, _style in self._button_flash_states.values():
+            if shiboken6.isValid(timer):
+                timer.stop()
+        if hasattr(self, "_active_view_mode_worker"):
+            self._active_view_mode_worker = None
 
     @override
     def closeEvent(self, event: QtGui.QCloseEvent):
@@ -1776,17 +1995,19 @@ class CameraPanel(QFrame):
                 camera.new_frame.disconnect(worker.submit_frame)
             except (TypeError, RuntimeError):
                 pass
-        if thread is not None and thread.isRunning():
+        if thread is not None and shiboken6.isValid(thread):
             if worker is not None and shiboken6.isValid(worker):
                 worker.stop()
-            thread.quit()
-            return
+            if (self._conversion_thread_started and not self._conversion_thread_finished) or thread.isRunning():
+                thread.quit()
+                return
         self._finish_conversion_shutdown()
 
     @Slot()
     def _finish_conversion_shutdown(self):
         # Connected after the retirement helper's GUI-thread join. The panel
         # retains both wrappers until no native conversion can still use them.
+        self._conversion_thread_finished = True
         if self._conversion_shutdown_complete:
             return
         self._conversion_shutdown_complete = True

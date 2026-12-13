@@ -110,9 +110,16 @@ def test_toggle_uses_independent_right_y_axis_and_linked_x_without_changing_dete
     assert w.plot_widget.getAxis("left").labelText == "Transfer function (dB)"
     _EQ(w.detector_plot_items[Detector.DE_1].yData, det_vals)
     left_view.setXRange(1550.05, 1550.15, padding=0)
-    QCoreApplication.processEvents()
+    qtbot.waitUntil(
+        lambda: (
+            w.output_power_viewbox is not None
+            and w.output_power_viewbox.viewRange()[0] == pytest.approx(left_view.viewRange()[0])
+            and w.output_power_viewbox.geometry() == left_view.sceneBoundingRect()
+        ),
+        timeout=2000,
+    )
     assert w.output_power_viewbox.viewRange()[0] == pytest.approx(left_view.viewRange()[0])
-    qtbot.waitUntil(lambda: w.output_power_viewbox.geometry() == left_view.sceneBoundingRect(), timeout=1000)
+    assert w.output_power_viewbox.geometry() == left_view.sceneBoundingRect()
     for _ in range(3):
         w.output_power_btn.click()
         assert not w.output_power_axis.isVisible() and w.output_power_viewbox is not None

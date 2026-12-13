@@ -28,6 +28,8 @@ def test_repository_modules_partition_across_five_disjoint_groups_exactly_once()
     assert all(groups.values())
 
     assert "tests/test_ci_pytest_partition.py" in groups["pure"]
+    assert "tests/test_edfa_readonly.py" in groups["pure"]
+    assert "tests/test_device_lease_registry.py" in groups["pure"]
     assert "tests/test_startup_import_boundaries.py" in groups["pure"]
     assert "tests/test_pm5020_monitor.py" in groups["plot"]
     assert "tests/test_mainwindow_ct400_shg_lifecycle.py" in groups["camera"]
@@ -125,6 +127,26 @@ def test_verify_partition_coverage_detects_empty_or_skipped_module(
         ],
     )
     with pytest.raises(AssertionError, match="empty_or_skipped_modules=\\['tests/test_plot_unit.py'\\]"):
+        partitions.verify_partition_coverage(tmp_path)
+
+
+def test_verify_partition_coverage_catches_real_importorskip_zero_collection(tmp_path: Path) -> None:
+    """End-to-end TEST-007 check: real pytest --collect-only catches a module wiped by importorskip."""
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+    (tests_dir / "__init__.py").write_text("", encoding="utf-8")
+    (tests_dir / "test_pure_ok.py").write_text("def test_pure():\n    assert True\n", encoding="utf-8")
+    (tests_dir / "test_core_ok.py").write_text("def test_core(qtbot):\n    assert True\n", encoding="utf-8")
+    (tests_dir / "test_ct400_ok.py").write_text("def test_inst(qtbot):\n    assert True\n", encoding="utf-8")
+    (tests_dir / "test_camera_ok.py").write_text("def test_cam(qtbot):\n    assert True\n", encoding="utf-8")
+    (tests_dir / "test_plot_ok.py").write_text("def test_plot(qtbot):\n    assert True\n", encoding="utf-8")
+    (tests_dir / "test_wiped_out.py").write_text(
+        'import pytest\npytest.importorskip("definitely_missing_dependency_for_partition_test")\n'
+        "def test_never_collected():\n    assert False\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(AssertionError, match=r"empty_or_skipped_modules=\['tests/test_wiped_out\.py'\]"):
         partitions.verify_partition_coverage(tmp_path)
 
 

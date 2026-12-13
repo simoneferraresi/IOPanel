@@ -1,48 +1,41 @@
-"""Read-only post-run settings snapshot for the approved IOPanel cameras.
+"""Read-only post-run settings snapshot for explicitly specified IOPanel cameras.
 
 Run only after separate authorization, in an ordinary Windows session with
-the lab's system Python and installed Vimba X SDK. Opens only the exact Top
-and Side IDs, one at a time. It does not stream, acquire frames, or write any
-camera feature.
+the lab's system Python and installed Vimba X SDK. Opens only the explicitly
+supplied camera IDs, one at a time. It does not stream, acquire frames, or
+write any camera feature.
 """
 
 from __future__ import annotations
 
+import argparse
+import math
 import sys
 import time
 from importlib.metadata import version
 
-from vmbpy import VmbSystem
-
-CAMERAS = {
+BASELINE_PROFILES: dict[str, dict[str, object]] = {
     "Top": {
-        "id": "DEV_000F315B9CE1",
-        "baseline": {
-            "AcquisitionMode": "Continuous",
-            "TriggerMode": "Off",
-            "Exposure": 16955.0,
-            "Gain": 30.0,
-            "PixelFormat": "Mono8",
-            "Width": 1292,
-            "Height": 964,
-            "FrameRate": 30.335204,
-            "ExposureAuto": "Off",
-            "GainAuto": "Off",
-        },
+        "AcquisitionMode": "Continuous",
+        "TriggerMode": "Off",
+        "Exposure": 16955.0,
+        "Gain": 30.0,
+        "PixelFormat": "Mono8",
+        "Width": 1292,
+        "Height": 964,
+        "FrameRate": 30.335204,
+        "ExposureAuto": "Off",
+        "GainAuto": "Off",
     },
     "Side": {
-        "id": "DEV_000F315BA8F9",
-        "baseline": {
-            "AcquisitionMode": "Continuous",
-            "TriggerMode": "Off",
-            "Exposure": 6180.0,
-            "Gain": 30.0,
-            "PixelFormat": "Mono8",
-            "Width": 1292,
-            "Height": 964,
-            "FrameRate": 30.335,
-            # The operator report did not include Side auto-mode readback.
-        },
+        "AcquisitionMode": "Continuous",
+        "TriggerMode": "Off",
+        "Exposure": 6180.0,
+        "Gain": 30.0,
+        "PixelFormat": "Mono8",
+        "Width": 1292,
+        "Height": 964,
+        "FrameRate": 30.335,
     },
 }
 FEATURES = {
@@ -59,6 +52,36 @@ FEATURES = {
 }
 DISCOVERY_WAIT_SECONDS = 10.0
 FRAME_RATE_TOLERANCE = 0.01
+
+
+def parse_camera_spec(value: str) -> tuple[str, str]:
+    """Parse CAMERA_ID or CAMERA_ID=LABEL into (camera_id, label)."""
+    camera_id, sep, label = value.partition("=")
+    camera_id = camera_id.strip()
+    label = label.strip()
+    if not camera_id or (sep and not label):
+        raise argparse.ArgumentTypeError("camera must be CAMERA_ID or CAMERA_ID=LABEL")
+    return camera_id, label if sep else camera_id
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--camera-id",
+        required=True,
+        action="extend",
+        nargs="+",
+        type=parse_camera_spec,
+        metavar="CAMERA_ID[=LABEL]",
+        help="One or more exact camera IDs (optionally CAMERA_ID=Top or CAMERA_ID=Side to compare baselines).",
+    )
+    parser.add_argument(
+        "--discovery-wait",
+        type=float,
+        default=DISCOVERY_WAIT_SECONDS,
+        help="Seconds to wait for Vimba X discovery before opening cameras.",
+    )
+    return parser
 
 
 def display_value(value):
@@ -93,7 +116,20 @@ def compare_value(label, current, baseline):
     return "MATCH" if abs(current_number - baseline_number) <= tolerance else "DIFF"
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not math.isfinite(args.discovery_wait) or args.discovery_wait < 0:
+        parser.error("--discovery-wait must be finite and non-negative")
+    seen_ids: set[str] = set()
+    for camera_id, _label in args.camera_id:
+        if camera_id in seen_ids:
+            parser.error(f"duplicate --camera-id: {camera_id}")
+        seen_ids.add(camera_id)
+
+    # Import VmbPy only after explicit CLI camera selection succeeds.
+    from vmbpy import VmbSystem
+
     print(f"Python executable: {sys.executable}")
     print(f"Python version: {sys.version.split()[0]}")
     print(f"VmbPy version: {version('vmbpy')}")
@@ -101,11 +137,11 @@ def main() -> int:
     try:
         with VmbSystem.get_instance() as vmb:
             print(f"Vimba runtime: {vmb.get_version()}")
-            print(f"Discovery wait: {DISCOVERY_WAIT_SECONDS:g}s")
-            time.sleep(DISCOVERY_WAIT_SECONDS)
+            print(f"Discovery wait: {args.discovery_wait:g}s")
+            time.sleep(args.discovery_wait)
 
-            for camera_name, entry in CAMERAS.items():
-                camera_id = entry["id"]
+            for camera_id, camera_name in args.camera_id:
+                baseline_map = BASELINE_PROFILES.get(camera_name, {})
                 try:
                     camera = vmb.get_camera_by_id(camera_id)
                     if camera.get_id() != camera_id:
@@ -114,7 +150,7 @@ def main() -> int:
                     with camera:
                         for label, candidates in FEATURES.items():
                             current, error = read_feature(camera, candidates)
-                            baseline = entry["baseline"].get(label)
+                            baseline = baseline_map.get(label)
                             status = compare_value(label, current, baseline)
                             print(
                                 f"{label}: current={current!r}; "
