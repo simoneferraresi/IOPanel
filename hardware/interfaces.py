@@ -1,4 +1,5 @@
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from threading import Event
 
 import numpy as np
@@ -28,6 +29,11 @@ class AbstractCT400(ABC):
     Defines the abstract interface for a CT400-like device.
     All public methods that the UI interacts with must be defined here.
     """
+
+    @property
+    def is_simulated(self) -> bool:
+        """Whether this CT400 backend is a software simulator rather than physical hardware."""
+        return False
 
     @abstractmethod
     def is_connected(self) -> bool: ...
@@ -101,6 +107,30 @@ class AbstractCT400(ABC):
 
     @abstractmethod
     def close(self) -> None: ...
+
+
+@dataclass(frozen=True)
+class CT400SafetyIssue:
+    """Non-simulated CT400 outcome (scan, monitor, or alignment) requiring operator recovery."""
+
+    device: AbstractCT400
+    laser_input: LaserInput | None
+    reason: str
+    failed_stages: tuple[str, ...]
+    cleanup_failed: bool
+    source: str = "scan"
+
+
+def is_simulated_ct400(device: object | None) -> bool:
+    """Return True when *device* declares itself a software simulator."""
+    if device is None:
+        return False
+    return bool(getattr(device, "is_simulated", False))
+
+
+def is_non_simulated_ct400(device: object | None) -> bool:
+    """Return True when *device* is a non-simulated CT400-like backend."""
+    return device is not None and not is_simulated_ct400(device)
 
 
 class AbstractPM5020(ABC):

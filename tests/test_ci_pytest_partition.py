@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
+import logging
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -354,3 +357,212 @@ def test_supervisor_terminate_process_tree_falls_back_to_kill_when_taskkill_fail
 
     supervisor._terminate_process_tree(fake_proc)  # type: ignore[arg-type]
     assert events == ["kill", "wait:10"]
+
+
+def _patch_taskkill(monkeypatch: pytest.MonkeyPatch, action) -> None:
+    real_run = supervisor.subprocess.run
+
+    def fake_run(args, *pos, **kwargs):
+        if args and str(args[0]).casefold().endswith("taskkill.exe"):
+            return action(args, kwargs)
+        return real_run(args, *pos, **kwargs)
+
+    monkeypatch.setattr(supervisor.subprocess, "run", fake_run)
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        PermissionError("Access is denied"),
+        OSError("taskkill unavailable"),
+        subprocess.TimeoutExpired(["taskkill.exe"], 10),
+    ],
+)
+def test_terminate_process_tree_falls_back_when_taskkill_raises(monkeypatch, caplog, exc):
+    process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    kill_calls = 0
+    real_kill = process.kill
+
+    def tracked_kill():
+        nonlocal kill_calls
+        kill_calls += 1
+        return real_kill()
+
+    monkeypatch.setattr(process, "kill", tracked_kill)
+    _patch_taskkill(monkeypatch, lambda _args, _kwargs: (_ for _ in ()).throw(exc))
+    try:
+        with caplog.at_level(logging.WARNING):
+            supervisor._terminate_process_tree(process)
+        assert process.poll() is not None
+        if os.name == "nt":
+            assert kill_calls == 1
+            assert any("taskkill.exe failed" in record.message for record in caplog.records)
+    finally:
+        if process.poll() is None:
+            real_kill()
+            process.wait(timeout=5)
+
+
+def test_terminate_process_tree_falls_back_when_taskkill_returns_nonzero(monkeypatch, caplog):
+    process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    kill_calls = 0
+    real_kill = process.kill
+
+    def tracked_kill():
+        nonlocal kill_calls
+        kill_calls += 1
+        return real_kill()
+
+    monkeypatch.setattr(process, "kill", tracked_kill)
+    _patch_taskkill(
+        monkeypatch,
+        lambda args, _kwargs: subprocess.CompletedProcess(args, 5, b"", b"ERROR: Access is denied."),
+    )
+    try:
+        with caplog.at_level(logging.WARNING):
+            supervisor._terminate_process_tree(process)
+        assert process.poll() is not None
+        if os.name == "nt":
+            assert kill_calls == 1
+            assert any("returncode=5" in record.message for record in caplog.records)
+    finally:
+        if process.poll() is None:
+            real_kill()
+            process.wait(timeout=5)
+
+
+@pytest.mark.parametrize("failure_mode", ["permission_error", "os_error", "nonzero_exit"])
+def test_supervise_kills_child_and_writes_manifest_when_taskkill_fails(monkeypatch, tmp_path, failure_mode):
+    monkeypatch.setattr(
+        supervisor,
+        "_pytest_command",
+        lambda suite, *, suite_group=None: [sys.executable, "-c", "import time; time.sleep(30)"],
+    )
+    monkeypatch.setattr(
+        supervisor,
+        "_process_identity",
+        lambda _pid: (_ for _ in ()).throw(subprocess.TimeoutExpired(["powershell.exe"], timeout=15)),
+    )
+
+    def fail_taskkill(args, _kwargs):
+        if failure_mode == "permission_error":
+            raise PermissionError("Access is denied")
+        if failure_mode == "os_error":
+            raise OSError("taskkill cannot start")
+        return subprocess.CompletedProcess(args, 1, b"", b"ERROR: Access is denied.")
+
+    _patch_taskkill(monkeypatch, fail_taskkill)
+    out = tmp_path / f"diag-{failure_mode}"
+    status = supervisor.supervise(out, timeout_s=1, cycles=1, procdump_path=None, suite=True)
+
+    manifest_path = out / "manifest.json"
+    assert manifest_path.is_file()
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert status == 124
+    assert manifest["timed_out"] is True
+    assert manifest["returncode"] != 0
+    assert "supervisor_error" not in manifest
+
+
+def test_supervise_writes_manifest_even_when_cleanup_fails(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        supervisor,
+        "_pytest_command",
+        lambda suite, *, suite_group=None: [sys.executable, "-c", "import time; time.sleep(30)"],
+    )
+    monkeypatch.setattr(
+        supervisor,
+        "_process_identity",
+        lambda _pid: {"ExecutablePath": "C:/unrelated.exe", "CommandLine": "pytest"},
+    )
+    real_terminate = supervisor._terminate_process_tree
+
+    def failing_terminate(process):
+        real_terminate(process)
+        raise RuntimeError("simulated teardown failure")
+
+    monkeypatch.setattr(supervisor, "_terminate_process_tree", failing_terminate)
+    out = tmp_path / "diag-cleanup-error"
+    status = supervisor.supervise(out, timeout_s=5, cycles=1, procdump_path=None, suite=True)
+
+    manifest_path = out / "manifest.json"
+    assert manifest_path.is_file()
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert status == 2
+    assert "identity did not match" in manifest["supervisor_error"]
+    assert "simulated teardown failure" in manifest["cleanup_error"]
+
+
+def test_supervise_preserves_nonzero_child_exit_code(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        supervisor,
+        "_pytest_command",
+        lambda suite, *, suite_group=None: [sys.executable, "-c", "import sys; sys.exit(42)"],
+    )
+    monkeypatch.setattr(
+        supervisor,
+        "_process_identity",
+        lambda _pid: (_ for _ in ()).throw(subprocess.TimeoutExpired(["powershell.exe"], timeout=15)),
+    )
+    out = tmp_path / "diag-nonzero"
+    status = supervisor.supervise(out, timeout_s=10, cycles=1, procdump_path=None, suite=True)
+
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    assert status == 42
+    assert manifest["returncode"] == 42
+    assert manifest["timed_out"] is False
+    assert "supervisor_error" not in manifest
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Toolhelp32 descendant reaping")
+@pytest.mark.parametrize("failure_kind", ["nonzero", "timeout"])
+def test_terminate_process_tree_reaps_grandchild_on_partial_taskkill_failure(monkeypatch, caplog, failure_kind):
+    inner = "import os, time; print(os.getpid(), flush=True); time.sleep(60)"
+    script = f"import subprocess, sys; subprocess.run([sys.executable, '-c', {inner!r}])"
+    process = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, text=False)
+    api = ctypes.WinDLL("kernel32", use_last_error=True)
+    api.OpenProcess.restype = ctypes.c_void_p
+    api.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    api.WaitForSingleObject.restype = ctypes.c_uint32
+    api.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    api.TerminateProcess.restype = ctypes.c_int
+    api.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    api.CloseHandle.argtypes = [ctypes.c_void_p]
+    sync_handle = None
+    grandchild_pid: int | None = None
+    try:
+        assert process.stdout is not None
+        grandchild_pid = int(process.stdout.readline().strip())
+        sync_handle = api.OpenProcess(0x00100000, False, grandchild_pid)
+        assert sync_handle
+
+        def partial_taskkill(args, _kwargs):
+            process.kill()
+            process.wait(timeout=5)
+            assert process.poll() is not None
+            assert api.WaitForSingleObject(sync_handle, 0) != 0
+            if failure_kind == "timeout":
+                raise subprocess.TimeoutExpired(args, 10)
+            return subprocess.CompletedProcess(args, 1, b"", b"ERROR: Access is denied.")
+
+        _patch_taskkill(monkeypatch, partial_taskkill)
+        with caplog.at_level(logging.WARNING):
+            supervisor._terminate_process_tree(process)
+
+        assert process.poll() is not None
+        assert api.WaitForSingleObject(sync_handle, 5000) == 0
+        expected = "TimeoutExpired" if failure_kind == "timeout" else "returncode=1"
+        assert any(expected in record.message for record in caplog.records)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+        if grandchild_pid is not None and sync_handle and api.WaitForSingleObject(sync_handle, 0) != 0:
+            term_handle = api.OpenProcess(0x0001, False, grandchild_pid)
+            if term_handle:
+                api.TerminateProcess(term_handle, 1)
+                api.CloseHandle(term_handle)
+        if sync_handle:
+            api.CloseHandle(sync_handle)
+        if process.stdout is not None:
+            process.stdout.close()

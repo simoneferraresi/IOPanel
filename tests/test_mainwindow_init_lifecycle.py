@@ -456,3 +456,207 @@ def test_close_defers_active_ct400_retry_until_terminal_thread_boundary(qtbot, m
     assert w._active_ct400_init_attempt_id is None and w.ct400_device is None
     assert c0.close_calls == 1 and c0.laser_calls == 0 and worker_runs == ["finished"]
     assert not stop_requests and qt_thread_stopped(w.histogram_control.power_fetch_thread)
+
+
+def test_stress_child_error_path_pumps_close_events_until_shutdown_complete(qapp, monkeypatch, tmp_path, capsys):
+    import json
+    from typing import Any
+
+    from tools import qt_stall_stress_child as stress_child
+
+    config_path = tmp_path / "simulation.ini"
+    config_path.write_text(
+        "[App]\nname = Test\n\n[Instruments]\nct400_backend = simulation\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("IOPANEL_QT_STRESS_CONFIG", str(config_path))
+    monkeypatch.setenv("IOPANEL_QT_STRESS_CYCLES", "1")
+    monkeypatch.setattr(stress_child.ct400_init_worker.CT400InitWorker, "_find_dll", lambda _worker: None)
+    monkeypatch.setattr(stress_child.main_window_module.MainWindow, "_start_vimbasystem", lambda _window: None)
+    monkeypatch.setattr(stress_child.plot_widgets, "MATLAB_ENGINE_AVAILABLE", False)
+
+    class _FakeThread:
+        def __init__(self) -> None:
+            self.running = True
+
+        def isRunning(self) -> bool:
+            return self.running
+
+    class _FakeTask:
+        def __init__(self) -> None:
+            self.worker_thread = _FakeThread()
+
+    created: list[Any] = []
+
+    class _FakeMainWindow:
+        _start_vimbasystem = staticmethod(lambda _window: None)
+
+        def __init__(self, _config, *, settings=None) -> None:
+            self._init_tasks = [_FakeTask()]
+            self._shutdown_complete = False
+            self.close_called = False
+            self.delete_later_called = False
+            created.append(self)
+
+        def show(self) -> None:
+            raise RuntimeError("injected cycle failure")
+
+        def close(self) -> bool:
+            self.close_called = True
+            return False
+
+        def deleteLater(self) -> None:
+            self.delete_later_called = True
+
+    pumps_after_close = 0
+
+    class _AppProxy:
+        def processEvents(self) -> None:
+            nonlocal pumps_after_close
+            qapp.processEvents()
+            if created:
+                window = created[-1]
+                if getattr(window, "close_called", False):
+                    pumps_after_close += 1
+                    if pumps_after_close >= 3:
+                        window._init_tasks[0].worker_thread.running = False
+                        window._shutdown_complete = True
+
+    monkeypatch.setattr(stress_child.QApplication, "instance", staticmethod(lambda: _AppProxy()))
+    monkeypatch.setattr(stress_child.main_window_module, "MainWindow", _FakeMainWindow)
+
+    rc = stress_child.main()
+
+    assert rc == 1
+    assert len(created) == 1
+    window = created[0]
+    assert window.close_called is True
+    assert window._shutdown_complete is True
+    assert not window._init_tasks[0].worker_thread.isRunning()
+    assert pumps_after_close >= 3
+    assert window.delete_later_called is True
+
+    captured_lines = [line for line in capsys.readouterr().out.splitlines() if line.strip()]
+    events = [json.loads(line) for line in captured_lines]
+    failed = [event for event in events if event.get("event") == "cycle_failed"]
+    assert len(failed) == 1
+    assert "injected cycle failure" in failed[0]["error"]
+
+
+def test_stress_child_drain_window_close_is_bounded_and_handles_deleted_qthread(qapp):
+    import time
+
+    import shiboken6
+    from PySide6.QtCore import QCoreApplication, QEvent, QThread
+
+    from tools import qt_stall_stress_child as stress_child
+
+    class _StuckThread:
+        def isRunning(self) -> bool:
+            return True
+
+    class _StuckTask:
+        worker_thread = _StuckThread()
+
+    class _StuckWindow:
+        def __init__(self) -> None:
+            self._init_tasks = [_StuckTask()]
+            self._shutdown_complete = False
+            self.close_calls = 0
+
+        def close(self) -> bool:
+            self.close_calls += 1
+            return False
+
+    pumps = 0
+
+    class _FakeApp:
+        def processEvents(self) -> None:
+            nonlocal pumps
+            pumps += 1
+
+    stuck = _StuckWindow()
+    started = time.monotonic()
+    completed = stress_child._drain_window_close(stuck, _FakeApp(), timeout_s=0.05)
+    elapsed = time.monotonic() - started
+
+    assert completed is False
+    assert stuck.close_calls == 1
+    assert pumps >= 1
+    assert elapsed < 2.0
+
+    dead_thread = QThread()
+    dead_thread.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    assert not shiboken6.isValid(dead_thread)
+
+    class _RetiredTask:
+        worker_thread = dead_thread
+
+    class _WindowWithDeletedTaskThread:
+        def __init__(self) -> None:
+            self._init_tasks = [_RetiredTask()]
+            self._shutdown_complete = True
+            self.close_calls = 0
+
+        def close(self) -> bool:
+            self.close_calls += 1
+            return True
+
+    retired = _WindowWithDeletedTaskThread()
+    assert stress_child._has_active_init_tasks(retired) is False
+    assert stress_child._drain_window_close(retired, qapp, timeout_s=0.5) is True
+    assert retired.close_calls == 1
+
+
+def test_stress_child_real_mainwindow_error_path_exits_cleanly_in_subprocess(tmp_path):
+    import json
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    config_path = tmp_path / "simulation.ini"
+    config_path.write_text(
+        "[App]\nname = Qt stress diagnostic\n\n"
+        "[Instruments]\nct400_backend = simulation\nct400_dll_path = unavailable-in-diagnostic.dll\n\n"
+        "[Camera:Top]\nidentifier = simulated-top\nenabled = true\nname = Top camera\n"
+        "backend = simulation\nsimulation_width = 16\nsimulation_height = 12\n",
+        encoding="utf-8",
+    )
+    script = (
+        "from tools import qt_stall_stress_child as child\n"
+        "from ui import main_window as mw\n"
+        "orig_show = mw.MainWindow.show\n"
+        "def failing_show(self):\n"
+        "    orig_show(self)\n"
+        "    raise RuntimeError('injected post-show failure')\n"
+        "mw.MainWindow.show = failing_show\n"
+        "raise SystemExit(child.main())\n"
+    )
+    env = os.environ.copy()
+    repo_root = Path(__file__).resolve().parents[1]
+    env.update(
+        {
+            "IOPANEL_QT_STRESS_CONFIG": str(config_path),
+            "IOPANEL_QT_STRESS_CYCLES": "1",
+            "QT_QPA_PLATFORM": "offscreen",
+            "PYTHONUNBUFFERED": "1",
+            "PYTHONPATH": str(repo_root),
+        }
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 1, f"expected clean exit 1, got {result.returncode}\nstderr:\n{result.stderr}"
+    events = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
+    assert any(
+        event.get("event") == "cycle_failed" and "injected post-show failure" in event.get("error", "")
+        for event in events
+    ), result.stdout

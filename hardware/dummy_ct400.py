@@ -47,6 +47,11 @@ class DummyCT400(AbstractCT400):
         self.get_data_points_calls = 0
         self.cmd_laser_calls = []
 
+    @property
+    @override
+    def is_simulated(self) -> bool:
+        return True
+
     @override
     def is_connected(self) -> bool:
         logger.debug(f"Dummy is_connected called. Returning: {self._is_connected}")

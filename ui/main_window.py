@@ -49,12 +49,12 @@ from PySide6.QtWidgets import (
 from app_settings import AppSettings
 from config_model import AppConfig, CameraConfig
 from hardware.ct400_init_worker import CT400InitOutcome, CT400InitWorker
-from hardware.dummy_ct400 import DummyCT400
 from hardware.edfa_types import EDFAState
 from hardware.piezo import PiezoController
 from hardware.piezo_init_worker import PiezoInitWorker
 from hardware.pm5020_types import PM5020State
 from logic.device_lease_registry import DeviceLease, DeviceLeaseError, DeviceLeaseRegistry, DeviceResource
+from logic.laser_power import resolve_safe_disable_parameters
 from logic.matlab_engine_manager import MatlabEngineManager, MatlabEngineState
 from logic.scan_import import load_scan
 from logic.scan_import_worker import ScanImportOutcome, ScanImportWorker
@@ -84,9 +84,14 @@ except ImportError:
 from hardware.camera import VIMBA_AVAILABLE, VimbaCam, VmbCameraError, VmbSystem, VmbSystemError  # pyright: ignore[reportAttributeAccessIssue] - optional VmbPy exports.
 from hardware.camera_init_worker import CameraInitWorker
 from hardware.camera_recovery_worker import CameraRecoveryWorker
-from hardware.ct400 import CT400
+from hardware.ct400 import CT400  # noqa: F401  # Compatibility export for tests patching main_window.CT400.
 from hardware.ct400_types import Enable, LaserInput
-from hardware.interfaces import AbstractCT400
+from hardware.interfaces import (
+    AbstractCT400,
+    CT400SafetyIssue,
+    is_non_simulated_ct400,
+    is_simulated_ct400,
+)
 from hardware.simulated_camera import SimulatedCamera
 from hardware.vimba_system_init_worker import VimbaSystemInitOutcome, VimbaSystemInitWorker
 from logic.power_monitor_recording import (
@@ -266,7 +271,7 @@ class MainWindow(QMainWindow):
         self._ct400_init_attempt_id = 0
         self._active_ct400_init_attempt_id: int | None = None
         self._ct400_latest_finished_attempt_id = 0
-        self._ct400_disposed_candidates: weakref.WeakSet[CT400] = weakref.WeakSet()
+        self._ct400_disposed_candidates: weakref.WeakSet[AbstractCT400] = weakref.WeakSet()
 
         # --- Piezo Worker ---
         self.piezo_task: TaskRunner | None = None
@@ -284,6 +289,7 @@ class MainWindow(QMainWindow):
         self._pending_ct400_device_replacement: AbstractCT400 | None = None
         self._ct400_connection_configured: bool = False
         self._ct400_scan_state_uncertain = False
+        self._ct400_uncertain_reason = ""
         self._ct400_recovery_input_matches = True
         self._ct400_recovery_disconnect_completed = False
         self._ct400_operation_state = CT400OperationState.IDLE
@@ -654,13 +660,13 @@ class MainWindow(QMainWindow):
         if self._ct400_scan_state_uncertain or self._ct400_recovery_disconnect_completed:
             return False
         device = self.ct400_device
-        if isinstance(device, DummyCT400):
+        if is_simulated_ct400(device):
             return (
                 self._ct400_is_configured_simulation()
                 and self.alignment_tab is not None
                 and self.alignment_tab.ct400 is device
             )
-        if not isinstance(device, CT400) or self.alignment_tab is None or self.alignment_tab.ct400 is not device:
+        if not is_non_simulated_ct400(device) or self.alignment_tab is None or self.alignment_tab.ct400 is not device:
             return False
         captured_input = self._ct400_connected_laser_input
         if (
@@ -759,7 +765,7 @@ class MainWindow(QMainWindow):
             return
         if self._alignment_hardware_transition_blocked() and device is not self.ct400_device:
             logger.warning("Ignoring CT400 replacement while alignment owns the current hardware.")
-            if isinstance(device, CT400):
+            if is_non_simulated_ct400(device):
                 try:
                     device.close()
                 except Exception:
@@ -773,29 +779,30 @@ class MainWindow(QMainWindow):
             self._ct400_cleanup_laser_input = None
             self._ct400_connection_configured = False
             self._ct400_scan_state_uncertain = False
+            self._ct400_uncertain_reason = ""
             self._ct400_recovery_input_matches = True
             self._ct400_recovery_disconnect_completed = False
 
         # Now that the device exists, pass it to the control panels
-        is_configured_simulation = self._ct400_is_configured_simulation() and isinstance(self.ct400_device, DummyCT400)
+        is_configured_simulation = self._ct400_is_configured_simulation() and is_simulated_ct400(self.ct400_device)
         if self._control_panel is not None:
             self._control_panel.set_instrument(self.ct400_device, simulated=is_configured_simulation)
         self.histogram_control.set_instrument(self.ct400_device, simulated=is_configured_simulation)
 
         # Update UI visuals based on whether the device is real or dummy
-        is_real_ct400 = isinstance(self.ct400_device, CT400)
-        is_simulated_ct400 = is_configured_simulation and isinstance(self.ct400_device, DummyCT400)
+        is_real_ct400 = is_non_simulated_ct400(self.ct400_device)
+        is_simulated_device = is_configured_simulation and is_simulated_ct400(self.ct400_device)
         # DummyCT400 exposes the same scan interface and is safe to operate in
         # development mode. Keep it unavailable to connection controls, but
         # allow scans and label their results as simulated below.
         self._set_scan_connected_laser_input(None)
         self.histogram_control.set_connected_laser_input(None)
-        if is_simulated_ct400:
+        if is_simulated_device:
             if self._control_panel is not None:
                 self._control_panel.on_instrument_connected(True)
             self.histogram_control.on_instrument_connected(True)
 
-        if old_device is not None and old_device is not device and isinstance(old_device, CT400):
+        if old_device is not None and old_device is not device and is_non_simulated_ct400(old_device):
             try:
                 old_device.close()
             except Exception:
@@ -807,7 +814,7 @@ class MainWindow(QMainWindow):
             # The status was already set to UNAVAILABLE by the worker's error
             pass
 
-        if is_simulated_ct400:
+        if is_simulated_device:
             self._refresh_global_status()
 
         self._sync_alignment_hardware()
@@ -826,7 +833,7 @@ class MainWindow(QMainWindow):
 
     def _defer_ct400_device_replacement(self, device: AbstractCT400):
         previous = self._pending_ct400_device_replacement
-        if previous is not None and previous is not device and isinstance(previous, CT400):
+        if previous is not None and previous is not device and is_non_simulated_ct400(previous):
             try:
                 previous.close()
             except Exception:
@@ -885,7 +892,8 @@ class MainWindow(QMainWindow):
         # Optional piezo discovery is passive and only starts when a port is
         # configured. Hardware-free installations should launch without a task.
         if any(
-            (
+            binding.strip()
+            for binding in (
                 self.config.instruments.piezo_left_serial,
                 self.config.instruments.piezo_right_serial,
                 self.config.instruments.piezo_left_usb_serial,
@@ -989,7 +997,7 @@ class MainWindow(QMainWindow):
         self._update_ct400_retry_action()
 
     def _dispose_unowned_ct400_candidate(self, device: AbstractCT400 | None) -> None:
-        if not isinstance(device, CT400) or self._ct400_device_is_owned(device):
+        if device is None or not is_non_simulated_ct400(device) or self._ct400_device_is_owned(device):
             return
         if device in self._ct400_disposed_candidates:
             return
@@ -999,7 +1007,7 @@ class MainWindow(QMainWindow):
         except Exception:
             logger.exception("Could not release an unowned stale CT400 initialization result.")
 
-    def _ct400_device_is_owned(self, device: CT400) -> bool:
+    def _ct400_device_is_owned(self, device: AbstractCT400) -> bool:
         if device is self.ct400_device or device is self._pending_ct400_device_replacement:
             return True
         for panel in (self._control_panel, self.histogram_control, self._alignment_tab):
@@ -1011,7 +1019,7 @@ class MainWindow(QMainWindow):
         action = getattr(self, "ct400_retry_action", None)
         if action is None:
             return
-        eligible_device = self.ct400_device is None or isinstance(self.ct400_device, DummyCT400)
+        eligible_device = self.ct400_device is None or is_simulated_ct400(self.ct400_device)
         physical_backend = self.config.instruments.ct400_backend != "simulation"
         allowed = (
             eligible_device
@@ -1029,7 +1037,7 @@ class MainWindow(QMainWindow):
         if self._pending_init_close:
             logger.info("Ignoring CT400 retry while application close is pending.")
             return
-        if not (self.ct400_device is None or isinstance(self.ct400_device, DummyCT400)):
+        if not (self.ct400_device is None or is_simulated_ct400(self.ct400_device)):
             self.statusBar().showMessage("CT400 is already initialized; retry is unavailable.", 5000)
             return
         if self._active_ct400_init_attempt_id is not None:
@@ -1184,20 +1192,7 @@ class MainWindow(QMainWindow):
             if self._control_panel is not None:
                 self._load_scan_defaults_from_config()
             if hasattr(self, "histogram_control") and self.histogram_control:
-                hist_defaults = self.config.histogram_defaults
-                self.histogram_control.wavelength_input.setText(str(hist_defaults.wavelength_nm))
-                self.histogram_control.laser_power.setText(str(hist_defaults.laser_power))
-                power_unit_idx_hist = self.histogram_control.power_unit.findText(hist_defaults.power_unit)
-                if power_unit_idx_hist != -1:
-                    self.histogram_control.power_unit.setCurrentIndex(power_unit_idx_hist)
-                for i in range(self.histogram_control.input_port.count()):
-                    if self.histogram_control.input_port.itemData(i).value == hist_defaults.input_port:
-                        self.histogram_control.input_port.setCurrentIndex(i)
-                        break
-                if hasattr(self.histogram_control, "detector_cbs"):
-                    for i, checkbox in enumerate(self.histogram_control.detector_cbs):
-                        is_enabled = getattr(hist_defaults, f"detector_{i + 1}_enabled", False)
-                        checkbox.setChecked(is_enabled)
+                self.histogram_control.load_defaults_from_config(self.config)
         except Exception:
             logger.exception("Error loading defaults from config")
             self.statusBar().showMessage("Error loading defaults from config", 5000)
@@ -1207,19 +1202,7 @@ class MainWindow(QMainWindow):
         panel = self._control_panel
         if panel is None:
             return
-        defaults = self.config.scan_defaults
-        panel.initial_wl.setText(str(defaults.start_wavelength_nm))
-        panel.final_wl.setText(str(defaults.end_wavelength_nm))
-        panel.resolution.setText(str(defaults.resolution_pm))
-        panel.motor_speed.setText(str(defaults.speed_nm_s))
-        panel.laser_power.setText(str(defaults.laser_power))
-        unit_idx = panel.power_unit.findText(defaults.power_unit)
-        if unit_idx != -1:
-            panel.power_unit.setCurrentIndex(unit_idx)
-        for i in range(panel.input_port.count()):
-            if panel.input_port.itemData(i).value == defaults.input_port:
-                panel.input_port.setCurrentIndex(i)
-                break
+        panel.load_defaults_from_config(self.config)
         enabled = set(self.settings.scan_detectors())
         for detector, checkbox in panel.scan_detector_cbs.items():
             checkbox.setChecked(detector.value in enabled)
@@ -1229,7 +1212,7 @@ class MainWindow(QMainWindow):
         panel = self._control_panel
         if panel is None:
             return
-        simulated = self._ct400_is_configured_simulation() and isinstance(self.ct400_device, DummyCT400)
+        simulated = self._ct400_is_configured_simulation() and is_simulated_ct400(self.ct400_device)
         if self.ct400_device is not None:
             panel.set_instrument(self.ct400_device, simulated=simulated)
         panel.set_connected_laser_input(
@@ -1481,7 +1464,7 @@ class MainWindow(QMainWindow):
             elif index == 2:
                 from ui.alignment_panel import AlignmentPanel
 
-                panel = AlignmentPanel(None, None, None, self)
+                panel = AlignmentPanel(None, None, None, self, config=self.config)
             elif index == 3:
                 from ui.pm5020_panel import PM5020Panel
 
@@ -1554,6 +1537,7 @@ class MainWindow(QMainWindow):
             if index == 2:
                 alignment_panel = cast("AlignmentPanel", panel)
                 self._alignment_tab = alignment_panel
+                alignment_panel.alignment_safety_uncertain.connect(self._handle_ct400_scan_safety_uncertain)
                 alignment_panel.operation_started.connect(self._handle_alignment_operation_started)
                 alignment_panel.operation_finished.connect(self._handle_alignment_operation_finished)
                 alignment_panel.set_ct400_operation_state(self._current_ct400_display_operation())
@@ -1701,7 +1685,7 @@ class MainWindow(QMainWindow):
         self._ct400_visual_state = state
         action.setEnabled(
             action_enabled
-            and isinstance(self.ct400_device, CT400)
+            and is_non_simulated_ct400(self.ct400_device)
             and self._ct400_operation_state is CT400OperationState.IDLE
             and (state is not CT400Status.DISCONNECT_UNCONFIRMED or self._ct400_cleanup_laser_input is not None)
             and (
@@ -1724,7 +1708,7 @@ class MainWindow(QMainWindow):
             label,
             format_ct400_status(
                 state,
-                simulated=self._ct400_is_configured_simulation() and isinstance(self.ct400_device, DummyCT400),
+                simulated=self._ct400_is_configured_simulation() and is_simulated_ct400(self.ct400_device),
                 operation=self._ct400_operation_state,
             ),
         )
@@ -1769,7 +1753,7 @@ class MainWindow(QMainWindow):
             self.ct400_status_label,
             format_ct400_status(
                 getattr(self, "_ct400_visual_state", CT400Status.UNKNOWN),
-                simulated=self._ct400_is_configured_simulation() and isinstance(self.ct400_device, DummyCT400),
+                simulated=self._ct400_is_configured_simulation() and is_simulated_ct400(self.ct400_device),
                 operation=self._ct400_operation_state,
             ),
         )
@@ -1962,6 +1946,8 @@ class MainWindow(QMainWindow):
     @Slot()
     def _show_ct400_supervised_campaign(self) -> None:
         """Open one modeless session; ordinary Connect remains under operator control."""
+        if self._shutdown_requested:
+            return
         dialog = self._ct400_campaign_dialog
         if dialog is not None:
             dialog.show()
@@ -1972,10 +1958,20 @@ class MainWindow(QMainWindow):
 
         dialog = CT400SupervisedCampaignDialog(self)
         self._ct400_campaign_dialog = dialog
-        dialog.finished.connect(lambda _result: self._on_ct400_supervised_campaign_closed(dialog))
+        dialog.finished.connect(self._handle_ct400_supervised_campaign_finished)
         dialog.show()
 
+    @Slot(int)
+    def _handle_ct400_supervised_campaign_finished(self, _result: int) -> None:
+        sender = self.sender()
+        if sender is None:
+            return
+        self._on_ct400_supervised_campaign_closed(cast("CT400SupervisedCampaignDialog", sender))
+
     def _on_ct400_supervised_campaign_closed(self, dialog: CT400SupervisedCampaignDialog) -> None:
+        if dialog.active:
+            logger.warning("Ignoring premature CT400 campaign close while calibration ownership is still held.")
+            return
         if self._ct400_campaign_dialog is dialog:
             self._ct400_campaign_dialog = None
         dialog.deleteLater()
@@ -2208,7 +2204,7 @@ class MainWindow(QMainWindow):
         # 2. Refresh CT400
         # Only try to re-initialize CT400 if we are currently using a Dummy device
         # or if no device is set. We don't want to kill a live connection.
-        is_dummy = isinstance(self.ct400_device, DummyCT400)
+        is_dummy = is_simulated_ct400(self.ct400_device)
         is_none = self.ct400_device is None
 
         if is_dummy or is_none:
@@ -2268,7 +2264,7 @@ class MainWindow(QMainWindow):
         if action:
             action.setEnabled(False)  # Prevent rapid re-clicks
 
-        if not self.ct400_device or isinstance(self.ct400_device, DummyCT400):
+        if self.ct400_device is None or not is_non_simulated_ct400(self.ct400_device):
             self._update_ct400_visuals(state=CT400Status.UNAVAILABLE, message="CT400 Not Initialized or Dummy.")
             if action:
                 action.setChecked(False)
@@ -2323,8 +2319,9 @@ class MainWindow(QMainWindow):
                     "Recovery remains unresolved. Complete the approved procedure before confirming safe-state.",
                 )
                 return
-            logger.warning("Operator confirmed the approved safe-state procedure after scan recovery.")
+            logger.warning("Operator confirmed the approved safe-state procedure after CT400 recovery.")
             self._ct400_scan_state_uncertain = False
+            self._ct400_uncertain_reason = ""
             self._ct400_recovery_disconnect_completed = False
             self._ct400_recovery_input_matches = True
             # The approved safe-state confirmation is the only path that may
@@ -2335,6 +2332,9 @@ class MainWindow(QMainWindow):
             self._ct400_connection_configured = False
             self._ct400_connected_laser_input = None
             self._ct400_cleanup_laser_input = None
+            self.histogram_control.clear_safety_quarantine()
+            if self._alignment_tab is not None:
+                self._alignment_tab.clear_safety_quarantine()
             self._set_scan_connected_laser_input(None)
             self.histogram_control.set_connected_laser_input(None)
             self._update_ct400_visuals(
@@ -2439,7 +2439,8 @@ class MainWindow(QMainWindow):
             if lease is None:
                 raise DeviceLeaseError("CT400 completion has no matching operation lease")
             if self._ct400_scan_state_uncertain:
-                self.device_lease_registry.mark_uncertain(lease, "CT400 scan safe-state is not confirmed")
+                reason = getattr(self, "_ct400_uncertain_reason", "") or "CT400 safe-state is not confirmed"
+                self.device_lease_registry.mark_uncertain(lease, reason)
             else:
                 self.device_lease_registry.release(lease, operations_complete=True)
                 self._ct400_operation_lease = None
@@ -2478,7 +2479,7 @@ class MainWindow(QMainWindow):
                         or (self._ct400_cleanup_laser_input is not None and self._ct400_recovery_input_matches)
                     )
                 )
-                action.setEnabled(enabled and isinstance(self.ct400_device, CT400))
+                action.setEnabled(enabled and is_non_simulated_ct400(self.ct400_device))
             else:
                 action.setEnabled(False)
         self._update_scan_import_actions()
@@ -2504,6 +2505,19 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _handle_ct400_monitor_finished(self):
+        panel = getattr(self, "histogram_control", None)
+        if (
+            not self._ct400_scan_state_uncertain
+            and panel is not None
+            and callable(getattr(panel, "safety_issue", None))
+        ):
+            issue = panel.safety_issue()
+            if issue is not None:
+                if hasattr(self, "_handle_ct400_scan_safety_uncertain"):
+                    self._handle_ct400_scan_safety_uncertain(issue)
+                else:
+                    self._ct400_scan_state_uncertain = True
+                    self._ct400_uncertain_reason = issue.reason
         if self._ct400_operation_state is CT400OperationState.MONITORING:
             self._set_ct400_operation_state(CT400OperationState.IDLE)
         self._apply_pending_ct400_device_replacement()
@@ -2522,6 +2536,19 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _handle_alignment_operation_finished(self):
+        panel = getattr(self, "_alignment_tab", None)
+        if (
+            not self._ct400_scan_state_uncertain
+            and panel is not None
+            and callable(getattr(panel, "safety_issue", None))
+        ):
+            issue = panel.safety_issue()
+            if issue is not None:
+                if hasattr(self, "_handle_ct400_scan_safety_uncertain"):
+                    self._handle_ct400_scan_safety_uncertain(issue)
+                else:
+                    self._ct400_scan_state_uncertain = True
+                    self._ct400_uncertain_reason = issue.reason
         if self._ct400_operation_state is CT400OperationState.ALIGNMENT:
             self._set_ct400_operation_state(CT400OperationState.IDLE)
         self._apply_pending_ct400_device_replacement()
@@ -2642,6 +2669,7 @@ class MainWindow(QMainWindow):
         self._ct400_connected_speed_nm_s = None
         self._ct400_cleanup_laser_input = None
         self._ct400_scan_state_uncertain = False
+        self._ct400_uncertain_reason = ""
         self._ct400_recovery_input_matches = True
         self._ct400_recovery_disconnect_completed = False
         status_message = message
@@ -2651,16 +2679,27 @@ class MainWindow(QMainWindow):
         self._apply_pending_ct400_device_replacement()
 
     @Slot(object)
-    def _handle_ct400_scan_safety_uncertain(self, issue: ScanSafetyIssue):
+    def _handle_ct400_scan_safety_uncertain(self, issue: CT400SafetyIssue | ScanSafetyIssue):
         """Revoke physical use authorization after worker cleanup and thread completion."""
-        if not isinstance(issue.device, CT400) or issue.device is not self.ct400_device:
-            logger.warning("Ignoring stale or simulated CT400 scan safety outcome.")
+        if not is_non_simulated_ct400(issue.device) or issue.device is not self.ct400_device:
+            logger.warning("Ignoring stale or simulated CT400 safety outcome.")
             return
+        source_name = getattr(issue, "source", "scan") or "scan"
+        source_display = {
+            "scan": "scan",
+            "monitor": "power monitor",
+            "alignment": "alignment",
+        }.get(source_name, source_name)
         self._ct400_scan_state_uncertain = True
+        self._ct400_uncertain_reason = f"CT400 {source_display} safe-state is not confirmed: {issue.reason}"
+        if self._ct400_operation_lease is not None:
+            self.device_lease_registry.mark_uncertain(self._ct400_operation_lease, self._ct400_uncertain_reason)
         self._ct400_connected_laser_input = None
         self._ct400_connected_speed_nm_s = None
         captured_input = self._ct400_cleanup_laser_input
-        self._ct400_recovery_input_matches = captured_input is not None and captured_input is issue.laser_input
+        self._ct400_recovery_input_matches = (
+            captured_input is not None and issue.laser_input is not None and captured_input is issue.laser_input
+        )
         self._set_scan_connected_laser_input(None)
         self.histogram_control.set_connected_laser_input(None)
         if captured_input is None:
@@ -2670,13 +2709,15 @@ class MainWindow(QMainWindow):
                 f"The captured Connect input is {captured_input.name}; only explicit Disconnect recovery is allowed."
             )
         else:
+            issue_input_name = issue.laser_input.name if issue.laser_input is not None else "unknown"
             input_detail = (
-                f"Scan input {issue.laser_input.name} differs from captured Connect input {captured_input.name}; "
-                "automatic recovery is blocked."
+                f"CT400 {source_display} input {issue_input_name} differs from captured Connect input "
+                f"{captured_input.name}; automatic recovery is blocked."
             )
         logger.critical(
-            "CT400 physical scan state uncertain; authorization revoked (input=%s, failed_stages=%s, "
+            "CT400 physical %s state uncertain; authorization revoked (input=%s, failed_stages=%s, "
             "cleanup_failed=%s): %s",
+            source_display,
             captured_input.name if captured_input is not None else "unknown",
             issue.failed_stages,
             issue.cleanup_failed,
@@ -2684,7 +2725,7 @@ class MainWindow(QMainWindow):
         )
         self._update_ct400_visuals(
             CT400Status.SCAN_STATE_UNCERTAIN,
-            f"Unexpected CT400 scan failure. Scan/Monitor authorization revoked. {input_detail} "
+            f"Unexpected CT400 {source_display} failure. Scan/Monitor/Alignment authorization revoked. {input_detail} "
             "A successful CmdLaser return does not independently confirm physical safe-state.",
         )
 
@@ -2986,7 +3027,7 @@ class MainWindow(QMainWindow):
         if self._plot_widget is not None:
             try:
                 self.plot_widget.set_measurement(measurement)
-                if isinstance(self.ct400_device, DummyCT400):
+                if is_simulated_ct400(self.ct400_device):
                     self.plot_widget.set_plot_title("SIMULATED CT400 DATA", color="darkorange")
             except Exception:
                 logger.exception("Error updating plot widget")
@@ -3122,11 +3163,12 @@ class MainWindow(QMainWindow):
         try:
             if self.ct400_device is None:
                 raise RuntimeError("CT400 unavailable during configured-input shutdown")
+            disable_params = resolve_safe_disable_parameters(self.config.scan_defaults)
             self.ct400_device.cmd_laser(
                 laser_input=laser_input,
                 enable=Enable.DISABLE,
-                wavelength=self.config.scan_defaults.safe_parking_wavelength,
-                power=self.config.scan_defaults.laser_power,
+                wavelength=disable_params.wavelength_nm,
+                power=disable_params.power_mw,
             )
             logger.info("Shutdown disabled configured CT400 input %s.", laser_input.name)
             return True
@@ -3166,11 +3208,13 @@ class MainWindow(QMainWindow):
         # thread exists. Defer all native cleanup until its final record is
         # committed and the CT400 reservation is released.
         campaign_dialog = getattr(self, "_ct400_campaign_dialog", None)
-        if campaign_dialog is not None and campaign_dialog.active:
-            event.ignore()
-            self.statusBar().showMessage("Stopping CT400 ETA campaign and saving its final record…", 0)
+        if campaign_dialog is not None:
+            if campaign_dialog.active:
+                event.ignore()
+                self.statusBar().showMessage("Stopping CT400 ETA campaign and saving its final record…", 0)
+                campaign_dialog.request_shutdown()
+                return
             campaign_dialog.request_shutdown()
-            return
 
         close_started_at = time.perf_counter()
         logger.info("Application close requested. Initiating shutdown sequence...")
@@ -3369,10 +3413,15 @@ class MainWindow(QMainWindow):
         # the configured input. Retain that knowledge separately from the UI
         # connection flag so an error-state disconnect is retried at shutdown.
         device = self.ct400_device
-        if isinstance(device, CT400):
+        if device is not None and is_non_simulated_ct400(device):
             if self.is_ct400_connected_state or self._ct400_connection_configured:
                 self._disable_configured_ct400_input_for_shutdown()
-            if device.handle is not None:
+            has_open_resource = (
+                getattr(device, "handle", None) is not None
+                if hasattr(device, "handle")
+                else callable(getattr(device, "close", None))
+            )
+            if has_open_resource:
                 logger.info("MainWindow.closeEvent: Releasing initialized CT400 resources.")
                 try:
                     device.close()
@@ -3383,7 +3432,7 @@ class MainWindow(QMainWindow):
                         "CT400 Resource Close Failed",
                         f"CT400 native resource close failed:\n\n{exc}",
                     )
-        elif isinstance(device, DummyCT400) and self.is_ct400_connected_state:
+        elif device is not None and is_simulated_ct400(device) and self.is_ct400_connected_state:
             # Retain the existing simulation close path; never treat the dummy
             # as a native handle owner or send configured physical commands.
             logger.info("MainWindow.closeEvent: Closing connected DummyCT400 simulation.")
@@ -3466,11 +3515,13 @@ class MainWindow(QMainWindow):
             self.histogram_control.recording_sample_captured.connect(self._handle_power_monitor_recording_sample)
             self.histogram_control.recording_completed.connect(self._handle_power_monitor_recording_completed)
             self.histogram_control.recording_discarded.connect(self._handle_power_monitor_recording_discarded)
+            self.histogram_control.monitor_safety_uncertain.connect(self._handle_ct400_scan_safety_uncertain)
             self.histogram_control.operation_started.connect(self._handle_ct400_monitor_started)
             self.histogram_control.operation_finished.connect(self._handle_ct400_monitor_finished)
         else:
             logger.warning("Histogram Control Panel not initialized, skipping signal connection.")
 
         if self._alignment_tab:
+            self.alignment_tab.alignment_safety_uncertain.connect(self._handle_ct400_scan_safety_uncertain)
             self.alignment_tab.operation_started.connect(self._handle_alignment_operation_started)
             self.alignment_tab.operation_finished.connect(self._handle_alignment_operation_finished)

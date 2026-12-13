@@ -77,9 +77,21 @@ def resolve_log_path(path: Path) -> Path:
 
 
 def is_simulation_smoke_config(app_config: AppConfig) -> bool:
-    """Reject smoke configurations that could attempt native camera/CT400 startup."""
-    return app_config.instruments.ct400_backend == "simulation" and all(
-        not camera.enabled or camera.backend == "simulation" for camera in app_config.cameras.values()
+    """Reject smoke configurations that could attempt native hardware startup or bindings."""
+    instruments = app_config.instruments
+    piezo_bindings = (
+        instruments.piezo_dll_path,
+        instruments.piezo_left_serial,
+        instruments.piezo_right_serial,
+        instruments.piezo_left_usb_serial,
+        instruments.piezo_right_usb_serial,
+    )
+    return (
+        instruments.ct400_backend == "simulation"
+        and instruments.pm5020_backend == "simulation"
+        and instruments.edfa_backend == "simulation"
+        and not any(piezo_bindings)
+        and all(not camera.enabled or camera.backend == "simulation" for camera in app_config.cameras.values())
     )
 
 
@@ -324,7 +336,8 @@ def main() -> int:
 
     if (args.smoke_test or args.smoke_opengl_test) and not is_simulation_smoke_config(app_config):
         logging.getLogger("LabApp").critical(
-            "Smoke mode requires simulated CT400 and enabled cameras; refusing hardware startup."
+            "Smoke mode requires simulated CT400, PM5020, EDFA, enabled cameras, and no piezo bindings; "
+            "refusing hardware startup."
         )
         return 2
 

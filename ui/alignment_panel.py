@@ -1,9 +1,12 @@
+from __future__ import annotations
+
 import logging
 from collections.abc import Callable
+from typing import TYPE_CHECKING
 from weakref import WeakMethod
 
 import numpy as np
-from PySide6.QtCore import Qt, QThread, Signal, Slot
+from PySide6.QtCore import QLocale, QSignalBlocker, Qt, QThread, Signal, Slot
 from PySide6.QtGui import QDoubleValidator, QFont, QIcon
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -25,11 +28,33 @@ from PySide6.QtWidgets import (
 )
 
 from hardware.alignment_worker import AlignmentSettings, AlignmentWorker, MappingSettings, SpiralSearchSettings
-from hardware.interfaces import AbstractCT400
+from hardware.ct400_types import LaserInput
+from hardware.interfaces import AbstractCT400, CT400SafetyIssue
 from hardware.piezo import PiezoController
+from logic.laser_power import (
+    DEFAULT_MAX_WAVELENGTH_NM,
+    DEFAULT_MIN_WAVELENGTH_NM,
+    DEFAULT_SAFE_PARKING_WAVELENGTH_NM,
+    POWER_DISPLAY_DECIMALS,
+    VALID_POWER_UNITS,
+    WAVELENGTH_DISPLAY_DECIMALS,
+    PowerUnit,
+    convert_display_power_text,
+    format_power_for_unit,
+    format_wavelength_nm,
+    laser_power_to_mw,
+    normalize_power_unit,
+    parse_c_locale_float,
+    parse_laser_power_mw,
+    parse_wavelength_nm,
+    power_bounds_for_unit,
+)
 from logic.qt_worker_lifecycle import retire_worker_on_thread_finish
 from ui.alignment_colorbar import ColorBarWidget
 from ui.typography import make_font, style_group_box_title
+
+if TYPE_CHECKING:
+    from config_model import AppConfig
 
 logger = logging.getLogger("LabApp.AlignmentPanel")
 
@@ -49,10 +74,17 @@ QPushButton#stopButton:disabled { background-color: #e0e0e0; color: #888888; }
 _ALIGNMENT_ACTION_BUTTON_MIN_HEIGHT = 35
 
 
+def _c_locale_no_group_sep() -> QLocale:
+    locale = QLocale.c()
+    locale.setNumberOptions(QLocale.NumberOption.RejectGroupSeparator)
+    return locale
+
+
 class AlignmentPanel(QWidget):
     start_alignment_requested = Signal(object)
     start_mapping_requested = Signal(object)
     start_spiral_alignment_requested = Signal(object, object)
+    alignment_safety_uncertain = Signal(object)
     operation_started = Signal()
     operation_finished = Signal()
 
@@ -62,12 +94,21 @@ class AlignmentPanel(QWidget):
         piezo_left: PiezoController | None,
         piezo_right: PiezoController | None,
         parent: QWidget | None = None,
+        config: AppConfig | None = None,
     ):
         super().__init__(parent)
         # --- MODIFICATION: Store hardware, but don't use it yet ---
         self.ct400 = ct400
         self.piezo_left = piezo_left
         self.piezo_right = piezo_right
+        self.config = config
+        self._min_wavelength_nm = (
+            config.scan_defaults.min_wavelength_nm if config is not None else DEFAULT_MIN_WAVELENGTH_NM
+        )
+        self._max_wavelength_nm = (
+            config.scan_defaults.max_wavelength_nm if config is not None else DEFAULT_MAX_WAVELENGTH_NM
+        )
+        self._power_unit_value: PowerUnit = "mW"
 
         # --- MODIFICATION: These will be initialized later ---
         self.worker_thread: QThread | None = None
@@ -76,6 +117,8 @@ class AlignmentPanel(QWidget):
         self._ct400_operation_state = "IDLE"
         self._active_mode: str | None = None
         self._stop_requested = False
+        self._safety_quarantined = False
+        self._last_safety_issue: CT400SafetyIssue | None = None
         self._start_authorizer: WeakMethod | None = None
 
         self._init_ui()
@@ -111,17 +154,49 @@ class AlignmentPanel(QWidget):
         laser_form = QFormLayout()
         laser_form.setSpacing(5)
         laser_form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
-        self.wavelength_input = QLineEdit("1550.0")
-        self.wavelength_input.setValidator(QDoubleValidator(1440.0, 1640.0, 3))
+        initial_power_unit: PowerUnit = (
+            normalize_power_unit(self.config.scan_defaults.power_unit) if self.config is not None else "mW"
+        )
+        initial_wl_text = (
+            format_wavelength_nm(
+                self.config.scan_defaults.safe_parking_wavelength,
+                min_wavelength_nm=self._min_wavelength_nm,
+                max_wavelength_nm=self._max_wavelength_nm,
+            )
+            if self.config is not None
+            else str(DEFAULT_SAFE_PARKING_WAVELENGTH_NM)
+        )
+        initial_power_text = (
+            format_power_for_unit(
+                laser_power_to_mw(self.config.scan_defaults.laser_power, initial_power_unit),
+                initial_power_unit,
+            )
+            if self.config is not None
+            else "1.0"
+        )
+        self.wavelength_input = QLineEdit(initial_wl_text)
+        wavelength_validator = QDoubleValidator(
+            self._min_wavelength_nm,
+            self._max_wavelength_nm,
+            WAVELENGTH_DISPLAY_DECIMALS,
+            self.wavelength_input,
+        )
+        wavelength_validator.setLocale(_c_locale_no_group_sep())
+        self.wavelength_input.setValidator(wavelength_validator)
         laser_form.addRow("Wavelength (nm):", self.wavelength_input)
-        self.power_input = QLineEdit("1.0")
-        self.power_input.setValidator(QDoubleValidator(0.1, 50.0, 3))
+        self.power_input = QLineEdit(initial_power_text)
         self.power_unit_combo = QComboBox()
-        self.power_unit_combo.addItems(["mW", "dBm"])
+        self.power_unit_combo.addItems(list(VALID_POWER_UNITS))
+        self._set_power_unit_without_conversion(initial_power_unit)
+        self.power_unit_combo.currentTextChanged.connect(self._on_power_unit_changed)
         laser_form.addRow("Power:", self._create_hbox(self.power_input, self.power_unit_combo))
         self.input_port_combo = QComboBox()
         for i in range(1, 5):
             self.input_port_combo.addItem(f"Port {i}", userData=i)
+        if self.config is not None:
+            port_idx = self.input_port_combo.findData(self.config.scan_defaults.input_port)
+            if port_idx != -1:
+                self.input_port_combo.setCurrentIndex(port_idx)
         self.input_port_combo.currentIndexChanged.connect(self._update_control_availability)
         laser_form.addRow("Input Port:", self.input_port_combo)
         self.laser_group.setLayout(laser_form)
@@ -390,11 +465,29 @@ class AlignmentPanel(QWidget):
 
         self.set_hardware_ready(False)
         self._teardown_worker()
+        if ct400 is not self.ct400:
+            self._safety_quarantined = False
+            self._last_safety_issue = None
         self.ct400 = ct400
         self.piezo_left = piezo_left
         self.piezo_right = piezo_right
         self._setup_worker_and_connections()
         self.set_hardware_ready(self.alignment_worker is not None and self.worker_thread is not None)
+
+    def safety_issue(self) -> CT400SafetyIssue | None:
+        """Return the active unconfirmed laser-disable safety issue, if any."""
+        if self._last_safety_issue is not None:
+            return self._last_safety_issue
+        worker = self.alignment_worker
+        return worker.safety_issue() if worker is not None else None
+
+    def clear_safety_quarantine(self) -> None:
+        """Clear panel-local and worker safe-state quarantine after explicit operator recovery."""
+        self._safety_quarantined = False
+        self._last_safety_issue = None
+        if self.alignment_worker is not None:
+            self.alignment_worker.clear_safety_issue()
+        self._update_control_availability()
 
     def clear_hardware(self):
         """Detach current hardware while idle and leave controls unavailable."""
@@ -463,6 +556,7 @@ class AlignmentPanel(QWidget):
             self._hardware_ready
             and self._ct400_operation_state == "IDLE"
             and self._active_mode is None
+            and not self._safety_quarantined
             and self._is_start_authorized()
         )
         # Keep local laser/input settings editable when a different port is
@@ -472,7 +566,9 @@ class AlignmentPanel(QWidget):
         self.laser_group.setEnabled(settings_editable)
         self.align_group.setEnabled(idle_ready)
         self.map_group.setEnabled(idle_ready)
-        self.power_group.setEnabled(self._hardware_ready and self._is_start_authorized())
+        self.power_group.setEnabled(
+            self._hardware_ready and not self._safety_quarantined and self._is_start_authorized()
+        )
         alignment_owned = self._ct400_operation_state == "ALIGNMENT" and self._active_mode is not None
         self.stop_operation_button.setEnabled(alignment_owned and not self._stop_requested)
         self.stop_operation_button.setText(f"Stop {self._active_mode.title()}" if alignment_owned else "Stop Alignment")
@@ -482,6 +578,7 @@ class AlignmentPanel(QWidget):
             not self._hardware_ready
             or self._ct400_operation_state != "IDLE"
             or self._active_mode is not None
+            or self._safety_quarantined
             or not self._is_start_authorized()
         ):
             return False
@@ -497,6 +594,7 @@ class AlignmentPanel(QWidget):
             return False
         self._active_mode = mode
         self._stop_requested = False
+        self._last_safety_issue = None
         self.operation_started.emit()
         if self._ct400_operation_state != "ALIGNMENT":
             self._active_mode = None
@@ -536,7 +634,12 @@ class AlignmentPanel(QWidget):
             return
 
         self.worker_thread = QThread(self)
-        self.alignment_worker = AlignmentWorker(self.ct400, self.piezo_left, self.piezo_right)
+        self.alignment_worker = AlignmentWorker(
+            self.ct400,
+            self.piezo_left,
+            self.piezo_right,
+            config=self.config,
+        )
         self.alignment_worker.moveToThread(self.worker_thread)
         retire_worker_on_thread_finish(self.worker_thread, self.alignment_worker)
         self.worker_thread.finished.connect(self.worker_thread.deleteLater)
@@ -550,6 +653,7 @@ class AlignmentPanel(QWidget):
         self.start_spiral_alignment_requested.connect(self.alignment_worker.run_spiral_alignment)
         self.alignment_worker.mapping_progress.connect(self.on_mapping_progress)
         self.alignment_worker.mapping_finished.connect(self.on_mapping_finished)
+        self.alignment_worker.safety_uncertain.connect(self._on_worker_safety_uncertain)
         self.alignment_worker.operation_finished.connect(self._on_worker_operation_finished)
 
         self.worker_thread.start()
@@ -593,12 +697,13 @@ class AlignmentPanel(QWidget):
                 self.map_button.setChecked(False)
                 return
             try:
+                laser_wavelength_nm, laser_power, power_unit, input_port = self._validated_laser_settings()
                 settings = MappingSettings(
                     # NEW: Gather laser settings
-                    laser_wavelength_nm=float(self.wavelength_input.text()),
-                    laser_power=float(self.power_input.text()),
-                    power_unit=self.power_unit_combo.currentText(),
-                    input_port=self.input_port_combo.currentData(),
+                    laser_wavelength_nm=laser_wavelength_nm,
+                    laser_power=laser_power,
+                    power_unit=power_unit,
+                    input_port=input_port,
                     # Existing mapping settings
                     x_min_nm=self.x_min_spin.value(),
                     x_max_nm=self.x_max_spin.value(),
@@ -659,18 +764,90 @@ class AlignmentPanel(QWidget):
         self.map_button.setEnabled(True)
         self._update_control_availability()
 
+    def _configure_power_validator(self, unit: str) -> None:
+        min_val, max_val = power_bounds_for_unit(unit)
+        validator = QDoubleValidator(min_val, max_val, POWER_DISPLAY_DECIMALS, self.power_input)
+        validator.setLocale(_c_locale_no_group_sep())
+        self.power_input.setValidator(validator)
+
+    def _set_power_unit_without_conversion(self, unit: str) -> None:
+        normalized = normalize_power_unit(unit)
+        self._configure_power_validator(normalized)
+        self._power_unit_value = normalized
+        idx = self.power_unit_combo.findText(normalized)
+        if idx != -1:
+            with QSignalBlocker(self.power_unit_combo):
+                self.power_unit_combo.setCurrentIndex(idx)
+
+    def set_laser_power_input(self, value_text: str, unit: str) -> None:
+        """Set laser power unit and numeric text together without unit-toggle conversion."""
+        self._set_power_unit_without_conversion(unit)
+        self.power_input.setText(value_text)
+
+    @Slot(str)
+    def _on_power_unit_changed(self, new_unit: str) -> None:
+        if new_unit not in VALID_POWER_UNITS:
+            return
+        normalized = normalize_power_unit(new_unit)
+        previous_unit = self._power_unit_value
+        self._configure_power_validator(normalized)
+        self._power_unit_value = normalized
+        if previous_unit == normalized:
+            return
+        current_text = self.power_input.text()
+        if not current_text.strip():
+            return
+        converted = convert_display_power_text(current_text, previous_unit, normalized)
+        if converted is not None and converted != current_text:
+            self.power_input.setText(converted)
+
+    def _get_laser_power_mw(self) -> float:
+        unit = self.power_unit_combo.currentText()
+        text = self.power_input.text()
+        if not self.power_input.hasAcceptableInput():
+            raise ValueError(f"Laser power {text!r} {unit} is outside the allowed range or format.")
+        return parse_laser_power_mw(text, unit)
+
+    def _validated_laser_settings(self) -> tuple[float, float, PowerUnit, int]:
+        if not self.wavelength_input.hasAcceptableInput():
+            raise ValueError(
+                f"Wavelength {self.wavelength_input.text()!r} nm is outside allowed range "
+                f"[{self._min_wavelength_nm:g}, {self._max_wavelength_nm:g}] nm."
+            )
+        wavelength_nm = parse_wavelength_nm(
+            self.wavelength_input.text(),
+            min_wavelength_nm=self._min_wavelength_nm,
+            max_wavelength_nm=self._max_wavelength_nm,
+            field_name="Wavelength",
+        )
+        # Enforce bounds and locale validity in mW before propagating raw display values.
+        _ = self._get_laser_power_mw()
+        power_unit = normalize_power_unit(self.power_unit_combo.currentText())
+        laser_power = parse_c_locale_float(self.power_input.text(), field_name=f"Laser power ({power_unit})")
+        input_port = int(LaserInput(self.input_port_combo.currentData()))
+        return wavelength_nm, laser_power, power_unit, input_port
+
     def _alignment_settings(self) -> AlignmentSettings:
+        laser_wavelength_nm, laser_power, power_unit, input_port = self._validated_laser_settings()
         return AlignmentSettings(
-            laser_wavelength_nm=float(self.wavelength_input.text()),
-            laser_power=float(self.power_input.text()),
-            power_unit=self.power_unit_combo.currentText(),
-            input_port=self.input_port_combo.currentData(),
+            laser_wavelength_nm=laser_wavelength_nm,
+            laser_power=laser_power,
+            power_unit=power_unit,
+            input_port=input_port,
             iterations=self.iterations_spin.value(),
             step_nm=self.step_spin.value(),
             samples_per_point=self.avg_spin.value(),
             coupling_type="butt" if self.butt_coupling_cb.isChecked() else "top",
             settling_time_ms=100,
         )
+
+    @Slot(object)
+    def _on_worker_safety_uncertain(self, issue: CT400SafetyIssue):
+        """Latch panel-local safe-state quarantine and escalate to MainWindow."""
+        self._safety_quarantined = True
+        self._last_safety_issue = issue
+        self._update_control_availability()
+        self.alignment_safety_uncertain.emit(issue)
 
     @Slot()
     def _on_worker_operation_finished(self):

@@ -22,6 +22,7 @@ PURE_ZERO_QT_MODULES = (
     "logic.ct400_calibration_simulation",
     "logic.device_lease_registry",
     "logic.export_file_io",
+    "logic.laser_power",
     "logic.matlab_deferred_start",
     "logic.pm5020_capture_audit",
     "logic.pm5020_trace_export",

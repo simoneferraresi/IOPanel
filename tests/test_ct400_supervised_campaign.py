@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import threading
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from PySide6.QtCore import QTimer
+import shiboken6
+from PySide6.QtCore import QCoreApplication, QEvent, Qt, QTimer
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QMessageBox
 
 from hardware.ct400_types import CT400ScanResultKind, LaserInput
@@ -374,3 +377,326 @@ def test_export_probe_failure_blocks_before_reserving_scan(qtbot, monkeypatch, t
     d._start()
     assert d.state == "ready" and not d.active and not campaign_window.control_panel._calibration_blocked
     assert "Preflight blocked" in d.progress.text()
+
+
+def test_escape_key_mid_real_scan_aborts_restores_fields_unlocks_panels_and_allows_second_campaign(
+    qtbot, monkeypatch, tmp_path
+):
+    """IOP-003: Pressing Esc mid-scan must abort safely, unlock both panels, and allow a new campaign."""
+    window = _fresh_campaign_window(qtbot, monkeypatch, tmp_path)
+    monkeypatch.setattr(QMessageBox, "question", lambda *_args, **_kwargs: QMessageBox.StandardButton.Yes)
+    entered = threading.Event()
+    release = threading.Event()
+    stopped, _closed = _install_worker_backed_fake(monkeypatch, window, start_entered=entered, release_start=release)
+
+    window.control_panel.initial_wl.setText("1540")
+    window.control_panel.final_wl.setText("1555")
+    window.control_panel.resolution.setText("25")
+    window.control_panel.motor_speed.setText("10")
+    window.control_panel.set_laser_power_input("2.5", "mW")
+
+    try:
+        window._show_ct400_supervised_campaign()
+        dialog = window._ct400_campaign_dialog
+        assert isinstance(dialog, CT400SupervisedCampaignDialog)
+        out_dir = tmp_path / "cal_esc_1"
+        dialog.export_directory.setText(str(out_dir))
+        dialog.confirm_safe.setChecked(True)
+        dialog.raise_()
+        dialog.activateWindow()
+
+        dialog._start()
+        qtbot.waitUntil(entered.is_set, timeout=5000)
+        assert dialog._owns_panel is True
+        assert window.control_panel._calibration_blocked is True
+        assert window.histogram_control._calibration_blocked is True
+        assert all(not cb.isEnabled() for cb in window.histogram_control.detector_cbs)
+
+        QTest.keyClick(dialog, Qt.Key.Key_Escape)
+        qtbot.waitUntil(lambda: dialog.state == "stopping", timeout=3000)
+
+        assert shiboken6.isValid(dialog)
+        assert window._ct400_campaign_dialog is dialog
+        assert dialog._owns_panel is True
+
+        release.set()
+        qtbot.waitUntil(lambda: window._ct400_campaign_dialog is None, timeout=5000)
+        qtbot.waitUntil(lambda: not window.control_panel.scanning and window.control_panel.scan_thread is None)
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+        assert stopped == [True]
+        assert not shiboken6.isValid(dialog)
+        assert window.control_panel._calibration_blocked is False
+        assert window.control_panel._calibration_owner is None
+        assert window.histogram_control._calibration_blocked is False
+        assert window.control_panel.scan_btn.isEnabled()
+        assert window.histogram_control.monitor_btn.isEnabled()
+        assert all(cb.isEnabled() for cb in window.histogram_control.detector_cbs)
+
+        assert window.control_panel.initial_wl.text() == "1540"
+        assert window.control_panel.final_wl.text() == "1555"
+        assert window.control_panel.resolution.text() == "25"
+        assert window.control_panel.laser_power.text() == "2.5"
+        jsonl_files = list(out_dir.glob("*.jsonl"))
+        assert len(jsonl_files) == 1
+        records = [json.loads(line) for line in jsonl_files[0].read_text(encoding="utf-8").splitlines()]
+        assert len(records) == 1
+        assert records[0]["outcome"] == "cancelled"
+        assert records[0]["terminal_result_kind"] == "USER_CANCELLED"
+
+        stopped.clear()
+        release.set()
+        window._show_ct400_supervised_campaign()
+        dialog2 = window._ct400_campaign_dialog
+        assert isinstance(dialog2, CT400SupervisedCampaignDialog)
+        dialog2.export_directory.setText(str(tmp_path / "cal_esc_2"))
+        dialog2.confirm_safe.setChecked(True)
+        dialog2._start()
+        qtbot.waitUntil(lambda: dialog2.state == "paused", timeout=5000)
+        assert dialog2.next_index == 1
+        dialog2.done(0)
+        qtbot.waitUntil(lambda: window._ct400_campaign_dialog is None, timeout=5000)
+        assert window.control_panel._calibration_blocked is False
+        assert window.histogram_control._calibration_blocked is False
+    finally:
+        release.set()
+        window._ct400_error_reset_timer.stop()
+        window.close()
+        qtbot.waitUntil(lambda: window._shutdown_complete, timeout=5000)
+
+
+def test_campaign_idle_reject_and_close_preserve_single_instance_and_delete_later(qtbot, monkeypatch, tmp_path):
+    window = _fresh_campaign_window(qtbot, monkeypatch, tmp_path)
+    try:
+        window._show_ct400_supervised_campaign()
+        dialog = window._ct400_campaign_dialog
+        assert isinstance(dialog, CT400SupervisedCampaignDialog)
+        window._show_ct400_supervised_campaign()
+        assert window._ct400_campaign_dialog is dialog
+
+        dialog.raise_()
+        dialog.activateWindow()
+        QTest.keyClick(dialog, Qt.Key.Key_Escape)
+        qtbot.waitUntil(lambda: window._ct400_campaign_dialog is None, timeout=3000)
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        assert not shiboken6.isValid(dialog)
+    finally:
+        window._ct400_error_reset_timer.stop()
+        window.close()
+        qtbot.waitUntil(lambda: window._shutdown_complete, timeout=5000)
+
+
+def test_post_modal_shutdown_and_closed_handle_block_campaign_start(qtbot, monkeypatch, tmp_path):
+    """IOP-009 / BLIND-019 / NEW-004: post-modal shutdown or closed handle never starts a physical scan."""
+    window = _fresh_campaign_window(qtbot, monkeypatch, tmp_path)
+    dispatched: list[str] = []
+    monkeypatch.setattr(
+        window.control_panel,
+        "run_calibration_scan",
+        lambda _owner, *, run, **_kwargs: dispatched.append(run.run_id),
+    )
+
+    try:
+        window._show_ct400_supervised_campaign()
+        dialog = window._ct400_campaign_dialog
+        assert isinstance(dialog, CT400SupervisedCampaignDialog)
+        dialog.export_directory.setText(str(tmp_path / "post_modal_shutdown"))
+        dialog.confirm_safe.setChecked(True)
+        assert dialog._physical_ready(10.0) is True
+
+        saved_handle = window.ct400_device.handle
+        window.ct400_device.handle = None
+        assert dialog._physical_ready(10.0) is False
+        window.ct400_device.handle = saved_handle
+        assert dialog._physical_ready(10.0) is True
+
+        def accept_after_shutdown(*_args, **_kwargs):
+            dialog.request_shutdown()
+            return QMessageBox.StandardButton.Yes
+
+        monkeypatch.setattr(QMessageBox, "question", accept_after_shutdown)
+        dialog._start()
+
+        assert dialog.state == "stopped"
+        assert dialog._owns_panel is False
+        assert window.control_panel._calibration_blocked is False
+        assert window.histogram_control._calibration_blocked is False
+        assert dispatched == []
+        assert dialog._physical_ready(10.0) is False
+
+        dialog.close()
+        qtbot.waitUntil(lambda: window._ct400_campaign_dialog is None, timeout=3000)
+
+        window._show_ct400_supervised_campaign()
+        dialog2 = window._ct400_campaign_dialog
+        assert isinstance(dialog2, CT400SupervisedCampaignDialog)
+        dialog2.export_directory.setText(str(tmp_path / "post_modal_window_close"))
+        dialog2.confirm_safe.setChecked(True)
+
+        def accept_after_window_shutdown(*_args, **_kwargs):
+            window._shutdown_requested = True
+            window.ct400_device.handle = None
+            return QMessageBox.StandardButton.Yes
+
+        monkeypatch.setattr(QMessageBox, "question", accept_after_window_shutdown)
+        dialog2._start()
+
+        assert dialog2.state == "ready"
+        assert dialog2._owns_panel is False
+        assert dispatched == []
+        assert dialog2._physical_ready(10.0) is False
+        dialog2.close()
+    finally:
+        window._shutdown_requested = False
+        window._ct400_error_reset_timer.stop()
+        window.close()
+        qtbot.waitUntil(lambda: window._shutdown_complete, timeout=5000)
+
+
+def test_post_modal_shutdown_blocks_speed_checkpoint_and_destroyed_dialog_cancels_singleshot(
+    qtbot, monkeypatch, tmp_path
+):
+    """Post-modal shutdown during checkpoint/speed modals never mutates config or dispatches scans."""
+    window = _fresh_campaign_window(qtbot, monkeypatch, tmp_path)
+    dispatched: list[str] = []
+    monkeypatch.setattr(
+        window.control_panel,
+        "run_calibration_scan",
+        lambda _owner, *, run, **_kwargs: dispatched.append(run.run_id),
+    )
+    try:
+        window._show_ct400_supervised_campaign()
+        dialog = window._ct400_campaign_dialog
+        assert isinstance(dialog, CT400SupervisedCampaignDialog)
+        dialog.export_directory.setText(str(tmp_path / "checkpoint_post_modal"))
+        dialog.confirm_safe.setChecked(True)
+        dialog.state = "checkpoint"
+        dialog.next_index = 15
+        window._ct400_connected_speed_nm_s = 5
+        window.config.scan_defaults.speed_nm_s = 5
+
+        def accept_after_shutdown(*_args, **_kwargs):
+            dialog.request_shutdown()
+            return QMessageBox.StandardButton.Yes
+
+        monkeypatch.setattr(QMessageBox, "question", accept_after_shutdown)
+        dialog._acknowledge_speed_checkpoint()
+        assert dialog.state == "stopped"
+        assert dispatched == []
+
+        dialog.active_run = dialog.runs[0]
+        dialog._scan_operation_finished()
+        dialog.active_run = None
+        dialog.close()
+        qtbot.waitUntil(lambda: window._ct400_campaign_dialog is None, timeout=3000)
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        assert not shiboken6.isValid(dialog)
+        QCoreApplication.processEvents()
+    finally:
+        window._ct400_error_reset_timer.stop()
+        window.close()
+        qtbot.waitUntil(lambda: window._shutdown_complete, timeout=5000)
+
+
+@pytest.mark.parametrize("mode", ["idle", "paused", "running"])
+def test_mainwindow_close_closes_and_deletes_campaign_dialog(qtbot, monkeypatch, tmp_path, mode):
+    """MainWindow.close() must close, clear, and delete the campaign dialog in idle, paused, and running states."""
+    window = _fresh_campaign_window(qtbot, monkeypatch, tmp_path)
+    monkeypatch.setattr(QMessageBox, "question", lambda *_args, **_kwargs: QMessageBox.StandardButton.Yes)
+    entered = threading.Event()
+    release = threading.Event()
+    stopped, closed = _install_worker_backed_fake(monkeypatch, window, start_entered=entered, release_start=release)
+    out_dir = tmp_path / f"close_campaign_{mode}"
+    try:
+        window._show_ct400_supervised_campaign()
+        dialog = window._ct400_campaign_dialog
+        assert isinstance(dialog, CT400SupervisedCampaignDialog)
+        finished_signals: list[int] = []
+        dialog.finished.connect(finished_signals.append)
+        dialog.export_directory.setText(str(out_dir))
+        dialog.confirm_safe.setChecked(True)
+        assert dialog.isVisible()
+
+        if mode == "paused":
+            release.set()
+            dialog._start()
+            qtbot.waitUntil(lambda: dialog.state == "paused", timeout=5000)
+            assert dialog.active is True
+        elif mode == "running":
+            dialog._start()
+            qtbot.waitUntil(entered.is_set, timeout=5000)
+            assert dialog.active is True
+
+        window.close()
+        if mode == "running":
+            assert window.isVisible()
+            assert not closed
+            release.set()
+
+        qtbot.waitUntil(lambda: window._shutdown_complete, timeout=5000)
+        assert window._ct400_campaign_dialog is None
+        assert len(finished_signals) == 1
+        if shiboken6.isValid(dialog):
+            assert not dialog.isVisible()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        assert not shiboken6.isValid(dialog)
+        assert closed == [True]
+        if mode == "running":
+            assert stopped == [True]
+            jsonl_files = list(out_dir.glob("*.jsonl"))
+            assert len(jsonl_files) == 1
+            records = [json.loads(line) for line in jsonl_files[0].read_text(encoding="utf-8").splitlines()]
+            assert len(records) == 1
+            assert records[0]["outcome"] == "cancelled"
+        elif mode == "paused":
+            jsonl_files = list(out_dir.glob("*.jsonl"))
+            assert len(jsonl_files) == 1
+            records = [json.loads(line) for line in jsonl_files[0].read_text(encoding="utf-8").splitlines()]
+            assert len(records) == 1
+            assert records[0]["outcome"] == "success"
+    finally:
+        release.set()
+        window._ct400_error_reset_timer.stop()
+        if not window._shutdown_complete:
+            window.close()
+            qtbot.waitUntil(lambda: window._shutdown_complete, timeout=5000)
+
+
+def test_pre_worker_dispatch_failure_clears_active_run_so_later_scan_does_not_journal(qtbot, monkeypatch, tmp_path):
+    """Pre-worker run_calibration_scan() error must clear active_run so later normal scans never write JSONL."""
+    window = _fresh_campaign_window(qtbot, monkeypatch, tmp_path)
+    monkeypatch.setattr(QMessageBox, "question", lambda *_args, **_kwargs: QMessageBox.StandardButton.Yes)
+
+    def fail_before_worker(*_args, **_kwargs):
+        raise RuntimeError("pre-worker dispatch failure")
+
+    monkeypatch.setattr(window.control_panel, "run_calibration_scan", fail_before_worker)
+    out_dir = tmp_path / "pre_worker_dispatch_failure"
+    try:
+        window._show_ct400_supervised_campaign()
+        dialog = window._ct400_campaign_dialog
+        assert isinstance(dialog, CT400SupervisedCampaignDialog)
+        dialog.export_directory.setText(str(out_dir))
+        dialog.confirm_safe.setChecked(True)
+
+        dialog._start()
+
+        assert dialog.state == "failed"
+        assert dialog.active_run is None
+        assert dialog._timing is None
+        assert dialog._owns_panel is False
+        assert window.control_panel._calibration_blocked is False
+        assert window.histogram_control._calibration_blocked is False
+
+        window.control_panel.scan_timing_ready.emit({"scan_id": "unrelated-normal-scan", "outcome": "success"})
+        window.control_panel.operation_finished.emit()
+        QCoreApplication.processEvents()
+
+        assert dialog.campaign is not None
+        assert dialog.campaign.records == []
+        jsonl_files = list(out_dir.glob("*.jsonl"))
+        assert all(path.read_text(encoding="utf-8").strip() == "" for path in jsonl_files)
+    finally:
+        window._ct400_error_reset_timer.stop()
+        window.close()
+        qtbot.waitUntil(lambda: window._shutdown_complete, timeout=5000)
