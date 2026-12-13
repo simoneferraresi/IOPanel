@@ -678,11 +678,27 @@ class PowerFetchWorker(QObject):
 
     def __init__(self, ct400_device: AbstractCT400 | None, parent: QObject | None = None):
         super().__init__(parent)
-        self.ct400 = ct400_device
+        self._ct400_lock = threading.RLock()
+        self._ct400: AbstractCT400 | None = ct400_device
         self._is_running_lock = QMutex()
         self._is_actually_running = True
         self._is_busy = False
         self._busy_lock = QMutex()
+
+    @property
+    def ct400(self) -> AbstractCT400 | None:
+        with self._ct400_lock:
+            return self._ct400
+
+    @ct400.setter
+    def ct400(self, value: AbstractCT400 | None) -> None:
+        with self._ct400_lock:
+            self._ct400 = value
+
+    @Slot(object)
+    def set_instrument(self, ct400_device: AbstractCT400 | None) -> None:
+        """Synchronized device reference update."""
+        self.ct400 = ct400_device
 
     def is_worker_running(self) -> bool:
         with QMutexLocker(self._is_running_lock):
@@ -699,12 +715,13 @@ class PowerFetchWorker(QObject):
             if not self.is_worker_running() or QThread.currentThread().isInterruptionRequested():
                 return
 
-            if not self.ct400:
+            ct400 = self.ct400
+            if ct400 is None:
                 if self.is_worker_running():
                     self.error_occurred.emit("CT400 device is not available in worker.")
                 return
 
-            power_data_tuple: PowerData = self.ct400.get_all_powers()
+            power_data_tuple: PowerData = ct400.get_all_powers()
             if self.is_worker_running():
                 self.data_ready.emit(power_data_tuple)
         except CT400Error as e:
@@ -795,6 +812,7 @@ class BaseControlPanel(QWidget, ABC, metaclass=QABCMeta):
         self.connected_speed_nm_s: int | None = None
         self.ct400_operation_state = "IDLE"
         self._calibration_blocked = False
+        self._shutdown_requested = False
         self._lease_start_authorizer: Callable[[], bool] | None = None
         self._power_unit_value: PowerUnit = "mW"
 
@@ -885,6 +903,21 @@ class BaseControlPanel(QWidget, ABC, metaclass=QABCMeta):
     def _refresh_action_state(self, *_args) -> None:
         self.on_instrument_connected(self.is_simulated or self.connected_laser_input is not None)
 
+    def prepare_shutdown(self) -> None:
+        """Latch shutdown state to suppress modals and prevent new operations."""
+        if self._shutdown_requested:
+            return
+        self._shutdown_requested = True
+        self.on_instrument_connected(self.is_instrument_connected)
+
+    def _is_shutting_down(self) -> bool:
+        if self._shutdown_requested:
+            return True
+        top_window = self.window()
+        return bool(
+            top_window is not None and top_window is not self and getattr(top_window, "_shutdown_requested", False)
+        )
+
     def on_instrument_connected(self, is_connected: bool):
         """
         Handles UI state changes when the instrument connection status changes.
@@ -900,10 +933,12 @@ class BaseControlPanel(QWidget, ABC, metaclass=QABCMeta):
             self._force_stop()
 
         self.is_instrument_connected = is_connected
+        shutting_down = self._is_shutting_down()
 
         # Enable configuration inputs only if connected AND not busy.
         enable_config_inputs = (
             is_connected
+            and not shutting_down
             and not self.is_busy()
             and self.ct400_operation_state == "IDLE"
             and not self._calibration_blocked
@@ -915,6 +950,7 @@ class BaseControlPanel(QWidget, ABC, metaclass=QABCMeta):
         owns_operation = self._owns_operation_state(self.ct400_operation_state)
         self._get_main_action_button().setEnabled(
             is_connected
+            and not shutting_down
             and (self.ct400_operation_state == "IDLE" or owns_operation)
             and (owns_operation or self._selected_input_is_authorized())
             and not self._calibration_blocked
@@ -1318,6 +1354,9 @@ class CT400ControlPanel(BaseControlPanel):
             logger.warning(f"Could not update shared settings: {e}")
 
     def _start_scan(self):
+        if self._is_shutting_down():
+            logger.info("Ignoring CT400 scan start during application shutdown.")
+            return
         if self._calibration_owner is not None and not self._calibration_dispatch_armed:
             logger.warning("Rejected manually requested scan during supervised calibration.")
             return
@@ -1441,8 +1480,9 @@ class CT400ControlPanel(BaseControlPanel):
             self.scan_worker.warning_signal.connect(self._handle_scan_warning)
             self.scan_worker.stop_failed_signal.connect(self._handle_stop_failed)
 
-            # When worker finishes, it tells the thread to quit
-            self.scan_worker.finished.connect(self.scan_thread.quit)
+            # When worker finishes, it tells the thread to quit immediately
+            # from the worker thread without waiting on the GUI event loop.
+            self.scan_worker.finished.connect(self.scan_thread.quit, Qt.ConnectionType.DirectConnection)
             # When thread finishes, clean up both thread and worker
             self.scan_thread.finished.connect(self._scan_thread_finished)
 
@@ -1486,6 +1526,11 @@ class CT400ControlPanel(BaseControlPanel):
             logger.info("Scan was cancelled, no message box shown.")
             return
 
+        if self is not None and self._is_shutting_down():
+            logger.error("Suppressing CT400 scan error modal during shutdown: %s", error.message)
+            self.scan_warning.emit(f"CT400 scan error during shutdown: {error.message}")
+            return
+
         if error.kind is None:
             QMessageBox.critical(self, "CT400 Operation Error", f"CT400 operation failed:\n\n{error.message}")
             return
@@ -1502,6 +1547,11 @@ class CT400ControlPanel(BaseControlPanel):
 
     @Slot(str)
     def _handle_stop_failed(self, message: str):
+        logger.error("CT400 stop request failed: %s", message)
+        if self is not None and self._is_shutting_down():
+            logger.error("Suppressing CT400 Stop Failed modal during shutdown: %s", message)
+            self.scan_warning.emit(f"CT400 Stop Failed during shutdown: {message}")
+            return
         QMessageBox.critical(self, "CT400 Stop Failed", message)
 
     def _start_scan_activity_ui(self) -> None:
@@ -1812,7 +1862,11 @@ class HistogramControlPanel(BaseControlPanel):
             self._last_disable_safety_issue = None
         super().set_instrument(ct400_device, simulated=simulated)
         if hasattr(self, "power_fetch_worker"):
-            self.power_fetch_worker.ct400 = self.ct400
+            self.power_fetch_worker.set_instrument(self.ct400)
+
+    @override
+    def _is_shutting_down(self) -> bool:
+        return self._worker_shutdown_requested or super()._is_shutting_down()
 
     def safety_issue(self) -> CT400SafetyIssue | None:
         """Return the active unconfirmed laser-disable safety issue, if any."""
@@ -1865,6 +1919,7 @@ class HistogramControlPanel(BaseControlPanel):
         # Now, handle the specific logic for detector checkboxes
         detectors_enabled = (
             is_connected
+            and not self._is_shutting_down()
             and not self.is_busy()
             and self.ct400_operation_state == "IDLE"
             and not self._calibration_blocked
@@ -1942,7 +1997,8 @@ class HistogramControlPanel(BaseControlPanel):
 
     def _start_monitoring(self):
         if (
-            self._worker_shutdown_requested
+            self._is_shutting_down()
+            or self._worker_shutdown_requested
             or self._monitor_stop_pending
             or self._calibration_blocked
             or self._safety_quarantined
@@ -2091,24 +2147,36 @@ class HistogramControlPanel(BaseControlPanel):
                     e,
                 )
                 self._record_disable_safety_issue(ct400, input_port_enum, e)
-                QMessageBox.warning(
-                    self,
-                    "Laser Disable Not Confirmed",
-                    f"Laser disable could not be confirmed for input "
-                    f"{getattr(input_port_enum, 'name', 'unknown')}:\n\n{e}",
-                )
+                if self._is_shutting_down():
+                    logger.error(
+                        "Suppressing Laser Disable Not Confirmed modal during shutdown for input %s.",
+                        getattr(input_port_enum, "name", "unknown"),
+                    )
+                else:
+                    QMessageBox.warning(
+                        self,
+                        "Laser Disable Not Confirmed",
+                        f"Laser disable could not be confirmed for input "
+                        f"{getattr(input_port_enum, 'name', 'unknown')}:\n\n{e}",
+                    )
             except Exception as e_unexp:
                 logger.exception(
                     "Monitor Panel: Laser disable could not be confirmed for input %s",
                     getattr(input_port_enum, "name", "unknown"),
                 )
                 self._record_disable_safety_issue(ct400, input_port_enum, e_unexp)
-                QMessageBox.warning(
-                    self,
-                    "Laser Disable Not Confirmed",
-                    f"Laser disable could not be confirmed for input "
-                    f"{getattr(input_port_enum, 'name', 'unknown')}:\n\n{e_unexp}",
-                )
+                if self._is_shutting_down():
+                    logger.error(
+                        "Suppressing Laser Disable Not Confirmed modal during shutdown for input %s.",
+                        getattr(input_port_enum, "name", "unknown"),
+                    )
+                else:
+                    QMessageBox.warning(
+                        self,
+                        "Laser Disable Not Confirmed",
+                        f"Laser disable could not be confirmed for input "
+                        f"{getattr(input_port_enum, 'name', 'unknown')}:\n\n{e_unexp}",
+                    )
                 return False
         else:
             logger.warning(
@@ -2342,11 +2410,14 @@ class HistogramControlPanel(BaseControlPanel):
         logger.error(f"Monitor Panel (Main Thread): Error from power fetch worker: {error_msg}")
         if self.monitoring:
             self._stop_monitoring(instrument_error_or_disconnect=True)
-            QMessageBox.critical(
-                self,
-                "Monitoring Error",
-                f"Failed to read power: {error_msg}\nMonitoring stopped.",
-            )
+            if self._is_shutting_down():
+                logger.error("Suppressing Monitoring Error modal during shutdown: %s", error_msg)
+            else:
+                QMessageBox.critical(
+                    self,
+                    "Monitoring Error",
+                    f"Failed to read power: {error_msg}\nMonitoring stopped.",
+                )
 
     def cleanup_worker_thread(self):
         """Request permanent teardown; shutdown_complete proves native retirement.
@@ -2385,6 +2456,7 @@ class HistogramControlPanel(BaseControlPanel):
         if (
             self.is_instrument_connected
             and ct400 is not None
+            and not self._is_shutting_down()
             and not self.is_busy()
             and self.ct400_operation_state == "IDLE"
             and not self._calibration_blocked
@@ -2402,14 +2474,16 @@ class HistogramControlPanel(BaseControlPanel):
                     logger.error(f"Monitor Panel: Incorrect detector checkbox count ({len(det_enables)}).")
             except CT400Error as e:
                 logger.error(f"Monitor Panel: Failed to update CT400 detector array: {e}")
-                QMessageBox.warning(
-                    self,
-                    "Detector Error",
-                    f"Failed to update detector selection on CT400: {e}",
-                )
+                if not self._is_shutting_down():
+                    QMessageBox.warning(
+                        self,
+                        "Detector Error",
+                        f"Failed to update detector selection on CT400: {e}",
+                    )
             except Exception as e:
                 logger.exception("Monitor Panel: Unexpected error updating CT400 detectors")
-                QMessageBox.warning(self, "Detector Error", f"Error updating detectors on CT400: {e}")
+                if not self._is_shutting_down():
+                    QMessageBox.warning(self, "Detector Error", f"Error updating detectors on CT400: {e}")
 
     @override
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:

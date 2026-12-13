@@ -1,49 +1,91 @@
-# hardware/piezo.py (Version 5 - With Prerequisite Call)
+"""Thorlabs MDT69xB piezo controller wrapper with safety bounds and DLL locking."""
+
+from __future__ import annotations
 
 import logging
+import math
 from ctypes import POINTER, WinDLL, byref, c_char_p, c_double, c_int, create_string_buffer
 from pathlib import Path
-from threading import Lock
+from threading import RLock
+from typing import Any, ClassVar
 
-# Note: We don't actually need pyserial for this attempt, but it's good to have.
 import serial.tools.list_ports
 
 logger = logging.getLogger("LabApp.Piezo")
 
+_VALID_AXES = frozenset({"x", "y", "z"})
+_LIST_BUFFER_SIZE = 10240
+_ID_BUFFER_SIZE = 256
 
-# ... Exceptions are the same ...
-class PiezoError(Exception): ...
+
+class PiezoError(Exception):
+    """Base error raised for piezo controller operations."""
 
 
-class PiezoConnectionError(PiezoError): ...
+class PiezoConnectionError(PiezoError):
+    """Raised when piezo connection, identification, or disconnected access fails."""
+
+
+def _validate_axis(axis: str) -> str:
+    """Validate and normalize a piezo axis name to 'x', 'y', or 'z'."""
+    normalized = axis.strip().lower() if isinstance(axis, str) else ""
+    if normalized not in _VALID_AXES:
+        raise ValueError(f"Invalid piezo axis {axis!r}; expected one of 'x', 'y', or 'z'.")
+    return normalized
+
+
+def _validate_finite_real(value: float, *, name: str) -> float:
+    """Reject booleans, non-numbers, and NaN/Inf values before any hardware I/O."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{name} must be a finite real number, got {value!r}.")
+    return float(value)
+
+
+def _decode_id_buffer(buffer: Any) -> str:
+    """Safely decode a bounded ctypes char buffer returned by MDT GetId()."""
+    raw = bytes(buffer.value[:_ID_BUFFER_SIZE])
+    return raw.decode("utf-8", errors="replace").strip()
 
 
 class PiezoController:
-    _dll = None
-    _dll_io_lock = Lock()
-    _primed_dll = None
-    VOLTS_PER_NM = 0.0037
+    _dll_cache: ClassVar[dict[Path, Any]] = {}
+    _dll_io_lock: ClassVar[RLock] = RLock()
+    _primed_dlls: ClassVar[dict[Path | None, Any]] = {}
+    VOLTS_PER_NM: ClassVar[float] = 0.0037
 
-    def __init__(self, dll_path: Path):
-        if PiezoController._dll is None:
-            if not dll_path.is_file():
-                raise FileNotFoundError(f"Piezo DLL not found at: {dll_path}")
-            try:
-                PiezoController._dll = WinDLL(str(dll_path))
-                self._configure_func_signatures()
-            except OSError as e:
-                PiezoController._dll = None
-                raise PiezoError(f"Failed to load Piezo DLL from {dll_path}: {e}") from e
+    def __init__(self, dll_path: Path, volts_per_nm: float | None = None):
+        if volts_per_nm is None:
+            self.volts_per_nm: float = float(self.VOLTS_PER_NM)
+        else:
+            validated_scale = _validate_finite_real(volts_per_nm, name="volts_per_nm")
+            if validated_scale <= 0.0:
+                raise ValueError(f"volts_per_nm must be strictly positive, got {volts_per_nm!r}.")
+            self.volts_per_nm = validated_scale
 
+        resolved_path = Path(dll_path).resolve()
+        with PiezoController._dll_io_lock:
+            dll = PiezoController._dll_cache.get(resolved_path)
+            if dll is None:
+                if not resolved_path.is_file():
+                    raise FileNotFoundError(f"Piezo DLL not found at: {dll_path}")
+                try:
+                    dll = WinDLL(str(resolved_path))
+                    self._configure_func_signatures(dll)
+                except OSError as e:
+                    raise PiezoError(f"Failed to load Piezo DLL from {dll_path}: {e}") from e
+                PiezoController._dll_cache[resolved_path] = dll
+
+        self._dll: Any = dll
+        self._dll_path: Path | None = resolved_path
         self.hdl: int | None = None
         self.port: str | None = None
+        self.device_id: str | None = None
         # Passive identity resolution selects this port without opening it.
         self.discovered_port: str | None = None
 
-    def _configure_func_signatures(self):
-        if not hasattr(PiezoController._dll, "signatures_configured"):
-            dll = PiezoController._dll
-            # --- CRITICAL ADDITION: List function ---
+    @staticmethod
+    def _configure_func_signatures(dll: Any) -> None:
+        if not getattr(dll, "signatures_configured", False):
             dll.List.argtypes = [c_char_p, c_int]
             dll.List.restype = c_int
 
@@ -60,7 +102,6 @@ class PiezoController:
             dll.GetYAxisMaxVoltage.restype = c_int
             dll.GetZAxisMaxVoltage.argtypes = [c_int, POINTER(c_double)]
             dll.GetZAxisMaxVoltage.restype = c_int
-            # Min voltage is usually 0, but good to have for completeness
             dll.GetXAxisMinVoltage.argtypes = [c_int, POINTER(c_double)]
             dll.GetXAxisMinVoltage.restype = c_int
             dll.GetYAxisMinVoltage.argtypes = [c_int, POINTER(c_double)]
@@ -83,152 +124,236 @@ class PiezoController:
 
     def get_max_voltage(self, axis: str) -> float:
         """Gets the maximum voltage for a specific axis ('x', 'y', or 'z')."""
-        if not self.is_connected():
-            raise PiezoConnectionError("Not connected")
-        voltage = c_double(0)
-        func = getattr(self._dll, f"Get{axis.capitalize()}AxisMaxVoltage")
-        rc = func(self.hdl, byref(voltage))
-        if rc < 0:
-            raise PiezoError(f"GetMaxVoltage failed for axis {axis} with code {rc}")
-        return voltage.value
+        norm_axis = _validate_axis(axis)
+        with PiezoController._dll_io_lock:
+            if not self.is_connected():
+                raise PiezoConnectionError("Not connected")
+            voltage = c_double(0.0)
+            func = getattr(self._dll, f"Get{norm_axis.upper()}AxisMaxVoltage")
+            rc = func(self.hdl, byref(voltage))
+            if rc < 0:
+                raise PiezoError(f"GetMaxVoltage failed for axis {norm_axis} with code {rc}")
+            if not math.isfinite(voltage.value):
+                raise PiezoError(f"GetMaxVoltage returned non-finite value {voltage.value!r} for axis {norm_axis}")
+            return float(voltage.value)
 
     def get_min_voltage(self, axis: str) -> float:
         """Gets the minimum voltage for a specific axis ('x', 'y', or 'z')."""
-        if not self.is_connected():
-            raise PiezoConnectionError("Not connected")
-        voltage = c_double(0)
-        func = getattr(self._dll, f"Get{axis.capitalize()}AxisMinVoltage")
-        rc = func(self.hdl, byref(voltage))
-        if rc < 0:
-            raise PiezoError(f"GetMinVoltage failed for axis {axis} with code {rc}")
-        return voltage.value
+        norm_axis = _validate_axis(axis)
+        with PiezoController._dll_io_lock:
+            if not self.is_connected():
+                raise PiezoConnectionError("Not connected")
+            voltage = c_double(0.0)
+            func = getattr(self._dll, f"Get{norm_axis.upper()}AxisMinVoltage")
+            rc = func(self.hdl, byref(voltage))
+            if rc < 0:
+                raise PiezoError(f"GetMinVoltage failed for axis {norm_axis} with code {rc}")
+            if not math.isfinite(voltage.value):
+                raise PiezoError(f"GetMinVoltage returned non-finite value {voltage.value!r} for axis {norm_axis}")
+            return float(voltage.value)
 
     @staticmethod
     def find_devices(dll_path: Path) -> list[str]:
         """
-        Finds valid Thorlabs Piezo controllers by first calling the List
-        function to prime the DLL, then attempting to open discovered COM ports.
+        Legacy active COM-port prober (deprecated; prefer passive hardware.piezo_ports).
+        Serialized under _dll_io_lock and keyed by resolved dll_path.
         """
-        if not dll_path.is_file():
-            logger.error(f"Cannot find devices; DLL not found at {dll_path}")
+        logger.warning(
+            "PiezoController.find_devices() actively probes COM ports and is deprecated; "
+            "prefer passive discovery via hardware.piezo_ports."
+        )
+        resolved_path = Path(dll_path).resolve()
+        if resolved_path not in PiezoController._dll_cache and not resolved_path.is_file():
+            logger.error("Cannot find devices; DLL not found at %s", dll_path)
             return []
 
-        if PiezoController._dll is None:
-            PiezoController(dll_path)
+        controller = PiezoController(dll_path)
+        dll = controller._dll
 
-        # --- NEW STRATEGY ---
-        # 1. Call the DLL's List function. This may be a necessary prerequisite
-        #    to initialize the driver's internal state.
-        logger.info("Calling DLL's List function to prime the driver...")
-        list_buffer = create_string_buffer(10240)
-        num_devices_from_list = PiezoController._dll.List(list_buffer, 10240)
-        logger.info(
-            f"DLL List function returned {num_devices_from_list} devices with raw string: {list_buffer.value.decode(errors='ignore')}"
-        )
+        with PiezoController._dll_io_lock:
+            logger.info("Calling DLL's List function to prime the driver...")
+            list_buffer = create_string_buffer(_LIST_BUFFER_SIZE)
+            num_devices_from_list = dll.List(list_buffer, _LIST_BUFFER_SIZE)
+            logger.info(
+                "DLL List function returned %s devices with raw string: %s",
+                num_devices_from_list,
+                list_buffer.value.decode("utf-8", errors="replace"),
+            )
 
-        # 2. Now, proceed with our robust scanning of all available system COM ports.
-        available_ports = [port.device for port in serial.tools.list_ports.comports()]
-        logger.info(f"Scanning available system COM ports: {available_ports}")
+            available_ports = [port.device for port in serial.tools.list_ports.comports()]
+            logger.info("Scanning available system COM ports: %s", available_ports)
 
-        found_devices = []
-        for port in available_ports:
-            # Short timeout for the scan
-            hdl = PiezoController._dll.Open(port.encode("utf-8"), 115200, 1)
-            if hdl >= 0:
-                logger.info(f"Successfully opened device on {port} with handle {hdl}. This is a Piezo Controller.")
-                found_devices.append(port)
-                PiezoController._dll.Close(hdl)
-            else:
-                logger.debug(f"Port {port} is not a Piezo Controller. Open failed with code {hdl}.")
+            found_devices: list[str] = []
+            for port in available_ports:
+                hdl = dll.Open(port.encode("utf-8"), 115200, 1)
+                if hdl >= 0:
+                    logger.info(
+                        "Successfully opened device on %s with handle %d. This is a Piezo Controller.", port, hdl
+                    )
+                    found_devices.append(port)
+                    close_rc = dll.Close(hdl)
+                    if close_rc != 0:
+                        logger.warning(
+                            "Piezo Close() during find_devices failed on %s (handle %d) with code %d.",
+                            port,
+                            hdl,
+                            close_rc,
+                        )
+                else:
+                    logger.debug("Port %s is not a Piezo Controller. Open failed with code %d.", port, hdl)
 
         if not found_devices:
             logger.warning(
                 "Could not open any COM ports via the DLL. This could be a driver issue or a permissions problem."
             )
         else:
-            logger.info(f"Confirmed Piezo controllers on ports: {found_devices}")
+            logger.info("Confirmed Piezo controllers on ports: %s", found_devices)
 
         return found_devices
 
-    # The rest of the PiezoController class (connect, disconnect, get_voltage, etc.)
-    # remains exactly the same as in Version 4.
-    def connect(self, port: str, baud_rate: int = 115200, timeout: int = 3) -> None:
-        if self.is_connected():
-            self.disconnect()
+    def _close_handle_best_effort(self, handle: int, port: str) -> None:
+        """Close an already-opened handle during a failed connect() without masking the primary error."""
+        try:
+            close_rc = self._dll.Close(handle)
+        except Exception:
+            logger.exception("Piezo Close() raised while rolling back failed connect on %s (handle %d).", port, handle)
+            return
+        if close_rc != 0:
+            logger.error(
+                "Piezo Close() failed while rolling back failed connect on %s (handle %d) with code %d.",
+                port,
+                handle,
+                close_rc,
+            )
 
+    def connect(self, port: str, baud_rate: int = 115200, timeout: int = 3) -> None:
         # Physical qualification on COM3: the vendor DLL's first Open returned
         # -1 without List, but List -> Open returned handle 0 (success). Keep
         # startup discovery passive and prime *only* on explicit Connect.
         # Both GUI piezo actions may run on separate QThreadPool workers;
-        # serialize DLL initialization and handle acquisition across them.
+        # serialize DLL initialization, handle acquisition, and GetId verification.
         with PiezoController._dll_io_lock:
-            if PiezoController._primed_dll is not self._dll:
-                buffer = create_string_buffer(10240)
+            if self.is_connected():
+                self.disconnect()
+
+            cache_key = getattr(self, "_dll_path", None)
+            if PiezoController._primed_dlls.get(cache_key) is not self._dll:
+                buffer = create_string_buffer(_LIST_BUFFER_SIZE)
                 count = self._dll.List(buffer, len(buffer))
                 if count < 0:
                     raise PiezoConnectionError(f"Piezo DLL List failed before Connect with error code: {count}.")
-                PiezoController._primed_dll = self._dll
+                PiezoController._primed_dlls[cache_key] = self._dll
                 logger.info("Piezo DLL initialized by explicit Connect; List reported %d device(s).", count)
-            handle = self._dll.Open(port.encode("utf-8"), baud_rate, timeout)
 
-        if handle < 0:
-            raise PiezoConnectionError(f"Failed to connect to Piezo on {port}. DLL error code: {handle}.")
-        self.port = port
-        self.hdl = handle
-        logger.info("Successfully connected to Piezo on %s with handle %d", port, handle)
+            handle = self._dll.Open(port.encode("utf-8"), baud_rate, timeout)
+            if handle < 0:
+                raise PiezoConnectionError(f"Failed to connect to Piezo on {port}. DLL error code: {handle}.")
+
+            id_buffer = create_string_buffer(_ID_BUFFER_SIZE)
+            try:
+                id_rc = self._dll.GetId(handle, id_buffer)
+            except Exception as exc:
+                self._close_handle_best_effort(handle, port)
+                raise PiezoConnectionError(f"Piezo GetId verification failed on {port}: {exc}") from exc
+
+            if id_rc < 0:
+                self._close_handle_best_effort(handle, port)
+                raise PiezoConnectionError(f"Piezo GetId verification failed on {port} with DLL error code: {id_rc}.")
+
+            device_id = _decode_id_buffer(id_buffer)
+            if not device_id or not any(ch.isalnum() for ch in device_id):
+                self._close_handle_best_effort(handle, port)
+                raise PiezoConnectionError(
+                    f"Piezo GetId verification on {port} returned an invalid or empty device ID: {device_id!r}."
+                )
+
+            if "mdt" not in device_id.lower() and "thorlabs" not in device_id.lower():
+                logger.warning("Piezo GetId on %s returned unexpected identity string: %r", port, device_id)
+
+            self.port = port
+            self.hdl = handle
+            self.device_id = device_id
+            logger.info("Successfully connected to Piezo on %s with handle %d (ID: %s)", port, handle, device_id)
 
     def disconnect(self) -> None:
-        if self.hdl is not None:
-            logger.info("Disconnecting from Piezo on port %s...", self.port)
-            with PiezoController._dll_io_lock:
-                self._dll.Close(self.hdl)
-        self.hdl = None
-        self.port = None
+        with PiezoController._dll_io_lock:
+            hdl = self.hdl
+            port = self.port
+            if hdl is None:
+                self.port = None
+                self.device_id = None
+                return
+
+            logger.info("Disconnecting from Piezo on port %s...", port)
+            try:
+                rc = self._dll.Close(hdl)
+            finally:
+                self.hdl = None
+                self.port = None
+                self.device_id = None
+
+            if rc != 0:
+                logger.error("Piezo Close() failed on port %s (handle %d) with return code %d.", port, hdl, rc)
+                raise PiezoError(f"Failed to close Piezo on {port} (handle {hdl}). DLL error code: {rc}")
 
     def is_connected(self) -> bool:
         return self.hdl is not None
 
     def get_id(self) -> str:
-        if not self.is_connected():
-            raise PiezoConnectionError("Device not connected.")
-        buffer = create_string_buffer(256)
-        rc = self._dll.GetId(self.hdl, buffer)
-        if rc < 0:
-            raise PiezoError(f"GetId failed with code {rc}")
-        return buffer.value.decode("utf-8")
+        with PiezoController._dll_io_lock:
+            if not self.is_connected():
+                raise PiezoConnectionError("Device not connected.")
+            buffer = create_string_buffer(_ID_BUFFER_SIZE)
+            rc = self._dll.GetId(self.hdl, buffer)
+            if rc < 0:
+                raise PiezoError(f"GetId failed with code {rc}")
+            return _decode_id_buffer(buffer)
 
     def get_voltage(self, axis: str) -> float:
-        if not self.is_connected():
-            raise PiezoConnectionError("Not connected")
-        voltage = c_double(0)
-        func = getattr(self._dll, f"Get{axis.capitalize()}AxisVoltage")
-        rc = func(self.hdl, byref(voltage))
-        if rc < 0:
-            raise PiezoError(f"GetVoltage failed for axis {axis} with code {rc}")
-        return voltage.value
+        norm_axis = _validate_axis(axis)
+        with PiezoController._dll_io_lock:
+            if not self.is_connected():
+                raise PiezoConnectionError("Not connected")
+            voltage = c_double(0.0)
+            func = getattr(self._dll, f"Get{norm_axis.upper()}AxisVoltage")
+            rc = func(self.hdl, byref(voltage))
+            if rc < 0:
+                raise PiezoError(f"GetVoltage failed for axis {norm_axis} with code {rc}")
+            if not math.isfinite(voltage.value):
+                raise PiezoError(f"GetVoltage returned non-finite value {voltage.value!r} for axis {norm_axis}")
+            return float(voltage.value)
 
     def set_voltage(self, axis: str, voltage: float) -> None:
-        if not self.is_connected():
-            raise PiezoConnectionError("Not connected")
+        norm_axis = _validate_axis(axis)
+        voltage_f = _validate_finite_real(voltage, name=f"Voltage for axis '{norm_axis}'")
+        with PiezoController._dll_io_lock:
+            if not self.is_connected():
+                raise PiezoConnectionError("Not connected")
 
-        # --- NEW: Add robust voltage clamping ---
-        min_v = self.get_min_voltage(axis)
-        max_v = self.get_max_voltage(axis)
-        clamped_voltage = max(min_v, min(max_v, voltage))
+            min_v = self.get_min_voltage(norm_axis)
+            max_v = self.get_max_voltage(norm_axis)
+            if min_v > max_v:
+                raise PiezoError(f"Invalid voltage limits for axis {norm_axis}: [{min_v}, {max_v}]")
 
-        if abs(clamped_voltage - voltage) > 1e-9:  # Use a small tolerance for float comparison
-            logger.warning(
-                f"Voltage for axis {axis} out of range. Commanded: {voltage:.3f}V, Clamped to: {clamped_voltage:.3f}V"
-            )
-        # ----------------------------------------
+            clamped_voltage = max(min_v, min(max_v, voltage_f))
+            if abs(clamped_voltage - voltage_f) > 1e-9:
+                logger.warning(
+                    "Voltage for axis %s out of range. Commanded: %.3fV, Clamped to: %.3fV",
+                    norm_axis,
+                    voltage_f,
+                    clamped_voltage,
+                )
 
-        func = getattr(self._dll, f"Set{axis.capitalize()}AxisVoltage")
-        rc = func(self.hdl, c_double(clamped_voltage))  # Use the clamped value
-        if rc < 0:
-            raise PiezoError(f"SetVoltage failed for axis {axis} with code {rc}")
+            func = getattr(self._dll, f"Set{norm_axis.upper()}AxisVoltage")
+            rc = func(self.hdl, c_double(clamped_voltage))
+            if rc < 0:
+                raise PiezoError(f"SetVoltage failed for axis {norm_axis} with code {rc}")
 
     def move_nm(self, axis: str, distance_nm: float) -> None:
-        current_voltage = self.get_voltage(axis)
-        voltage_delta = distance_nm * self.VOLTS_PER_NM
-        new_voltage = current_voltage + voltage_delta
-        self.set_voltage(axis, new_voltage)
+        norm_axis = _validate_axis(axis)
+        distance_f = _validate_finite_real(distance_nm, name=f"Distance (nm) for axis '{norm_axis}'")
+        scale = getattr(self, "volts_per_nm", self.VOLTS_PER_NM)
+        with PiezoController._dll_io_lock:
+            current_voltage = self.get_voltage(norm_axis)
+            new_voltage = current_voltage + (distance_f * scale)
+            self.set_voltage(norm_axis, new_voltage)

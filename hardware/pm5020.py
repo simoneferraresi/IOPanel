@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import importlib.util
+import itertools
 import logging
 import os
+import re
 import shutil
 import sys
-import tempfile
 import threading
 import uuid
 from collections.abc import Callable
-from ctypes import byref, c_bool, c_double, c_float, c_uint16, c_uint32, create_string_buffer
+from ctypes import byref, c_double, c_float, c_uint16, c_uint32, create_string_buffer
 from pathlib import Path
 from threading import Event
 from typing import Any, Self, override
@@ -25,6 +27,7 @@ from hardware.pm5020_types import (
     PM5020State,
     PowerChannel,
     PowerReading,
+    coerce_power_channel,
 )
 
 logger = logging.getLogger("LabApp.PM5020")
@@ -33,6 +36,10 @@ logger = logging.getLogger("LabApp.PM5020")
 # physically validated with 330 PM5020 samples on 2026-10-21.
 _VERIFIED_PM5020_DLL_X64_SHA256 = "0e340f2abab40b15ad692d3b7621d5738ae40a571404fcaa986ae7860d4a08b8"
 _KNOWN_BROKEN_PM5020_DLL_X64_SHA256 = "fbbe8cc3ebea45a5a42b437413adf862e9becbdf0d4bb132e2b768eafa2a4fef"
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+# IVI/VISA visatype.h defines ViBoolean as 16-bit unsigned integer (VI_TRUE=1, VI_FALSE=0).
+ViBoolean = c_uint16
 
 
 class PM5020Error(RuntimeError):
@@ -67,18 +74,79 @@ def _file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _normalize_sha256(digest: str | None, *, field_name: str) -> str:
+    if not isinstance(digest, str) or not digest.strip():
+        raise PM5020DependencyError(
+            f"Physical PM5020 requires an explicitly configured {field_name} SHA-256 digest; "
+            "no physical PM5020 session was opened."
+        )
+    normalized = digest.strip().lower()
+    if _SHA256_HEX_RE.fullmatch(normalized) is None:
+        raise PM5020DependencyError(
+            f"Invalid {field_name} SHA-256 digest (expected 64 hexadecimal characters); "
+            "no physical PM5020 session was opened."
+        )
+    return normalized
+
+
+def _resolve_sdk_cache_root() -> Path:
+    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+    if not local_app_data:
+        raise PM5020DependencyError(
+            "LOCALAPPDATA is not set; refusing to stage Thorlabs PM5020 SDK files in a shared temporary directory."
+        )
+    base = Path(local_app_data).expanduser()
+    if not base.is_absolute():
+        raise PM5020DependencyError("LOCALAPPDATA must be an absolute path to stage Thorlabs PM5020 SDK files.")
+    return base / "IOPanel" / "pm5020-sdk"
+
+
+def _check_tlpmx_status(operation: str, status: object) -> None:
+    """Reject non-zero VISA/TLPMX status codes returned without raising."""
+    if status is None:
+        return
+    raw = getattr(status, "value", status)
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise TypeError(f"TLPMX.{operation} returned unexpected status {status!r}")
+    if raw != 0:
+        raise RuntimeError(f"TLPMX.{operation} returned non-zero status code {raw}")
+
+
+def _uint32_tick_delta(previous: int, current: int) -> int:
+    """Compute modular unsigned 32-bit delta from previous to current tick."""
+    return (current - previous) & 0xFFFFFFFF
+
+
+def _timestamps_strictly_increasing_u32(timestamps: tuple[int, ...]) -> bool:
+    """Validate forward tick monotonicity across unsigned 32-bit counter rollover."""
+    return all(0 < _uint32_tick_delta(old, new) < 0x80000000 for old, new in itertools.pairwise(timestamps))
+
+
 def _replace_staged_file(source: Path, target: Path, expected_hash: str) -> None:
-    if target.is_file() and _file_sha256(target) == expected_hash:
+    expected = _normalize_sha256(expected_hash, field_name=target.name)
+    if target.is_file() and hmac.compare_digest(_file_sha256(target), expected):
         return
     temporary = target.with_name(f"{target.name}.{uuid.uuid4().hex}.tmp")
     try:
         shutil.copyfile(source, temporary)
+        staged_hash = _file_sha256(temporary)
+        if not hmac.compare_digest(staged_hash, expected):
+            raise PM5020DependencyError(
+                f"Staged PM5020 SDK file {target.name} failed SHA-256 verification before activation "
+                f"(got {staged_hash}; expected {expected}). No physical PM5020 session was opened."
+            )
         os.replace(temporary, target)
     finally:
         temporary.unlink(missing_ok=True)
 
 
-def _load_thorlabs_factory(wrapper_path: Path | None, dll_path: Path | None) -> tuple[Callable[[], Any], Any | None]:
+def _load_thorlabs_factory(
+    wrapper_path: Path | None,
+    dll_path: Path | None,
+    *,
+    expected_wrapper_sha256: str | None = None,
+    expected_dll_sha256: str | None = None,
+) -> tuple[Callable[[], Any], Any | None]:
     """Load configured vendor files from a hash-validated, application-owned stage."""
     if wrapper_path is None or dll_path is None:
         raise PM5020DependencyError(
@@ -90,9 +158,12 @@ def _load_thorlabs_factory(wrapper_path: Path | None, dll_path: Path | None) -> 
     if not dll_path.is_file():
         raise PM5020DependencyError(f"Thorlabs native DLL was not found: {dll_path}")
 
-    wrapper_hash = _file_sha256(wrapper_path)
-    dll_hash = _file_sha256(dll_path)
-    cache_root = Path(os.environ.get("LOCALAPPDATA", tempfile.gettempdir())) / "IOPanel" / "pm5020-sdk"
+    wrapper_hash = _normalize_sha256(expected_wrapper_sha256, field_name="pm5020_wrapper_sha256")
+    dll_hash = _normalize_sha256(
+        expected_dll_sha256 if expected_dll_sha256 is not None else _VERIFIED_PM5020_DLL_X64_SHA256,
+        field_name="pm5020_dll_sha256",
+    )
+    cache_root = _resolve_sdk_cache_root()
     cache_dir = cache_root / f"{wrapper_hash[:16]}-{dll_hash[:16]}"
     try:
         cache_dir.mkdir(parents=True, exist_ok=True)
@@ -101,6 +172,16 @@ def _load_thorlabs_factory(wrapper_path: Path | None, dll_path: Path | None) -> 
         staged_dll = cache_dir / dll_name
         _replace_staged_file(wrapper_path, staged_wrapper, wrapper_hash)
         _replace_staged_file(dll_path, staged_dll, dll_hash)
+        if not hmac.compare_digest(_file_sha256(staged_wrapper), wrapper_hash):
+            raise PM5020DependencyError(
+                f"Staged Thorlabs wrapper {staged_wrapper} failed SHA-256 verification before import."
+            )
+        if not hmac.compare_digest(_file_sha256(staged_dll), dll_hash):
+            raise PM5020DependencyError(
+                f"Staged Thorlabs native DLL {staged_dll} failed SHA-256 verification before load."
+            )
+    except PM5020DependencyError:
+        raise
     except OSError as exc:
         raise PM5020DependencyError(f"Could not stage the Thorlabs SDK under {cache_dir}: {exc}") from exc
 
@@ -134,8 +215,13 @@ def _load_thorlabs_factory(wrapper_path: Path | None, dll_path: Path | None) -> 
     return factory, tuple(handles)
 
 
-def _require_verified_pm5020_sdk(dll_path: Path | None) -> None:
-    """Require the lab-verified native DLL before opening any physical PM5020 session.
+def _require_verified_pm5020_sdk(
+    dll_path: Path | None,
+    wrapper_path: Path | None = None,
+    *,
+    wrapper_sha256: str | None = None,
+) -> tuple[str, str]:
+    """Require the lab-verified native DLL and pinned Python wrapper before opening any physical PM5020 session.
 
     Simulated and explicitly injected fake drivers remain vendor-independent.
     """
@@ -143,17 +229,33 @@ def _require_verified_pm5020_sdk(dll_path: Path | None) -> None:
         raise PM5020DependencyError("Verified physical PM5020 connection currently requires 64-bit Python")
     if dll_path is None:
         raise PM5020DependencyError("Physical PM5020 requires an explicitly configured pm5020_dll_path")
+    if wrapper_path is None:
+        raise PM5020DependencyError("Physical PM5020 requires an explicitly configured pm5020_wrapper_path")
     try:
-        actual_sha = _file_sha256(dll_path)
+        actual_dll_sha = _file_sha256(dll_path)
     except OSError as exc:
         raise PM5020DependencyError(f"Cannot verify PM5020 native DLL at {dll_path}: {exc}") from exc
-    if actual_sha != _VERIFIED_PM5020_DLL_X64_SHA256:
-        condition = "known-broken" if actual_sha == _KNOWN_BROKEN_PM5020_DLL_X64_SHA256 else "unverified"
+    if not hmac.compare_digest(actual_dll_sha, _VERIFIED_PM5020_DLL_X64_SHA256):
+        condition = (
+            "known-broken" if hmac.compare_digest(actual_dll_sha, _KNOWN_BROKEN_PM5020_DLL_X64_SHA256) else "unverified"
+        )
         raise PM5020DependencyError(
             f"PM5020 {condition} native DLL for physical connection: {dll_path} "
-            f"(SHA-256 {actual_sha}); require lab-verified SHA-256 "
+            f"(SHA-256 {actual_dll_sha}); require lab-verified SHA-256 "
             f"{_VERIFIED_PM5020_DLL_X64_SHA256}. No physical PM5020 session was opened."
         )
+    expected_wrapper_sha = _normalize_sha256(wrapper_sha256, field_name="pm5020_wrapper_sha256")
+    try:
+        actual_wrapper_sha = _file_sha256(wrapper_path)
+    except OSError as exc:
+        raise PM5020DependencyError(f"Cannot verify PM5020 Python wrapper at {wrapper_path}: {exc}") from exc
+    if not hmac.compare_digest(actual_wrapper_sha, expected_wrapper_sha):
+        raise PM5020DependencyError(
+            f"PM5020 unverified Python wrapper for physical connection: {wrapper_path} "
+            f"(SHA-256 {actual_wrapper_sha}); require pinned pm5020_wrapper_sha256 "
+            f"{expected_wrapper_sha}. No physical PM5020 session was opened."
+        )
+    return expected_wrapper_sha, _VERIFIED_PM5020_DLL_X64_SHA256
 
 
 class TLPMXPM5020(AbstractPM5020):
@@ -171,10 +273,14 @@ class TLPMXPM5020(AbstractPM5020):
         *,
         wrapper_path: str | Path | None = None,
         dll_path: str | Path | None = None,
+        wrapper_sha256: str | None = None,
     ):
         self._driver_factory = driver_factory
         self._wrapper_path = Path(wrapper_path).expanduser() if wrapper_path else None
         self._dll_path = Path(dll_path).expanduser() if dll_path else None
+        self._wrapper_sha256 = (
+            wrapper_sha256.strip() if isinstance(wrapper_sha256, str) and wrapper_sha256.strip() else None
+        )
         self._dll_directory_handle: Any | None = None
         self._driver: Any | None = None
         self._state = PM5020State.DISCONNECTED
@@ -228,18 +334,27 @@ class TLPMXPM5020(AbstractPM5020):
                     raise PM5020DependencyError(
                         "Physical PM5020 requires explicitly configured pm5020_wrapper_path and pm5020_dll_path"
                     )
-                # Reject incompatible binaries before loading the SDK or opening VISA.
-                _require_verified_pm5020_sdk(self._dll_path)
+                # Reject incompatible or unpinned binaries/wrappers before loading the SDK or opening VISA.
+                verified_wrapper_sha, verified_dll_sha = _require_verified_pm5020_sdk(
+                    self._dll_path,
+                    self._wrapper_path,
+                    wrapper_sha256=self._wrapper_sha256,
+                )
                 try:
-                    factory, self._dll_directory_handle = _load_thorlabs_factory(self._wrapper_path, self._dll_path)
+                    factory, self._dll_directory_handle = _load_thorlabs_factory(
+                        self._wrapper_path,
+                        self._dll_path,
+                        expected_wrapper_sha256=verified_wrapper_sha,
+                        expected_dll_sha256=verified_dll_sha,
+                    )
                 except PM5020DependencyError:
                     raise
                 except (ImportError, AttributeError, OSError) as exc:
                     raise PM5020DependencyError(
-                        "Could not load the Thorlabs PM5020 SDK. Configure valid pm5020_wrapper_path and "
-                        "pm5020_dll_path values in config.ini, install the Thorlabs VISA runtime, and "
-                        "use a Python process with matching 32-bit or 64-bit architecture. "
-                        f"Details: {exc}"
+                        "Could not load the Thorlabs PM5020 SDK. Configure valid pm5020_wrapper_path, "
+                        "pm5020_wrapper_sha256, and pm5020_dll_path values in config.ini, install the "
+                        "Thorlabs VISA runtime, and use a Python process with matching 32-bit or 64-bit "
+                        f"architecture. Details: {exc}"
                     ) from exc
             else:
                 factory = self._driver_factory
@@ -247,12 +362,15 @@ class TLPMXPM5020(AbstractPM5020):
             driver = None
             try:
                 driver = factory()
-                driver.open(create_string_buffer(encoded_resource), c_bool(True), c_bool(False))
+                _check_tlpmx_status(
+                    "open",
+                    driver.open(create_string_buffer(encoded_resource), ViBoolean(1), ViBoolean(0)),
+                )
             except Exception as exc:
                 try:
                     if driver is not None:
                         try:
-                            driver.close()
+                            _check_tlpmx_status("close", driver.close())
                         except Exception:
                             logger.exception("Failed to close a PM5020 session after connection failure")
                 finally:
@@ -273,33 +391,60 @@ class TLPMXPM5020(AbstractPM5020):
 
     @override
     def configure_channel(self, channel: PowerChannel, config: ChannelConfig) -> None:
-        channel = PowerChannel(channel)
+        channel = coerce_power_channel(channel)
         with self._io_lock:
             driver = self._require_idle()
             try:
-                driver.setFreqMode(config.frequency_mode, c_uint16(channel.value))
-                driver.setPowerAutoRange(c_bool(config.auto_range), c_uint16(channel.value))
+                _check_tlpmx_status(
+                    "setFreqMode",
+                    driver.setFreqMode(c_uint16(config.frequency_mode), c_uint16(channel.value)),
+                )
+                _check_tlpmx_status(
+                    "setPowerAutoRange",
+                    driver.setPowerAutoRange(ViBoolean(1 if config.auto_range else 0), c_uint16(channel.value)),
+                )
                 if config.power_range_w is not None and not config.auto_range:
-                    driver.setPowerRange(c_double(config.power_range_w), c_uint16(channel.value))
+                    _check_tlpmx_status(
+                        "setPowerRange",
+                        driver.setPowerRange(c_double(config.power_range_w), c_uint16(channel.value)),
+                    )
                 if config.wavelength_nm is not None:
-                    driver.setWavelength(c_double(config.wavelength_nm), c_uint16(channel.value))
-                driver.setInputFilterState(c_bool(config.input_filter_enabled), c_uint16(channel.value))
+                    _check_tlpmx_status(
+                        "setWavelength",
+                        driver.setWavelength(c_double(config.wavelength_nm), c_uint16(channel.value)),
+                    )
+                _check_tlpmx_status(
+                    "setInputFilterState",
+                    driver.setInputFilterState(
+                        ViBoolean(1 if config.input_filter_enabled else 0),
+                        c_uint16(channel.value),
+                    ),
+                )
             except Exception as exc:
                 self._set_state(PM5020State.ERROR)
                 raise PM5020CommunicationError(f"Could not configure PM5020 channel {channel.value}: {exc}") from exc
 
     @override
     def read_power(self, channel: PowerChannel) -> PowerReading:
-        channel = PowerChannel(channel)
+        channel = coerce_power_channel(channel)
         with self._io_lock:
             driver = self._require_idle()
             power_w = c_double()
             try:
-                driver.measPower(byref(power_w), c_uint16(channel.value))
+                _check_tlpmx_status("measPower", driver.measPower(byref(power_w), c_uint16(channel.value)))
+                try:
+                    return PowerReading.now(channel, power_w.value)
+                except ValueError as exc:
+                    raise PM5020AcquisitionError(
+                        f"PM5020 channel {channel.value} returned a non-finite or invalid power reading "
+                        f"({power_w.value!r}): {exc}"
+                    ) from exc
+            except PM5020AcquisitionError:
+                self._set_state(PM5020State.ERROR)
+                raise
             except Exception as exc:
                 self._set_state(PM5020State.ERROR)
                 raise PM5020CommunicationError(f"Could not read PM5020 channel {channel.value}: {exc}") from exc
-            return PowerReading.now(channel, power_w.value)
 
     @override
     def configure_burst(self, config: BurstAcquisitionConfig) -> None:
@@ -309,12 +454,18 @@ class TLPMXPM5020(AbstractPM5020):
             driver = self._require_idle()
             try:
                 for channel in config.channels:
-                    driver.confBurstArrayMeasPowerChannel(c_uint16(channel.value))
-                driver.confBurstArrayMeasTrigger(
-                    c_uint32(config.trigger_source),
-                    c_uint32(config.initial_delay_counts),
-                    c_uint32(config.samples_per_trigger),
-                    c_uint32(config.averaging_count),
+                    _check_tlpmx_status(
+                        "confBurstArrayMeasPowerChannel",
+                        driver.confBurstArrayMeasPowerChannel(c_uint16(channel.value)),
+                    )
+                _check_tlpmx_status(
+                    "confBurstArrayMeasTrigger",
+                    driver.confBurstArrayMeasTrigger(
+                        c_uint32(config.trigger_source),
+                        c_uint32(config.initial_delay_counts),
+                        c_uint32(config.samples_per_trigger),
+                        c_uint32(config.averaging_count),
+                    ),
                 )
             except Exception as exc:
                 self._set_state(PM5020State.ERROR)
@@ -328,7 +479,7 @@ class TLPMXPM5020(AbstractPM5020):
             if self._burst_config is None:
                 raise PM5020StateError("Configure burst acquisition before arming it")
             try:
-                driver.startBurstArrayMeasurement()
+                _check_tlpmx_status("startBurstArrayMeasurement", driver.startBurstArrayMeasurement())
             except Exception as exc:
                 self._set_state(PM5020State.ERROR)
                 raise PM5020CommunicationError(f"Could not arm PM5020 burst acquisition: {exc}") from exc
@@ -363,7 +514,7 @@ class TLPMXPM5020(AbstractPM5020):
                 if cancel_event is not None and cancel_event.is_set():
                     raise PM5020Cancelled("PM5020 burst retrieval cancelled before sample-count query")
                 count = c_uint32()
-                driver.getBurstArraySamplesCount(byref(count))
+                _check_tlpmx_status("getBurstArraySamplesCount", driver.getBurstArraySamplesCount(byref(count)))
                 sample_count = count.value
                 if sample_count == 0:
                     raise PM5020AcquisitionError("PM5020 reported zero burst samples")
@@ -379,15 +530,21 @@ class TLPMXPM5020(AbstractPM5020):
                 time_buffer = (c_uint32 * sample_count)()
                 ch1_buffer = (c_float * sample_count)()
                 ch2_buffer = (c_float * sample_count)()
-                driver.getBurstArraySamples(
-                    c_uint32(0),
-                    c_uint32(sample_count),
-                    time_buffer,
-                    ch1_buffer,
-                    ch2_buffer,
+                _check_tlpmx_status(
+                    "getBurstArraySamples",
+                    driver.getBurstArraySamples(
+                        c_uint32(0),
+                        c_uint32(sample_count),
+                        time_buffer,
+                        ch1_buffer,
+                        ch2_buffer,
+                    ),
                 )
-                result = BurstPowerData(tuple(time_buffer), tuple(ch1_buffer), tuple(ch2_buffer))
-                if any(new <= old for old, new in zip(result.timestamps_ticks, result.timestamps_ticks[1:])):
+                try:
+                    result = BurstPowerData(tuple(time_buffer), tuple(ch1_buffer), tuple(ch2_buffer))
+                except ValueError as exc:
+                    raise PM5020AcquisitionError(f"PM5020 returned invalid burst data: {exc}") from exc
+                if not _timestamps_strictly_increasing_u32(result.timestamps_ticks):
                     raise PM5020AcquisitionError(
                         "PM5020 burst timestamps are repeated or non-increasing; "
                         "possible outdated Thorlabs native DLL or invalid capture. "
@@ -406,18 +563,35 @@ class TLPMXPM5020(AbstractPM5020):
     @override
     def close(self) -> None:
         with self._io_lock:
-            driver, self._driver = self._driver, None
-            self._set_state(PM5020State.DISCONNECTED)
-            self._burst_config = None
-            self.resource_name = None
+            driver = self._driver
+            if driver is None:
+                self._burst_config = None
+                self.resource_name = None
+                self._set_state(PM5020State.DISCONNECTED)
+                self._release_dll_directory_handles()
+                return
             try:
-                if driver is not None:
-                    driver.close()
+                _check_tlpmx_status("close", driver.close())
             except Exception as exc:
+                self._set_state(PM5020State.ERROR)
                 logger.exception("Failed to close PM5020 session")
                 raise PM5020CommunicationError(f"Failed to close PM5020 session: {exc}") from exc
-            finally:
-                self._release_dll_directory_handles()
+            self._driver = None
+            self._burst_config = None
+            self.resource_name = None
+            self._set_state(PM5020State.DISCONNECTED)
+            self._release_dll_directory_handles()
+
+    def discard_after_operator_recovery(self, *, operator_confirmed: bool = False) -> None:
+        """Release a permanently uncloseable handle ONLY after explicit operator recovery confirmation."""
+        if operator_confirmed is not True:
+            raise PM5020StateError("Explicit operator recovery confirmation is required to discard an unclosed handle")
+        with self._io_lock:
+            self._driver = None
+            self._burst_config = None
+            self.resource_name = None
+            self._set_state(PM5020State.DISCONNECTED)
+            self._release_dll_directory_handles()
 
     def _require_idle(self) -> Any:
         if self._driver is None:

@@ -18,6 +18,7 @@ from hardware.pm5020_types import (
     PM5020State,
     PowerChannel,
     PowerReading,
+    coerce_power_channel,
 )
 
 logger = logging.getLogger("LabApp.DummyPM5020")
@@ -37,12 +38,13 @@ class DummyPM5020(AbstractPM5020):
         if burst_sample_count < 0:
             raise ValueError("burst_sample_count must be non-negative")
         levels = {PowerChannel.CH1: 0.01, PowerChannel.CH2: 8e-7} if power_levels_w is None else power_levels_w
-        self._power_levels = {PowerChannel(channel): float(value) for channel, value in levels.items()}
+        self._power_levels = {coerce_power_channel(channel): float(value) for channel, value in levels.items()}
         if any(not math.isfinite(value) for value in self._power_levels.values()):
             raise ValueError("simulated power levels must be finite watts values")
-        self._available_channels = set(
-            (PowerChannel.CH1, PowerChannel.CH2) if available_channels is None else available_channels
-        )
+        self._available_channels = {
+            coerce_power_channel(channel)
+            for channel in ((PowerChannel.CH1, PowerChannel.CH2) if available_channels is None else available_channels)
+        }
         self._burst_sample_count = burst_sample_count
         self._fail_operations = set(fail_operations or ())
         self._connected = False
@@ -82,7 +84,7 @@ class DummyPM5020(AbstractPM5020):
 
     @override
     def configure_channel(self, channel: PowerChannel, config: ChannelConfig) -> None:
-        channel = PowerChannel(channel)
+        channel = coerce_power_channel(channel)
         with self._io_lock:
             self._require_idle()
             try:
@@ -95,7 +97,7 @@ class DummyPM5020(AbstractPM5020):
 
     @override
     def read_power(self, channel: PowerChannel) -> PowerReading:
-        channel = PowerChannel(channel)
+        channel = coerce_power_channel(channel)
         with self._io_lock:
             self._require_idle()
             try:
@@ -110,7 +112,7 @@ class DummyPM5020(AbstractPM5020):
 
     def set_power_level(self, channel: PowerChannel, power_w: float) -> None:
         """Change a simulated optical input level, in watts."""
-        channel = PowerChannel(channel)
+        channel = coerce_power_channel(channel)
         value = float(power_w)
         if not math.isfinite(value):
             raise ValueError("power_w must be finite")

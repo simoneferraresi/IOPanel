@@ -108,6 +108,7 @@ class MatlabEngineManager(QObject):
         self._retire_engine_requested = False
         self._restart_requested = False
         self._shutdown_complete = False
+        self._shutdown_failure_reported = False
         self._disposal_timer = QTimer(self)
         self._disposal_timer.setInterval(poll_interval_ms)
         self._disposal_timer.timeout.connect(self._poll_disposals)
@@ -353,7 +354,9 @@ class MatlabEngineManager(QObject):
         self._restart_requested = False
         if self._shutdown:
             self._set_state(MatlabEngineState.SHUTDOWN_FAILED)
-            self.shutdown_failed.emit(error)
+            if not self._shutdown_failure_reported:
+                self._shutdown_failure_reported = True
+                self.shutdown_failed.emit(error)
         else:
             self._set_state(MatlabEngineState.FAILED)
             self.startup_failed.emit(f"Could not retire the previous MATLAB Engine: {error}")
@@ -363,6 +366,11 @@ class MatlabEngineManager(QObject):
             return
         if self._failed_disposals:
             self._set_state(MatlabEngineState.SHUTDOWN_FAILED)
+            if not self._shutdown_failure_reported:
+                self._shutdown_failure_reported = True
+                last_error = getattr(self._failed_disposals[-1], "error", None)
+                message = str(last_error) if last_error else "Previous MATLAB Engine disposal failed."
+                self.shutdown_failed.emit(message)
             return
         if self._engine_users or self._disposals or self._engine is not None or self._future is not None:
             return

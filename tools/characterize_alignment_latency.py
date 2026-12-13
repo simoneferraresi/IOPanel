@@ -162,11 +162,12 @@ def characterize(width: int, height: int, samples: int, settling_ms: int = 3) ->
         raise AssertionError("Power grid values or X/Y orientation changed")
     if dll.voltage["x"] != 5 or dll.voltage["y"] != 5:
         raise AssertionError("Mapping did not restore the stage's initial position")
-    if meter.laser_states != [1, 0] or len(progress) != width * height:
+    points = width * height
+    expected_progress = len({int(100 * k / points) for k in range(1, points + 1)})
+    if meter.laser_states != [1, 0] or len(progress) != expected_progress:
         raise AssertionError("Mapping lifecycle or progress notifications changed")
 
-    points = width * height
-    expected_dll_calls = 6 * points + 18
+    expected_dll_calls = 6 * points + 12
     expected_reads = points * samples
     expected_wait_ms = 200 + points * settling_ms + (20 * expected_reads if samples > 1 else 0)
     observed_calls = sum(dll.calls.values())

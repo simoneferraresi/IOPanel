@@ -128,6 +128,10 @@ class InstrumentsConfig(BaseModel):
         description="USB/VISA resource name used by an operator-requested physical PM5020 connection.",
     )
     pm5020_wrapper_path: str = Field(default="", description="Optional path to the Thorlabs TLPMX.py wrapper.")
+    pm5020_wrapper_sha256: str = Field(
+        default="",
+        description="Expected 64-character hex SHA-256 digest of the configured Thorlabs TLPMX.py wrapper.",
+    )
     pm5020_dll_path: str = Field(default="", description="Optional path to the matching native Thorlabs TLPMX DLL.")
     edfa_backend: Literal["simulation", "physical"] = Field(
         default="simulation", description="EDFA communication profile; never automatically connects."
@@ -143,6 +147,14 @@ class InstrumentsConfig(BaseModel):
     @classmethod
     def _validate_numeric_inputs(cls, value: object) -> object:
         return _reject_bool_and_underscore_numeric(value)
+
+    @field_validator("pm5020_wrapper_sha256")
+    @classmethod
+    def validate_pm5020_wrapper_sha256(cls, digest: str) -> str:
+        normalized = digest.strip().lower()
+        if normalized and re.fullmatch(r"[0-9a-f]{64}", normalized) is None:
+            raise ValueError("pm5020_wrapper_sha256 must be a 64-character hexadecimal SHA-256 digest")
+        return normalized
 
     @field_validator("edfa_gpib_resource_name")
     @classmethod

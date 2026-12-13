@@ -1,7 +1,8 @@
 import logging
 import threading
+from typing import override
 
-from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, Signal
+from PySide6.QtCore import Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QCloseEvent, QIcon
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -17,8 +18,30 @@ from PySide6.QtWidgets import (
 )
 
 from hardware.camera import VIMBA_AVAILABLE, VimbaCam
+from logic.task_runner import BaseWorker, TaskRunner
 
 logger = logging.getLogger("LabApp.DiscoveryDialog")
+
+
+class _CameraDiscoveryWorker(BaseWorker):
+    """Run Vimba camera listing on a dedicated TaskRunner QThread."""
+
+    updated = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, cancel_event: threading.Event, parent=None) -> None:
+        super().__init__(parent)
+        self.cancel_event = cancel_event
+
+    @override
+    @Slot()
+    def run(self) -> None:
+        try:
+            VimbaCam.list_cameras(on_update=self.updated.emit, cancel_event=self.cancel_event)
+        except Exception as exc:  # noqa: BLE001 - report unexpected worker errors in the dialog.
+            self.failed.emit(str(exc))
+        finally:
+            self.finished.emit()
 
 
 class CameraDiscoveryDialog(QDialog):
@@ -26,10 +49,15 @@ class CameraDiscoveryDialog(QDialog):
     A dialog that discovers and displays all available Vimba cameras.
     """
 
+    discovery_finished = Signal()
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self._discovery_cancel_event = threading.Event()
-        self._discovery_task: _CameraDiscoveryTask | None = None
+        self._discovery_runner: TaskRunner | None = None
+        self._closing = False
+        self._pending_done_result: int | None = None
+        self._pending_close = False
         self.setWindowTitle("Camera Discovery")
         self.setMinimumSize(600, 300)
 
@@ -76,28 +104,45 @@ class CameraDiscoveryDialog(QDialog):
         # Initial population of the table
         self.populate_table()
 
-    def populate_table(self):
+    @property
+    def discovery_active(self) -> bool:
+        return self._discovery_runner is not None
+
+    @Slot()
+    def populate_table(self) -> None:
         """
-        Starts camera discovery in the global worker pool so GigE settling does
-        not block the dialog's GUI thread.
+        Starts camera discovery on a managed TaskRunner thread so GigE settling
+        does not block the GUI thread and worker QObjects retire on the GUI thread.
         """
+        parent = self.parentWidget()
+        if getattr(parent, "_shutdown_requested", False) or getattr(parent, "_hardware_cleanup_complete", False):
+            self._closing = True
+            self.refresh_button.setEnabled(False)
+            return
+        if self._closing or self._discovery_runner is not None:
+            return
         self.table.setRowCount(0)  # Clear existing rows
         self.refresh_button.setEnabled(False)
         self.setCursor(Qt.CursorShape.WaitCursor)
         if not VIMBA_AVAILABLE:
-            self._show_message("Vimba driver unavailable. Install the camera extra and Allied Vision SDK.")
+            self._show_message("Vimba driver unavailable. Install the lab dependencies and Allied Vision Vimba X SDK.")
             self._finish_discovery()
             return
 
         self._discovery_cancel_event.clear()
-        task = _CameraDiscoveryTask(self._discovery_cancel_event)
-        task.signals.updated.connect(self._show_cameras)
-        task.signals.failed.connect(self._show_error)
-        task.signals.finished.connect(self._finish_discovery)
-        self._discovery_task = task
-        QThreadPool.globalInstance().start(task)
+        worker = _CameraDiscoveryWorker(self._discovery_cancel_event)
+        runner = TaskRunner(worker)
+        runner.worker_thread.setObjectName("CameraDiscovery")
+        worker.updated.connect(self._show_cameras, Qt.ConnectionType.QueuedConnection)
+        worker.failed.connect(self._show_error, Qt.ConnectionType.QueuedConnection)
+        runner.stopped.connect(self._on_discovery_runner_stopped)
+        self._discovery_runner = runner
+        runner.start()
 
-    def _show_cameras(self, cameras_info):
+    @Slot(object)
+    def _show_cameras(self, cameras_info) -> None:
+        if self._closing:
+            return
         if not cameras_info:
             self._show_message("No Vimba cameras found on this system.")
             return
@@ -119,43 +164,74 @@ class CameraDiscoveryDialog(QDialog):
         self.table.resizeColumnsToContents()
         self.table.horizontalHeader().setStretchLastSection(True)
 
-    def _show_message(self, message: str):
+    def _show_message(self, message: str) -> None:
         self.table.setRowCount(1)
         item = QTableWidgetItem(message)
         item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
         self.table.setItem(0, 0, item)
         self.table.setSpan(0, 0, 1, 4)
 
-    def _show_error(self, error: str):
+    @Slot(str)
+    def _show_error(self, error: str) -> None:
+        if self._closing:
+            return
         logger.error("Error during camera discovery: %s", error)
         self._show_message(f"Camera discovery failed: {error}")
 
-    def _finish_discovery(self):
-        self.refresh_button.setEnabled(True)
+    def _finish_discovery(self) -> None:
         self.unsetCursor()
-        self._discovery_task = None
+        self._discovery_runner = None
+        if not self._closing:
+            self.refresh_button.setEnabled(True)
+        self.discovery_finished.emit()
 
-    def closeEvent(self, event: QCloseEvent):
+    @Slot()
+    def _on_discovery_runner_stopped(self) -> None:
+        self._finish_discovery()
+        if self._pending_done_result is not None:
+            result = self._pending_done_result
+            self._pending_done_result = None
+            self._pending_close = False
+            super().done(result)
+        elif self._pending_close:
+            self._pending_close = False
+            QTimer.singleShot(0, self, self.close)
+
+    def request_shutdown(self) -> None:
+        """Cancel active discovery and close once the worker thread has retired."""
+        self._closing = True
         self._discovery_cancel_event.set()
+        self.refresh_button.setEnabled(False)
+        if self.discovery_active:
+            self._pending_done_result = QDialog.DialogCode.Rejected
+            self._pending_close = True
+            return
+        if self.isVisible():
+            super().done(QDialog.DialogCode.Rejected)
+
+    @override
+    def reject(self) -> None:
+        self.done(QDialog.DialogCode.Rejected)
+
+    @override
+    def done(self, result: int) -> None:
+        self._closing = True
+        self._discovery_cancel_event.set()
+        self.refresh_button.setEnabled(False)
+        if self.discovery_active:
+            self._pending_done_result = result
+            self._show_message("Cancelling camera discovery…")
+            return
+        super().done(result)
+
+    @override
+    def closeEvent(self, event: QCloseEvent) -> None:
+        self._closing = True
+        self._discovery_cancel_event.set()
+        self.refresh_button.setEnabled(False)
+        if self.discovery_active:
+            self._pending_close = True
+            self._show_message("Cancelling camera discovery…")
+            event.ignore()
+            return
         super().closeEvent(event)
-
-
-class _DiscoverySignals(QObject):
-    updated = Signal(object)
-    failed = Signal(str)
-    finished = Signal()
-
-
-class _CameraDiscoveryTask(QRunnable):
-    def __init__(self, cancel_event: threading.Event):
-        super().__init__()
-        self.cancel_event = cancel_event
-        self.signals = _DiscoverySignals()
-
-    def run(self):
-        try:
-            VimbaCam.list_cameras(on_update=self.signals.updated.emit, cancel_event=self.cancel_event)
-        except Exception as exc:  # noqa: BLE001 - report unexpected worker errors in the dialog.
-            self.signals.failed.emit(str(exc))
-        finally:
-            self.signals.finished.emit()

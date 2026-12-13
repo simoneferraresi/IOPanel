@@ -87,6 +87,11 @@ def _reset_ct400_window(w, *, backend: str = "simulation", input_port: int = 3) 
     if w._alignment_tab is not None:
         a = w._alignment_tab
         a._active_mode, a._ct400_operation_state = None, "IDLE"
+        a._shutdown_requested = False
+        a._shutdown_complete_emitted = False
+        a._close_pending = False
+        a._safety_quarantined = False
+        a._last_safety_issue = None
         a.clear_hardware()
         a.input_port_combo.setCurrentIndex(0)
     w._update_ct400_visuals(CT400Status.UNKNOWN, "Initializing...")

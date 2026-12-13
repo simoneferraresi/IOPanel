@@ -273,13 +273,21 @@ class EDFAReadOnlyPanel(QWidget):
     def shutdown_finished(self) -> bool:
         return self._shutdown_complete or not self._thread_started
 
+    def _is_shutting_down(self) -> bool:
+        if self._shutdown_requested or self._shutdown_complete:
+            return True
+        top_window = self.window()
+        return bool(
+            top_window is not None and top_window is not self and getattr(top_window, "_shutdown_requested", False)
+        )
+
     def _ensure_worker_started(self) -> None:
-        if not self._thread_started and not self._shutdown_requested:
+        if not self._thread_started and not self._is_shutting_down():
             self._thread_started = True
             self.task.start()
 
     def request_connect(self) -> None:
-        if self._shutdown_requested or self._operation_pending or self._backend_state is not EDFAState.DISCONNECTED:
+        if self._is_shutting_down() or self._operation_pending or self._backend_state is not EDFAState.DISCONNECTED:
             return
         if self.backend_mode == "physical":
             if not self.resource_name:
@@ -295,6 +303,9 @@ class EDFAReadOnlyPanel(QWidget):
                 QMessageBox.StandardButton.No,
             )
             if result != QMessageBox.StandardButton.Yes:
+                return
+            if self._is_shutting_down() or self._operation_pending or self._backend_state is not EDFAState.DISCONNECTED:
+                logger.info("Aborting EDFA connect after confirmation because shutdown or state change occurred.")
                 return
         self._operation_pending = True
         self._connect_started = False
@@ -316,7 +327,7 @@ class EDFAReadOnlyPanel(QWidget):
         )
 
     def request_disconnect(self) -> None:
-        if self._shutdown_requested or self._operation_pending or self._backend_state is EDFAState.DISCONNECTED:
+        if self._is_shutting_down() or self._operation_pending or self._backend_state is EDFAState.DISCONNECTED:
             return
         self._operation_pending = True
         self._monitoring = False
@@ -328,13 +339,13 @@ class EDFAReadOnlyPanel(QWidget):
         self.disconnect_requested.emit()
 
     def request_read(self) -> None:
-        if self._shutdown_requested or self._operation_pending or self._backend_state is not EDFAState.IDLE:
+        if self._is_shutting_down() or self._operation_pending or self._backend_state is not EDFAState.IDLE:
             return
         self.read_requested.emit()
 
     def request_configuration(self) -> None:
         if (
-            self._shutdown_requested
+            self._is_shutting_down()
             or self._operation_pending
             or self._backend_state is not EDFAState.IDLE
             or self._monitoring
@@ -353,6 +364,17 @@ class EDFAReadOnlyPanel(QWidget):
                 QMessageBox.StandardButton.No,
             )
             if result != QMessageBox.StandardButton.Yes:
+                return
+            if (
+                self._is_shutting_down()
+                or self._operation_pending
+                or self._backend_state is not EDFAState.IDLE
+                or self._monitoring
+                or self._configuration_pending
+            ):
+                logger.info(
+                    "Aborting EDFA extended configuration read after confirmation because shutdown or state change occurred."
+                )
                 return
         self._configuration_pending = True
         self._update_controls()
@@ -567,8 +589,8 @@ class EDFAReadOnlyPanel(QWidget):
 
     @override
     def closeEvent(self, event: QCloseEvent) -> None:
+        self.request_shutdown()
         if not self.shutdown_finished:
-            self.request_shutdown()
             event.ignore()
             return
         super().closeEvent(event)

@@ -6,6 +6,35 @@ import math
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum, IntEnum, auto
+from numbers import Integral, Real
+
+
+def _reject_bool_int(value: object, *, message: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, Integral):
+        raise TypeError(message)
+    return int(value)
+
+
+def _reject_bool_float(value: object, *, message: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, Real):
+        raise TypeError(message)
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError(message)
+    return result
+
+
+def coerce_power_channel(value: object) -> PowerChannel:
+    if isinstance(value, bool) or getattr(getattr(value, "dtype", None), "kind", None) == "b":
+        raise TypeError("channel must be a PowerChannel or integer, not bool")
+    if isinstance(value, PowerChannel):
+        return value
+    if isinstance(value, Integral):
+        return PowerChannel(int(value))
+    raise ValueError(f"{value!r} is not a valid PowerChannel")
+
+
+_coerce_channel = coerce_power_channel
 
 
 class PowerChannel(IntEnum):
@@ -34,13 +63,27 @@ class ChannelConfig:
     input_filter_enabled: bool = False
 
     def __post_init__(self) -> None:
-        if self.wavelength_nm is not None and (not math.isfinite(self.wavelength_nm) or self.wavelength_nm <= 0):
-            raise ValueError("wavelength_nm must be a positive finite value")
-        if self.power_range_w is not None and (not math.isfinite(self.power_range_w) or self.power_range_w <= 0):
-            raise ValueError("power_range_w must be a positive finite value")
+        if self.wavelength_nm is not None:
+            wavelength = _reject_bool_float(
+                self.wavelength_nm,
+                message="wavelength_nm must be a positive finite value",
+            )
+            if wavelength <= 0:
+                raise ValueError("wavelength_nm must be a positive finite value")
+        if self.power_range_w is not None:
+            power_range = _reject_bool_float(
+                self.power_range_w,
+                message="power_range_w must be a positive finite value",
+            )
+            if power_range <= 0:
+                raise ValueError("power_range_w must be a positive finite value")
         if not self.auto_range and self.power_range_w is None:
             raise ValueError("power_range_w is required when auto_range is disabled")
-        if self.frequency_mode != 0:
+        freq_mode = _reject_bool_int(
+            self.frequency_mode,
+            message="Only the notebook-verified CW frequency mode (0) is supported",
+        )
+        if freq_mode != 0:
             raise ValueError("Only the notebook-verified CW frequency mode (0) is supported")
 
 
@@ -57,21 +100,45 @@ class BurstAcquisitionConfig:
     chunk_size: int = 100
 
     def __post_init__(self) -> None:
-        channels = tuple(PowerChannel(channel) for channel in self.channels)
+        channels = tuple(_coerce_channel(channel) for channel in self.channels)
         if not channels or len(set(channels)) != len(channels):
             raise ValueError("channels must contain one or more distinct PM5020 channels")
         object.__setattr__(self, "channels", channels)
-        if not 0 <= self.trigger_source <= 0xFFFFFFFF:
+        trigger_source = _reject_bool_int(
+            self.trigger_source,
+            message="trigger_source must fit an unsigned 32-bit value",
+        )
+        if not 0 <= trigger_source <= 0xFFFFFFFF:
             raise ValueError("trigger_source must fit an unsigned 32-bit value")
-        if not 0 <= self.initial_delay_counts <= 0xFFFFFFFF:
+        initial_delay_counts = _reject_bool_int(
+            self.initial_delay_counts,
+            message="initial_delay_counts must fit an unsigned 32-bit value",
+        )
+        if not 0 <= initial_delay_counts <= 0xFFFFFFFF:
             raise ValueError("initial_delay_counts must fit an unsigned 32-bit value")
-        if not 1 <= self.samples_per_trigger <= 0xFFFFFFFF:
+        samples_per_trigger = _reject_bool_int(
+            self.samples_per_trigger,
+            message="samples_per_trigger must be a positive unsigned 32-bit value",
+        )
+        if not 1 <= samples_per_trigger <= 0xFFFFFFFF:
             raise ValueError("samples_per_trigger must be a positive unsigned 32-bit value")
-        if not 1 <= self.averaging_count <= 0xFFFFFFFF:
+        averaging_count = _reject_bool_int(
+            self.averaging_count,
+            message="averaging_count must be a positive unsigned 32-bit value",
+        )
+        if not 1 <= averaging_count <= 0xFFFFFFFF:
             raise ValueError("averaging_count must be a positive unsigned 32-bit value")
-        if not 1 <= self.max_samples <= 15_000:
+        max_samples = _reject_bool_int(
+            self.max_samples,
+            message="max_samples must be between 1 and the notebook capacity of 15000",
+        )
+        if not 1 <= max_samples <= 15_000:
             raise ValueError("max_samples must be between 1 and the notebook capacity of 15000")
-        if not 1 <= self.chunk_size <= self.max_samples:
+        chunk_size = _reject_bool_int(
+            self.chunk_size,
+            message="chunk_size must be between 1 and max_samples",
+        )
+        if not 1 <= chunk_size <= max_samples:
             raise ValueError("chunk_size must be between 1 and max_samples")
 
 
@@ -82,15 +149,16 @@ class PowerReading:
     acquired_at_utc: datetime
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "channel", PowerChannel(self.channel))
-        if not math.isfinite(self.power_w):
-            raise ValueError("power_w must be finite")
+        object.__setattr__(self, "channel", _coerce_channel(self.channel))
+        power = _reject_bool_float(self.power_w, message="power_w must be finite")
+        object.__setattr__(self, "power_w", power)
         if self.acquired_at_utc.tzinfo is None:
             raise ValueError("acquired_at_utc must be timezone-aware")
 
     @classmethod
     def now(cls, channel: PowerChannel, power_w: float) -> PowerReading:
-        return cls(channel, float(power_w), datetime.now(UTC))
+        validated_power = _reject_bool_float(power_w, message="power_w must be finite")
+        return cls(_coerce_channel(channel), validated_power, datetime.now(UTC))
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,17 +174,24 @@ class BurstPowerData:
     power_ch2_w: tuple[float, ...]
 
     def __post_init__(self) -> None:
-        times = tuple(int(value) for value in self.timestamps_ticks)
-        ch1 = tuple(float(value) for value in self.power_ch1_w)
-        ch2 = tuple(float(value) for value in self.power_ch2_w)
+        times = tuple(
+            _reject_bool_int(value, message="timestamps must fit unsigned 32-bit values")
+            for value in self.timestamps_ticks
+        )
+        ch1 = tuple(
+            _reject_bool_float(value, message="burst powers must be finite values in watts")
+            for value in self.power_ch1_w
+        )
+        ch2 = tuple(
+            _reject_bool_float(value, message="burst powers must be finite values in watts")
+            for value in self.power_ch2_w
+        )
         if not times:
             raise ValueError("burst data must contain at least one sample")
         if len(times) != len(ch1) or len(times) != len(ch2):
             raise ValueError("timestamp and channel sample counts must match")
         if any(value < 0 or value > 0xFFFFFFFF for value in times):
             raise ValueError("timestamps must fit unsigned 32-bit values")
-        if any(not math.isfinite(value) for value in (*ch1, *ch2)):
-            raise ValueError("burst powers must be finite values in watts")
         object.__setattr__(self, "timestamps_ticks", times)
         object.__setattr__(self, "power_ch1_w", ch1)
         object.__setattr__(self, "power_ch2_w", ch2)
