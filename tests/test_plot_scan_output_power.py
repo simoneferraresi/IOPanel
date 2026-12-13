@@ -158,8 +158,11 @@ def test_missing_or_nonfinite_output_power_is_safe_and_does_not_mutate_acquisiti
     w.set_measurement(data)
     w.output_power_btn.click()
     assert w.output_power_curve is not None
-    _EQ(w.output_power_curve.xData, [1550.1])
-    _EQ(w.output_power_curve.yData, [0.5])
+    assert w.output_power_curve.opts["connect"] == "finite"
+    assert w.output_power_axis.autoSIPrefix is False
+    finite_mask = np.isfinite(w.output_power_curve.xData) & np.isfinite(w.output_power_curve.yData)
+    _EQ(w.output_power_curve.xData[finite_mask], [1550.1])
+    _EQ(w.output_power_curve.yData[finite_mask], [0.5])
     assert "Laser output: n/a" in _cursor(w, 1550.0) and "Laser output: 0.50 dBm" in _cursor(w, 1550.1)
     assert np.isnan(data.laser_output_power_dbm[0]) and np.isposinf(data.laser_output_power_dbm[2])
     w.set_measurement(_scan(values=(np.nan, np.inf, -np.inf)))

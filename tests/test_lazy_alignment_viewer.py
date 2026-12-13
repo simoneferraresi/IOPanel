@@ -282,3 +282,24 @@ def test_real_viewer_restored_map_title_survives_failure_then_retry(qtbot, tmp_p
     assert (w3d.x_label.text, w3d.y_label.text, w3d.z_label.text) == ("X (\u00b5m)", "Y (\u00b5m)", "Power (a.u.)")
     assert panel.colorbar_widget.min_label.text() == "0.000 mW" and panel.colorbar_widget.max_label.text() == "3.000 mW"
     window.close()
+
+
+def test_alignment_panel_cleanup_and_close_event_call_plot3d_cleanup(qtbot):
+    """W2-09: AlignmentPanel.cleanup() and closeEvent() must release the 3D viewer via cleanup()."""
+    cleanup_calls = 0
+
+    class _TrackedPlot3D(QWidget):
+        def cleanup(self) -> None:
+            nonlocal cleanup_calls
+            cleanup_calls += 1
+
+    panel = AlignmentPanel(None, None, None)
+    qtbot.addWidget(panel)
+    fake_viewer = _TrackedPlot3D(panel._plot_host)
+    panel._plot3d_widget = fake_viewer
+
+    assert panel.cleanup() is True
+    assert cleanup_calls == 1
+
+    assert panel.close() is True
+    assert cleanup_calls == 2

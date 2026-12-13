@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
 
 import numpy as np
@@ -9,28 +10,47 @@ from logic.scan_export import CSV_COLUMNS, SCAN_EXPORT_SCHEMA_VERSION, build_sca
 from tests.pure_helpers import make_scan_measurement
 
 
-def _measurement(detectors, rows, *, completed_at=None, final_pout=-20.0):
-    return make_scan_measurement(
-        [1510.0, 1515.0, 1520.0],
+def _measurement(
+    detectors,
+    rows,
+    *,
+    completed_at=None,
+    final_pout=-20.0,
+    requested_speed_nm_s="7",
+    configured_speed_nm_s=None,
+    backend="hardware.dummy_ct400.DummyCT400",
+    wavelengths=None,
+    detector_unit=None,
+    laser_output_power_dbm=None,
+):
+    wl = np.array([1510.0, 1515.0, 1520.0]) if wavelengths is None else np.asarray(wavelengths, dtype=float)
+    base = make_scan_measurement(
+        wl,
         rows,
         detectors,
         final_pout=final_pout,
-        backend="hardware.dummy_ct400.DummyCT400",
+        laser_output_power_dbm=laser_output_power_dbm,
+        backend=backend,
         completed_at_utc=completed_at or datetime(2026, 9, 29, 12, 34, 56, tzinfo=UTC),
+        speed_nm_s=requested_speed_nm_s,
     )
+    return replace(base, detector_unit=detector_unit, configured_speed_nm_s=configured_speed_nm_s)
 
 
 def test_schema_v2_maps_noncontiguous_acquisition_order_by_detector_identity():
     payload = build_scan_export_v2(_measurement((Detector.DE_3, Detector.DE_1), [[30, 31, 32], [10, 11, 12]]))
     assert payload.csv_header.endswith("# " + ", ".join(CSV_COLUMNS))
-    for col, mat_key, expected in (
-        (1, "transfer_function_det_1_dB", [10, 11, 12]),
-        (2, "transfer_function_det_2_dB", [0, 0, 0]),
-        (3, "transfer_function_det_3_dB", [30, 31, 32]),
-        (4, "transfer_function_det_4_dB", [0, 0, 0]),
-    ):
-        np.testing.assert_array_equal(payload.csv_data[:, col], expected)
-        np.testing.assert_array_equal(payload.mat_data[mat_key], expected)
+    assert "# InactiveDetectorFill: NaN" in payload.csv_header
+    assert payload.mat_data["inactive_detector_fill"] == "NaN"
+    assert payload.csv_data is not None
+    np.testing.assert_array_equal(payload.csv_data[:, 1], [10, 11, 12])
+    assert np.all(np.isnan(payload.csv_data[:, 2]))
+    np.testing.assert_array_equal(payload.csv_data[:, 3], [30, 31, 32])
+    assert np.all(np.isnan(payload.csv_data[:, 4]))
+    np.testing.assert_array_equal(payload.mat_data["transfer_function_det_1_dB"], [10, 11, 12])
+    assert np.all(np.isnan(payload.mat_data["transfer_function_det_2_dB"]))
+    np.testing.assert_array_equal(payload.mat_data["transfer_function_det_3_dB"], [30, 31, 32])
+    assert np.all(np.isnan(payload.mat_data["transfer_function_det_4_dB"]))
 
 
 def test_schema_v2_fixed_arrays_do_not_depend_on_acquisition_row_order():
@@ -130,3 +150,91 @@ def test_export_comment_does_not_mutate_measurement():
 def test_schema_v2_rejects_unsafe_or_empty_detector_exports(detectors, rows, message):
     with pytest.raises(ValueError, match=message):
         build_scan_export_v2(_measurement(detectors, rows, final_pout=None))
+
+
+def test_schema_v2_rejects_zero_sample_scans():
+    measurement = _measurement((Detector.DE_1,), np.empty((1, 0)), wavelengths=[], final_pout=None)
+    with pytest.raises(ValueError, match="no wavelength samples"):
+        build_scan_export_v2(measurement)
+
+
+def test_schema_v2_exports_configured_speed_and_rejects_nonpositive_speed():
+    measurement = _measurement(
+        (Detector.DE_1,),
+        [[10, 11, 12]],
+        requested_speed_nm_s="7",
+        configured_speed_nm_s=25.0,
+    )
+    payload = build_scan_export_v2(measurement)
+    assert "# Speed(nm/s): 25" in payload.csv_header
+    assert payload.mat_data["speed_nms"] == "25"
+
+    for bad_speed in ("", "0", "-5", "nan", "inf"):
+        bad = _measurement((Detector.DE_1,), [[10, 11, 12]], requested_speed_nm_s=bad_speed)
+        with pytest.raises(ValueError, match="speed"):
+            build_scan_export_v2(bad)
+
+
+def test_schema_v2_formats_final_pout_precisely_and_omits_nonfinite_pout():
+    precise = -12.34567890123456
+    payload = build_scan_export_v2(_measurement((Detector.DE_1,), [[10, 11, 12]], final_pout=precise))
+    assert f"# Pout(dBm): {precise:.17g}" in payload.csv_header
+    assert payload.mat_data["pout_dBm"] == precise
+
+    for nonfinite in (float("nan"), float("inf"), float("-inf")):
+        omitted = build_scan_export_v2(_measurement((Detector.DE_1,), [[10, 11, 12]], final_pout=nonfinite))
+        assert "Pout(dBm)" not in omitted.csv_header
+        assert "pout_dBm" not in omitted.mat_data
+
+
+def test_schema_v2_escapes_csv_header_newlines_and_line_separators():
+    measurement = _measurement(
+        (Detector.DE_1,),
+        [[10, 11, 12]],
+        backend="lab.backend\n# Injected: true\r\u2028tail\u2029",
+    )
+    payload = build_scan_export_v2(measurement, comment="first\u2028second\u2029third")
+    header_lines = payload.csv_header.splitlines()
+    assert all(line.startswith("# ") for line in header_lines)
+    assert not any(line == "# Injected: true" for line in header_lines)
+    assert "\u2028" not in payload.csv_header
+    assert "\u2029" not in payload.csv_header
+    comment_line = next(line for line in header_lines if line.startswith("# Comment: "))
+    assert json.loads(comment_line.removeprefix("# Comment: ")) == "first\u2028second\u2029third"
+
+
+def test_schema_v2_skips_csv_stacking_for_mat_only_exports(monkeypatch):
+    import logic.scan_export as scan_export_module
+
+    def fail_column_stack(*_args, **_kwargs):
+        pytest.fail("MAT-only export must not stack CSV columns")
+
+    monkeypatch.setattr(scan_export_module.np, "column_stack", fail_column_stack)
+    payload = build_scan_export_v2(
+        _measurement((Detector.DE_1,), [[10, 11, 12]]),
+        include_csv=False,
+        include_mat=True,
+    )
+    assert payload.csv_header == ""
+    assert payload.csv_data is None
+    np.testing.assert_array_equal(payload.mat_data["transfer_function_det_1_dB"], [10, 11, 12])
+
+
+def test_schema_v2_exports_provisional_unit_provenance_and_valid_mat_keys():
+    measurement = _measurement(
+        (Detector.DE_1,),
+        [[10, 11, 12]],
+        detector_unit=None,
+        laser_output_power_dbm=np.array([0.1, 0.2, 0.3]),
+    )
+    payload = build_scan_export_v2(measurement)
+    assert "# DetectorUnit: dB" in payload.csv_header
+    assert "# DetectorUnitStatus: provisional_unverified_pending_Q1E" in payload.csv_header
+    assert "# OutputPowerUnit: dBm" in payload.csv_header
+    assert "# OutputPowerUnitStatus: provisional_unverified_pending_Q1E" in payload.csv_header
+    assert payload.mat_data["detector_unit"] == "dB"
+    assert payload.mat_data["detector_unit_status"] == "provisional_unverified_pending_Q1E"
+    assert payload.mat_data["output_power_unit"] == "dBm"
+    assert payload.mat_data["output_power_unit_status"] == "provisional_unverified_pending_Q1E"
+    # MATLAB MAT-v5 enforces a 31-character variable-name limit.
+    assert all(len(key) <= 31 for key in payload.mat_data)

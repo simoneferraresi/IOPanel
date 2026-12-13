@@ -1,10 +1,17 @@
 """Offline-only lifecycle tests for the Issue #140 calibration simulator."""
 
 import json
+from dataclasses import replace
 
 import pytest
 
-from logic.ct400_calibration import CalibrationCampaign, restore_campaign_journal
+from logic.ct400_calibration import (
+    CalibrationCampaign,
+    CalibrationCase,
+    build_calibration_matrix,
+    predicted_sample_count,
+    restore_campaign_journal,
+)
 from logic.ct400_calibration_simulation import SimulatedCalibrationCoordinator, SimulationState
 
 
@@ -243,3 +250,44 @@ def test_interrupted_simulation_journal_restores_without_automatic_resume(tmp_pa
     assert restore_campaign_journal(tmp_path, restored) == 1
     assert restored.records[0]["run_id"] == first.run_id and restored.records[0]["simulation_only"] is True
     assert second.run_id not in {record["run_id"] for record in restored.records} and not hasattr(restored, "resume")
+
+
+def test_simulation_records_and_checks_returned_sample_count(tmp_path):
+    case = CalibrationCase("X_decimal", 1550.1, 1550.7, 10.0, 1, ("DE_1",), 2)
+    runs = build_calibration_matrix((case,))
+    coordinator = SimulatedCalibrationCoordinator(tmp_path, runs)
+    coordinator.start()
+    coordinator.acknowledge_simulated_speed(10.0)
+
+    first = coordinator.begin_next_run()
+    with pytest.raises(ValueError, match="returned sample count"):
+        coordinator.complete_run(first.run_id, returned_sample_count=-1)
+    with pytest.raises(ValueError, match="returned sample count"):
+        coordinator.complete_run(first.run_id, returned_sample_count=True)  # type: ignore[arg-type]
+
+    coordinator.complete_run(first.run_id)
+    assert coordinator.campaign.records[0]["returned_sample_count"] == predicted_sample_count(1550.1, 1550.7, 1) == 601
+    assert coordinator.campaign.analysis_summary["timing_valid_measurements"] == 1
+    assert coordinator.campaign.analysis_summary["sample_count_mismatch_count"] == 0
+
+    second = coordinator.begin_next_run()
+    coordinator.complete_run(second.run_id, returned_sample_count=600)
+    assert coordinator.campaign.records[1]["returned_sample_count"] == 600
+    assert coordinator.campaign.analysis_summary["timing_valid_measurements"] == 1
+    assert coordinator.campaign.analysis_summary["sample_count_mismatch_count"] == 1
+    assert coordinator.campaign.analysis_summary["sample_count_mismatches"][0]["run_id"] == second.run_id
+
+
+def test_simulation_catches_stale_predicted_sample_count_on_run_plan(tmp_path):
+    case = CalibrationCase("X_decimal", 1550.1, 1550.7, 10.0, 1, ("DE_1",), 1)
+    mispredicted_run = replace(build_calibration_matrix((case,))[0], predicted_sample_count=602)
+    coordinator = SimulatedCalibrationCoordinator(tmp_path, (mispredicted_run,))
+    coordinator.start()
+    coordinator.acknowledge_simulated_speed(10.0)
+    run = coordinator.begin_next_run()
+    coordinator.complete_run(run.run_id)
+
+    assert coordinator.campaign.records[0]["predicted_sample_count"] == 602
+    assert coordinator.campaign.records[0]["returned_sample_count"] == 601
+    assert coordinator.campaign.analysis_summary["timing_valid_measurements"] == 0
+    assert coordinator.campaign.analysis_summary["sample_count_mismatch_count"] == 1

@@ -118,7 +118,7 @@ def test_scan_activity_initial_indeterminate_elapsed_and_idempotent_reset(scan_p
     p = scan_panel
     _assert_activity_reset(p)
     now = [100.0]
-    monkeypatch.setattr(control_panel_module.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(control_panel_module.time, "perf_counter", lambda: now[0])
     p._start_scan_activity_ui()
 
     assert p.progress_bar.isVisible() and (p.progress_bar.minimum(), p.progress_bar.maximum()) == (0, 0)
@@ -149,7 +149,7 @@ def test_scan_activity_initial_indeterminate_elapsed_and_idempotent_reset(scan_p
 )
 def test_eta_uses_snapshot_and_reports_overrun(scan_panel, monkeypatch, elapsed, expected):
     now = [10.0]
-    monkeypatch.setattr(control_panel_module.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(control_panel_module.time, "perf_counter", lambda: now[0])
     scan_panel._scan_estimated_duration_seconds = 2
     scan_panel._start_scan_activity_ui()
     scan_panel.motor_speed.setText("99")
@@ -161,7 +161,7 @@ def test_eta_uses_snapshot_and_reports_overrun(scan_panel, monkeypatch, elapsed,
 
 def test_stopping_state_and_calibrated_tooltip_formatting(scan_panel, monkeypatch):
     p, now = scan_panel, [10.0]
-    monkeypatch.setattr(control_panel_module.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(control_panel_module.time, "perf_counter", lambda: now[0])
     p._scan_estimated_duration_seconds = 50
     p._start_scan_activity_ui()
     p._scan_stopping = True
@@ -207,8 +207,9 @@ def test_simulated_scan_eta_is_unavailable_and_logs_speed_source(qtbot, scan_pan
         assert device.scan_wait_end_calls == 1
         rec = next(r for r in caplog.records if r.getMessage().startswith("Scan timing summary: "))
         timing = json.loads(rec.getMessage().split(": ", 1)[1])
-        assert timing["configured_speed_nm_s_at_connect"] == 3 and timing["scan_panel_speed_nm_s"] == "10"
-        assert timing["scan_panel_speed_differs_from_configured"] is True and timing["simulated"] is True
+        assert timing["configured_speed_nm_s_at_connect"] is None and timing["scan_panel_speed_nm_s"] == "10"
+        assert timing["scan_panel_speed_differs_from_configured"] is None and timing["simulated"] is True
+        assert measurements[0].configured_speed_nm_s is None
         assert len(timing_events) == 1 and timing_events[0]["scan_id"] == "calibration-run-007"
         assert measurements[0].scan_id == timing_events[0]["scan_id"]
         assert timing_events[0]["gui_start_to_completion_seconds"] >= timing_events[0]["worker_duration_seconds"]
@@ -324,3 +325,153 @@ def test_generic_exception_sets_failed_after_critical_dialog(qtbot, scan_panel, 
     assert scan_panel.scan_status_label.text() == MSG_SCAN_FAILED
     assert len(dialogs) == 1 and dialogs[0][1] == "CT400 Operation Error" and "sampling setup broke" in dialogs[0][2]
     _assert_activity_reset(scan_panel)
+
+
+@pytest.mark.parametrize(
+    ("monotonic_base", "perf_base"),
+    [
+        (5000.0, 1000.0),  # perf_counter < monotonic (previously clamped gui duration to 0.0)
+        (1000.0, 5000.0),  # perf_counter > monotonic (previously biased gui duration by +4000 s)
+    ],
+)
+def test_scan_gui_duration_and_elapsed_ignore_monotonic_perf_counter_skew(
+    qtbot, scan_panel, monkeypatch, monotonic_base, perf_base
+):
+    """IOP-014 / SCI-001: _scan_started_at and completion timing stay on time.perf_counter()."""
+    device = DummyCT400(scan_duration=0.02)
+    reset_ct400_panel(scan_panel, device)
+    real_perf = control_panel_module.time.perf_counter
+    origin = real_perf()
+    monkeypatch.setattr(control_panel_module.time, "monotonic", lambda: monotonic_base + (real_perf() - origin))
+    monkeypatch.setattr(control_panel_module.time, "perf_counter", lambda: perf_base + (real_perf() - origin))
+
+    timings: list[dict] = []
+    scan_panel.scan_timing_ready.connect(timings.append)
+    try:
+        wall_start = real_perf()
+        scan_panel._start_scan()
+        qtbot.waitUntil(lambda: not scan_panel.scanning and len(timings) == 1, timeout=5000)
+        wall_elapsed = real_perf() - wall_start
+        _wait_for_finish(qtbot, scan_panel)
+
+        timing = timings[0]
+        gui_duration = timing["gui_start_to_completion_seconds"]
+        worker_duration = timing["worker_duration_seconds"]
+        assert gui_duration is not None
+        assert worker_duration is not None
+        assert worker_duration > 0.0
+        assert gui_duration >= worker_duration
+        assert abs(gui_duration - wall_elapsed) < 1.0
+    finally:
+        scan_panel.scan_timing_ready.disconnect(timings.append)
+        if scan_panel.scan_thread is not None:
+            scan_panel.scan_thread.wait(3000)
+
+
+def test_update_scan_elapsed_uses_perf_counter_under_clock_skew(scan_panel, monkeypatch):
+    perf_now = [1000.0]
+    monkeypatch.setattr(control_panel_module.time, "monotonic", lambda: 5000.0)
+    monkeypatch.setattr(control_panel_module.time, "perf_counter", lambda: perf_now[0])
+    scan_panel._scan_estimated_duration_seconds = 10.0
+
+    scan_panel._start_scan_activity_ui()
+    assert scan_panel.scan_elapsed_label.text() == "Elapsed: 00:00    Estimated remaining: 00:10"
+
+    perf_now[0] = 1003.2
+    scan_panel._update_scan_elapsed()
+    assert scan_panel.scan_elapsed_label.text() == "Elapsed: 00:03    Estimated remaining: 00:07"
+
+
+def test_simulated_scan_exports_user_edited_motor_speed_not_config_default(qtbot, scan_panel):
+    """W2-03: simulated scans must leave configured_speed_nm_s=None so edited motor_speed is exported."""
+    from logic.scan_export import build_scan_export_v2
+
+    scan_panel.config.scan_defaults.speed_nm_s = 10
+    scan_panel.initial_wl.setText("1550")
+    scan_panel.final_wl.setText("1551")
+    scan_panel.motor_speed.setText("25")
+    measurements = []
+    scan_panel.scan_data_ready.connect(measurements.append)
+    try:
+        scan_panel._start_scan()
+        qtbot.waitUntil(lambda: not scan_panel.scanning and len(measurements) == 1, timeout=4000)
+        _wait_for_finish(qtbot, scan_panel)
+
+        measurement = measurements[0]
+        assert measurement.simulated is True
+        assert measurement.configured_speed_nm_s is None
+        assert measurement.settings.requested_speed_nm_s == "25"
+
+        exported = build_scan_export_v2(measurement)
+        assert "# Speed(nm/s): 25" in exported.csv_header
+        assert exported.mat_data["speed_nms"] == "25"
+    finally:
+        scan_panel.scan_data_ready.disconnect(measurements.append)
+        if scan_panel.scan_thread is not None:
+            scan_panel.scan_thread.wait(3000)
+
+
+def test_physical_motor_speed_tooltip_explains_connect_time_speed_source(scan_panel):
+    """W2-11: physical motor_speed tooltip must explain [ScanDefaults] speed_nm_s / calibration override."""
+    from hardware.ct400_types import LaserInput
+    from hardware.interfaces import AbstractCT400
+
+    class _PhysicalStub(AbstractCT400):
+        @property
+        def is_connected(self) -> bool:
+            return True
+
+        def connect(self):
+            pass
+
+        def disconnect(self):
+            pass
+
+        def close(self):
+            pass
+
+        def set_laser(self, *_a, **_kw):
+            pass
+
+        def set_detector_array(self, *_a, **_kw):
+            pass
+
+        def set_sampling_res(self, *_a, **_kw):
+            pass
+
+        def cmd_laser(self, *_a, **_kw):
+            pass
+
+        def set_scan(self, *_a, **_kw):
+            pass
+
+        def start_scan(self):
+            pass
+
+        def stop_scan(self):
+            pass
+
+        def scan_wait_end(self):
+            raise NotImplementedError
+
+        def get_data_points(self, *_a, **_kw):
+            raise NotImplementedError
+
+        def get_all_powers(self):
+            raise NotImplementedError
+
+        def set_external_synchronization(self, *_a, **_kw):
+            pass
+
+    scan_panel.set_instrument(_PhysicalStub())
+    assert "[ScanDefaults] speed_nm_s" in scan_panel.motor_speed.toolTip()
+    assert "calibration override" in scan_panel.motor_speed.toolTip()
+    assert "disconnect to change speed" not in scan_panel.motor_speed.toolTip().lower()
+
+    scan_panel.set_connected_laser_input(LaserInput.LI_1, configured_speed_nm_s=20)
+    assert scan_panel.motor_speed.isReadOnly()
+    tip = scan_panel.motor_speed.toolTip()
+    assert "20 nm/s" in tip
+    assert "[ScanDefaults] speed_nm_s" in tip
+    assert "calibration override" in tip
+    assert "disconnect to change speed" not in tip.lower()

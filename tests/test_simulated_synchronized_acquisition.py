@@ -223,6 +223,46 @@ def test_synthetic_sync_fixture_validates_its_own_parameters(fn, kwargs):
         fn(**kwargs)
 
 
+def test_simulated_archive_fsyncs_all_files_enforces_utc_and_rejects_nan_json(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from datetime import datetime, timedelta, timezone
+
+    import logic.simulated_synchronized_archive as archive_module
+
+    ct, pm = _connected_pair()
+    capture = _coordinator(ct, pm).run()
+
+    # 1. Explicit non-UTC offset normalizes to Z, and fsync runs on all 4 staged files.
+    offset_ts = datetime(2026, 10, 5, 14, 30, 0, tzinfo=timezone(timedelta(hours=2)))
+    capture_offset = replace(capture, completed_at_utc=offset_ts)
+    fsync_calls: list[int] = []
+    real_fsync = archive_module.os.fsync
+
+    def tracked_fsync(fd: int) -> None:
+        fsync_calls.append(fd)
+        real_fsync(fd)
+
+    monkeypatch.setattr(archive_module.os, "fsync", tracked_fsync)
+    archive = archive_simulated_synchronized_capture(capture_offset, tmp_path / "runs")
+    assert len(fsync_calls) == 4
+    metadata = json.loads((archive / "acquisition_metadata.json").read_text(encoding="utf-8"))
+    assert metadata["completed_at_utc"] == "2026-10-05T12:30:00Z"
+
+    # 2. Naive timestamps are rejected without leaving staging directories.
+    naive_capture = replace(capture, completed_at_utc=datetime(2026, 10, 5, 12, 30, 0))
+    with pytest.raises(ValueError, match="timezone-aware"):
+        archive_simulated_synchronized_capture(naive_capture, tmp_path / "naive_runs")
+
+    # 3. Non-finite metadata values fail strict JSON serialization (allow_nan=False) and clean stage.
+    bad_settings = replace(capture.settings)
+    object.__setattr__(bad_settings, "start_nm", float("nan"))
+    nan_capture = replace(capture, settings=bad_settings)
+    nan_root = tmp_path / "nan_runs"
+    with pytest.raises(ValueError, match="Out of range float values"):
+        archive_simulated_synchronized_capture(nan_capture, nan_root)
+    assert list(nan_root.iterdir()) == []
+
+
 # =============================================================================
 # 2. Offline PM5020 Burst Archive Integrity & Index-Base Hypotheses
 # =============================================================================

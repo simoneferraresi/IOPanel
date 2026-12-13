@@ -1,5 +1,6 @@
 """Immutable acquisition request and completed CT400 scan snapshot."""
 
+import math
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
@@ -43,6 +44,7 @@ class ScanMeasurement:
     detector_unit: str | None = None  # Vendor dB/dBm meaning remains unverified.
     scan_id: str | None = None
     laser_output_power_dbm: np.ndarray | None = None  # Provisional dBm assumption (vendor: 'Power out').
+    configured_speed_nm_s: float | None = None  # Actual Connect-time commanded speed (nm/s), if known.
 
     def __post_init__(self):
         if self.completed_at_utc.utcoffset() is None:
@@ -66,6 +68,15 @@ class ScanMeasurement:
             if power_trace.ndim != 1 or power_trace.shape != wavelengths.shape:
                 raise ValueError(f"laser_output_power_dbm must have shape {wavelengths.shape}, got {power_trace.shape}")
             power_trace.setflags(write=False)
+        if self.configured_speed_nm_s is not None:
+            if isinstance(self.configured_speed_nm_s, bool) or not isinstance(
+                self.configured_speed_nm_s, (int, float, np.number)
+            ):
+                raise TypeError("configured_speed_nm_s must be a finite positive number")
+            speed_val = float(self.configured_speed_nm_s)
+            if not math.isfinite(speed_val) or speed_val <= 0:
+                raise ValueError("configured_speed_nm_s must be finite and positive")
+            object.__setattr__(self, "configured_speed_nm_s", speed_val)
         wavelengths.setflags(write=False)
         detector_data.setflags(write=False)
         object.__setattr__(self, "wavelengths_nm", wavelengths)

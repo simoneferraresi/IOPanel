@@ -7,18 +7,84 @@ use the normal CT400 scan panel after the connection-state safety gate is ready.
 from __future__ import annotations
 
 import csv
+import decimal
 import json
+import logging
 import math
 import os
 import tempfile
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
-from statistics import median, pstdev
-from typing import Any
+from statistics import median, stdev
+from typing import Any, TypeGuard
 
 from logic.scan_eta import estimate_sweep_seconds
+
+logger = logging.getLogger("LabApp.ct400_calibration")
+
+
+def _to_finite_decimal(value: float | Decimal, field_name: str) -> Decimal:
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} must be a finite number, not bool")  # noqa: TRY004
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise ValueError(f"{field_name} must be finite")
+        return value
+    if isinstance(value, (int, float)):
+        if not math.isfinite(value):
+            raise ValueError(f"{field_name} must be finite")
+        return Decimal(str(value))
+    raise ValueError(f"{field_name} must be a finite number")
+
+
+def predicted_sample_count(
+    start_wavelength_nm: float | Decimal,
+    end_wavelength_nm: float | Decimal,
+    resolution_pm: int,
+) -> int:
+    """Return inclusive resampled CT400 point count using exact Decimal picometer math.
+
+    Uses ``floor(span_pm / resolution_pm) + 1`` so the generated wavelength grid
+    never exceeds ``end_wavelength_nm`` and matches ``DummyCT400.get_data_points()``.
+    Physical CT400 rounding on non-divisible spans is tracked under lab Gate Q1-D.
+    """
+    start_nm = _to_finite_decimal(start_wavelength_nm, "start_wavelength_nm")
+    end_nm = _to_finite_decimal(end_wavelength_nm, "end_wavelength_nm")
+    if start_nm >= end_nm:
+        raise ValueError("start_wavelength_nm must be less than end_wavelength_nm")
+    if isinstance(resolution_pm, bool) or not isinstance(resolution_pm, int) or resolution_pm <= 0:
+        raise ValueError("resolution_pm must be a positive integer")
+    with decimal.localcontext() as ctx:
+        ctx.prec = 50
+        span_pm = (end_nm - start_nm) * Decimal(1000)
+        num_intervals = int(span_pm // Decimal(resolution_pm))
+    return num_intervals + 1
+
+
+def _reject_non_finite_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant {token!r} is not allowed")
+
+
+def _parse_finite_json_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"Non-finite JSON float {token!r} is not allowed")
+    return value
+
+
+def _loads_strict_json(raw: str | bytes) -> Any:
+    return json.loads(
+        raw,
+        parse_constant=_reject_non_finite_json_constant,
+        parse_float=_parse_finite_json_float,
+    )
+
+
+def _is_finite_number(value: Any) -> TypeGuard[int | float]:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
 @dataclass(frozen=True)
@@ -36,13 +102,22 @@ class CalibrationCase:
     def __post_init__(self) -> None:
         if not self.case_id.strip():
             raise ValueError("case_id must not be empty")
+        if any(isinstance(value, bool) for value in (self.start_wavelength_nm, self.end_wavelength_nm)):
+            raise ValueError("wavelengths must be finite")
         if not all(math.isfinite(value) for value in (self.start_wavelength_nm, self.end_wavelength_nm)):
             raise ValueError("wavelengths must be finite")
         if self.start_wavelength_nm >= self.end_wavelength_nm:
             raise ValueError("start wavelength must be below end wavelength")
-        if not math.isfinite(self.speed_nm_s) or self.speed_nm_s <= 0:
+        if isinstance(self.speed_nm_s, bool) or not math.isfinite(self.speed_nm_s) or self.speed_nm_s <= 0:
             raise ValueError("speed must be finite and positive")
-        if self.resolution_pm <= 0 or self.repetitions <= 0:
+        if (
+            isinstance(self.resolution_pm, bool)
+            or isinstance(self.repetitions, bool)
+            or not isinstance(self.resolution_pm, int)
+            or not isinstance(self.repetitions, int)
+            or self.resolution_pm <= 0
+            or self.repetitions <= 0
+        ):
             raise ValueError("resolution and repetitions must be positive")
         detectors = tuple(self.detectors)
         if not detectors or any(detector not in {"DE_1", "DE_2", "DE_3", "DE_4"} for detector in detectors):
@@ -95,7 +170,11 @@ def build_calibration_matrix(cases: tuple[CalibrationCase, ...] = ISSUE_140_CASE
     campaign_id = str(uuid.uuid4())
     runs = []
     for case in cases:
-        sample_count = math.ceil((case.end_wavelength_nm - case.start_wavelength_nm) * 1000 / case.resolution_pm) + 1
+        sample_count = predicted_sample_count(
+            case.start_wavelength_nm,
+            case.end_wavelength_nm,
+            case.resolution_pm,
+        )
         for repetition in range(1, case.repetitions + 1):
             runs.append(
                 CalibrationRun(
@@ -144,14 +223,77 @@ def append_calibration_record(directory: Path, campaign: CalibrationCampaign, re
         raise ValueError("run_id already recorded")
     journal = directory / f"{campaign.campaign_id}.jsonl"
     encoded_record = (json.dumps(record, sort_keys=True, allow_nan=False, separators=(",", ":")) + "\n").encode("utf-8")
-    with journal.open("ab" if campaign.records else "xb") as stream:
-        stream.write(encoded_record)
-        stream.flush()
-        os.fsync(stream.fileno())
+    is_first_record = not campaign.records
+    created_journal = False
+    prior_size: int | None = None
+    try:
+        if is_first_record:
+            with journal.open("xb") as stream:
+                created_journal = True
+                stream.write(encoded_record)
+                stream.flush()
+                os.fsync(stream.fileno())
+        else:
+            with journal.open("ab") as stream:
+                prior_size = os.fstat(stream.fileno()).st_size
+                stream.write(encoded_record)
+                stream.flush()
+                os.fsync(stream.fileno())
+    except Exception:
+        if created_journal:
+            try:
+                journal.unlink(missing_ok=True)
+            except OSError:
+                pass
+        elif prior_size is not None:
+            try:
+                os.truncate(journal, prior_size)
+            except OSError:
+                pass
+        raise
     campaign.records.append(dict(record))
     campaign.analysis_summary = summarize_calibration(campaign.records)
     _atomic_write(directory / f"{campaign.campaign_id}.json", _json_bytes(asdict(campaign)))
     _atomic_write(directory / f"{campaign.campaign_id}.csv", _csv_bytes(campaign.records))
+
+
+def load_calibration_campaign(manifest_path: Path) -> CalibrationCampaign:
+    """Load a persisted calibration campaign JSON manifest with strict finite-JSON parsing."""
+    raw = Path(manifest_path).read_bytes()
+    try:
+        payload = _loads_strict_json(raw)
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
+        raise ValueError(f"Invalid calibration campaign manifest: {exc}") from None
+    if not isinstance(payload, dict) or not payload:
+        raise ValueError("Invalid calibration campaign manifest: non-empty top-level JSON object required")
+    campaign_id = payload.get("campaign_id")
+    created_at_utc = payload.get("created_at_utc")
+    settings = payload.get("settings")
+    provenance = payload.get("provenance", {})
+    records = payload.get("records", [])
+    notes = payload.get("notes", "")
+    analysis_summary = payload.get("analysis_summary", {})
+    if (
+        not isinstance(campaign_id, str)
+        or not campaign_id.strip()
+        or not isinstance(created_at_utc, str)
+        or not isinstance(settings, dict)
+        or not isinstance(provenance, dict)
+        or not isinstance(records, list)
+        or not all(isinstance(row, dict) for row in records)
+        or not isinstance(notes, str)
+        or not isinstance(analysis_summary, dict)
+    ):
+        raise ValueError("Invalid calibration campaign manifest: malformed required fields")
+    return CalibrationCampaign(
+        campaign_id=campaign_id,
+        created_at_utc=created_at_utc,
+        settings=settings,
+        provenance=provenance,
+        records=records,
+        notes=notes,
+        analysis_summary=analysis_summary,
+    )
 
 
 def restore_campaign_journal(directory: Path, campaign: CalibrationCampaign) -> int:
@@ -162,11 +304,13 @@ def restore_campaign_journal(directory: Path, campaign: CalibrationCampaign) -> 
     lines = raw.splitlines(keepends=True)
     for index, line in enumerate(lines):
         try:
-            record = json.loads(line)
+            record = _loads_strict_json(line)
         except (json.JSONDecodeError, UnicodeDecodeError):
             if index == len(lines) - 1 and not line.endswith((b"\n", b"\r")):
                 break  # A crash may leave only the final journal row incomplete.
             raise ValueError(f"Invalid calibration journal row {index + 1}") from None
+        except ValueError as exc:
+            raise ValueError(f"Invalid calibration journal row {index + 1}: {exc}") from None
         if not isinstance(record, dict) or not record.get("run_id"):
             raise ValueError(f"Invalid calibration journal row {index + 1}")
         if record.get("campaign_id", campaign.campaign_id) != campaign.campaign_id:
@@ -219,7 +363,7 @@ def _csv_bytes(records: list[dict[str, Any]]) -> bytes:
     for record in records:
         writer.writerow(
             {
-                key: json.dumps(value, sort_keys=True, separators=(",", ":"))
+                key: json.dumps(value, sort_keys=True, allow_nan=False, separators=(",", ":"))
                 if isinstance(value, (dict, list, tuple))
                 else value
                 for key, value in record.items()
@@ -233,6 +377,7 @@ def summarize_calibration(records: list[dict[str, Any]]) -> dict[str, Any]:
     groups: dict[str, list[float]] = {}
     case_groups: dict[str, list[dict[str, Any]]] = {}
     outcome_counts: dict[str, int] = {}
+    sample_count_mismatches: list[dict[str, Any]] = []
     rows = []
     for record in records:
         outcome = str(record.get("outcome", "unknown"))
@@ -245,28 +390,43 @@ def summarize_calibration(records: list[dict[str, Any]]) -> dict[str, Any]:
             or record.get("stop_failed")
             or record.get("failed_stages")
             or record.get("simulated") is True
-            or not isinstance(actual, (int, float))
-            or not isinstance(nominal, (int, float))
-            or not math.isfinite(actual)
-            or not math.isfinite(nominal)
+            or not _is_finite_number(actual)
+            or not _is_finite_number(nominal)
         ):
             continue
         predicted_count = record.get("predicted_sample_count")
         returned_count = record.get("returned_sample_count")
         simulation_only = record.get("simulation_only") is True
-        # The standalone, hardware-inaccessible simulation does not have a
-        # returned device sample count. Preserve its existing success metrics,
-        # but require matching real sample counts for physical acquisitions.
+        if isinstance(predicted_count, bool):
+            continue
+        valid_returned_count = None if isinstance(returned_count, bool) else returned_count
+        # The standalone, hardware-inaccessible simulation may omit returned
+        # sample counts on legacy synthetic fixtures; require matching counts
+        # whenever returned_sample_count is present and always for physical runs.
         if predicted_count is not None and (
-            (not simulation_only and returned_count != predicted_count)
-            or (simulation_only and returned_count is not None and returned_count != predicted_count)
+            (not simulation_only and valid_returned_count != predicted_count)
+            or (simulation_only and returned_count is not None and valid_returned_count != predicted_count)
         ):
+            mismatch = {
+                "run_id": record.get("run_id"),
+                "case_id": record.get("case_id"),
+                "predicted_sample_count": predicted_count,
+                "returned_sample_count": returned_count,
+            }
+            sample_count_mismatches.append(mismatch)
+            logger.warning(
+                "Excluding calibration run %s (case %s) due to sample-count mismatch: predicted=%s, returned=%s",
+                mismatch["run_id"],
+                mismatch["case_id"],
+                predicted_count,
+                returned_count,
+            )
             continue
         # Only include observed nonfatal warnings with complete sample counts.
         # Warning 101 (slow scan) affects hardware validation but still provides
         # a measured completion time; warning 117 is the known low-input-power case.
         if outcome == "warning" and (
-            record.get("raw_result_code") not in (101, 117) or predicted_count is None or returned_count is None
+            record.get("raw_result_code") not in (101, 117) or predicted_count is None or valid_returned_count is None
         ):
             continue
         error = float(actual) - float(nominal)
@@ -280,7 +440,7 @@ def summarize_calibration(records: list[dict[str, Any]]) -> dict[str, Any]:
             "median_error_seconds": median(errors),
             "min_error_seconds": min(errors),
             "max_error_seconds": max(errors),
-            "run_to_run_sd_seconds": pstdev(errors),
+            "run_to_run_sd_seconds": stdev(errors) if len(errors) >= 2 else None,
         }
         for speed, errors in groups.items()
     }
@@ -296,7 +456,7 @@ def summarize_calibration(records: list[dict[str, Any]]) -> dict[str, Any]:
             if not isinstance(stages, dict):
                 continue
             for stage, value in stages.items():
-                if isinstance(value, (int, float)) and math.isfinite(value):
+                if _is_finite_number(value):
                     stage_values.setdefault(str(stage), []).append(float(value))
         by_case[case_id] = {
             "count": len(case_records),
@@ -312,6 +472,8 @@ def summarize_calibration(records: list[dict[str, Any]]) -> dict[str, Any]:
         "timing_valid_measurements": len(rows),
         "timing_valid_warnings": len(rows) - included_successes,
         "outcome_counts": outcome_counts,
+        "sample_count_mismatch_count": len(sample_count_mismatches),
+        "sample_count_mismatches": sample_count_mismatches,
         "by_speed_nm_s": by_speed,
         "by_case": by_case,
         "runs": rows,

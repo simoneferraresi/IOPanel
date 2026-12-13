@@ -623,7 +623,9 @@ def main() -> int:
             return run_frozen_opengl_smoke(app, log_file_path, logger)
 
         window = MainWindow(
-            config=app_config, settings=create_application_settings(smoke_test=args.smoke_test, log_file=log_file_path)
+            config=app_config,
+            settings=create_application_settings(smoke_test=args.smoke_test, log_file=log_file_path),
+            suppress_unsaved_prompts=args.smoke_test,
         )
         candidate_emergency_hook = getattr(window, "emergency_hardware_safe_state", None)
         if callable(candidate_emergency_hook):

@@ -7,6 +7,7 @@ CSV numeric values are archived at binary64 round-trip precision.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -40,27 +41,41 @@ def _write_staged_format(
 
 
 class ScanExportWorker(BaseWorker):
-    """Write the GUI-authorized immutable payload without accessing Qt widgets."""
+    """Build (when deferred) and write the immutable scan export payload off the GUI thread."""
 
     outcome = Signal(object)
 
     def __init__(
         self,
-        payload: ScanExportPayload,
+        payload: ScanExportPayload | None,
         targets: dict[str, Path],
         confirmed_overwrites: frozenset[Path],
+        *,
+        payload_builder: Callable[[], ScanExportPayload] | None = None,
     ) -> None:
         super().__init__()
+        if payload is None and payload_builder is None:
+            raise ValueError("ScanExportWorker requires either payload or payload_builder.")
         self._payload = payload
+        self._payload_builder = payload_builder
         self._targets = dict(targets)
         self._confirmed_overwrites = confirmed_overwrites
 
     @Slot()
     def run(self) -> None:
         try:
+            payload = self._payload
+            if payload is None:
+                assert self._payload_builder is not None
+                try:
+                    payload = self._payload_builder()
+                except Exception as exc:  # noqa: BLE001  # Report payload validation/build errors cleanly to the GUI.
+                    logger.warning("Scan export payload build failed: %s", exc)
+                    self.outcome.emit(ScanExportOutcome((), (str(exc),)))
+                    return
 
             def write_format(name: str, path: Path, overwrite_confirmed: bool) -> None:
-                _write_staged_format(name, path, self._payload, overwrite_confirmed=overwrite_confirmed)
+                _write_staged_format(name, path, payload, overwrite_confirmed=overwrite_confirmed)
 
             saved, errors = export_selected_formats(
                 self._targets,

@@ -13,7 +13,7 @@ from PySide6.QtCore import QCoreApplication, QEvent, Qt, QTimer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QMessageBox
 
-from hardware.ct400_types import CT400ScanResultKind, LaserInput
+from hardware.ct400_types import CT400ScanResultKind, Detector, LaserInput
 from logic.device_lease_registry import DeviceLeaseRegistry
 from logic.synchronized_owner_leases import SynchronizedOwnerLeases
 from tests.qt_helpers import (
@@ -87,6 +87,7 @@ def _reset_campaign_window(w) -> None:
     w.control_panel.input_port.setCurrentIndex(w.control_panel.input_port.findData(LaserInput.LI_1))
     w._handle_ct400_connection_success("Connected", LaserInput.LI_1)
     w._ct400_connected_speed_nm_s = 10
+    w.set_ct400_next_connect_speed_override(None)
     w.statusBar().clearMessage()
 
 
@@ -189,15 +190,19 @@ def test_full_18_fake_callbacks_require_manual_connect_speed_checkpoint(qtbot, m
     assert d.next_index == 15 and len(calls) == 15 and all(s == 10 for _, s, _ in calls)
     d._prepare_next_connect_speed()
     assert w.config.scan_defaults.speed_nm_s == 10
+    assert w.effective_ct400_next_connect_speed_nm_s() == 10
     w._handle_ct400_disconnection_success("Disconnected")
     w._set_ct400_operation_state(CT400OperationState.IDLE)
     d._prepare_next_connect_speed()
-    assert w.config.scan_defaults.speed_nm_s == 5
+    assert w.config.scan_defaults.speed_nm_s == 10
+    assert w.effective_ct400_next_connect_speed_nm_s() == 5
     w._handle_ct400_connection_success("Reconnected", LaserInput.LI_1)
     w._ct400_connected_speed_nm_s = 5
     d.confirm_safe.setChecked(True)
     d._acknowledge_speed_checkpoint()
     qtbot.waitUntil(lambda: d.state == "completed", timeout=5000)
+    assert w.config.scan_defaults.speed_nm_s == 10
+    assert w.effective_ct400_next_connect_speed_nm_s() == 10
     assert d.next_index == 18 and len(calls) == 18
     assert [s for _, s, _ in calls] == [10] * 15 + [5] * 3 and len({r for _, _, r in calls}) == 18
     assert len(d.campaign.records) == 18
@@ -276,9 +281,11 @@ def test_initial_connect_speed_preparation_never_calls_hardware(qtbot, monkeypat
     w.config.scan_defaults.speed_nm_s = 5
     d._prepare_initial_connect_speed()
     assert w.config.scan_defaults.speed_nm_s == 5
+    assert w.effective_ct400_next_connect_speed_nm_s() == 5
     w._handle_ct400_disconnection_success("Disconnected")
     d._prepare_initial_connect_speed()
-    assert w.config.scan_defaults.speed_nm_s == 10 and d.state == "ready"
+    assert w.config.scan_defaults.speed_nm_s == 5 and d.state == "ready"
+    assert w.effective_ct400_next_connect_speed_nm_s() == 10
     assert w._ct400_connected_laser_input is None and not d._owns_panel
 
 
@@ -700,3 +707,106 @@ def test_pre_worker_dispatch_failure_clears_active_run_so_later_scan_does_not_jo
         window._ct400_error_reset_timer.stop()
         window.close()
         qtbot.waitUntil(lambda: window._shutdown_complete, timeout=5000)
+
+
+def test_campaign_speed_override_connects_and_dispatches_without_mutating_app_config(qtbot, monkeypatch, tmp_path):
+    """IOP-056 / ARCH-009: campaign Connect speed uses explicit override instead of mutating AppConfig."""
+    window = _fresh_campaign_window(qtbot, monkeypatch, tmp_path)
+    dialog = _prepare_dialog(qtbot, monkeypatch, window, tmp_path)
+    set_laser_speeds: list[int] = []
+    _stopped, _closed = _install_worker_backed_fake(monkeypatch, window)
+    monkeypatch.setattr(window.ct400_device, "set_laser", lambda **kwargs: set_laser_speeds.append(kwargs["speed"]))
+
+    try:
+        with pytest.raises(ValueError, match="between 1 and 100"):
+            window.set_ct400_next_connect_speed_override(0)
+        with pytest.raises(ValueError, match="between 1 and 100"):
+            window.set_ct400_next_connect_speed_override(101)
+        with pytest.raises(ValueError, match="between 1 and 100"):
+            window.set_ct400_next_connect_speed_override(True)  # type: ignore[arg-type]
+
+        assert window.config.scan_defaults.speed_nm_s == 10
+        assert window.effective_ct400_next_connect_speed_nm_s() == 10
+
+        # Enter the 5 nm/s speed-block checkpoint cleanly.
+        dialog.state = "checkpoint"
+        dialog.next_index = 15  # Case D (5 nm/s)
+        dialog._owns_panel = True
+        dialog._device = window.ct400_device
+        dialog._laser_input = LaserInput.LI_1
+        dialog._power_mw = 1.0
+        window.control_panel.reserve_calibration(dialog)
+        window.histogram_control.set_calibration_blocked(True)
+
+        # Disconnect normally, stage 5 nm/s override, and connect via MainWindow's real Connect path.
+        window._handle_ct400_disconnection_success("Disconnected")
+        window._set_ct400_operation_state(CT400OperationState.IDLE)
+        dialog._prepare_next_connect_speed()
+
+        assert window.config.scan_defaults.speed_nm_s == 10
+        assert window.effective_ct400_next_connect_speed_nm_s() == 5
+
+        window._handle_ct400_connect_action_triggered(True)
+        qtbot.waitUntil(
+            lambda: window._ct400_connection_configured and window._ct400_operation_state is CT400OperationState.IDLE,
+            timeout=5000,
+        )
+
+        assert set_laser_speeds == [5]
+        assert window._ct400_connected_speed_nm_s == 5
+        assert window.control_panel.connected_speed_nm_s == 5
+        assert window.config.scan_defaults.speed_nm_s == 10
+
+        # Acknowledge checkpoint and run one real ScanWorker Case D (5 nm/s) scan.
+        dialog.confirm_safe.setChecked(True)
+        dialog._acknowledge_speed_checkpoint()
+        qtbot.waitUntil(lambda: dialog.state == "paused", timeout=5000)
+
+        assert len(dialog.campaign.records) == 1
+        assert dialog.campaign.records[0]["case_id"] == "D"
+        assert dialog.campaign.records[0]["speed_block_nm_s"] == 5.0
+        assert dialog.campaign.records[0]["configured_connect_speed_nm_s"] == 5
+        assert window.config.scan_defaults.speed_nm_s == 10
+
+        # Stopping/closing the campaign clears the temporary Connect speed override.
+        dialog._stop()
+        assert dialog.state == "stopped"
+        assert window.effective_ct400_next_connect_speed_nm_s() == 10
+        assert window.config.scan_defaults.speed_nm_s == 10
+        # W2-02: physical read-only motor_speed must reflect the live connected speed (5), not stale pre-campaign (10).
+        assert window.control_panel.connected_speed_nm_s == 5
+        assert window.control_panel.motor_speed.text() == "5"
+    finally:
+        window._ct400_error_reset_timer.stop()
+        window.close()
+        qtbot.waitUntil(lambda: window._shutdown_complete, timeout=5000)
+
+
+def test_restore_fields_preserves_live_connected_speed_and_falls_back_when_disconnected(qtbot, campaign_window):
+    """W2-02: _restore_fields must prefer panel.connected_speed_nm_s over stale captured pre-campaign speed."""
+    panel = campaign_window.control_panel
+    panel.motor_speed.setText("10")
+    dialog = CT400SupervisedCampaignDialog(campaign_window)
+    qtbot.addWidget(dialog)
+    dialog._original_fields = {
+        "start": "1530",
+        "end": "1565",
+        "resolution": "10",
+        "speed": "10",
+        "power": "1.0",
+        "power_unit": "mW",
+        "input_port": LaserInput.LI_1,
+        "detectors": (Detector.DE_1,),
+    }
+    try:
+        # Physical mode connected at 25 nm/s: must restore "25", not stale "10".
+        panel.connected_speed_nm_s = 25
+        dialog._restore_fields()
+        assert panel.motor_speed.text() == "25"
+
+        # Disconnected / simulated (connected_speed_nm_s is None): must restore captured "10".
+        panel.connected_speed_nm_s = None
+        dialog._restore_fields()
+        assert panel.motor_speed.text() == "10"
+    finally:
+        dialog.close()

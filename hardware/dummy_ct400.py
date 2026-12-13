@@ -1,5 +1,4 @@
 import logging
-import math
 import threading
 import time
 from typing import override
@@ -8,6 +7,7 @@ import numpy as np
 
 from hardware.ct400_types import Detector, Enable, LaserInput, LaserSource, PowerData, ScanWaitResult
 from hardware.interfaces import AbstractCT400
+from logic.ct400_calibration import predicted_sample_count
 
 logger = logging.getLogger("LabApp.DummyCT400")
 
@@ -98,7 +98,6 @@ class DummyCT400(AbstractCT400):
         }
         self.cmd_laser_calls.append(((), named_args))
         if enable == Enable.DISABLE:
-            self._is_connected = False
             self._laser_enabled = False
         elif enable == Enable.ENABLE:
             self._laser_enabled = True
@@ -173,23 +172,13 @@ class DummyCT400(AbstractCT400):
     def get_data_points(self, dets_used: list[Detector]) -> tuple[np.ndarray, np.ndarray]:
         logger.info("Dummy get_data_points called. Generating deterministic simulated data.")
         self.get_data_points_calls += 1
-        span_pm = (self._scan_max_wavelength - self._scan_min_wavelength) * 1000
-        step_nm = self._sampling_resolution_pm / 1000
-        interval_count = span_pm / self._sampling_resolution_pm
-        nearest_interval_count = round(interval_count)
-        # Decimal wavelength endpoints are binary floats. Account only for
-        # subtraction precision at their magnitude so an exactly divisible
-        # range does not lose its final sample to floor(3.999999999...).
-        interval_tolerance = (
-            8
-            * max(math.ulp(self._scan_min_wavelength), math.ulp(self._scan_max_wavelength))
-            * 1000
-            / self._sampling_resolution_pm
+        sample_count = predicted_sample_count(
+            self._scan_min_wavelength,
+            self._scan_max_wavelength,
+            self._sampling_resolution_pm,
         )
-        if abs(interval_count - nearest_interval_count) <= interval_tolerance:
-            interval_count = nearest_interval_count
-        num_intervals = math.floor(interval_count)
-        wavelengths = self._scan_min_wavelength + np.arange(num_intervals + 1) * step_nm
+        step_nm = self._sampling_resolution_pm / 1000
+        wavelengths = self._scan_min_wavelength + np.arange(sample_count) * step_nm
         peak_center = (self._scan_min_wavelength + self._scan_max_wavelength) / 2
         peak_width = (self._scan_max_wavelength - self._scan_min_wavelength) / 6
         powers = -10 * np.exp(-((wavelengths - peak_center) ** 2) / (2 * peak_width**2)) - 30

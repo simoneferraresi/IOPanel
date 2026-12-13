@@ -90,3 +90,50 @@ def test_model_rejects_readings_from_unconfigured_channels_and_nonmonotonic_time
     source = _recording()
     with pytest.raises(ValueError, match=match):
         _recording(samples=samples_fn(source.samples), channel_configs=source.channel_configs[configs_slice])
+
+
+@pytest.mark.parametrize("backward_step", [timedelta(milliseconds=50), timedelta(seconds=2)])
+def test_pm5020_trace_recording_and_export_survive_backward_ntp_step(tmp_path, backward_step):
+    from scipy.io import loadmat, savemat
+
+    source = _recording()
+    recording = PM5020TraceRecording(
+        samples=source.samples,
+        channel_configs=source.channel_configs,
+        started_at_utc=source.started_at_utc,
+        completed_at_utc=source.started_at_utc - backward_step,
+        backend="simulation",
+        initial_poll_interval_ms=250,
+        final_poll_interval_ms=500,
+    )
+
+    assert recording.wall_clock_step_detected is True
+    assert recording.wall_clock_step_warning is not None
+    assert "backward" in recording.wall_clock_step_warning.lower()
+
+    payload = build_pm5020_trace_export_v1(recording)
+    assert "# WallClockStepDetected: True" in payload.csv_header
+    assert "# WallClockStepWarning: " in payload.csv_header
+    assert payload.mat_data["wall_clock_step_detected"] is True
+    assert "wall_clock_step_warning" in payload.mat_data
+    assert all(len(key) <= 31 for key in payload.mat_data)
+    np.testing.assert_allclose(payload.csv_data[:, 0], (0.01, 0.023, 0.26))
+    mat_path = tmp_path / "pm5020-ntp-backward.mat"
+    savemat(mat_path, payload.mat_data, do_compression=True)
+    round_trip = loadmat(mat_path, simplify_cells=True)
+    assert bool(round_trip["wall_clock_step_detected"]) is True
+    assert "backward" in str(round_trip["wall_clock_step_warning"]).lower()
+
+
+def test_pm5020_trace_recording_still_rejects_naive_utc_timestamps():
+    source = _recording()
+    with pytest.raises(ValueError, match="timezone-aware"):
+        PM5020TraceRecording(
+            samples=source.samples,
+            channel_configs=source.channel_configs,
+            started_at_utc=source.started_at_utc.replace(tzinfo=None),
+            completed_at_utc=source.completed_at_utc,
+            backend="simulation",
+            initial_poll_interval_ms=250,
+            final_poll_interval_ms=250,
+        )

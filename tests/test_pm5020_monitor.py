@@ -1463,3 +1463,129 @@ def test_connection_generation_stays_synced_across_failed_connect_sync_reject_an
 
     window.close()
     qtbot.waitUntil(lambda: window._shutdown_complete, timeout=5000)
+
+
+def test_pm5020_axes_disable_auto_si_prefix_across_units_and_ranges(qtbot):
+    panel = PM5020Panel()
+    qtbot.addWidget(panel)
+
+    for channel in (panel.ch1, panel.ch2):
+        # Test dBm and W scaling paths (mW, uW, nW) plus elapsed time axis.
+        for unit, power_w in (("dBm", 1e-7), ("W", 5e-3), ("W", 5e-6), ("W", 5e-9)):
+            channel.unit.setCurrentText(unit)
+            channel._rows = [(0.001, power_w), (0.002, power_w * 2.0)]
+            channel.redraw(elapsed_now=0.002, window_s=10.0)
+            for axis in (channel.plot.getAxis("left"), channel.plot.getAxis("bottom")):
+                assert axis.autoSIPrefix is False
+                axis.setRange(0.0, 1e-4)
+                axis.updateAutoSIPrefix()
+                assert axis.autoSIPrefixScale == pytest.approx(1.0)
+                assert axis.labelUnitPrefix == ""
+                axis.setRange(0.0, 1e6)
+                axis.updateAutoSIPrefix()
+                assert axis.autoSIPrefixScale == pytest.approx(1.0)
+                assert axis.labelUnitPrefix == ""
+            assert channel.curve.opts["connect"] == "finite"
+    panel.close()
+
+
+def test_pm5020_save_traces_succeeds_after_backward_ntp_step_and_marks_saved(qtbot, tmp_path, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    from hardware.pm5020_types import ChannelConfig
+
+    class Dialog:
+        DialogCode = QDialog.DialogCode
+
+        def __init__(self, _directory, _basename, _formats, _parent, *, title):
+            self.export_request = SimpleNamespace(
+                directory=tmp_path,
+                base_name="ntp_session",
+                csv=True,
+                mat=True,
+                comment="ntp test",
+            )
+
+        def exec(self):
+            return self.DialogCode.Accepted
+
+    warnings = []
+    monkeypatch.setattr("ui.pm5020_panel.PowerMonitorExportDialog", Dialog)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *_args: warnings.append(_args))
+    monkeypatch.setattr(QMessageBox, "information", lambda *_args: QMessageBox.StandardButton.Ok)
+
+    panel = PM5020Panel()
+    qtbot.addWidget(panel)
+    t0 = datetime(2026, 12, 5, 12, 0, 10, 500000, tzinfo=UTC)
+    panel._trace_session_generation = 1
+    panel._trace_samples = [
+        (PowerReading(PowerChannel.CH1, 0.005, t0), 0.0),
+        (PowerReading(PowerChannel.CH1, 0.0051, t0 + timedelta(seconds=1)), 1.0),
+    ]
+    panel._trace_configs = ((PowerChannel.CH1, ChannelConfig(wavelength_nm=1550.0)),)
+    panel._trace_started_at_utc = t0
+    panel._trace_completed_at_utc = t0 - timedelta(seconds=2)
+    panel._trace_recording_active = False
+    panel._monitor_session = False
+    panel._update_controls()
+    assert panel.has_unsaved_acquisition() is True
+
+    panel._save_traces()
+    qtbot.waitUntil(
+        lambda: (tmp_path / "ntp_session.csv").is_file() and not panel._trace_export_lifecycle.busy,
+        timeout=10000,
+    )
+
+    assert warnings == []
+    csv_text = (tmp_path / "ntp_session.csv").read_text(encoding="utf-8")
+    assert "# WallClockStepDetected: True" in csv_text
+    assert panel.has_unsaved_acquisition() is False
+    panel.request_shutdown()
+    assert panel.shutdown_finished
+
+
+def test_pm5020_unsaved_traces_confirm_before_overwrite_and_clear(qtbot, monkeypatch):
+    from ui.unsaved_prompts import suppress_unsaved_prompts
+
+    panel = PM5020Panel()
+    qtbot.addWidget(panel)
+    panel._backend_state = PM5020State.IDLE
+    panel._configuration_applied = True
+    panel._on_monitoring_started(0, 1)
+    panel._on_reading(PowerReading.now(PowerChannel.CH1, 1e-3), 0.1)
+    panel._on_activity_state("Connected / idle")
+    assert panel.has_unsaved_acquisition() is True
+
+    start_requests = []
+    panel.start_requested.connect(start_requests.append)
+    prompts = []
+    answers = [
+        QMessageBox.StandardButton.No,
+        QMessageBox.StandardButton.No,
+        QMessageBox.StandardButton.Yes,
+    ]
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda _parent, title, _msg, *_args: prompts.append(title) or answers.pop(0),
+    )
+
+    with suppress_unsaved_prompts(False):
+        panel._start()
+        assert start_requests == []
+        assert len(panel._trace_samples) == 1
+
+        assert panel.clear_trace_recording() is False
+        assert len(panel._trace_samples) == 1
+
+        assert panel.clear_trace_recording() is True
+        assert panel._trace_samples == []
+        assert panel.has_unsaved_acquisition() is False
+
+        # Once cleared (no unsaved traces), starting no longer prompts.
+        panel._start()
+        assert len(start_requests) == 1
+        assert len(prompts) == 3
+
+    panel.request_shutdown()
+    assert panel.shutdown_finished

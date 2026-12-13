@@ -20,6 +20,18 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+_WINDOWS_FORBIDDEN_FILENAME_CHARS = frozenset('<>:"|?*')
+_WINDOWS_RESERVED_DEVICE_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+
 
 class ExportDialogBase(QDialog):
     """Common folder, basename, enabled-format and annotation interaction."""
@@ -98,15 +110,38 @@ class ExportDialogBase(QDialog):
     def _any_enabled_format_selected(self) -> bool:
         return any(checkbox.isEnabled() and checkbox.isChecked() for checkbox in self._format_checkboxes)
 
+    def _recognized_suffixes(self) -> frozenset[str]:
+        """Lowercase file extensions stripped from the base filename upon accept."""
+        return frozenset()
+
+    @staticmethod
+    def _validate_filename_candidate(raw_candidate: str) -> str:
+        candidate = raw_candidate.strip()
+        if not candidate:
+            return "Enter a base filename."
+        if "/" in raw_candidate or "\\" in raw_candidate:
+            return "Base filename cannot contain path separators."
+        if any(char in _WINDOWS_FORBIDDEN_FILENAME_CHARS or ord(char) < 32 for char in raw_candidate):
+            return 'Base filename cannot contain Windows-forbidden characters (< > : " | ? *) or control characters.'
+        if raw_candidate.endswith((".", " ")) or candidate in {".", ".."}:
+            return "Base filename cannot end with a dot or space."
+        device_stem = candidate.split(".", 1)[0].rstrip(" ").upper()
+        if device_stem in _WINDOWS_RESERVED_DEVICE_NAMES:
+            return f"Base filename '{candidate}' uses a reserved Windows device name."
+        return ""
+
     def _validation_message(self) -> str:
         directory_text = self.directory_edit.text().strip()
-        base_name = self.base_name_edit.text().strip()
+        raw_base_name = self.base_name_edit.text()
         if not directory_text or not Path(directory_text).expanduser().is_dir():
             return "Choose an existing output folder."
-        if not base_name:
-            return "Enter a base filename."
-        if "/" in base_name or "\\" in base_name:
-            return "Base filename cannot contain path separators."
+        raw_error = self._validate_filename_candidate(raw_base_name)
+        if raw_error:
+            return raw_error
+        stripped = self._strip_recognized_suffix(raw_base_name, self._recognized_suffixes())
+        stripped_error = self._validate_filename_candidate(stripped)
+        if stripped_error:
+            return stripped_error
         if not self._any_enabled_format_selected():
             return "Select at least one export format."
         return ""
@@ -123,8 +158,15 @@ class ExportDialogBase(QDialog):
 
     @staticmethod
     def _strip_recognized_suffix(base_name: str, extensions: frozenset[str]) -> str:
-        path = Path(base_name)
-        return path.with_suffix("").name if path.suffix.lower() in extensions else base_name
+        result = base_name
+        while True:
+            lower = result.lower()
+            for suffix in extensions:
+                if suffix and lower.endswith(suffix):
+                    result = result[: -len(suffix)]
+                    break
+            else:
+                return result
 
     def _accept_request(self) -> None:
         """Build a workflow-specific request in a subclass."""

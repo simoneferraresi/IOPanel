@@ -108,9 +108,19 @@ def build_power_monitor_export_v1(
         f"# StopReason: {recording.stop_reason.name}",
         f"# DetectorUnit: {detector_unit}",
         f"# PoutUnit: {pout_unit}",
-        f"# Comment: {json.dumps(normalized_comment, ensure_ascii=False)}",
-        "# " + ", ".join(POWER_MONITOR_CSV_COLUMNS),
     ]
+    if recording.wall_clock_step_detected:
+        metadata.append("# WallClockStepDetected: True")
+        if recording.wall_clock_step_warning:
+            metadata.append(
+                f"# WallClockStepWarning: {json.dumps(recording.wall_clock_step_warning, ensure_ascii=False)}"
+            )
+    metadata.extend(
+        (
+            f"# Comment: {json.dumps(normalized_comment, ensure_ascii=False)}",
+            "# " + ", ".join(POWER_MONITOR_CSV_COLUMNS),
+        )
+    )
     csv_header = "\n".join(metadata)
 
     mat_data: dict[str, object] = {
@@ -141,6 +151,9 @@ def build_power_monitor_export_v1(
         "stop_reason": recording.stop_reason.name,
         "detector_unit": detector_unit,
         "pout_unit": pout_unit,
+        "wall_clock_step_detected": recording.wall_clock_step_detected,
         "comment": normalized_comment,
     }
+    if recording.wall_clock_step_detected and recording.wall_clock_step_warning:
+        mat_data["wall_clock_step_warning"] = recording.wall_clock_step_warning
     return PowerMonitorExportPayload(csv_data=csv_data, csv_header=csv_header, mat_data=mat_data)

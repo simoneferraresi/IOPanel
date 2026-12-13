@@ -577,3 +577,128 @@ def test_auto_error_after_camera_detaches_preserves_feedback(shared_display_pane
     assert panel.exposure_status.text() == "✗"
     panel.handle_auto_error("auto_gain", "camera detached")
     assert panel.gain_status.text() == "✗"
+
+
+def test_camera_take_screenshot_is_atomic_tags_simulated_and_preserves_existing_on_failure(
+    qtbot, monkeypatch, tmp_path
+):
+    from pathlib import Path
+
+    from PySide6.QtGui import QColor
+
+    from ui import camera_widgets
+
+    panel = CameraPanel(
+        None,
+        "[SIMULATED] Alignment Cam",
+        CameraConfig(identifier="sim-cam", name="Alignment Cam", backend="simulation"),
+    )
+    qtbot.addWidget(panel)
+    pixmap = QPixmap(8, 8)
+    pixmap.fill(QColor("steelblue"))
+    panel._latest_pixmap = pixmap
+
+    dest = tmp_path / "shot.png"
+    default_paths: list[str] = []
+    monkeypatch.setattr(
+        camera_widgets.QFileDialog,
+        "getSaveFileName",
+        lambda _parent, _caption, initial_path, _filter: default_paths.append(initial_path) or (str(dest), "PNG"),
+    )
+
+    panel.take_screenshot()
+
+    assert Path(default_paths[0]).name.startswith("[SIMULATED]_Alignment_Cam_")
+    assert dest.is_file() and dest.stat().st_size > 0
+    original_bytes = dest.read_bytes()
+    assert not list(tmp_path.glob(".iopanel-shot-*"))
+
+    # If pixmap.save fails, existing file stays intact and sibling temp file is removed.
+    class _FailingPixmap:
+        def isNull(self):
+            return False
+
+        def save(self, _path):
+            return False
+
+    panel._latest_pixmap = _FailingPixmap()  # type: ignore[assignment]
+    panel.take_screenshot()
+
+    assert dest.read_bytes() == original_bytes
+    assert not list(tmp_path.glob(".iopanel-shot-*"))
+
+
+def test_camera_take_screenshot_guards_closing_and_window_shutdown_before_and_after_dialog(
+    qtbot, monkeypatch, tmp_path
+):
+    """W2-04: take_screenshot must bail out before and after QFileDialog when panel/window is shutting down."""
+    from PySide6.QtGui import QColor
+    from PySide6.QtWidgets import QVBoxLayout, QWidget
+
+    from ui import camera_widgets
+
+    host = QWidget()
+    host._shutdown_requested = False  # type: ignore[attr-defined]
+    qtbot.addWidget(host)
+    panel = CameraPanel(
+        None,
+        "[SIMULATED] Shutdown Cam",
+        CameraConfig(identifier="sim-shutdown-cam", name="Shutdown Cam", backend="simulation"),
+        parent=host,
+    )
+    layout = QVBoxLayout(host)
+    layout.addWidget(panel)
+    pixmap = QPixmap(8, 8)
+    pixmap.fill(QColor("steelblue"))
+    panel._latest_pixmap = pixmap
+
+    dest = tmp_path / "should_not_exist.png"
+    dialog_calls = 0
+
+    def fail_or_count_dialog(*_args):
+        nonlocal dialog_calls
+        dialog_calls += 1
+        return str(dest), "PNG"
+
+    monkeypatch.setattr(camera_widgets.QFileDialog, "getSaveFileName", fail_or_count_dialog)
+
+    # 1) Pre-dialog _panel_closing returns early without opening dialog.
+    panel._panel_closing = True
+    panel.take_screenshot()
+    assert dialog_calls == 0
+
+    # 2) Pre-dialog top-level _shutdown_requested returns early without opening dialog.
+    panel._panel_closing = False
+    host._shutdown_requested = True  # type: ignore[attr-defined]
+    panel.take_screenshot()
+    assert dialog_calls == 0
+
+    # 3) Post-dialog _panel_closing aborts before saving.
+    host._shutdown_requested = False  # type: ignore[attr-defined]
+
+    def dialog_sets_panel_closing(*_args):
+        nonlocal dialog_calls
+        dialog_calls += 1
+        panel._panel_closing = True
+        return str(dest), "PNG"
+
+    monkeypatch.setattr(camera_widgets.QFileDialog, "getSaveFileName", dialog_sets_panel_closing)
+    panel.take_screenshot()
+    assert dialog_calls == 1
+    assert not dest.exists()
+    assert not list(tmp_path.glob(".iopanel-shot-*"))
+
+    # 4) Post-dialog top-level _shutdown_requested aborts before saving.
+    panel._panel_closing = False
+
+    def dialog_sets_window_shutdown(*_args):
+        nonlocal dialog_calls
+        dialog_calls += 1
+        host._shutdown_requested = True  # type: ignore[attr-defined]
+        return str(dest), "PNG"
+
+    monkeypatch.setattr(camera_widgets.QFileDialog, "getSaveFileName", dialog_sets_window_shutdown)
+    panel.take_screenshot()
+    assert dialog_calls == 2
+    assert not dest.exists()
+    assert not list(tmp_path.glob(".iopanel-shot-*"))

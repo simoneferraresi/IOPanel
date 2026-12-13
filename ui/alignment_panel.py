@@ -470,6 +470,8 @@ class AlignmentPanel(QWidget):
     def _discard_plot3d_widget(self):
         widget = self._plot3d_widget
         if widget is not None:
+            if hasattr(widget, "cleanup"):
+                widget.cleanup()
             self._plot_host_layout.removeWidget(widget)
             widget.setParent(None)
             widget.deleteLater()
@@ -1260,6 +1262,8 @@ class AlignmentPanel(QWidget):
             self._request_worker_stop_for_shutdown()
             logger.warning("Alignment cleanup deferred until its CT400 operation has completed.")
             return False
+        if self._plot3d_widget is not None and hasattr(self._plot3d_widget, "cleanup"):
+            self._plot3d_widget.cleanup()
         self._teardown_worker()
         self._emit_shutdown_complete_if_ready()
         return True
@@ -1279,5 +1283,7 @@ class AlignmentPanel(QWidget):
             self._teardown_worker()
             event.ignore()
             return
+        if self._plot3d_widget is not None and hasattr(self._plot3d_widget, "cleanup"):
+            self._plot3d_widget.cleanup()
         self._close_pending = False
         super().closeEvent(event)

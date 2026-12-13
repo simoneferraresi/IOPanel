@@ -20,6 +20,7 @@ from logic.ct400_calibration import (
     CalibrationRun,
     append_calibration_record,
     build_calibration_matrix,
+    predicted_sample_count,
 )
 
 SimulatedOutcome = Literal["success", "warning", "failed", "cancelled"]
@@ -119,6 +120,7 @@ class SimulatedCalibrationCoordinator:
         outcome: SimulatedOutcome = "success",
         simulated_gui_duration_seconds: float | None = None,
         stage_seconds: dict[str, float] | None = None,
+        returned_sample_count: int | None = None,
         reason: str = "",
     ) -> None:
         """Persist a synthetic terminal result; reject stale or repeated IDs."""
@@ -133,20 +135,46 @@ class SimulatedCalibrationCoordinator:
             if simulated_gui_duration_seconds is None
             else simulated_gui_duration_seconds
         )
-        if not isinstance(duration, (int, float)) or not math.isfinite(duration) or duration < 0:
+        if (
+            isinstance(duration, bool)
+            or not isinstance(duration, (int, float))
+            or not math.isfinite(duration)
+            or duration < 0
+        ):
             raise ValueError("Synthetic GUI duration must be finite and nonnegative")
         stages = {} if stage_seconds is None else dict(stage_seconds)
         if any(
-            not isinstance(name, str) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0
+            not isinstance(name, str)
+            or isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or value < 0
             for name, value in stages.items()
         ):
             raise ValueError("Synthetic stage timings must be finite, nonnegative numbers")
+        if returned_sample_count is not None:
+            if (
+                isinstance(returned_sample_count, bool)
+                or not isinstance(returned_sample_count, int)
+                or returned_sample_count < 0
+            ):
+                raise ValueError("Synthetic returned sample count must be a nonnegative integer")
+            sample_count: int | None = returned_sample_count
+        elif outcome in ("success", "warning"):
+            sample_count = predicted_sample_count(
+                run.start_wavelength_nm,
+                run.end_wavelength_nm,
+                run.resolution_pm,
+            )
+        else:
+            sample_count = None
         self._persist_run(
             run,
             outcome,
             float(duration),
             stages,
             reason or self._abort_reason or "",
+            returned_sample_count=sample_count,
         )
         if self.state is SimulationState.FAILED:  # Persistence failure, fail closed.
             return
@@ -172,7 +200,7 @@ class SimulatedCalibrationCoordinator:
         if run.speed_block_nm_s != self._approved_simulated_speed:
             self.state = SimulationState.SPEED_CHECKPOINT
             raise RuntimeError("A simulated speed checkpoint is required")
-        self._persist_run(run, "skipped", None, {}, reason)
+        self._persist_run(run, "skipped", None, {}, reason, returned_sample_count=None)
         if self.state is not SimulationState.FAILED:
             self._ready_for_next()
 
@@ -222,12 +250,15 @@ class SimulatedCalibrationCoordinator:
         duration: float | None,
         stages: dict[str, float],
         reason: str,
+        *,
+        returned_sample_count: int | None = None,
     ) -> None:
         record = {
             **asdict(run),
             "simulation_only": True,
             "outcome": outcome,
             "gui_start_to_completion_seconds": duration,
+            "returned_sample_count": returned_sample_count,
             "stage_seconds": stages,
             "reason": reason,
             "recorded_at_utc": datetime.now(UTC).isoformat(),

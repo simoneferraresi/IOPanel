@@ -13,6 +13,7 @@ import os
 import shutil
 import tempfile
 from dataclasses import asdict
+from datetime import UTC
 from pathlib import Path
 from uuid import uuid4
 
@@ -43,6 +44,8 @@ def archive_simulated_synchronized_capture(
         raise ValueError("Unknown simulator-only M4 milestone")
     if not capture.simulated or capture.timing_qualified or capture.aligned.timing_qualified:
         raise ValueError("M4-E1 archive supports simulated, timing-unqualified captures only")
+    if capture.completed_at_utc.utcoffset() is None:
+        raise ValueError("completed_at_utc must be timezone-aware")
     root = Path(destination_root)
     root.mkdir(parents=True, exist_ok=True)
     if not root.is_dir():
@@ -64,9 +67,14 @@ def archive_simulated_synchronized_capture(
                 )
             ):
                 writer.writerow((index, tick, ch1, ch2))
+            handle.flush()
+            os.fsync(handle.fileno())
 
         sync_path = stage / "sync_wavelength.txt"
-        sync_path.write_text(capture.sync_text, encoding="utf-8")
+        with sync_path.open("w", encoding="utf-8", newline="") as handle:
+            handle.write(capture.sync_text)
+            handle.flush()
+            os.fsync(handle.fileno())
 
         processed = stage / "ct400_processed.csv"
         detector_ids = [detector.value for detector in capture.settings.detectors]
@@ -81,12 +89,15 @@ def archive_simulated_synchronized_capture(
             writer.writerow(("wavelength_nm", *(f"det{index}_vendor_native" for index in detector_ids)))
             for index, wavelength in enumerate(capture.ct400_wavelengths_nm):
                 writer.writerow((wavelength, *(channel[index] for channel in capture.ct400_detector_data)))
+            handle.flush()
+            os.fsync(handle.fileno())
 
         paths = {
             "pm5020_raw_burst": raw_path,
             "ct400_sync": sync_path,
             "ct400_processed": processed,
         }
+        completed_at_utc = capture.completed_at_utc.astimezone(UTC).isoformat().replace("+00:00", "Z")
         metadata = {
             "schema_version": 1,
             "milestone": milestone,
@@ -100,7 +111,7 @@ def archive_simulated_synchronized_capture(
             "ct400_processed_detector_unit": "vendor_native_unqualified",
             "index_base": 0,
             "index_base_status": "manufacturer_supported_provisional_cross_instrument",
-            "completed_at_utc": capture.completed_at_utc.isoformat(),
+            "completed_at_utc": completed_at_utc,
             "ct400_scan_result_code": capture.status.raw_code,
             "ct400_scan_result_kind": capture.status.kind.name,
             "ct400_scan_message": capture.status.error_message,
@@ -119,10 +130,11 @@ def archive_simulated_synchronized_capture(
                 for key, path in paths.items()
             },
         }
-        (stage / "acquisition_metadata.json").write_text(
-            json.dumps(metadata, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
+        metadata_path = stage / "acquisition_metadata.json"
+        with metadata_path.open("w", encoding="utf-8", newline="") as handle:
+            handle.write(json.dumps(metadata, indent=2, sort_keys=True, allow_nan=False) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
         if target.exists():
             raise FileExistsError(str(target))
         os.rename(stage, target)

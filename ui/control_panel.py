@@ -6,6 +6,7 @@ import time
 import uuid
 from abc import ABC, ABCMeta, abstractmethod
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TypeVar, override
 
@@ -41,7 +42,7 @@ from PySide6.QtWidgets import (
 )
 
 from config_model import AppConfig
-from hardware.ct400 import CT400Error
+from hardware.ct400 import CT400CommunicationError, CT400Error
 from hardware.ct400_types import (
     CT400ScanResultKind,
     Detector,
@@ -62,6 +63,7 @@ from logic.laser_power import (
     VALID_POWER_UNITS,
     WAVELENGTH_DISPLAY_DECIMALS,
     PowerUnit,
+    SafeDisableParameters,
     convert_display_power_text,
     format_power_for_unit,
     format_scan_wavelength_pair,
@@ -103,9 +105,25 @@ from ui.constants import (
     PROP_SCANNING,
 )
 from ui.typography import style_group_box_title
+from ui.unsaved_prompts import confirm_discard_unsaved_acquisition
 
 logger = logging.getLogger("LabApp.control_panel")
 _ScanResult = TypeVar("_ScanResult")
+
+
+@dataclass(frozen=True)
+class _ValidatedScanParameters:
+    start_wl: float
+    end_wl: float
+    resolution: int
+    motor_speed: str
+    laser_power_mw: float
+    input_port_enum: LaserInput
+    selected_detectors: tuple[Detector, ...]
+    entered_laser_power: str
+    entered_laser_power_unit: str
+    disable_params: SafeDisableParameters
+
 
 _MAIN_ACTION_BUTTON_MIN_HEIGHT = 35
 _MAIN_ACTION_BUTTON_MIN_WIDTH = 130
@@ -240,7 +258,7 @@ class ScanWorker(QtCore.QObject):
         disable_power: float = 1.0,
         parent: QtCore.QObject | None = None,
         acquisition_settings: ScanAcquisitionSettings | None = None,
-        configured_speed_nm_s: int | None = None,
+        configured_speed_nm_s: float | None = None,
         scan_id: str | None = None,
     ):
         super().__init__(parent)
@@ -573,6 +591,12 @@ class ScanWorker(QtCore.QObject):
             len(wavelengths),
             powers_scan_data.shape,
         )
+        if len(wavelengths) == 0:
+            self._set_final_kind(CT400ScanResultKind.FATAL_ERROR)
+            self._failure_stage = "get_data_points_seconds"
+            self._failure_type = "CT400CommunicationError"
+            self._failed_stages.append("get_data_points_seconds")
+            raise CT400CommunicationError("CT400 scan returned 0 resampled data points.")
         laser_output_power_dbm = None
         if len(wavelengths):
             started_at = time.perf_counter()
@@ -604,6 +628,9 @@ class ScanWorker(QtCore.QObject):
             completed_at_utc=datetime.now(UTC),
             scan_id=self.scan_id,
             laser_output_power_dbm=laser_output_power_dbm,
+            configured_speed_nm_s=(
+                float(self.configured_speed_nm_s) if self.configured_speed_nm_s is not None else None
+            ),
         )
         self.measurement_ready.emit(measurement)
         self._timing_outcome = "warning" if kind == CT400ScanResultKind.WARNING else "success"
@@ -1091,6 +1118,7 @@ class CT400ControlPanel(BaseControlPanel):
         self._scan_warning_received = False
         self._calibration_owner: object | None = None
         self._calibration_dispatch_armed = False
+        self._unsaved_acquisition_checker: Callable[[], bool] | None = None
 
         self.setObjectName(ID_CT400_SCAN_PANEL)
 
@@ -1100,6 +1128,10 @@ class CT400ControlPanel(BaseControlPanel):
 
         self._connect_settings_signals()
         self.on_instrument_connected(self.is_instrument_connected)
+
+    def set_unsaved_acquisition_checker(self, checker: Callable[[], bool] | None) -> None:
+        """Install a host-owned query indicating whether the current scan plot has unsaved data."""
+        self._unsaved_acquisition_checker = checker
 
     def set_next_scan_id(self, scan_id: str) -> None:
         """Attach a caller-owned ID to the next normal scan without starting it."""
@@ -1135,7 +1167,15 @@ class CT400ControlPanel(BaseControlPanel):
         self._next_scan_id = None
         self.set_calibration_blocked(False)
 
-    def run_calibration_scan(self, owner: object, *, run, laser_power_mw: float, laser_input: LaserInput) -> None:
+    def run_calibration_scan(
+        self,
+        owner: object,
+        *,
+        run,
+        laser_power_mw: float,
+        laser_input: LaserInput,
+        configured_speed_nm_s: float | None = None,
+    ) -> None:
         """Dispatch an operator-authorized run through the existing ScanWorker."""
         if self._calibration_owner is not owner or self._calibration_dispatch_armed:
             raise RuntimeError("Calibration ownership missing")
@@ -1143,8 +1183,18 @@ class CT400ControlPanel(BaseControlPanel):
             raise RuntimeError("CT400 is busy")
         if not self.is_instrument_connected or self.connected_laser_input is not laser_input:
             raise RuntimeError("Calibration laser input is not authorized")
-        if run.speed_block_nm_s != float(self.config.scan_defaults.speed_nm_s):
-            raise RuntimeError("Calibration requested speed differs from configured next Connect speed")
+        if configured_speed_nm_s is not None:
+            if self.connected_speed_nm_s is not None and float(self.connected_speed_nm_s) != float(
+                configured_speed_nm_s
+            ):
+                raise RuntimeError("Calibration configured speed differs from connected CT400 speed")
+            effective_speed = float(configured_speed_nm_s)
+        elif self.connected_speed_nm_s is not None:
+            effective_speed = float(self.connected_speed_nm_s)
+        else:
+            effective_speed = float(self.config.scan_defaults.speed_nm_s)
+        if float(run.speed_block_nm_s) != effective_speed:
+            raise RuntimeError("Calibration requested speed differs from connected CT400 speed")
         self.initial_wl.setText(f"{run.start_wavelength_nm:g}")
         self.final_wl.setText(f"{run.end_wavelength_nm:g}")
         self.resolution.setText(str(run.resolution_pm))
@@ -1325,10 +1375,64 @@ class CT400ControlPanel(BaseControlPanel):
         return state == "SCANNING" and self.scanning and not self._scan_stopping
 
     @override
+    def set_connected_laser_input(
+        self, laser_input: LaserInput | None, *, configured_speed_nm_s: int | None = None
+    ) -> None:
+        """Project confirmed Connect-time input and speed into this panel."""
+        super().set_connected_laser_input(laser_input, configured_speed_nm_s=configured_speed_nm_s)
+        if laser_input is not None and configured_speed_nm_s is not None:
+            self.motor_speed.setText(str(configured_speed_nm_s))
+
+    def _disabled_action_reason(self, is_connected: bool) -> str:
+        if self._is_shutting_down():
+            return "Disabled while the application is shutting down."
+        if self._scan_stopping:
+            return "Waiting for CT400_ScanWaitEnd to confirm the stop request."
+        if self._calibration_blocked:
+            return "Disabled while a supervised CT400 calibration campaign owns the instrument."
+        if not is_connected:
+            return "Connect CT400 before starting a scan."
+        if self.ct400_operation_state != "IDLE" and not self._owns_operation_state(self.ct400_operation_state):
+            return f"Disabled while CT400 is busy ({self.ct400_operation_state})."
+        if not self._owns_operation_state(self.ct400_operation_state) and not self._selected_input_is_authorized():
+            connected = self.connected_laser_input.name if self.connected_laser_input is not None else "none"
+            return f"Selected laser input does not match the connected CT400 input ({connected})."
+        return ""
+
+    @override
     def on_instrument_connected(self, is_connected: bool) -> None:
         super().on_instrument_connected(is_connected)
+        # Physical CT400 configures sweep speed only at Connect time via CT400_SetLaser;
+        # keep motor_speed read-only while connected so UI text cannot diverge from hardware.
+        lock_speed = is_connected and not self.is_simulated
+        self.motor_speed.setReadOnly(lock_speed)
+        if lock_speed:
+            if self.connected_speed_nm_s is not None:
+                self.motor_speed.setToolTip(
+                    f"Physical scan speed configured at CT400 Connect time ({self.connected_speed_nm_s} nm/s "
+                    "via CT400_SetLaser from [ScanDefaults] speed_nm_s or calibration override). "
+                    "Read-only while connected."
+                )
+            else:
+                self.motor_speed.setToolTip(
+                    "Physical scan speed is configured at CT400 Connect time from [ScanDefaults] speed_nm_s "
+                    "or a calibration override, and is read-only while connected."
+                )
+        elif self.is_simulated:
+            self.motor_speed.setToolTip("Simulated scan speed metadata (nm/s).")
+        else:
+            self.motor_speed.setToolTip(
+                "Physical scan speed is configured at CT400 Connect time from [ScanDefaults] speed_nm_s "
+                "or a calibration override."
+            )
         if self._scan_stopping:
             self.scan_btn.setEnabled(False)
+        if not self.scan_btn.isEnabled():
+            reason = self._disabled_action_reason(is_connected)
+            if reason:
+                self.scan_btn.setToolTip(reason)
+        elif not self._scan_stopping:
+            self.scan_btn.setToolTip("")
 
     # --- End of Abstract Method Implementation ---
 
@@ -1353,6 +1457,77 @@ class CT400ControlPanel(BaseControlPanel):
         except Exception as e:  # noqa: BLE001  # Preserve CT400 worker recovery and cleanup behavior.
             logger.warning(f"Could not update shared settings: {e}")
 
+    def _read_and_validate_scan_parameters(self, ct400: AbstractCT400) -> _ValidatedScanParameters | None:
+        """Read and validate all scan inputs atomically from the current UI state."""
+        min_wl = self.config.scan_defaults.min_wavelength_nm
+        max_wl = self.config.scan_defaults.max_wavelength_nm
+        if not self.initial_wl.hasAcceptableInput():
+            raise ValueError(
+                f"Start wavelength {self.initial_wl.text()!r} nm is outside allowed range [{min_wl:g}, {max_wl:g}] nm."
+            )
+        if not self.final_wl.hasAcceptableInput():
+            raise ValueError(
+                f"End wavelength {self.final_wl.text()!r} nm is outside allowed range [{min_wl:g}, {max_wl:g}] nm."
+            )
+        if not self.resolution.hasAcceptableInput():
+            raise ValueError(f"Resolution {self.resolution.text()!r} pm is outside the allowed range.")
+        if not self.motor_speed.hasAcceptableInput():
+            raise ValueError(f"Scan speed {self.motor_speed.text()!r} nm/s is outside the allowed range.")
+        speed_text = self.motor_speed.text().strip()
+        try:
+            parsed_speed = float(speed_text)
+        except ValueError as exc:
+            raise ValueError(f"Scan speed {self.motor_speed.text()!r} nm/s must be numeric.") from exc
+        if not math.isfinite(parsed_speed) or parsed_speed <= 0:
+            raise ValueError("Scan speed must be positive.")
+        if not is_simulated_ct400(ct400) and self.connected_speed_nm_s is not None and self.connected_speed_nm_s <= 0:
+            raise ValueError("Connected CT400 scan speed must be positive.")
+        start_wl = parse_wavelength_nm(
+            self.initial_wl.text(),
+            min_wavelength_nm=min_wl,
+            max_wavelength_nm=max_wl,
+            field_name="Start wavelength",
+        )
+        end_wl = parse_wavelength_nm(
+            self.final_wl.text(),
+            min_wavelength_nm=min_wl,
+            max_wavelength_nm=max_wl,
+            field_name="End wavelength",
+        )
+        start_wl, end_wl = validate_scan_wavelength_range(
+            start_wl,
+            end_wl,
+            min_wavelength_nm=min_wl,
+            max_wavelength_nm=max_wl,
+        )
+        resolution = int(self.resolution.text().strip())
+        if resolution <= 0:
+            raise ValueError("Resolution must be positive.")
+        motor_speed = self.motor_speed.text()
+        entered_laser_power = self.laser_power.text()
+        entered_laser_power_unit = self.power_unit.currentText()
+        laser_power_mw = self._get_laser_power_mw()
+        disable_params = resolve_safe_disable_parameters(self.config.scan_defaults)
+        input_port_enum = self.input_port.currentData()
+        if not isinstance(input_port_enum, LaserInput):
+            logger.error(f"Invalid data type for input port: {type(input_port_enum)}. Expected LaserInput.")
+            QMessageBox.critical(self, "Internal Error", "Invalid laser input port configuration.")
+            self._reset_scan_ui()
+            return None
+        selected_detectors = self._selected_scan_detectors()
+        return _ValidatedScanParameters(
+            start_wl=start_wl,
+            end_wl=end_wl,
+            resolution=resolution,
+            motor_speed=motor_speed,
+            laser_power_mw=laser_power_mw,
+            input_port_enum=input_port_enum,
+            selected_detectors=selected_detectors,
+            entered_laser_power=entered_laser_power,
+            entered_laser_power_unit=entered_laser_power_unit,
+            disable_params=disable_params,
+        )
+
     def _start_scan(self):
         if self._is_shutting_down():
             logger.info("Ignoring CT400 scan start during application shutdown.")
@@ -1375,60 +1550,71 @@ class CT400ControlPanel(BaseControlPanel):
             return
         operation_claimed = False
         try:
-            min_wl = self.config.scan_defaults.min_wavelength_nm
-            max_wl = self.config.scan_defaults.max_wavelength_nm
-            if not self.initial_wl.hasAcceptableInput():
-                raise ValueError(
-                    f"Start wavelength {self.initial_wl.text()!r} nm is outside allowed range "
-                    f"[{min_wl:g}, {max_wl:g}] nm."
-                )
-            if not self.final_wl.hasAcceptableInput():
-                raise ValueError(
-                    f"End wavelength {self.final_wl.text()!r} nm is outside allowed range [{min_wl:g}, {max_wl:g}] nm."
-                )
-            if not self.resolution.hasAcceptableInput():
-                raise ValueError(f"Resolution {self.resolution.text()!r} pm is outside the allowed range.")
-            start_wl = parse_wavelength_nm(
-                self.initial_wl.text(),
-                min_wavelength_nm=min_wl,
-                max_wavelength_nm=max_wl,
-                field_name="Start wavelength",
-            )
-            end_wl = parse_wavelength_nm(
-                self.final_wl.text(),
-                min_wavelength_nm=min_wl,
-                max_wavelength_nm=max_wl,
-                field_name="End wavelength",
-            )
-            start_wl, end_wl = validate_scan_wavelength_range(
-                start_wl,
-                end_wl,
-                min_wavelength_nm=min_wl,
-                max_wavelength_nm=max_wl,
-            )
-            resolution = int(self.resolution.text().strip())
-            if resolution <= 0:
-                raise ValueError("Resolution must be positive.")
-            laser_power_mw = self._get_laser_power_mw()
-            disable_params = resolve_safe_disable_parameters(self.config.scan_defaults)
-            input_port_enum = self.input_port.currentData()
-            if not isinstance(input_port_enum, LaserInput):
-                logger.error(f"Invalid data type for input port: {type(input_port_enum)}. Expected LaserInput.")
-                QMessageBox.critical(self, "Internal Error", "Invalid laser input port configuration.")
-                self._reset_scan_ui()
+            params = self._read_and_validate_scan_parameters(ct400)
+            if params is None:
                 return
+            if self.connected_laser_input is not None and params.input_port_enum != self.connected_laser_input:
+                logger.warning(
+                    "Rejecting CT400 scan start because input port %s does not match connected input %s.",
+                    params.input_port_enum,
+                    self.connected_laser_input,
+                )
+                QMessageBox.warning(self, "Not Connected", "CT400 device is not connected.")
+                return
+            if (
+                self._calibration_owner is None
+                and self._unsaved_acquisition_checker is not None
+                and self._unsaved_acquisition_checker()
+            ):
+                if not confirm_discard_unsaved_acquisition(
+                    self,
+                    title="Replace Unsaved Scan?",
+                    message=(
+                        "The current acquired wavelength scan has not been saved.\n\n"
+                        "Start a new scan and replace it when this scan completes?"
+                    ),
+                    context="CT400ControlPanel._start_scan",
+                    message_box_cls=QMessageBox,
+                ):
+                    return
+                if (
+                    self._is_shutting_down()
+                    or self._calibration_owner is not None
+                    or self.ct400_operation_state != "IDLE"
+                    or not self._lease_start_allowed()
+                    or not self.is_instrument_connected
+                    or self.ct400 is None
+                    or not self._selected_input_is_authorized()
+                    or self.scanning
+                ):
+                    logger.info("Aborting CT400 scan start after unsaved-scan confirmation because state changed.")
+                    return
+                ct400 = self.ct400
+                # Re-read and re-validate ALL scan parameters strictly after the
+                # modal returns so edits or connection changes during the nested
+                # event loop cannot desynchronize hardware commands and metadata.
+                params = self._read_and_validate_scan_parameters(ct400)
+                if params is None:
+                    return
+                if self.connected_laser_input is not None and params.input_port_enum != self.connected_laser_input:
+                    logger.info(
+                        "Aborting CT400 scan start after unsaved-scan confirmation because input port %s "
+                        "does not match connected input %s.",
+                        params.input_port_enum,
+                        self.connected_laser_input,
+                    )
+                    return
 
-            selected_detectors = self._selected_scan_detectors()
             acquisition_settings = ScanAcquisitionSettings(
-                requested_start_wavelength_nm=start_wl,
-                requested_end_wavelength_nm=end_wl,
-                requested_resolution_pm=resolution,
-                requested_speed_nm_s=self.motor_speed.text(),
-                entered_laser_power=self.laser_power.text(),
-                entered_laser_power_unit=self.power_unit.currentText(),
-                laser_power_mw=laser_power_mw,
-                laser_input=input_port_enum,
-                detectors=selected_detectors,
+                requested_start_wavelength_nm=params.start_wl,
+                requested_end_wavelength_nm=params.end_wl,
+                requested_resolution_pm=params.resolution,
+                requested_speed_nm_s=params.motor_speed,
+                entered_laser_power=params.entered_laser_power,
+                entered_laser_power_unit=params.entered_laser_power_unit,
+                laser_power_mw=params.laser_power_mw,
+                laser_input=params.input_port_enum,
+                detectors=params.selected_detectors,
             )
             scan_id = self._next_scan_id
             self._next_scan_id = None
@@ -1437,7 +1623,9 @@ class CT400ControlPanel(BaseControlPanel):
             # configured by ConnectionWorker from scan_defaults when Connect is used.
             # Simulated CT400 devices do not model that sweep timing, so avoid implying otherwise.
             effective_speed = None if is_simulated_ct400(ct400) else self.connected_speed_nm_s
-            estimate = estimate_scan_duration(start_wl, end_wl, effective_speed, resolution, len(selected_detectors))
+            estimate = estimate_scan_duration(
+                params.start_wl, params.end_wl, effective_speed, params.resolution, len(params.selected_detectors)
+            )
             self._scan_estimated_duration_seconds = estimate.seconds if estimate is not None else None
             self._scan_eta_calibrated = estimate.calibrated if estimate is not None else False
 
@@ -1457,18 +1645,16 @@ class CT400ControlPanel(BaseControlPanel):
             self.scan_thread = QThread(self)
             self.scan_worker = ScanWorker(
                 ct400,
-                start_wl,
-                end_wl,
-                resolution,
-                laser_power_mw,
-                input_port_enum,
+                params.start_wl,
+                params.end_wl,
+                params.resolution,
+                params.laser_power_mw,
+                params.input_port_enum,
                 acquisition_settings=acquisition_settings,
-                configured_speed_nm_s=(
-                    self.config.scan_defaults.speed_nm_s if is_simulated_ct400(ct400) else effective_speed
-                ),
+                configured_speed_nm_s=effective_speed,
                 scan_id=scan_id,
-                disable_wl=disable_params.wavelength_nm,
-                disable_power=disable_params.power_mw,
+                disable_wl=params.disable_params.wavelength_nm,
+                disable_power=params.disable_params.power_mw,
             )
             self.scan_worker.moveToThread(self.scan_thread)
             retire_worker_on_thread_finish(self.scan_thread, self.scan_worker, delete=False)
@@ -1555,7 +1741,7 @@ class CT400ControlPanel(BaseControlPanel):
         QMessageBox.critical(self, "CT400 Stop Failed", message)
 
     def _start_scan_activity_ui(self) -> None:
-        self._scan_started_at = time.monotonic()
+        self._scan_started_at = time.perf_counter()
         self._scan_stopping = False
         self.progress_bar.setRange(0, 0)
         self.progress_bar.setTextVisible(False)
@@ -1580,7 +1766,7 @@ class CT400ControlPanel(BaseControlPanel):
     def _update_scan_elapsed(self) -> None:
         if self._scan_started_at is None:
             return
-        elapsed = max(0.0, time.monotonic() - self._scan_started_at)
+        elapsed = max(0.0, time.perf_counter() - self._scan_started_at)
         elapsed_seconds = int(elapsed)
         elapsed_minutes, elapsed_remainder = divmod(elapsed_seconds, 60)
         elapsed_text = f"{elapsed_minutes:02d}:{elapsed_remainder:02d}"
@@ -1624,9 +1810,21 @@ class CT400ControlPanel(BaseControlPanel):
             timing_summary = self.scan_worker.final_timing_summary.copy()
         if timing_summary is not None:
             started_at = self._scan_started_at
-            timing_summary["gui_start_to_completion_seconds"] = (
-                round(max(0.0, time.perf_counter() - started_at), 6) if started_at is not None else None
-            )
+            gui_duration = round(max(0.0, time.perf_counter() - started_at), 6) if started_at is not None else None
+            timing_summary["gui_start_to_completion_seconds"] = gui_duration
+            worker_duration = timing_summary.get("worker_duration_seconds")
+            if (
+                gui_duration is not None
+                and isinstance(worker_duration, (int, float))
+                and not isinstance(worker_duration, bool)
+                and math.isfinite(worker_duration)
+                and gui_duration < float(worker_duration)
+            ):
+                logger.warning(
+                    "ScanPanel: gui_start_to_completion_seconds (%.6f) < worker_duration_seconds (%.6f).",
+                    gui_duration,
+                    float(worker_duration),
+                )
         if self.scan_worker and self.scan_worker.finished_emitted_at is not None:
             gui_completion_latency = round(max(0.0, time.perf_counter() - self.scan_worker.finished_emitted_at), 6)
             if timing_summary is not None:
@@ -1690,6 +1888,7 @@ class HistogramControlPanel(BaseControlPanel):
     recording_sample_captured = QtCore.Signal(object)
     recording_completed = QtCore.Signal(object)
     recording_discarded = QtCore.Signal()
+    recording_finalization_failed = QtCore.Signal(str)
 
     def __init__(
         self,
@@ -1717,6 +1916,7 @@ class HistogramControlPanel(BaseControlPanel):
         self._recording_pout: list[float] = []
         self._recording_detector_values: list[list[float]] = []
         self.last_recording: PowerMonitorRecording | None = None
+        self._unsaved_recording_checker: Callable[[], bool] | None = None
         self.power_fetch_thread = QThread(self)
         self.power_fetch_worker = PowerFetchWorker(ct400_device)
         self.timer = QTimer(self)
@@ -1798,6 +1998,15 @@ class HistogramControlPanel(BaseControlPanel):
         self.recording_elapsed_label.setObjectName("powerMonitorRecordingElapsedLabel")
         self.recording_elapsed_label.hide()
         operation_layout.addWidget(self.recording_elapsed_label)
+        self.recording_error_label = QLabel("")
+        self.recording_error_label.setObjectName("powerMonitorRecordingErrorLabel")
+        self.recording_error_label.setWordWrap(True)
+        self.recording_error_label.setStyleSheet(
+            "QLabel { background-color: #fdecea; color: #8b1e1e; border: 1px solid #f5c2c7; "
+            "border-radius: 4px; padding: 6px 8px; }"
+        )
+        self.recording_error_label.hide()
+        operation_layout.addWidget(self.recording_error_label)
         operation_group.setLayout(operation_layout)
 
         self.main_layout.addWidget(detector_group)
@@ -1906,6 +2115,24 @@ class HistogramControlPanel(BaseControlPanel):
 
     # --- End of Abstract Method Implementation ---
 
+    def _disabled_action_reason(self, is_connected: bool) -> str:
+        if self._is_shutting_down():
+            return "Disabled while the application is shutting down."
+        if self._safety_quarantined:
+            return "Disabled while CT400 safe-state recovery is required."
+        if self._monitor_stop_pending:
+            return "Waiting for Power Monitor shutdown to complete."
+        if self._calibration_blocked:
+            return "Disabled while a supervised CT400 calibration campaign owns the instrument."
+        if not is_connected:
+            return "Connect CT400 before starting Power Monitor."
+        if self.ct400_operation_state != "IDLE" and not self._owns_operation_state(self.ct400_operation_state):
+            return f"Disabled while CT400 is busy ({self.ct400_operation_state})."
+        if not self._owns_operation_state(self.ct400_operation_state) and not self._selected_input_is_authorized():
+            connected = self.connected_laser_input.name if self.connected_laser_input is not None else "none"
+            return f"Selected laser input does not match the connected CT400 input ({connected})."
+        return ""
+
     # Override on_instrument_connected to apply quarantine/stop-pending lockouts
     # and guard detector checkboxes against concurrent monitor/worker activity.
     @override
@@ -1915,6 +2142,13 @@ class HistogramControlPanel(BaseControlPanel):
 
         if self._safety_quarantined or self._monitor_stop_pending:
             self.monitor_btn.setEnabled(False)
+
+        if not self.monitor_btn.isEnabled():
+            reason = self._disabled_action_reason(is_connected)
+            if reason:
+                self.monitor_btn.setToolTip(reason)
+        else:
+            self.monitor_btn.setToolTip("")
 
         # Now, handle the specific logic for detector checkboxes
         detectors_enabled = (
@@ -2224,21 +2458,17 @@ class HistogramControlPanel(BaseControlPanel):
                 Detector.DE_3: "Det 3",
                 Detector.DE_4: "Det 4",
             }
-            mapped_detector_values = {}
-            if power_data_tuple.detectors:
-                for i, enum_key in enumerate(detector_string_map.keys()):
-                    if enum_key in power_data_tuple.detectors and i < len(self.detector_cbs):
-                        str_key = detector_string_map[enum_key]
-                        is_checked = self.detector_cbs[i].isChecked()
-                        if is_checked:
-                            mapped_detector_values[str_key] = power_data_tuple.detectors[enum_key]
-                        else:
-                            mapped_detector_values[str_key] = 0.0
-                    elif enum_key not in power_data_tuple.detectors:
-                        str_key = detector_string_map.get(enum_key)
-                        if str_key:
-                            mapped_detector_values[str_key] = 0.0
-                            logger.debug(f"Monitor Panel: No data from CT400 for {str_key}, setting to 0.")
+            mapped_detector_values: dict[str, object] = {}
+            detectors_payload = power_data_tuple.detectors or {}
+            for i, (enum_key, str_key) in enumerate(detector_string_map.items()):
+                is_checked = i < len(self.detector_cbs) and self.detector_cbs[i].isChecked()
+                if not is_checked:
+                    mapped_detector_values[str_key] = float("nan")
+                elif enum_key in detectors_payload:
+                    mapped_detector_values[str_key] = detectors_payload[enum_key]
+                else:
+                    mapped_detector_values[str_key] = float("nan")
+                    logger.debug("Monitor Panel: No data from CT400 for %s, setting to NaN.", str_key)
 
             emit_data = {
                 "pout": power_data_tuple.pout,
@@ -2249,6 +2479,29 @@ class HistogramControlPanel(BaseControlPanel):
         except Exception:
             logger.exception("Monitor Panel (Main Thread): Error processing worker data")
 
+    def set_unsaved_recording_checker(self, checker: Callable[[], bool] | None) -> None:
+        """Install a host-owned query indicating whether a completed Power Monitor recording is unsaved."""
+        self._unsaved_recording_checker = checker
+
+    def has_unsaved_acquisition(self) -> bool:
+        """Whether this monitor holds an unsaved completed Power Monitor recording."""
+        if self._unsaved_recording_checker is not None:
+            return bool(self._unsaved_recording_checker())
+        recording = self.last_recording
+        return recording is not None and len(recording.elapsed_s) > 0
+
+    def discard_last_recording(self) -> None:
+        """Clear the retained completed recording reference after explicit or error discard."""
+        self.last_recording = None
+
+    def _show_recording_error_banner(self, message: str) -> None:
+        self.recording_error_label.setText(message)
+        self.recording_error_label.setVisible(bool(message))
+
+    def _clear_recording_error_banner(self) -> None:
+        self.recording_error_label.clear()
+        self.recording_error_label.hide()
+
     def _toggle_recording(self) -> None:
         if self._recording_active:
             self._finalize_recording_safely(PowerMonitorRecordingStopReason.USER_STOPPED)
@@ -2256,7 +2509,7 @@ class HistogramControlPanel(BaseControlPanel):
             self._start_recording()
 
     def _start_recording(self) -> None:
-        if not self.monitoring or self._monitor_stop_pending or self._recording_active:
+        if not self.monitoring or self._monitor_stop_pending or self._recording_active or self._is_shutting_down():
             return
         input_port = self.input_port.currentData()
         if not isinstance(input_port, LaserInput):
@@ -2288,6 +2541,23 @@ class HistogramControlPanel(BaseControlPanel):
         except (TypeError, ValueError) as error:
             logger.error("Monitor Panel: Cannot snapshot recording settings: %s", error)
             return
+        if self.has_unsaved_acquisition():
+            if not confirm_discard_unsaved_acquisition(
+                self,
+                title="Replace Unsaved Recording?",
+                message=(
+                    "The previous Power Monitor recording has not been saved.\n\n"
+                    "Start a new recording and discard the previous one?"
+                ),
+                context="HistogramControlPanel._start_recording",
+                message_box_cls=QMessageBox,
+            ):
+                return
+            if not self.monitoring or self._monitor_stop_pending or self._recording_active or self._is_shutting_down():
+                logger.info("Aborting Power Monitor recording start after confirmation because state changed.")
+                return
+        self.last_recording = None
+        self._clear_recording_error_banner()
         self._recording_settings = settings
         self._recording_started_monotonic = time.monotonic()
         self._recording_started_at_utc = datetime.now(UTC)
@@ -2365,7 +2635,10 @@ class HistogramControlPanel(BaseControlPanel):
             detector_unit="dBm",
             pout_unit="dBm",
         )
+        if recording.wall_clock_step_detected:
+            logger.warning("Monitor Panel: %s", recording.wall_clock_step_warning)
         self.last_recording = recording
+        self._clear_recording_error_banner()
         self._clear_recording_state()
         try:
             self.recording_completed.emit(recording)
@@ -2375,9 +2648,16 @@ class HistogramControlPanel(BaseControlPanel):
     def _finalize_recording_safely(self, reason: PowerMonitorRecordingStopReason) -> None:
         try:
             self._finalize_recording(reason)
-        except Exception:  # BLE001: recording failures must not alter monitor stop or manual-stop behavior.
+        except Exception as error:  # BLE001: recording failures must not alter monitor stop or manual-stop behavior.
             logger.exception("Monitor Panel: Recording finalization failed; discarding the active capture.")
+            self.last_recording = None
             self._clear_recording_state()
+            banner_message = f"Power Monitor recording finalization failed and capture was discarded: {error}"
+            self._show_recording_error_banner(banner_message)
+            try:
+                self.recording_finalization_failed.emit(banner_message)
+            except Exception:  # BLE001: error-banner observers must not interfere with monitor lifecycle.
+                logger.exception("Monitor Panel: Recording-finalization-failed observer failed.")
             try:
                 self.recording_discarded.emit()
             except Exception:  # BLE001: discard observers must not interfere with monitor lifecycle.

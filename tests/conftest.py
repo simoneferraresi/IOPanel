@@ -31,6 +31,7 @@ _QT_MESSAGE_LOCK = threading.Lock()
 _QT_LIFECYCLE_ERRORS: list[str] = []
 _SESSION_QAPP: Any = None
 _PREVIOUS_QT_MESSAGE_HANDLER: Any = None
+_PREVIOUS_UNSAVED_PROMPTS_SUPPRESSED: bool | None = None
 _ORIGINAL_APP_NEW: dict[type[Any], Any] = {}
 _MODULE_TIER_CACHE: dict[Path, int] = {}
 
@@ -145,15 +146,20 @@ def _uninstall_double_qapp_guard() -> None:
 
 
 def _activate_qt_session(app: Any) -> None:
-    global _SESSION_QAPP, _PREVIOUS_QT_MESSAGE_HANDLER
+    global _SESSION_QAPP, _PREVIOUS_QT_MESSAGE_HANDLER, _PREVIOUS_UNSAVED_PROMPTS_SUPPRESSED
     if _SESSION_QAPP is not None:
         return
     from PySide6.QtCore import qInstallMessageHandler
+
+    from ui.unsaved_prompts import set_unsaved_prompts_suppressed
 
     _SESSION_QAPP = app
     with _QT_MESSAGE_LOCK:
         _QT_LIFECYCLE_ERRORS.clear()
     _PREVIOUS_QT_MESSAGE_HANDLER = qInstallMessageHandler(_qt_message_handler)
+    # Suppress unsaved-data modals for the entire Qt session (including module-scoped fixture teardowns)
+    # while importing ui.unsaved_prompts strictly lazily only once QApplication is active.
+    _PREVIOUS_UNSAVED_PROMPTS_SUPPRESSED = set_unsaved_prompts_suppressed(True)
     _install_double_qapp_guard()
 
 
@@ -183,10 +189,11 @@ def _find_leaked_qthreads(app: Any) -> list[str]:
 
 
 def _finalize_qt_session(app: Any) -> None:
-    global _SESSION_QAPP, _PREVIOUS_QT_MESSAGE_HANDLER
+    global _SESSION_QAPP, _PREVIOUS_QT_MESSAGE_HANDLER, _PREVIOUS_UNSAVED_PROMPTS_SUPPRESSED
     from PySide6.QtCore import QThreadPool, qInstallMessageHandler
 
     from tools.qt_test_lifecycle import native_window_roots
+    from ui.unsaved_prompts import set_unsaved_prompts_suppressed
 
     try:
         pool_done = QThreadPool.globalInstance().waitForDone(5000)
@@ -204,6 +211,9 @@ def _finalize_qt_session(app: Any) -> None:
         assert not qt_errors, f"Unsafe Qt native lifecycle warnings during session: {qt_errors}"
     finally:
         _uninstall_double_qapp_guard()
+        if _PREVIOUS_UNSAVED_PROMPTS_SUPPRESSED is not None:
+            set_unsaved_prompts_suppressed(_PREVIOUS_UNSAVED_PROMPTS_SUPPRESSED)
+            _PREVIOUS_UNSAVED_PROMPTS_SUPPRESSED = None
         qInstallMessageHandler(_PREVIOUS_QT_MESSAGE_HANDLER)
         _PREVIOUS_QT_MESSAGE_HANDLER = None
         _SESSION_QAPP = None
@@ -337,11 +347,19 @@ def qt_test_scope(
 
     assert _SESSION_QAPP is app, "A QApplication exists that was not created by pytest-qt's qapp fixture."
     from tools.qt_test_lifecycle import native_window_roots, release_native_windows
+    from ui.unsaved_prompts import set_unsaved_prompts_suppressed
 
     previous_windows = native_window_roots(app)
-    yield
-    release_native_windows(app, previous_windows, lambda: _make_qtbot(request))
-    _clear_dirty_session_qsettings(qt_settings_session_isolation)
+    previous_unsaved_suppressed = set_unsaved_prompts_suppressed(True)
+    try:
+        yield
+    finally:
+        # Suppress unsaved-data confirmation modals during teardown even if a test
+        # explicitly re-enabled interactive prompts and failed mid-run.
+        set_unsaved_prompts_suppressed(True)
+        release_native_windows(app, previous_windows, lambda: _make_qtbot(request))
+        _clear_dirty_session_qsettings(qt_settings_session_isolation)
+        set_unsaved_prompts_suppressed(previous_unsaved_suppressed)
     with _QT_MESSAGE_LOCK:
         qt_errors = list(_QT_LIFECYCLE_ERRORS)
         _QT_LIFECYCLE_ERRORS.clear()

@@ -34,12 +34,16 @@ def test_dummy_laser_and_detector_methods_follow_the_shared_contract():
     device.cmd_laser(LaserInput.LI_1, Enable.ENABLE, 1550.0, 1.0)
     assert device._laser_enabled
     device.cmd_laser(laser_input=LaserInput.LI_1, enable=Enable.DISABLE, wavelength=1550.0, power=1.0)
-    assert not device.is_connected() and not device._laser_enabled
+    # Disabling laser output must NOT silently mark the CT400 disconnected (TEST-010/IOP-046).
+    assert device.is_connected()
+    assert not device._laser_enabled
     assert device.cmd_laser_calls == [
         ((), {"laser_input": LaserInput.LI_1, "enable": Enable.ENABLE, "wavelength": 1550.0, "power": 1.0}),
         ((), {"laser_input": LaserInput.LI_1, "enable": Enable.DISABLE, "wavelength": 1550.0, "power": 1.0}),
     ]
     device.set_detector_array(Enable.ENABLE, Enable.DISABLE, Enable.ENABLE, Enable.DISABLE)
+    device.close()
+    assert not device.is_connected()
 
 
 def test_ct400_sync_file_rejects_an_uninitialized_handle():

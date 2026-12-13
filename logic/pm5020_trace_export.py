@@ -39,6 +39,8 @@ class PM5020TraceRecording:
     backend: str
     initial_poll_interval_ms: int
     final_poll_interval_ms: int
+    wall_clock_step_detected: bool = False
+    wall_clock_step_warning: str | None = None
 
     def __post_init__(self) -> None:
         samples = tuple(self.samples)
@@ -52,8 +54,17 @@ class PM5020TraceRecording:
             raise ValueError("Invalid PM5020 channel configuration")
         if self.started_at_utc.utcoffset() is None or self.completed_at_utc.utcoffset() is None:
             raise ValueError("Recording UTC times must be timezone-aware")
-        if self.completed_at_utc < self.started_at_utc:
-            raise ValueError("Recording completed before it started")
+        wall_clock_delta_s = (self.completed_at_utc - self.started_at_utc).total_seconds()
+        step_detected = bool(self.wall_clock_step_detected) or wall_clock_delta_s < 0.0
+        warning = self.wall_clock_step_warning
+        if step_detected and not warning:
+            if wall_clock_delta_s < 0.0:
+                warning = (
+                    f"System wall clock stepped backward by {abs(wall_clock_delta_s):.6f} s "
+                    "during recording; monotonic elapsed_s remains authoritative."
+                )
+            else:
+                warning = "System wall clock step detected during recording; monotonic elapsed_s remains authoritative."
         if self.initial_poll_interval_ms <= 0 or self.final_poll_interval_ms <= 0:
             raise ValueError("Polling intervals must be positive")
         if self.backend not in {"simulation", "physical"}:
@@ -68,6 +79,8 @@ class PM5020TraceRecording:
             previous_elapsed = elapsed
         object.__setattr__(self, "samples", samples)
         object.__setattr__(self, "channel_configs", configurations)
+        object.__setattr__(self, "wall_clock_step_detected", step_detected)
+        object.__setattr__(self, "wall_clock_step_warning", warning if step_detected else None)
 
 
 def default_pm5020_trace_export_name(recording: PM5020TraceRecording) -> str:
@@ -143,9 +156,19 @@ def build_pm5020_trace_export_v1(recording: PM5020TraceRecording, *, comment: st
         "# PowerUnit: W (original instrument readings, not plot display units)",
         "# TimeBases: elapsed = worker monotonic clock; acquired = UTC UNIX seconds",
         f"# ChannelConfiguration: {configs_json}",
-        f"# Comment: {json.dumps(normalized_comment, ensure_ascii=False)}",
-        "# " + ", ".join(PM5020_TRACE_CSV_COLUMNS),
     ]
+    if recording.wall_clock_step_detected:
+        metadata.append("# WallClockStepDetected: True")
+        if recording.wall_clock_step_warning:
+            metadata.append(
+                f"# WallClockStepWarning: {json.dumps(recording.wall_clock_step_warning, ensure_ascii=False)}"
+            )
+    metadata.extend(
+        (
+            f"# Comment: {json.dumps(normalized_comment, ensure_ascii=False)}",
+            "# " + ", ".join(PM5020_TRACE_CSV_COLUMNS),
+        )
+    )
     mat_data: dict[str, object] = {
         "measurement_type": "PM5020ChannelTraces",
         "schema_version": PM5020_TRACE_EXPORT_SCHEMA_VERSION,
@@ -163,6 +186,9 @@ def build_pm5020_trace_export_v1(recording: PM5020TraceRecording, *, comment: st
         "final_poll_interval_ms": recording.final_poll_interval_ms,
         "backend": recording.backend,
         "simulated": recording.backend == "simulation",
+        "wall_clock_step_detected": recording.wall_clock_step_detected,
         "comment": normalized_comment,
     }
+    if recording.wall_clock_step_detected and recording.wall_clock_step_warning:
+        mat_data["wall_clock_step_warning"] = recording.wall_clock_step_warning
     return PowerMonitorExportPayload(csv_data=csv_data, csv_header="\n".join(metadata), mat_data=mat_data)

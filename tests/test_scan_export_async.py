@@ -436,3 +436,42 @@ def test_comment_settings_multidetector_schema_v2_and_unavailable_matlab(
     np.testing.assert_array_equal(data["transfer_function_det_1_dB"].ravel(), [10, 11, 12])
     np.testing.assert_array_equal(data["transfer_function_det_3_dB"].ravel(), [30, 31, 32])
     assert "".join(np.asarray(data["comment"]).astype(str).ravel().tolist()) == "first\nsecond"
+
+
+def test_worker_executes_payload_builder_and_reports_builder_failure(tmp_path):
+    destinations = {"MAT": tmp_path / "built.mat"}
+    called = []
+
+    def builder():
+        called.append(True)
+        return build_scan_export_v2(
+            _synthetic_scan(20, (Detector.DE_1,)),
+            include_csv=False,
+            include_mat=True,
+        )
+
+    worker = ScanExportWorker(None, destinations, frozenset(), payload_builder=builder)
+    outcomes = []
+    worker.outcome.connect(outcomes.append)
+    worker.run()
+
+    assert called == [True]
+    assert len(outcomes) == 1
+    assert outcomes[0].errors == ()
+    assert outcomes[0].saved == (tmp_path / "built.mat",)
+    assert (tmp_path / "built.mat").is_file()
+
+    def failing_builder():
+        raise ValueError("corrupted scan metadata")
+
+    failing_worker = ScanExportWorker(
+        None, {"CSV": tmp_path / "fail.csv"}, frozenset(), payload_builder=failing_builder
+    )
+    fail_outcomes = []
+    failing_worker.outcome.connect(fail_outcomes.append)
+    failing_worker.run()
+
+    assert len(fail_outcomes) == 1
+    assert fail_outcomes[0].saved == ()
+    assert fail_outcomes[0].errors == ("corrupted scan metadata",)
+    assert not (tmp_path / "fail.csv").exists()

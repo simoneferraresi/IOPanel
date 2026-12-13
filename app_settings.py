@@ -25,19 +25,49 @@ class AppSettings:
     APPLICATION_ICON_IDS = _APPLICATION_ICON_IDS
     # Persist the selected tab by identity so future reordering does not alter
     # the logical page restored from user preferences.
-    ACTIVE_TAB_IDS = ("power_monitor", "wavelength_scan", "auto_alignment", "pm5020_monitor", "edfa_monitor")
+    ACTIVE_TAB_IDS = (
+        "power_monitor",
+        "wavelength_scan",
+        "auto_alignment",
+        "pm5020_monitor",
+        "edfa_monitor",
+        "shg_simulation",
+    )
     LEGACY_TAB_IDS = ("wavelength_scan", "power_monitor", "auto_alignment")
     PM5020_DISPLAY_UNITS = frozenset({"W", "mW", "µW", "nW", "dBm"})
     PM5020_RANGE_UNITS = frozenset({"W", "mW", "µW", "nW"})
     PM5020_HISTORY_SECONDS = (10, 30, 60, 300, 600)
 
     @staticmethod
+    def _as_bool(value: Any) -> bool | None:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            normalized = value.strip().casefold()
+            if normalized == "true":
+                return True
+            if normalized == "false":
+                return False
+        return None
+
+    @staticmethod
     def _finite_number(value: Any, minimum: float, maximum: float) -> float | None:
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
+        if isinstance(value, bool):
             return None
-        try:
-            result = float(value)
-        except (OverflowError, ValueError):
+        if isinstance(value, str):
+            text = value.strip()
+            if not text or "_" in text:
+                return None
+            try:
+                result = float(text)
+            except (OverflowError, ValueError):
+                return None
+        elif isinstance(value, (int, float)):
+            try:
+                result = float(value)
+            except (OverflowError, ValueError):
+                return None
+        else:
             return None
         return result if math.isfinite(result) and minimum <= result <= maximum else None
 
@@ -57,9 +87,9 @@ class AppSettings:
         }
         bool_fields = ("enabled", "auto_range", "input_filter_enabled")
         for field in bool_fields:
-            value = self._read(f"{prefix}/{field}", None)
-            if isinstance(value, bool):
-                defaults[field] = value
+            parsed = self._as_bool(self._read(f"{prefix}/{field}", None))
+            if parsed is not None:
+                defaults[field] = parsed
         for field, limits in (("wavelength_nm", (1.0, 100000.0)), ("power_range_w", (1e-15, 1e3))):
             value = self._finite_number(self._read(f"{prefix}/{field}", None), *limits)
             if value is not None:
@@ -129,8 +159,11 @@ class AppSettings:
         if isinstance(value, int):
             return value
         if isinstance(value, str):
+            text = value.strip()
+            if not text or "_" in text:
+                return None
             try:
-                return int(value)
+                return int(text)
             except ValueError:
                 return None
         return None
@@ -194,8 +227,8 @@ class AppSettings:
             self._write("MainWindow/active_tab_id", self.ACTIVE_TAB_IDS[index])
 
     def log_console_visible(self, fallback: bool = False) -> bool:
-        value = self._read("MainWindow/log_console_visible", None)
-        return value if isinstance(value, bool) else fallback
+        parsed = self._as_bool(self._read("MainWindow/log_console_visible", None))
+        return parsed if parsed is not None else fallback
 
     def set_log_console_visible(self, visible: bool) -> None:
         self._write("MainWindow/log_console_visible", bool(visible))
@@ -248,8 +281,8 @@ class AppSettings:
             self._write("MainWindow/log_console_level", level)
 
     def camera_controls_visible(self, camera_id: str, fallback: bool = False) -> bool:
-        value = self._read(f"CameraPanels/{camera_id}/controls_visible", None)
-        return value if isinstance(value, bool) else fallback
+        parsed = self._as_bool(self._read(f"CameraPanels/{camera_id}/controls_visible", None))
+        return parsed if parsed is not None else fallback
 
     def set_camera_controls_visible(self, camera_id: str, visible: bool) -> None:
         self._write(f"CameraPanels/{camera_id}/controls_visible", bool(visible))
@@ -312,15 +345,12 @@ class AppSettings:
 
     def scan_export_formats(self) -> tuple[bool, bool, bool]:
         """Return the preferred CSV, MAT, and FIG export selections."""
-        values = tuple(
-            self._read(f"Export/formats/{name}", default)
-            for name, default in (("csv", True), ("mat", True), ("fig", False))
-        )
         defaults = (True, True, False)
+        parsed = tuple(self._as_bool(self._read(f"Export/formats/{name}", None)) for name in ("csv", "mat", "fig"))
         return (
-            values[0] if isinstance(values[0], bool) else defaults[0],
-            values[1] if isinstance(values[1], bool) else defaults[1],
-            values[2] if isinstance(values[2], bool) else defaults[2],
+            parsed[0] if parsed[0] is not None else defaults[0],
+            parsed[1] if parsed[1] is not None else defaults[1],
+            parsed[2] if parsed[2] is not None else defaults[2],
         )
 
     def set_scan_export_formats(self, *, csv: bool, mat: bool, fig: bool) -> None:
@@ -335,10 +365,12 @@ class AppSettings:
         self.set_directory("Paths/power_monitor_export", directory)
 
     def power_monitor_export_formats(self) -> tuple[bool, bool]:
-        values = tuple(self._read(f"Export/power_monitor_formats/{name}", True) for name in ("csv", "mat"))
+        parsed = tuple(
+            self._as_bool(self._read(f"Export/power_monitor_formats/{name}", None)) for name in ("csv", "mat")
+        )
         return (
-            values[0] if isinstance(values[0], bool) else True,
-            values[1] if isinstance(values[1], bool) else True,
+            parsed[0] if parsed[0] is not None else True,
+            parsed[1] if parsed[1] is not None else True,
         )
 
     def set_power_monitor_export_formats(self, *, csv: bool, mat: bool) -> None:
@@ -353,10 +385,12 @@ class AppSettings:
         self.set_directory("Paths/pm5020_trace_export", directory)
 
     def pm5020_trace_export_formats(self) -> tuple[bool, bool]:
-        values = tuple(self._read(f"Export/pm5020_trace_formats/{name}", True) for name in ("csv", "mat"))
+        parsed = tuple(
+            self._as_bool(self._read(f"Export/pm5020_trace_formats/{name}", None)) for name in ("csv", "mat")
+        )
         return (
-            values[0] if isinstance(values[0], bool) else True,
-            values[1] if isinstance(values[1], bool) else True,
+            parsed[0] if parsed[0] is not None else True,
+            parsed[1] if parsed[1] is not None else True,
         )
 
     def set_pm5020_trace_export_formats(self, *, csv: bool, mat: bool) -> None:

@@ -9,9 +9,9 @@ that the connection to the device is properly closed, even if errors occur.
 
 import ctypes
 import logging
+import math
 from ctypes import (
     POINTER,
-    Array,
     WinDLL,
     byref,
     c_char,
@@ -73,6 +73,10 @@ class CT400(AbstractCT400):
     """
 
     _ERROR_BUFFER_SIZE = 1024
+    _SYNC_PATH_BUFFER_SIZE = 512
+    _INT32_MIN = -(2**31)
+    _INT32_MAX = 2**31 - 1
+    _UINT32_MAX = 2**32 - 1
 
     def __init__(self, dll_path: Path):
         """
@@ -169,7 +173,7 @@ class CT400(AbstractCT400):
             ("CT400_SetScan", c_int32, [c_uint64, c_double, c_double, c_double]),
             ("CT400_ScanStart", c_int32, [c_uint64]),
             ("CT400_ScanStop", c_int32, [c_uint64]),
-            ("CT400_ScanWaitEnd", c_int32, [c_uint64, Array[c_char]]),
+            ("CT400_ScanWaitEnd", c_int32, [c_uint64, c_char * self._ERROR_BUFFER_SIZE]),
             (
                 "CT400_GetNbDataPoints",
                 c_int32,
@@ -213,19 +217,80 @@ class CT400(AbstractCT400):
             func.restype = restype
             func.argtypes = argtypes
 
+    def _require_handle(self, operation: str) -> int:
+        """Ensure the native CT400 handle is initialized before any DLL call."""
+        if self.handle is None:
+            raise CT400CommunicationError(f"Cannot {operation} without an initialized CT400 handle.")
+        return self.handle
+
+    @classmethod
+    def _validate_c_int32(
+        cls,
+        value: int,
+        name: str,
+        *,
+        min_value: int | None = None,
+        max_value: int | None = None,
+    ) -> int:
+        if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+            raise TypeError(f"{name} must be an integer, got {type(value).__name__}.")
+        int_val = int(value)
+        lower = cls._INT32_MIN if min_value is None else min_value
+        upper = cls._INT32_MAX if max_value is None else max_value
+        if int_val < lower or int_val > upper:
+            raise ValueError(f"{name} must be between {lower} and {upper}, got {int_val}.")
+        return int_val
+
+    @classmethod
+    def _validate_c_uint32(
+        cls,
+        value: int,
+        name: str,
+        *,
+        min_value: int = 0,
+        max_value: int | None = None,
+    ) -> int:
+        if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+            raise TypeError(f"{name} must be an integer, got {type(value).__name__}.")
+        int_val = int(value)
+        upper = cls._UINT32_MAX if max_value is None else max_value
+        if int_val < min_value or int_val > upper:
+            raise ValueError(f"{name} must be between {min_value} and {upper}, got {int_val}.")
+        return int_val
+
+    @staticmethod
+    def _validate_finite_float(
+        value: float,
+        name: str,
+        *,
+        min_exclusive: float | None = None,
+        min_inclusive: float | None = None,
+    ) -> float:
+        if isinstance(value, bool) or not isinstance(value, (int, float, np.number)):
+            raise TypeError(f"{name} must be a finite number, got {type(value).__name__}.")
+        float_val = float(value)
+        if not math.isfinite(float_val):
+            raise ValueError(f"{name} must be finite, got {value!r}.")
+        if min_exclusive is not None and float_val <= min_exclusive:
+            raise ValueError(f"{name} must be greater than {min_exclusive:g}, got {float_val}.")
+        if min_inclusive is not None and float_val < min_inclusive:
+            raise ValueError(f"{name} must be at least {min_inclusive:g}, got {float_val}.")
+        return float_val
+
     def _check_rc(self, return_code: int, error_message: str):
         """
         Private helper to check the return code of a DLL function.
-        Most functions in the DLL return -1 on error.
+        Rejects any negative return code defensively while avoiding breaking
+        on 0 vs num_points before Gate Q1-D confirms vendor header semantics.
         Args:
             return_code: The integer return code from the DLL function.
             error_message: The base error message to include in the exception.
         Raises:
-            CT400CommunicationError: If the return_code is -1.
+            CT400CommunicationError: If the return_code is negative.
         """
-        if return_code == -1:
+        if return_code < 0:
             logger.error(f"CT400 API Error: {error_message} (Return Code: {return_code})")
-            raise CT400CommunicationError(error_message)
+            raise CT400CommunicationError(f"{error_message} (return code: {return_code})")
 
     # --- Public API Methods ---
     @override
@@ -235,7 +300,13 @@ class CT400(AbstractCT400):
         Returns:
             True if the device is connected, False otherwise.
         """
-        return bool(self.dll.CT400_CheckConnected(self.handle))
+        if self.handle is None:
+            return False
+        result = int(self.dll.CT400_CheckConnected(self.handle))
+        if result < 0:
+            logger.error("CT400_CheckConnected returned error code %s.", result)
+            return False
+        return result == 1
 
     def get_number_inputs(self) -> int:
         """
@@ -245,7 +316,8 @@ class CT400(AbstractCT400):
         Raises:
             CT400CommunicationError: If the query to the device fails.
         """
-        result = self.dll.CT400_GetNbInputs(self.handle)
+        handle = self._require_handle("get the number of available inputs")
+        result = self.dll.CT400_GetNbInputs(handle)
         self._check_rc(result, "Failed to get the number of available inputs")
         return result
 
@@ -257,7 +329,8 @@ class CT400(AbstractCT400):
         Raises:
             CT400CommunicationError: If the query to the device fails.
         """
-        result = self.dll.CT400_GetNbDetectors(self.handle)
+        handle = self._require_handle("get the number of available detectors")
+        result = self.dll.CT400_GetNbDetectors(handle)
         self._check_rc(result, "Failed to get the number of available detectors")
         return result
 
@@ -270,7 +343,8 @@ class CT400(AbstractCT400):
         Raises:
             CT400CommunicationError: If the query to the device fails.
         """
-        result = self.dll.CT400_GetCT400Type(self.handle)
+        handle = self._require_handle("get the CT400 device type")
+        result = self.dll.CT400_GetCT400Type(handle)
         self._check_rc(result, "Failed to get the CT400 device type")
         return result
 
@@ -297,15 +371,30 @@ class CT400(AbstractCT400):
         Raises:
             CT400CommunicationError: If setting the configuration fails.
         """
+        handle = self._require_handle("set laser configuration")
+        if not isinstance(laser_input, LaserInput):
+            raise TypeError("laser_input must be a LaserInput enum member.")
+        if not isinstance(enable, Enable):
+            raise TypeError("enable must be Enable.ENABLE or Enable.DISABLE.")
+        if not isinstance(laser_type, LaserSource):
+            raise TypeError("laser_type must be a LaserSource enum member.")
+        validated_gpib = self._validate_c_int32(gpib_address, "gpib_address", min_value=0)
+        validated_speed = self._validate_c_int32(speed, "speed", min_value=1)
+        validated_min_wl = self._validate_finite_float(min_wavelength, "min_wavelength", min_exclusive=0.0)
+        validated_max_wl = self._validate_finite_float(max_wavelength, "max_wavelength", min_exclusive=0.0)
+        if validated_min_wl >= validated_max_wl:
+            raise ValueError(
+                f"min_wavelength ({validated_min_wl}) must be less than max_wavelength ({validated_max_wl})."
+            )
         result = self.dll.CT400_SetLaser(
-            self.handle,
+            handle,
             laser_input.value,
             enable.value,
-            gpib_address,
+            validated_gpib,
             laser_type.value,
-            min_wavelength,
-            max_wavelength,
-            speed,
+            validated_min_wl,
+            validated_max_wl,
+            validated_speed,
         )
         self._check_rc(result, f"Failed to set laser configuration for input {laser_input.name}")
 
@@ -320,13 +409,22 @@ class CT400(AbstractCT400):
         """
         Sends a command to a configured laser, such as setting its wavelength and power.
         """
-        logger.debug(f"Executing CmdLaser: Input={laser_input.name}, En={enable.name}, WL={wavelength}, P={power}")
+        handle = self._require_handle("send command to laser")
+        if not isinstance(laser_input, LaserInput):
+            raise TypeError("laser_input must be a LaserInput enum member.")
+        if not isinstance(enable, Enable):
+            raise TypeError("enable must be Enable.ENABLE or Enable.DISABLE.")
+        validated_wl = self._validate_finite_float(wavelength, "wavelength", min_exclusive=0.0)
+        validated_power = self._validate_finite_float(power, "power", min_inclusive=0.0)
+        logger.debug(
+            f"Executing CmdLaser: Input={laser_input.name}, En={enable.name}, WL={validated_wl}, P={validated_power}"
+        )
         result = self.dll.CT400_CmdLaser(
-            self.handle,
+            handle,
             laser_input.value,
             enable.value,
-            wavelength,
-            power,
+            validated_wl,
+            validated_power,
         )
         self._check_rc(result, f"Failed to send command to laser on input {laser_input.name}")
 
@@ -335,22 +433,35 @@ class CT400(AbstractCT400):
         """
         Configures the sampling resolution for wavelength scans.
         """
-        result = self.dll.CT400_SetSamplingResolution(self.handle, resolution_pm)
-        self._check_rc(result, f"Failed to set sample resolution to {resolution_pm} pm")
+        handle = self._require_handle("set sampling resolution")
+        validated_res = self._validate_c_uint32(resolution_pm, "resolution_pm", min_value=1)
+        result = self.dll.CT400_SetSamplingResolution(handle, validated_res)
+        self._check_rc(result, f"Failed to set sample resolution to {validated_res} pm")
 
     @override
     def set_detector_array(self, det2: Enable, det3: Enable, det4: Enable, ext: Enable) -> None:
         """
         Configures which detectors are active during a scan.
         """
-        result = self.dll.CT400_SetDetectorArray(self.handle, det2.value, det3.value, det4.value, ext.value)
+        handle = self._require_handle("set detector array configuration")
+        for arg_name, arg_val in (("det2", det2), ("det3", det3), ("det4", det4), ("ext", ext)):
+            if not isinstance(arg_val, Enable):
+                raise TypeError(f"{arg_name} must be Enable.ENABLE or Enable.DISABLE.")
+        result = self.dll.CT400_SetDetectorArray(handle, det2.value, det3.value, det4.value, ext.value)
         self._check_rc(result, "Failed to set detector array configuration")
 
     def set_bnc(self, enable: Enable, alpha: float, beta: float, unit: Unit) -> None:
         """
         Configures the external BNC detector input, including scaling and units.
         """
-        result = self.dll.CT400_SetBNC(self.handle, enable.value, alpha, beta, unit.value)
+        handle = self._require_handle("set external BNC detector configuration")
+        if not isinstance(enable, Enable):
+            raise TypeError("enable must be Enable.ENABLE or Enable.DISABLE.")
+        if not isinstance(unit, Unit):
+            raise TypeError("unit must be a Unit enum member.")
+        validated_alpha = self._validate_finite_float(alpha, "alpha")
+        validated_beta = self._validate_finite_float(beta, "beta")
+        result = self.dll.CT400_SetBNC(handle, enable.value, validated_alpha, validated_beta, unit.value)
         self._check_rc(result, "Failed to set external BNC detector configuration")
 
     @override
@@ -358,8 +469,16 @@ class CT400(AbstractCT400):
         """
         Configures the primary parameters for a wavelength scan.
         """
-        logger.debug(f"Setting scan: P={laser_power}, MinWL={min_wavelength}, MaxWL={max_wavelength}")
-        result = self.dll.CT400_SetScan(self.handle, laser_power, min_wavelength, max_wavelength)
+        handle = self._require_handle("set scan configuration")
+        validated_power = self._validate_finite_float(laser_power, "laser_power", min_exclusive=0.0)
+        validated_min_wl = self._validate_finite_float(min_wavelength, "min_wavelength", min_exclusive=0.0)
+        validated_max_wl = self._validate_finite_float(max_wavelength, "max_wavelength", min_exclusive=0.0)
+        if validated_min_wl >= validated_max_wl:
+            raise ValueError(
+                f"min_wavelength ({validated_min_wl}) must be less than max_wavelength ({validated_max_wl})."
+            )
+        logger.debug(f"Setting scan: P={validated_power}, MinWL={validated_min_wl}, MaxWL={validated_max_wl}")
+        result = self.dll.CT400_SetScan(handle, validated_power, validated_min_wl, validated_max_wl)
         self._check_rc(result, "Failed to set scan configuration")
 
     @override
@@ -367,8 +486,9 @@ class CT400(AbstractCT400):
         """
         Starts the pre-configured wavelength scan. This is a non-blocking call.
         """
+        handle = self._require_handle("start scan")
         logger.debug("Starting scan...")
-        result = self.dll.CT400_ScanStart(self.handle)
+        result = self.dll.CT400_ScanStart(handle)
         self._check_rc(result, "Failed to start scan")
         logger.info("Scan started successfully.")
 
@@ -380,8 +500,9 @@ class CT400(AbstractCT400):
         The Programming Guide identifies this with the CT400 GUI Stop button.
         It does not state a general DLL thread-safety/reentrancy guarantee.
         """
-        result = self.dll.CT400_ScanStop(self.handle)
-        if result == -1:
+        handle = self._require_handle("stop scan")
+        result = self.dll.CT400_ScanStop(handle)
+        if result < 0:
             raise CT400CommunicationError(
                 f"CT400_ScanStop failed (raw return code: {result}); cancellation was not confirmed."
             )
@@ -405,9 +526,10 @@ class CT400(AbstractCT400):
             A `ScanWaitResult` containing the raw integer return code and the
             decoded vendor `tcError` string. Unknown return codes are preserved.
         """
+        handle = self._require_handle("wait for scan completion")
         # Buffer is now an implementation detail, not part of the interface.
         error_buf = create_string_buffer(self._ERROR_BUFFER_SIZE)  # A reasonable size
-        result = int(self.dll.CT400_ScanWaitEnd(self.handle, error_buf))
+        result = int(self.dll.CT400_ScanWaitEnd(handle, error_buf))
         # Safely decode the buffer.
         error_msg = ""
         try:
@@ -425,31 +547,54 @@ class CT400(AbstractCT400):
         """
         Retrieves the resampled wavelength and power data after a scan has completed.
         """
+        handle = self._require_handle("retrieve scan data points")
         # Get the number of resampled data points available.
-        num_points = self.dll.CT400_GetNbDataPointsResampled(self.handle)
+        num_points = int(self.dll.CT400_GetNbDataPointsResampled(handle))
         self._check_rc(num_points, "Failed to get the number of resampled data points")
-        if num_points <= 0:
-            logger.warning(f"Scan reported {num_points} resampled data points. Returning empty arrays.")
-            return np.array([]), np.empty((len(dets_used), 0))
+        if num_points == 0:
+            logger.warning("Scan reported 0 resampled data points. Returning empty arrays.")
+            return np.empty(0, dtype=float), np.empty((len(dets_used), 0), dtype=float)
+        if num_points > self._INT32_MAX:
+            raise CT400CommunicationError(f"CT400 reported invalid resampled point count: {num_points}.")
         logger.info(f"Retrieving {num_points} resampled data points.")
         # --- Retrieve Wavelength Data ---
+        # Pre-fill with NaN so any short write cannot fabricate 0.0 nm samples,
+        # and copy out so the returned NumPy array owns its memory.
         wl_buffer = (c_double * num_points)()
-        result = self.dll.CT400_ScanGetWavelengthResampledArray(self.handle, wl_buffer, num_points)
+        wl_view = np.ctypeslib.as_array(wl_buffer)
+        wl_view.fill(np.nan)
+        result = int(self.dll.CT400_ScanGetWavelengthResampledArray(handle, wl_buffer, num_points))
         self._check_rc(result, "Failed to retrieve resampled wavelength data")
-        wavelengths = np.ctypeslib.as_array(wl_buffer)
+        # Gate Q1-D guardrail: accept 0 (success) or num_points (copied count)
+        # until physical bench verification confirms CT400_lib.h semantics,
+        # while rejecting genuine short reads (0 < rc < num_points) or overcounts.
+        if result not in (0, num_points):
+            raise CT400CommunicationError(
+                f"CT400_ScanGetWavelengthResampledArray returned {result} points, expected {num_points}."
+            )
+        wavelengths = wl_view.copy()
         # --- Retrieve Power Data for Each Requested Detector ---
-        det_pows = np.empty((len(dets_used), num_points), dtype=float)
-        pow_buffer = (c_double * num_points)()  # Re-use this buffer for each detector call
+        det_pows = np.full((len(dets_used), num_points), np.nan, dtype=float)
         for i, det in enumerate(dets_used):
-            result_det = self.dll.CT400_ScanGetDetectorResampledArray(
-                self.handle,
-                det.value,
-                pow_buffer,
-                num_points,
+            # Allocate a fresh NaN-filled buffer per detector to prevent
+            # cross-channel leakage on any short read.
+            pow_buffer = (c_double * num_points)()
+            pow_view = np.ctypeslib.as_array(pow_buffer)
+            pow_view.fill(np.nan)
+            result_det = int(
+                self.dll.CT400_ScanGetDetectorResampledArray(
+                    handle,
+                    det.value,
+                    pow_buffer,
+                    num_points,
+                )
             )
             self._check_rc(result_det, f"Failed to get resampled data for detector {det.name}")
-            # Important: Copy the data from the buffer immediately.
-            det_pows[i, :] = np.ctypeslib.as_array(pow_buffer).copy()
+            if result_det not in (0, num_points):
+                raise CT400CommunicationError(
+                    f"CT400_ScanGetDetectorResampledArray({det.name}) returned {result_det} points, expected {num_points}."
+                )
+            det_pows[i, :] = pow_view
         return wavelengths, det_pows
 
     @override
@@ -459,29 +604,39 @@ class CT400(AbstractCT400):
         The native values are returned unchanged. The current dBm label is
         provisional pending verification on the laboratory instrument.
         """
-        if self.handle is None:
-            raise CT400CommunicationError("Cannot retrieve output power without an initialized CT400 handle.")
-        if num_points < 0:
+        handle = self._require_handle("retrieve output power")
+        if isinstance(num_points, bool) or not isinstance(num_points, (int, np.integer)):
+            raise TypeError(f"num_points must be an integer, got {type(num_points).__name__}.")
+        count = int(num_points)
+        if count < 0:
             raise ValueError("num_points must be non-negative")
-        if num_points == 0:
+        if count > self._INT32_MAX:
+            raise ValueError(f"num_points must be at most {self._INT32_MAX}, got {count}.")
+        if count == 0:
             return np.empty(0, dtype=float)
-        buffer = (c_double * num_points)()
-        returned = self.dll.CT400_ScanGetPowerResampledArray(self.handle, buffer, num_points)
+        buffer = (c_double * count)()
+        buf_view = np.ctypeslib.as_array(buffer)
+        buf_view.fill(np.nan)
+        returned = int(self.dll.CT400_ScanGetPowerResampledArray(handle, buffer, count))
         self._check_rc(returned, "Failed to retrieve resampled CT400 output power")
-        if returned != num_points:
+        # Gate Q1-D guardrail: accept 0 (success) or count (copied count)
+        # until physical bench verification confirms CT400_lib.h semantics,
+        # while rejecting genuine short reads (0 < rc < count) or overcounts.
+        if returned not in (0, count):
             raise CT400CommunicationError(
-                f"CT400_ScanGetPowerResampledArray returned {returned} points, expected {num_points}."
+                f"CT400_ScanGetPowerResampledArray returned {returned} points, expected {count}."
             )
-        return np.ctypeslib.as_array(buffer).copy()
+        return buf_view.copy()
 
     @override
     def get_all_powers(self) -> PowerData:
         """
         Reads the instantaneous power values from all configured detectors.
         """
+        handle = self._require_handle("read instantaneous power from detectors")
         pout, p1, p2, p3, p4, vext = (c_double() for _ in range(6))
         result = self.dll.CT400_ReadPowerDetectors(
-            self.handle,
+            handle,
             byref(pout),
             byref(p1),
             byref(p2),
@@ -512,16 +667,22 @@ class CT400(AbstractCT400):
         Path
             The actual file path written (may differ if the DLL modifies it).
         """
-        if self.handle is None:
-            raise CT400CommunicationError("Cannot save the wavelength sync file without an initialized CT400 handle.")
+        handle = self._require_handle("save the wavelength sync file")
 
-        path = Path(path).resolve()
-        logger.debug(f"Saving scan wavelength sync file to {path}")
+        resolved_path = Path(path).resolve()
+        encoded_path = str(resolved_path).encode("utf-8")
+        # Reserve the final byte for the mandatory C NUL terminator.
+        if len(encoded_path) >= self._SYNC_PATH_BUFFER_SIZE:
+            raise ValueError(
+                f"Wavelength sync file path exceeds {self._SYNC_PATH_BUFFER_SIZE - 1}-byte buffer limit "
+                f"({len(encoded_path)} bytes)."
+            )
+        logger.debug(f"Saving scan wavelength sync file to {resolved_path}")
 
-        # Convert to mutable C buffer (in/out string)
-        path_buffer = ctypes.create_string_buffer(str(path).encode("utf-8"), 512)
+        # Convert to mutable C buffer (in/out string) with guaranteed trailing NUL.
+        path_buffer = ctypes.create_string_buffer(encoded_path, self._SYNC_PATH_BUFFER_SIZE)
 
-        result = self.dll.CT400_ScanSaveWavelengthSyncFile(ctypes.c_uint64(self.handle), path_buffer)
+        result = self.dll.CT400_ScanSaveWavelengthSyncFile(ctypes.c_uint64(handle), path_buffer)
 
         self._check_rc(result, "Failed to save scan wavelength sync file")
 
@@ -544,12 +705,9 @@ class CT400(AbstractCT400):
         """
         if not isinstance(enable, Enable):
             raise TypeError("enable must be Enable.ENABLE or Enable.DISABLE")
-        if self.handle is None:
-            raise CT400CommunicationError(
-                "Cannot configure CT400 external synchronization without an initialized CT400 handle."
-            )
+        handle = self._require_handle("configure CT400 external synchronization")
         logger.info("Setting CT400 external synchronization to %s.", enable.name)
-        result = self.dll.CT400_SetExternalSynchronization(self.handle, enable.value)
+        result = self.dll.CT400_SetExternalSynchronization(handle, enable.value)
         if result != 0:
             raise CT400CommunicationError(
                 f"CT400_SetExternalSynchronization({enable.name}) failed (raw return code: {result})."
@@ -569,7 +727,7 @@ class CT400(AbstractCT400):
             logger.info(f"Closing connection to CT400 (Handle: {self.handle})...")
             try:
                 result = self.dll.CT400_Close(self.handle)
-                if result == -1:
+                if result < 0:
                     logger.warning(
                         "CT400_Close failed with return code %s for handle %s; native resources may not be cleanly released.",
                         result,

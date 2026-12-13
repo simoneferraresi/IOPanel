@@ -139,3 +139,178 @@ def test_scan_fig_only_is_invalid_without_matlab_tooltip_and_preference_survive(
     assert dialog.export_request.csv
     assert not dialog.export_request.fig
     assert dialog.export_request.fig_preference
+
+
+@pytest.mark.parametrize("kind", ["scan", "monitor"])
+@pytest.mark.parametrize(
+    "invalid_name",
+    [
+        "scan<1>",
+        "scan>1",
+        "scan:1",
+        'scan"1',
+        "scan|1",
+        "scan?1",
+        "scan*1",
+        "scan\x00name",
+        "scan\x1fname",
+        "scan.",
+        "scan..",
+        "scan ",
+        ".",
+        "..",
+        "CON",
+        "con",
+        "PRN",
+        "AUX",
+        "NUL",
+        "COM1",
+        "com9",
+        "LPT1",
+        "lpt9",
+        "con.csv",
+        "nul.mat",
+        "aux.fig",
+        "COM3.txt",
+        "LPT2.backup",
+    ],
+)
+def test_export_dialogs_reject_windows_forbidden_and_reserved_filenames(qtbot, tmp_path, kind, invalid_name):
+    dialog = _dialog(kind, tmp_path, "valid")
+    qtbot.addWidget(dialog)
+
+    dialog.base_name_edit.setText(invalid_name)
+    assert not dialog.save_button.isEnabled()
+    assert dialog.validation_label.text() != ""
+    dialog._accept_request()
+    assert dialog.result() == QDialog.DialogCode.Rejected
+    assert dialog.export_request is None
+
+
+@pytest.mark.parametrize("kind", ["scan", "monitor"])
+@pytest.mark.parametrize("valid_name", ["COM10", "LPT10", "console", "null_scan", "scan_1550.5nm"])
+def test_export_dialogs_allow_valid_filenames_resembling_reserved_names(qtbot, tmp_path, kind, valid_name):
+    dialog = _dialog(kind, tmp_path, "valid")
+    qtbot.addWidget(dialog)
+
+    dialog.base_name_edit.setText(valid_name)
+    assert dialog.save_button.isEnabled()
+    assert dialog.validation_label.text() == ""
+
+
+@pytest.mark.parametrize("kind", ["scan", "monitor"])
+@pytest.mark.parametrize(
+    "invalid_name",
+    [
+        ".csv",
+        ".mat",
+        "..csv",
+        "..mat",
+        "...csv",
+        "foo..csv",
+        "foo .csv",
+        "CON.csv",
+        "C:\\",
+        "C:foo.csv",
+    ],
+)
+def test_export_dialogs_reject_post_strip_invalid_and_drive_root_names(qtbot, tmp_path, kind, invalid_name):
+    """W2-07: both raw_name and suffix-stripped stem must pass filename validation."""
+    dialog = _dialog(kind, tmp_path, "valid")
+    qtbot.addWidget(dialog)
+
+    dialog.base_name_edit.setText(invalid_name)
+    assert not dialog.save_button.isEnabled()
+    assert dialog.validation_label.text() != ""
+    dialog._accept_request()
+    assert dialog.result() == QDialog.DialogCode.Rejected
+    assert dialog.export_request is None
+
+
+@pytest.mark.parametrize("invalid_name", [".fig", "..fig", "...fig", "foo..fig", "foo .fig", "CON.fig"])
+def test_scan_export_dialog_rejects_post_strip_invalid_fig_names(qtbot, tmp_path, invalid_name):
+    """W2-07: ScanExportDialog strips .fig in addition to .csv/.mat and must validate the stripped stem."""
+    dialog = ScanExportDialog(tmp_path, "valid", (True, True, True), matlab_available=True)
+    qtbot.addWidget(dialog)
+
+    dialog.base_name_edit.setText(invalid_name)
+    assert not dialog.save_button.isEnabled()
+    assert dialog.validation_label.text() != ""
+    dialog._accept_request()
+    assert dialog.result() == QDialog.DialogCode.Rejected
+    assert dialog.export_request is None
+
+
+def test_export_dialog_drive_root_directory_and_suffix_strip_safety(qtbot):
+    """W2-07: C:\\ drive-root directory rejects '..csv' and stripping 'C:\\' never raises ValueError."""
+    drive_root = Path("C:\\")
+    assert ExportDialogBase._strip_recognized_suffix("C:\\", frozenset({".csv", ".mat", ".fig"})) == "C:\\"
+    if not drive_root.is_dir():
+        pytest.skip("C:\\ drive root is unavailable in this environment")
+    dialog = ScanExportDialog(drive_root, "..csv", (True, False, False), matlab_available=False)
+    qtbot.addWidget(dialog)
+    assert not dialog.save_button.isEnabled()
+    assert dialog.validation_label.text() != ""
+    dialog._accept_request()
+    assert dialog.export_request is None
+
+    dialog.base_name_edit.setText("C:\\")
+    assert not dialog.save_button.isEnabled()
+    assert "path separators" in dialog.validation_label.text()
+
+    dialog.base_name_edit.setText("valid_scan")
+    assert dialog.save_button.isEnabled()
+    assert dialog.validation_label.text() == ""
+
+
+@pytest.mark.parametrize("kind", ["scan", "monitor"])
+@pytest.mark.parametrize(
+    "invalid_double_ext",
+    [
+        "..csv.csv",
+        "...csv.csv",
+        "foo..csv.csv",
+        "foo .csv.csv",
+        "..mat.csv",
+        "..csv.mat",
+        ".csv.csv",
+        "CON.csv.csv",
+        "nul.mat.csv",
+    ],
+)
+def test_export_dialogs_reject_double_extension_bypass_names(qtbot, tmp_path, kind, invalid_double_ext):
+    """W2-07 Round 2: iterative suffix stripping must reject double-extension invalid stems."""
+    dialog = _dialog(kind, tmp_path, "valid")
+    qtbot.addWidget(dialog)
+
+    dialog.base_name_edit.setText(invalid_double_ext)
+    assert not dialog.save_button.isEnabled()
+    assert dialog.validation_label.text() != ""
+    dialog._accept_request()
+    assert dialog.result() == QDialog.DialogCode.Rejected
+    assert dialog.export_request is None
+
+
+@pytest.mark.parametrize("invalid_double_ext", ["..fig.csv", "..csv.fig", "foo..fig.mat", "foo .fig.csv"])
+def test_scan_export_dialog_rejects_double_extension_fig_names(qtbot, tmp_path, invalid_double_ext):
+    """W2-07 Round 2: ScanExportDialog strips .fig/.csv/.mat iteratively."""
+    dialog = ScanExportDialog(tmp_path, "valid", (True, True, True), matlab_available=True)
+    qtbot.addWidget(dialog)
+
+    dialog.base_name_edit.setText(invalid_double_ext)
+    assert not dialog.save_button.isEnabled()
+    assert dialog.validation_label.text() != ""
+    dialog._accept_request()
+    assert dialog.result() == QDialog.DialogCode.Rejected
+    assert dialog.export_request is None
+
+
+@pytest.mark.parametrize("kind", ["scan", "monitor"])
+def test_export_dialogs_strip_valid_double_recognized_extensions_iteratively(qtbot, tmp_path, kind):
+    dialog = _dialog(kind, tmp_path, "scan.csv.mat")
+    qtbot.addWidget(dialog)
+    assert dialog.save_button.isEnabled()
+    dialog._accept_request()
+    assert dialog.result() == QDialog.DialogCode.Accepted
+    assert dialog.export_request is not None
+    assert dialog.export_request.base_name == "scan"
