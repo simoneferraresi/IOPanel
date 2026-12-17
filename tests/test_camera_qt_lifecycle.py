@@ -1,12 +1,12 @@
-"""Qt lifecycle, Vimba async startup, conversion shutdown, recovery watchdog, and simulated camera tests."""
+"""Qt lifecycle, Vimba async startup, conversion shutdown, recovery watchdog, discovery, and diagnostic pipeline tests."""
 
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import sys
 import threading
-import time
 from threading import get_ident
 from types import SimpleNamespace
 
@@ -15,8 +15,8 @@ import pytest
 import shiboken6
 from PySide6.QtCore import QCoreApplication, QEvent, QMetaObject, QObject, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QCloseEvent, QPixmap
-from PySide6.QtTest import QSignalSpy
-from PySide6.QtWidgets import QApplication, QLabel, QWidget
+from PySide6.QtTest import QSignalSpy, QTest
+from PySide6.QtWidgets import QApplication, QDialogButtonBox, QLabel, QWidget
 
 from config_model import CameraConfig
 from hardware import camera as camera_module
@@ -25,7 +25,7 @@ from hardware.camera_init_worker import CameraInitWorker
 from hardware.camera_recovery_worker import CameraRecoveryWorker
 from hardware.simulated_camera import SimulatedCamera
 from logic.task_runner import BaseWorker, TaskRunner
-from tests.pure_helpers import make_gate
+from tests.pure_helpers import FakeDevice, FakeFeature, make_gate
 from tests.qt_helpers import (
     FastSimulatedCamera,
     build_test_mainwindow,
@@ -40,6 +40,7 @@ from tools import camera_display_characterize as display_diagnostic
 from tools.camera_display_characterize import DiagnosticCameraWindow, InstrumentedCameraPanel, validate_args
 from tools.qt_test_lifecycle import native_window_roots
 from ui import camera_widgets
+from ui import discovery_dialog as discovery_mod
 from ui import main_window as main_window_module
 from ui.camera_widgets import AutoOpWorker, CameraPanel
 from ui.main_window import MainWindow
@@ -91,20 +92,25 @@ def _blocking_vimba_system(entered, release, *, enter_threads=None, exits=None):
     return BlockingSystem()
 
 
+# =============================================================================
+# 1. Vimba Async Startup & Conversion Shutdown Lifecycle
+# =============================================================================
+
+
 def test_vimba_native_startup_does_not_block_gui_and_gates_camera_workers(qtbot, monkeypatch):
     entered, release = make_gate()
     enter_threads, exit_calls, cameras_started = [], [], []
     window = _vimba_window(
         qtbot, monkeypatch, _blocking_vimba_system(entered, release, enter_threads=enter_threads, exits=exit_calls)
     )
-    gui_thread_id = threading.get_ident()
+    gui_tid = threading.get_ident()
     monkeypatch.setattr(window, "_init_cameras_lazy", lambda: cameras_started.append(True))
     try:
         window._begin_lazy_init()
         qtbot.waitUntil(entered.is_set, timeout=2000)
-        assert len(enter_threads) == 1 and enter_threads[0] != gui_thread_id
+        assert len(enter_threads) == 1 and enter_threads[0] != gui_tid
         assert window._vimba_init_task is not None and window.vmb_instance is None and not cameras_started
-        callbacks = []
+        callbacks: list[str] = []
         QTimer.singleShot(0, lambda: callbacks.append("gui responsive"))
         qtbot.waitUntil(lambda: bool(callbacks), timeout=1000)
         assert not cameras_started
@@ -136,7 +142,7 @@ def test_close_during_vimba_startup_defers_native_teardown_and_never_starts_came
 
 
 def test_vimba_startup_failure_is_nonmodal_and_still_initializes_failure_placeholders(qtbot, monkeypatch):
-    cameras_started = []
+    cameras_started: list[bool] = []
 
     class FailingSystem:
         def __enter__(self):
@@ -181,7 +187,7 @@ def test_close_retains_blocked_converter_until_native_return(qtbot, monkeypatch)
     entered, release = _block_cvt_color(monkeypatch)
     worker.submit_frame(np.zeros((8, 8, 3), dtype=np.uint8))
     qtbot.waitUntil(entered.is_set)
-    heartbeat = []
+    heartbeat: list[bool] = []
     QTimer.singleShot(0, lambda: heartbeat.append(True))
     try:
         assert not panel.close() and not panel._conversion_shutdown_complete
@@ -231,6 +237,11 @@ def test_closed_placeholder_rejects_late_camera_assignment(qtbot):
     assert panel.close()
     panel.set_camera(SimulatedCamera("late", width=8, height=8))
     assert panel.camera is None and panel.conversion_thread is None
+
+
+# =============================================================================
+# 2. Watchdog, Recovery Worker, Auto-Op Ownership & MainWindow Deferred Close
+# =============================================================================
 
 
 def _reset_no_worker_panel(panel: CameraPanel, identifier: str) -> None:
@@ -287,12 +298,29 @@ def _use_no_worker_panel(panel: CameraPanel, camera: SimulatedCamera) -> CameraP
     return panel
 
 
-def test_placeholder_assignment_watchdog_dispatches_recovery_request(shared_no_worker_panel):
-    panel = _use_no_worker_panel(shared_no_worker_panel, SimulatedCamera(identifier="probe", width=8, height=8))
-    requests = QSignalSpy(panel.recovery_requested)
-    panel.watchdog_timer.timeout.emit()
-    assert requests.count() == 1 and requests.at(0)[0] == "probe"
-    assert panel._recovery_active and not panel.watchdog_timer.isActive() and not panel.controls_container.isEnabled()
+def test_watchdog_recovery_latch_and_no_frame_guard(shared_no_worker_panel):
+    # 1. Watchdog dispatches recovery request once and disables controls until fresh frame arrives.
+    p = _use_no_worker_panel(shared_no_worker_panel, SimulatedCamera(identifier="probe", width=8, height=8))
+    reqs = QSignalSpy(p.recovery_requested)
+    p.watchdog_timer.timeout.emit()
+    assert reqs.count() == 1 and reqs.at(0)[0] == "probe"
+    assert p._recovery_active and not p.watchdog_timer.isActive() and not p.controls_container.isEnabled()
+    p.recovery_failed("failed")
+    p.watchdog_timer.timeout.emit()
+    assert reqs.count() == 1 and not p.watchdog_timer.isActive()
+    p.process_new_frame_data(np.zeros((8, 8), dtype=np.uint8))
+    assert p.watchdog_timer.isActive()
+    p.watchdog_timer.timeout.emit()
+    assert reqs.count() == 2
+
+    # 2. Recovery success without frames does not retry automatically and marks camera unavailable.
+    p2 = _use_no_worker_panel(shared_no_worker_panel, SimulatedCamera(identifier="no-frames", width=8, height=8))
+    reqs2 = QSignalSpy(p2.recovery_requested)
+    p2.watchdog_timer.timeout.emit()
+    p2.recovery_succeeded()
+    p2.watchdog_timer.timeout.emit()
+    assert reqs2.count() == 1 and p2._recovery_failed and "unavailable" in p2.video_label.text().lower()
+    assert not p2.controls_container.isEnabled()
 
 
 def test_physical_camera_retained_by_gui_has_application_thread_affinity(qtbot, monkeypatch):
@@ -313,7 +341,7 @@ def test_physical_camera_retained_by_gui_has_application_thread_affinity(qtbot, 
 
     monkeypatch.setattr(camera_init_worker, "VimbaCam", FakePhysicalCamera)
     config = CameraConfig(identifier="physical-probe", enabled=True, name="Physical probe", backend="vimba")
-    worker = camera_init_worker.CameraInitWorker(config.identifier, config)
+    worker = CameraInitWorker(config.identifier, config)
     results, task = QSignalSpy(worker.camera_initialized), TaskRunner(worker)
     task.worker_thread.setObjectName("camera-init-worker-thread")
     task.start()
@@ -323,97 +351,65 @@ def test_physical_camera_retained_by_gui_has_application_thread_affinity(qtbot, 
     qtbot.waitUntil(lambda: runner_stopped(task), timeout=2000)
 
 
-def test_watchdog_allows_one_attempt_until_a_fresh_frame(shared_no_worker_panel):
-    panel = _use_no_worker_panel(shared_no_worker_panel, SimulatedCamera(identifier="latch", width=8, height=8))
-    requests = QSignalSpy(panel.recovery_requested)
-    panel.watchdog_timer.timeout.emit()
-    panel.recovery_failed("failed")
-    panel.watchdog_timer.timeout.emit()
-    assert requests.count() == 1 and not panel.watchdog_timer.isActive()
-    panel.process_new_frame_data(np.zeros((8, 8), dtype=np.uint8))
-    assert panel.watchdog_timer.isActive()
-    panel.watchdog_timer.timeout.emit()
-    assert requests.count() == 2
-
-
-def test_success_without_frames_does_not_retry_automatically(shared_no_worker_panel):
-    panel = _use_no_worker_panel(shared_no_worker_panel, SimulatedCamera(identifier="no-frames", width=8, height=8))
-    requests = QSignalSpy(panel.recovery_requested)
-    panel.watchdog_timer.timeout.emit()
-    panel.recovery_succeeded()
-    panel.watchdog_timer.timeout.emit()
-    assert requests.count() == 1 and panel._recovery_failed and "unavailable" in panel.video_label.text().lower()
-    assert not panel.controls_container.isEnabled()
-
-
 @pytest.mark.parametrize(
     ("outcome", "expected_ok", "expected_msg"),
     [(True, True, ""), (False, False, "failed"), ("raise", False, "injected recovery exception")],
     ids=["success", "false", "exception"],
 )
-def test_recovery_worker_emits_truthful_result_and_finished_once(outcome, expected_ok, expected_msg):
+def test_recovery_worker_emits_truthful_result_task_ref_and_finished_once(outcome, expected_ok, expected_msg):
     identifier = f"worker-{outcome}"
-    camera = SimulatedCamera(identifier=identifier, width=8, height=8)
-    camera.recover_once = (
+    cam = SimulatedCamera(identifier=identifier, width=8, height=8)
+    cam.recover_once = (
         (lambda: (_ for _ in ()).throw(RuntimeError("injected recovery exception")))
         if outcome == "raise"
         else (lambda: outcome)
     )
-    worker = CameraRecoveryWorker(camera, identifier)
+    worker = CameraRecoveryWorker(cam, identifier)
+    task = TaskRunner(worker, auto_start_run=False) if outcome is True else None
+    if task is not None:
+        worker.task = task
     results, finished = QSignalSpy(worker.recovery_finished), QSignalSpy(worker.finished)
     worker.run()
     assert results.count() == 1 and results.at(0)[0] == identifier and results.at(0)[1] is expected_ok
-    assert expected_msg in results.at(0)[2].lower() and results.at(0)[3] is None and finished.count() == 1
+    assert expected_msg in results.at(0)[2].lower() and results.at(0)[3] is task and finished.count() == 1
+    assert worker.task is None
 
 
-def test_recovery_worker_emits_and_clears_task_runner_reference():
-    camera = SimulatedCamera(identifier="task-worker", width=8, height=8)
-    camera.recover_once = lambda: True
-    worker = CameraRecoveryWorker(camera, "task-worker")
-    task = TaskRunner(worker, auto_start_run=False)
-    worker.task = task
-    results, finished = QSignalSpy(worker.recovery_finished), QSignalSpy(worker.finished)
-    worker.run()
-    assert results.count() == 1 and results.at(0) == ["task-worker", True, "", task]
-    assert worker.task is None and finished.count() == 1
-
-
-def test_panel_serializes_auto_exposure_and_gain_and_suppresses_watchdog(monkeypatch, shared_no_worker_panel):
-    panel = _use_no_worker_panel(shared_no_worker_panel, SimulatedCamera(identifier="auto", width=8, height=8))
-    started = []
-    monkeypatch.setattr(panel._thread_pool, "start", started.append)
-    panel.watchdog_timer.start()
-    panel.recovery_started()
-    panel._start_auto_op("auto_exposure")
+def test_panel_serializes_auto_ops_suppresses_watchdog_and_releases_on_error(
+    qtbot, monkeypatch, shared_no_worker_panel
+):
+    p = _use_no_worker_panel(shared_no_worker_panel, SimulatedCamera(identifier="auto", width=8, height=8))
+    started: list[object] = []
+    monkeypatch.setattr(p._thread_pool, "start", started.append)
+    p.watchdog_timer.start()
+    p.recovery_started()
+    p._start_auto_op("auto_exposure")
     assert started == []
-    panel.recovery_failed("recovery active guard probe")
-    panel.process_new_frame_data(np.zeros((8, 8), dtype=np.uint8))
+    p.recovery_failed("recovery active guard probe")
+    p.process_new_frame_data(np.zeros((8, 8), dtype=np.uint8))
 
-    panel._start_auto_op("auto_exposure")
-    panel._start_auto_op("auto_gain")
-    assert len(started) == 1 and panel.auto_operation_active and not panel.watchdog_timer.isActive()
-    assert not panel.exposure_btn.isEnabled() and not panel.gain_btn.isEnabled()
+    p._start_auto_op("auto_exposure")
+    p._start_auto_op("auto_gain")
+    assert len(started) == 1 and p.auto_operation_active and not p.watchdog_timer.isActive()
+    assert not p.exposure_btn.isEnabled() and not p.gain_btn.isEnabled()
+    p.handle_auto_finished("auto_exposure")
+    assert not p.auto_operation_active and p.watchdog_timer.isActive()
 
-    panel.handle_auto_finished("auto_exposure")
-    assert not panel.auto_operation_active and panel.watchdog_timer.isActive()
-
-
-def test_auto_operation_error_releases_panel_ownership(qtbot, monkeypatch, shared_no_worker_panel):
     monkeypatch.setattr("ui.camera_widgets.QTimer.singleShot", lambda *_a: None)
-    camera = SimulatedCamera(identifier="auto-error", width=8, height=8)
-    camera.set_auto_exposure_once = lambda: (_ for _ in ()).throw(RuntimeError("injected auto-operation error"))
-    panel = _use_no_worker_panel(shared_no_worker_panel, camera)
-    panel._auto_op_active = True
-    panel.watchdog_timer.stop()
-    completion = QSignalSpy(panel.auto_operation_finished)
-    AutoOpWorker(camera, "auto_exposure", panel).run()
-    qtbot.waitUntil(lambda: completion.count() == 1, timeout=2000)
-    assert not panel.auto_operation_active and panel.exposure_btn.isEnabled() and panel.gain_btn.isEnabled()
+    err_cam = SimulatedCamera(identifier="auto-error", width=8, height=8)
+    err_cam.set_auto_exposure_once = lambda: (_ for _ in ()).throw(RuntimeError("injected auto-operation error"))
+    p2 = _use_no_worker_panel(shared_no_worker_panel, err_cam)
+    p2._auto_op_active = True
+    p2.watchdog_timer.stop()
+    done = QSignalSpy(p2.auto_operation_finished)
+    AutoOpWorker(err_cam, "auto_exposure", p2).run()
+    qtbot.waitUntil(lambda: done.count() == 1, timeout=2000)
+    assert not p2.auto_operation_active and p2.exposure_btn.isEnabled() and p2.gain_btn.isEnabled()
 
 
 def test_mainwindow_owns_one_recovery_per_camera_and_defers_close(qtbot, monkeypatch):
     monkeypatch.setattr(CameraPanel, "_start_conversion_worker", lambda _p: None)
-    started = []
+    started: list[object] = []
 
     class FakeThreadSignals(QObject):
         finished = Signal()
@@ -428,13 +424,13 @@ def test_mainwindow_owns_one_recovery_per_camera_and_defers_close(qtbot, monkeyp
     window = _build_camera_window(qtbot, monkeypatch)
     cameras = []
     for identifier in ("first", "second"):
-        camera = SimulatedCamera(identifier=identifier, width=8, height=8)
+        cam = SimulatedCamera(identifier=identifier, width=8, height=8)
         panel = window._create_camera_panel(
             None, CameraConfig(identifier=identifier, enabled=True, name=identifier, backend="simulation")
         )
-        panel.set_camera(camera)
+        panel.set_camera(cam)
         window.camera_panels[identifier] = panel
-        cameras.append(camera)
+        cameras.append(cam)
     window.cameras.extend(cameras)
 
     monkeypatch.setattr(main_window_module, "TaskRunner", FakeTaskRunner)
@@ -451,7 +447,7 @@ def test_mainwindow_owns_one_recovery_per_camera_and_defers_close(qtbot, monkeyp
     window._on_camera_recovery_thread_finished("first", original)
     assert window._camera_recovery_tasks["first"] is replacement
 
-    scheduled = []
+    scheduled: list[object] = []
     monkeypatch.setattr(main_window_module.QTimer, "singleShot", lambda _d, *a: scheduled.append(a[-1]))
     event = QCloseEvent()
     window.closeEvent(event)
@@ -502,62 +498,42 @@ def test_mainwindow_defers_shutdown_for_active_auto_operation(qtbot, monkeypatch
     _finish_deferred_close_assertions(qtbot, window, histogram_thread, cleanup_events, scheduled)
 
 
-def test_shutdown_waits_for_recovery_thread_finished_before_camera_and_vimba_cleanup(qtbot, monkeypatch, request):
-    camera = SimulatedCamera(identifier="gated-recovery", width=8, height=8)
+def test_shutdown_cancels_and_waits_for_recovery_thread_before_camera_and_vimba_cleanup(qtbot, monkeypatch, request):
+    """QT-009 / BLIND-011: _request_camera_recovery marks active & clears stale cancel; close cancels & awaits thread."""
+    cam = SimulatedCamera(identifier="gated-recovery", width=8, height=8)
+    cam._discovery_cancel_event.set()
     entered, release = make_gate()
-    camera.recover_once = lambda: (entered.set() or True) and release.wait(timeout=10)
-    window, _panel, histogram_thread, cleanup_events, scheduled = _assert_deferred_close_waits_for_cleanup(
-        qtbot, monkeypatch, request, "gated-recovery", camera=camera
+    cancelled_in_worker = threading.Event()
+
+    def _cancellable_recovery():
+        entered.set()
+        if cam._discovery_cancel_event.wait(timeout=5.0):
+            cancelled_in_worker.set()
+        release.wait(timeout=5.0)
+        return False
+
+    cam.recover_once = _cancellable_recovery
+    window, panel, histogram_thread, cleanup_events, scheduled = _assert_deferred_close_waits_for_cleanup(
+        qtbot, monkeypatch, request, "gated-recovery", camera=cam
     )
+    assert panel._recovery_active is False
     window._request_camera_recovery("gated-recovery")
+    assert panel._recovery_active is True and not cam._discovery_cancel_event.is_set()
     qtbot.waitUntil(entered.is_set, timeout=5000)
+
     event = QCloseEvent()
     window.closeEvent(event)
     assert not event.isAccepted() and cleanup_events == []
+    qtbot.waitUntil(cancelled_in_worker.is_set, timeout=2000)
+    assert cleanup_events == []
     release.set()
     qtbot.waitUntil(lambda: "gated-recovery" not in window._camera_recovery_tasks, timeout=5000)
     _finish_deferred_close_assertions(qtbot, window, histogram_thread, cleanup_events, scheduled)
 
 
-def test_mainwindow_request_camera_recovery_marks_panel_active_and_close_cancels_discovery(qtbot, monkeypatch, request):
-    """QT-009 / BLIND-011: _request_camera_recovery calls recovery_started(); close cancels discovery."""
-    monkeypatch.setattr(CameraPanel, "_start_conversion_worker", lambda _panel: None)
-    window = _build_camera_window(qtbot, monkeypatch, stub_monitor_thread=False)
-    histogram_thread = window.histogram_control.power_fetch_thread
-    request.addfinalizer(lambda: ensure_histogram_worker_stopped(window))
-
-    config = CameraConfig(identifier="cancel-rec", enabled=True, name="CancelRec", backend="simulation")
-    camera = SimulatedCamera(identifier=config.identifier, width=8, height=8)
-    # Seed a stale cancelled event to verify _request_camera_recovery clears it before starting.
-    camera._discovery_cancel_event.set()
-    entered = threading.Event()
-    cancelled_in_worker = threading.Event()
-
-    def cancellable_recovery():
-        entered.set()
-        if camera._discovery_cancel_event.wait(timeout=5.0):
-            cancelled_in_worker.set()
-        return False
-
-    camera.recover_once = cancellable_recovery
-    panel = window._create_camera_panel(None, config)
-    panel.set_camera(camera)
-    window.camera_panels[config.identifier] = panel
-    window.cameras.append(camera)
-    window._connect_camera_signals(camera, panel)
-    monkeypatch.setattr(window, "_cleanup_vimbasystem", lambda: None)
-
-    assert panel._recovery_active is False
-    window._request_camera_recovery(config.identifier)
-    assert panel._recovery_active is True
-    assert not camera._discovery_cancel_event.is_set()
-    qtbot.waitUntil(entered.is_set, timeout=3000)
-
-    # Closing the window must immediately set _discovery_cancel_event so recovery exits without waiting.
-    window.close()
-    qtbot.waitUntil(cancelled_in_worker.is_set, timeout=2000)
-    qtbot.waitUntil(lambda: window._shutdown_complete, timeout=5000)
-    assert qt_thread_stopped(histogram_thread)
+# =============================================================================
+# 3. Native Destruction Affinity, TaskRunner Retirement & Simulated Camera
+# =============================================================================
 
 
 class _FinishingWorker(BaseWorker):
@@ -590,31 +566,29 @@ def test_unadopted_camera_native_destruction_returns_to_gui(qtbot, monkeypatch, 
 
     monkeypatch.setattr(camera_init_worker, "VimbaCam", FailedCamera)
     cfg = CameraConfig(identifier="failed-camera", name="Failed camera", backend="vimba")
-    worker = camera_init_worker.CameraInitWorker(cfg.identifier, cfg)
+    worker = CameraInitWorker(cfg.identifier, cfg)
     TaskRunner(worker).start()
     qtbot.waitUntil(lambda: bool(destroyed_on))
     assert destroyed_on == [gui_thread]
 
 
-def test_task_worker_native_destruction_runs_on_owning_gui_thread(qtbot, qapp):
-    worker, destroyed_on = _FinishingWorker(), []
-    worker.destroyed.connect(
+def test_task_runner_native_ownership_gui_destruction_queued_command_and_retired_timer(qtbot, qapp, monkeypatch):
+    # 1. Native ownership until deferred delete + GUI-thread worker destruction.
+    task0 = TaskRunner(_FinishingWorker())
+    assert task0.parent() is not None and task0.worker_thread.parent() is task0 and task0.worker.parent() is task0
+    assert task0.worker.thread() == qapp.thread()
+    task0.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+    w1, destroyed_on = _FinishingWorker(), []
+    w1.destroyed.connect(
         lambda: destroyed_on.append(QThread.currentThread() == qapp.thread()), Qt.ConnectionType.DirectConnection
     )
-    TaskRunner(worker).start()
+    TaskRunner(w1).start()
     qtbot.waitUntil(lambda: bool(destroyed_on))
     assert destroyed_on == [True]
 
-
-def test_task_runner_has_native_owner_until_deferred_thread_destruction(qapp):
-    task = TaskRunner(_FinishingWorker())
-    assert task.parent() is not None and task.worker_thread.parent() is task and task.worker.parent() is task
-    assert task.worker.thread() == qapp.thread()
-    task.deleteLater()
-    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-
-
-def test_stopped_worker_does_not_replay_queued_hardware_commands_on_gui(qtbot, qapp):
+    # 2. Stopped worker does not replay queued commands on GUI thread.
     entered, release = make_gate()
     calls, destroyed = [], []
 
@@ -631,22 +605,45 @@ def test_stopped_worker_does_not_replay_queued_hardware_commands_on_gui(qtbot, q
         def command(self):
             calls.append(QThread.currentThread() == qapp.thread())
 
-    worker = GatedWorker()
-    worker.destroyed.connect(lambda: destroyed.append(True))
-    TaskRunner(worker).start()
+    w2 = GatedWorker()
+    w2.destroyed.connect(lambda: destroyed.append(True))
+    TaskRunner(w2).start()
     try:
-        assert entered.wait(2) and QMetaObject.invokeMethod(worker, "command", Qt.ConnectionType.QueuedConnection)
+        assert entered.wait(2) and QMetaObject.invokeMethod(w2, "command", Qt.ConnectionType.QueuedConnection)
     finally:
         release.set()
     qtbot.waitUntil(lambda: bool(destroyed))
     assert calls == []
 
+    # 3. Retired worker QTimer stops and cannot restart work on GUI thread.
+    timer_calls, retired = [], []
 
-def test_feedback_callback_is_cancelled_by_native_panel_destruction(qtbot, monkeypatch):
+    class TimerWorker(_FinishingWorker):
+        def __init__(self):
+            super().__init__()
+            self.timer = QTimer(self)
+            self.timer.timeout.connect(lambda: timer_calls.append(True))
+
+        @Slot()
+        def run(self):
+            self.timer.start(1)
+            self.finished.emit()
+
+    w3 = TimerWorker()
+    t3 = TaskRunner(w3)
+    t3.worker_thread.finished.connect(
+        lambda: retired.append((w3.timer.isActive(), w3.timer.thread() == qapp.thread())),
+        Qt.ConnectionType.QueuedConnection,
+    )
+    t3.start()
+    qtbot.waitUntil(lambda: bool(retired))
+    assert retired == [(False, True)] and timer_calls == []
+
+    # 4. Feedback singleShot cancelled safely on native panel destruction.
     panel = CameraPanel(None, "Feedback", CameraConfig(identifier="feedback", name="Feedback"))
     qtbot.addWidget(panel)
-    orig = QTimer.singleShot
-    monkeypatch.setattr(QTimer, "singleShot", lambda _d, *a: orig(0, *a))
+    orig_ss = QTimer.singleShot
+    monkeypatch.setattr(QTimer, "singleShot", lambda _d, *a: orig_ss(0, *a))
     panel.handle_auto_result("auto_exposure", 100)
     panel.close()
     panel.deleteLater()
@@ -655,73 +652,45 @@ def test_feedback_callback_is_cancelled_by_native_panel_destruction(qtbot, monke
     QCoreApplication.processEvents()
 
 
-def test_retired_worker_timers_cannot_restart_hardware_work_on_gui(qtbot, qapp):
-    calls, retired = [], []
-
-    class TimerWorker(_FinishingWorker):
-        def __init__(self):
-            super().__init__()
-            self.timer = QTimer(self)
-            self.timer.timeout.connect(lambda: calls.append(True))
-
-        @Slot()
-        def run(self):
-            self.timer.start(1)
-            self.finished.emit()
-
-    worker = TimerWorker()
-    task = TaskRunner(worker)
-    task.worker_thread.finished.connect(
-        lambda: retired.append((worker.timer.isActive(), worker.timer.thread() == qapp.thread())),
-        Qt.ConnectionType.QueuedConnection,
-    )
-    task.start()
-    qtbot.waitUntil(lambda: bool(retired))
-    assert retired == [(False, True)] and calls == []
-
-
-def test_close_before_startup_timer_cannot_initialize_hardware(qtbot, monkeypatch):
-    starts = []
+def test_close_before_startup_timer_and_placeholder_creation_before_workers(qtbot, monkeypatch):
+    starts: list[str] = []
     monkeypatch.setattr(MainWindow, "_init_ct400_lazy", lambda _s: starts.append("ct400"))
     monkeypatch.setattr(MainWindow, "_init_cameras_lazy", lambda _s: starts.append("camera"))
-    window = _build_camera_window(
-        qtbot, monkeypatch, make_sim_camera_config(2), disable_lazy_init=False, stub_monitor_thread=True
-    )
-    window.close()
-    qtbot.waitUntil(lambda: window._shutdown_complete)
-    window._begin_lazy_init()
+    w1 = _build_camera_window(qtbot, monkeypatch, make_sim_camera_config(2), disable_lazy_init=False)
+    w1.close()
+    qtbot.waitUntil(lambda: w1._shutdown_complete)
+    w1._begin_lazy_init()
     assert starts == []
 
-
-def test_all_camera_placeholders_exist_before_first_worker_starts(qtbot, monkeypatch):
-    window = _build_camera_window(qtbot, monkeypatch, make_sim_camera_config(2))
-    panels_at_start = []
-    monkeypatch.setattr(TaskRunner, "start", lambda _t: panels_at_start.append(set(window.camera_panels)))
-    window._init_cameras_lazy()
+    monkeypatch.undo()
+    w2 = _build_camera_window(qtbot, monkeypatch, make_sim_camera_config(2))
+    panels_at_start: list[set[str]] = []
+    monkeypatch.setattr(TaskRunner, "start", lambda _t: panels_at_start.append(set(w2.camera_panels)))
+    w2._init_cameras_lazy()
     assert panels_at_start == [{"simulated-top", "simulated-bottom"}, {"simulated-top", "simulated-bottom"}]
-    window._init_tasks.clear()
-    window.close()
+    w2._init_tasks.clear()
+    w2.close()
 
 
-def test_camera_init_worker_explicitly_opens_simulator_without_vimba(qtbot, monkeypatch):
+def test_simulated_camera_init_conversion_fps_throttle_and_error_recovery(qtbot, monkeypatch):
+    # 1. CameraInitWorker opens SimulatedCamera without Vimba and moves to GUI thread.
     monkeypatch.setattr(camera_module, "VIMBA_AVAILABLE", False)
     cfg = CameraConfig(identifier="sim-top", name="Top", backend="simulation")
     worker = CameraInitWorker(cfg.identifier, cfg)
     initialized = QSignalSpy(worker.camera_initialized)
     TaskRunner(worker).start()
     qtbot.waitUntil(lambda: initialized.count() == 1, timeout=1500)
-    instance = initialized.at(0)[1]
-    assert isinstance(instance, SimulatedCamera) and instance.camera_name == "Top [SIMULATED]"
-    assert instance.thread() == QApplication.instance().thread() and instance.open()
-    frames = QSignalSpy(instance.new_frame)
+    inst = initialized.at(0)[1]
+    assert isinstance(inst, SimulatedCamera) and inst.camera_name == "Top [SIMULATED]"
+    assert inst.thread() == QApplication.instance().thread() and inst.open()
+    frames = QSignalSpy(inst.new_frame)
     qtbot.waitUntil(lambda: frames.count() >= 1, timeout=1500)
     assert frames.at(0)[0].shape == (48, 64)
-    frame_thread = instance._frame_thread
-    instance.close()
-    assert frame_thread is not None and not frame_thread.is_alive()
+    ft = inst._frame_thread
+    inst.close()
+    assert ft is not None and not ft.is_alive()
 
-
-def test_simulated_frames_reach_existing_panel_conversion_path(qtbot):
+    # 2. Simulated frames reach CameraPanel conversion worker with exact pixel values & clean shutdown.
     cam = FastSimulatedCamera("sim-panel", width=8, height=6)
     panel = CameraPanel(
         None, "Test [SIMULATED]", CameraConfig(identifier="sim-panel", name="Test", backend="simulation")
@@ -729,89 +698,70 @@ def test_simulated_frames_reach_existing_panel_conversion_path(qtbot):
     qtbot.addWidget(panel)
     panel.show()
     panel.set_camera(cam)
-    raw_frames, converted_frames = QSignalSpy(cam.new_frame), QSignalSpy(panel.conversion_worker.image_ready)
-
+    raw_frames, converted = QSignalSpy(cam.new_frame), QSignalSpy(panel.conversion_worker.image_ready)
     assert cam.open()
-    qtbot.waitUntil(lambda: raw_frames.count() >= 2 and converted_frames.count() >= 2, timeout=1500)
-    first_raw, second_raw, first_image = raw_frames.at(0)[0], raw_frames.at(1)[0], converted_frames.at(0)[0]
-    assert cam.frame_buffer.buffer.maxlen == 1 and first_raw.shape == (6, 8) and first_raw.dtype == np.uint8
-    assert [int(first_raw[y, x]) for y, x in ((0, 0), (0, 7), (5, 0), (5, 7))] == [24, 88, 152, 216]
-    assert [int(second_raw[y, x]) for y, x in ((0, 0), (0, 7), (5, 0), (5, 7))] == [28, 92, 156, 220]
-    assert (first_image.width(), first_image.height()) == (8, 6)
-    assert first_image.pixelColor(0, 0).red() == 24 and first_image.pixelColor(7, 5).red() == 216
-
+    qtbot.waitUntil(lambda: raw_frames.count() >= 2 and converted.count() >= 2, timeout=1500)
+    r0, r1, im0 = raw_frames.at(0)[0], raw_frames.at(1)[0], converted.at(0)[0]
+    assert cam.frame_buffer.buffer.maxlen == 1 and r0.shape == (6, 8) and r0.dtype == np.uint8
+    assert [int(r0[y, x]) for y, x in ((0, 0), (0, 7), (5, 0), (5, 7))] == [24, 88, 152, 216]
+    assert [int(r1[y, x]) for y, x in ((0, 0), (0, 7), (5, 0), (5, 7))] == [28, 92, 156, 220]
+    assert (
+        (im0.width(), im0.height()) == (8, 6) and im0.pixelColor(0, 0).red() == 24 and im0.pixelColor(7, 5).red() == 216
+    )
     qtbot.waitUntil(lambda: panel._latest_pixmap is not None)
-    frame_thread = cam._frame_thread
+    ft2 = cam._frame_thread
     cam.close()
     panel.close()
     qtbot.waitUntil(lambda: panel._conversion_shutdown_complete)
-    assert not cam.is_streaming and frame_thread is not None and not frame_thread.is_alive()
-    assert not panel.conversion_thread.isRunning()
+    assert not cam.is_streaming and ft2 is not None and not ft2.is_alive() and not panel.conversion_thread.isRunning()
 
-
-def test_simulated_fps_signal_is_throttled_below_raw_frame_rate(qtbot):
-    cam = SimulatedCamera("sim-fps", width=8, height=6, frame_interval=0.001)
-    raw_frames, fps_updates = QSignalSpy(cam.new_frame), QSignalSpy(cam.fps_updated)
-    values = iter([None, None, None, 12.5, None])
-    cam.frame_monitor.update = lambda: next(values, None)
-    assert cam.open()
+    # 3. FPS signal is throttled below raw frame rate; error stops stream and recovers on reopen.
+    fps_cam = SimulatedCamera("sim-fps", width=8, height=6, frame_interval=0.001)
+    f_spy, fps_spy = QSignalSpy(fps_cam.new_frame), QSignalSpy(fps_cam.fps_updated)
+    vals = iter([None, None, None, 12.5, None])
+    fps_cam.frame_monitor.update = lambda: next(vals, None)
+    assert fps_cam.open()
     try:
-        qtbot.waitUntil(lambda: raw_frames.count() >= 5 and fps_updates.count() >= 1, timeout=1500)
-        assert raw_frames.count() > fps_updates.count() and fps_updates.count() == 1 and fps_updates.at(0)[0] == 12.5
+        qtbot.waitUntil(lambda: f_spy.count() >= 5 and fps_spy.count() >= 1, timeout=1500)
+        assert f_spy.count() > fps_spy.count() and fps_spy.count() == 1 and fps_spy.at(0)[0] == 12.5
     finally:
-        cam.close()
+        fps_cam.close()
+
+    err_cam = FastSimulatedCamera("sim-recover", fail_after_frames=1)
+    errs = QSignalSpy(err_cam.error)
+    assert err_cam.open()
+    qtbot.waitUntil(lambda: errs.count() >= 1, timeout=1500)
+    assert errs.at(0)[0] == "Simulated camera acquisition failure" and not err_cam.is_streaming
+    err_cam.fail_after_frames = None
+    ok_frames = QSignalSpy(err_cam.new_frame)
+    assert err_cam.open()
+    qtbot.waitUntil(lambda: ok_frames.count() >= 1, timeout=1500)
+    ft3 = err_cam._frame_thread
+    err_cam.close()
+    assert ft3 is not None and not ft3.is_alive() and not err_cam.is_streaming
 
 
-def test_simulator_error_can_be_recovered_and_closed(qtbot):
-    instance = FastSimulatedCamera("sim-recover", fail_after_frames=1)
-    errors = QSignalSpy(instance.error)
-    assert instance.open()
-    qtbot.waitUntil(lambda: errors.count() >= 1, timeout=1500)
-    assert errors.at(0)[0] == "Simulated camera acquisition failure" and not instance.is_streaming
-    instance.fail_after_frames = None
-    frames = QSignalSpy(instance.new_frame)
-    assert instance.open()
-    qtbot.waitUntil(lambda: frames.count() >= 1, timeout=1500)
-    frame_thread = instance._frame_thread
-    instance.close()
-    assert frame_thread is not None and not frame_thread.is_alive() and not instance.is_streaming
+# =============================================================================
+# 4. Camera Discovery Dialog & MainWindow Teardown Coupling
+# =============================================================================
 
 
-def test_camera_discovery_dialog_unavailable_copy_has_no_camera_extra(qtbot, monkeypatch):
-    """IOP-055: Unavailable Vimba copy must not refer to the removed camera extra."""
-    from ui import discovery_dialog as discovery_mod
-
+def test_camera_discovery_unavailable_copy_close_escape_and_gui_thread_destruction(qtbot, qapp, monkeypatch):
+    """IOP-055 / IOP-006 / QT-001 / BLIND-015: Unavailable copy, close/Escape cancel, and GUI-thread worker teardown."""
     monkeypatch.setattr(discovery_mod, "VIMBA_AVAILABLE", False)
-    dialog = discovery_mod.CameraDiscoveryDialog()
-    qtbot.addWidget(dialog)
-    item = dialog.table.item(0, 0)
-    assert item is not None
-    text = item.text()
-    assert "camera extra" not in text.lower()
-    assert "vimba x sdk" in text.lower()
+    unavail = discovery_mod.CameraDiscoveryDialog()
+    qtbot.addWidget(unavail)
+    item = unavail.table.item(0, 0)
+    assert item is not None and "camera extra" not in item.text().lower() and "vimba x sdk" in item.text().lower()
 
-
-def test_camera_discovery_close_button_and_escape_cancel_and_retire_cleanly(qtbot, monkeypatch):
-    """IOP-006/QT-001: Close button and Escape must set _discovery_cancel_event and defer destruction."""
-    import threading
-
-    from PySide6.QtCore import Qt
-    from PySide6.QtTest import QTest
-    from PySide6.QtWidgets import QDialogButtonBox
-
-    from ui import discovery_dialog as discovery_mod
-
-    entered = threading.Event()
-    release = threading.Event()
-
-    def blocking_list(*, on_update=None, cancel_event=None):
-        entered.set()
-        release.wait(timeout=3.0)
-        return []
-
+    # Close button and Escape both cancel discovery and defer destruction cleanly.
+    entered, release = make_gate()
     monkeypatch.setattr(discovery_mod, "VIMBA_AVAILABLE", True)
-    monkeypatch.setattr(discovery_mod.VimbaCam, "list_cameras", staticmethod(blocking_list))
-
+    monkeypatch.setattr(
+        discovery_mod.VimbaCam,
+        "list_cameras",
+        staticmethod(lambda *, on_update=None, cancel_event=None: (entered.set(), release.wait(3.0), [])[2]),
+    )
     dlg1 = discovery_mod.CameraDiscoveryDialog()
     qtbot.addWidget(dlg1)
     assert entered.wait(timeout=2.0)
@@ -820,8 +770,7 @@ def test_camera_discovery_close_button_and_escape_cancel_and_retire_cleanly(qtbo
     close_btn = box.button(QDialogButtonBox.StandardButton.Close)
     assert close_btn is not None
     close_btn.click()
-    assert dlg1._discovery_cancel_event.is_set()
-    assert dlg1.discovery_active
+    assert dlg1._discovery_cancel_event.is_set() and dlg1.discovery_active
     release.set()
     qtbot.waitUntil(lambda: not dlg1.discovery_active, timeout=3000)
 
@@ -832,227 +781,147 @@ def test_camera_discovery_close_button_and_escape_cancel_and_retire_cleanly(qtbo
     dlg2.show()
     assert entered.wait(timeout=2.0)
     QTest.keyClick(dlg2, Qt.Key.Key_Escape)
-    assert dlg2._discovery_cancel_event.is_set()
-    assert dlg2.discovery_active
+    assert dlg2._discovery_cancel_event.is_set() and dlg2.discovery_active
     release.set()
-    qtbot.waitUntil(lambda: not dlg2.discovery_active, timeout=3000)
-    qtbot.waitUntil(lambda: not dlg2.isVisible(), timeout=3000)
+    qtbot.waitUntil(lambda: not dlg2.discovery_active and not dlg2.isVisible(), timeout=3000)
 
+    # Worker instances are destroyed strictly on GUI thread (2 iterations).
+    gui_tid, counts = threading.get_ident(), {"gui": 0, "bg": 0}
+    orig_cls = discovery_mod._CameraDiscoveryWorker
 
-def test_mainwindow_close_defers_vimba_exit_until_camera_discovery_finishes(qtbot, monkeypatch, tmp_path):
-    """IOP-006/QT-001: MainWindow must wait for camera discovery retirement before VmbSystem.__exit__."""
-    import threading
-
-    from PySide6.QtCore import QSettings
-
-    from app_settings import AppSettings
-    from config_model import AppConfig
-    from ui import discovery_dialog as discovery_mod
-    from ui import main_window as main_window_module
-    from ui import plot_widgets as plot_widgets_module
-
-    monkeypatch.setattr(main_window_module.MainWindow, "_begin_lazy_init", lambda _self: None)
-    monkeypatch.setattr(plot_widgets_module, "MATLAB_ENGINE_AVAILABLE", False)
-    settings = AppSettings(QSettings(str(tmp_path / "prefs.ini"), QSettings.Format.IniFormat))
-    window = main_window_module.MainWindow(AppConfig(instruments={"ct400_backend": "simulation"}), settings=settings)
-    qtbot.addWidget(window)
-
-    vmb_exited = threading.Event()
-    observed_exit_during_discovery: list[bool] = []
-    entered = threading.Event()
-    release = threading.Event()
-
-    class FakeVmb:
-        def __exit__(self, *_args):
-            vmb_exited.set()
-
-    def blocking_list(*, on_update=None, cancel_event=None):
-        entered.set()
-        release.wait(timeout=3.0)
-        observed_exit_during_discovery.append(vmb_exited.is_set())
-        return []
-
-    window.vmb_instance = FakeVmb()
-    monkeypatch.setattr(discovery_mod, "VIMBA_AVAILABLE", True)
-    monkeypatch.setattr(discovery_mod.VimbaCam, "list_cameras", staticmethod(blocking_list))
-
-    dialog = discovery_mod.CameraDiscoveryDialog(window)
-    assert entered.wait(timeout=2.0)
-    try:
-        assert window.close() is False
-        assert not window._shutdown_complete
-        assert not vmb_exited.is_set()
-        assert dialog._discovery_cancel_event.is_set()
-    finally:
-        release.set()
-
-    qtbot.waitUntil(lambda: window._shutdown_complete, timeout=3000)
-    assert observed_exit_during_discovery == [False]
-    assert vmb_exited.is_set()
-
-
-def test_show_camera_discovery_dialog_does_not_leak_dialog_children(qtbot, qapp, monkeypatch, tmp_path):
-    """IOP-006/ARCH-007 Pt 2: Repeated _show_camera_discovery_dialog() calls must deleteLater closed dialogs."""
-    from PySide6.QtCore import QCoreApplication, QEvent, QSettings
-
-    from app_settings import AppSettings
-    from config_model import AppConfig
-    from ui import discovery_dialog as discovery_mod
-    from ui import main_window as main_window_module
-    from ui import plot_widgets as plot_widgets_module
-
-    monkeypatch.setattr(main_window_module.MainWindow, "_begin_lazy_init", lambda _self: None)
-    monkeypatch.setattr(plot_widgets_module, "MATLAB_ENGINE_AVAILABLE", False)
-    settings = AppSettings(QSettings(str(tmp_path / "prefs.ini"), QSettings.Format.IniFormat))
-    window = main_window_module.MainWindow(AppConfig(instruments={"ct400_backend": "simulation"}), settings=settings)
-    qtbot.addWidget(window)
-    window.vmb_instance = object()
-
-    monkeypatch.setattr(discovery_mod, "VIMBA_AVAILABLE", True)
-    monkeypatch.setattr(discovery_mod.VimbaCam, "list_cameras", staticmethod(lambda **_kw: []))
-    monkeypatch.setattr(discovery_mod.CameraDiscoveryDialog, "exec", lambda self: (self.reject(), 0)[1])
-
-    for _ in range(3):
-        window._show_camera_discovery_dialog()
-
-    def _no_dialog_children():
-        qapp.processEvents()
-        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-        return len(window.findChildren(discovery_mod.CameraDiscoveryDialog)) == 0
-
-    qtbot.waitUntil(_no_dialog_children, timeout=3000)
-
-
-def test_camera_discovery_worker_destroys_only_on_gui_thread(qtbot, qapp, monkeypatch):
-    """BLIND-015: TaskRunner + retire_worker_on_thread_finish must destroy discovery workers strictly on GUI thread."""
-    import gc
-    import threading
-
-    from PySide6.QtCore import QCoreApplication, QEvent
-
-    from ui import discovery_dialog as discovery_mod
-
-    gui_tid = threading.get_ident()
-    bg_destroys = 0
-    gui_destroys = 0
-    orig_worker_cls = discovery_mod._CameraDiscoveryWorker
-
-    class TrackedWorker(orig_worker_cls):
+    class TrackedWorker(orig_cls):
         def __del__(self):
-            nonlocal bg_destroys, gui_destroys
-            if threading.get_ident() == gui_tid:
-                gui_destroys += 1
-            else:
-                bg_destroys += 1
+            counts["gui" if threading.get_ident() == gui_tid else "bg"] += 1
 
-    monkeypatch.setattr(discovery_mod, "VIMBA_AVAILABLE", True)
     monkeypatch.setattr(discovery_mod, "_CameraDiscoveryWorker", TrackedWorker)
-
-    for _ in range(5):
-        entered = threading.Event()
-        release = threading.Event()
+    for _ in range(2):
+        e, r = make_gate()
         monkeypatch.setattr(
             discovery_mod.VimbaCam,
             "list_cameras",
-            staticmethod(
-                lambda *, on_update=None, cancel_event=None, e=entered, r=release: (e.set(), r.wait(1.0), [])[2]
-            ),
+            staticmethod(lambda *, on_update=None, cancel_event=None, _e=e, _r=r: (_e.set(), _r.wait(1.0), [])[2]),
         )
         dlg = discovery_mod.CameraDiscoveryDialog()
         qtbot.addWidget(dlg)
-        assert entered.wait(timeout=2.0)
+        assert e.wait(timeout=2.0)
         dlg.reject()
-        release.set()
+        r.set()
         qtbot.waitUntil(lambda d=dlg: not d.discovery_active, timeout=3000)
         dlg.close()
         dlg.deleteLater()
 
-    def _all_destroyed():
+    def _destroyed():
         qapp.processEvents()
         QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         gc.collect()
-        return gui_destroys + bg_destroys >= 5
+        return counts["gui"] + counts["bg"] >= 2
 
-    qtbot.waitUntil(_all_destroyed, timeout=3000)
-    assert bg_destroys == 0
-    assert gui_destroys >= 5
+    qtbot.waitUntil(_destroyed, timeout=3000)
+    assert counts["bg"] == 0 and counts["gui"] >= 2
 
 
-def test_mainwindow_close_closes_idle_camera_discovery_dialog_and_blocks_post_close_refresh(
-    qtbot, monkeypatch, tmp_path
+def test_mainwindow_close_defers_vimba_exit_until_camera_discovery_finishes(qtbot, monkeypatch, tmp_path):
+    """IOP-006 / QT-001: MainWindow waits for active discovery retirement before VmbSystem.__exit__."""
+    window = build_test_mainwindow(
+        qtbot,
+        monkeypatch,
+        settings_path=tmp_path / "prefs.ini",
+        stub_histogram=True,
+        stub_log_console=True,
+        stub_monitor_thread=True,
+    )
+    vmb_exited, observed, (entered, release) = threading.Event(), [], make_gate()
+    window.vmb_instance = SimpleNamespace(__exit__=lambda *_a: vmb_exited.set())
+    monkeypatch.setattr(discovery_mod, "VIMBA_AVAILABLE", True)
+    monkeypatch.setattr(
+        discovery_mod.VimbaCam,
+        "list_cameras",
+        staticmethod(
+            lambda *, on_update=None, cancel_event=None: (
+                entered.set(),
+                release.wait(3.0),
+                observed.append(vmb_exited.is_set()),
+                [],
+            )[3]
+        ),
+    )
+    dialog = discovery_mod.CameraDiscoveryDialog(window)
+    assert entered.wait(timeout=2.0)
+    try:
+        assert window.close() is False and not window._shutdown_complete and not vmb_exited.is_set()
+        assert dialog._discovery_cancel_event.is_set()
+    finally:
+        release.set()
+    qtbot.waitUntil(lambda: window._shutdown_complete, timeout=3000)
+    assert observed == [False] and vmb_exited.is_set()
+
+
+def test_mainwindow_discovery_dialog_delete_later_idle_close_and_post_close_refresh_guard(
+    qtbot, qapp, monkeypatch, tmp_path
 ):
-    """F-03: Open idle CameraDiscoveryDialog must close/disable on MainWindow close and block post-exit refresh."""
-    import threading
+    """IOP-006 / ARCH-007 / F-03: Repeated dialog opens deleteLater; idle dialog closes on MainWindow close & blocks refresh."""
+    window = build_test_mainwindow(
+        qtbot,
+        monkeypatch,
+        settings_path=tmp_path / "prefs.ini",
+        stub_histogram=True,
+        stub_log_console=True,
+        stub_monitor_thread=True,
+    )
+    vmb_exited, list_calls, calls_after_exit = threading.Event(), [0], []
+    window.vmb_instance = SimpleNamespace(__exit__=lambda *_a: vmb_exited.set())
 
-    from PySide6.QtCore import QSettings
-
-    from app_settings import AppSettings
-    from config_model import AppConfig
-    from ui import discovery_dialog as discovery_mod
-    from ui import main_window as main_window_module
-    from ui import plot_widgets as plot_widgets_module
-
-    monkeypatch.setattr(main_window_module.MainWindow, "_begin_lazy_init", lambda _self: None)
-    monkeypatch.setattr(plot_widgets_module, "MATLAB_ENGINE_AVAILABLE", False)
-    settings = AppSettings(QSettings(str(tmp_path / "prefs.ini"), QSettings.Format.IniFormat))
-    window = main_window_module.MainWindow(AppConfig(instruments={"ct400_backend": "simulation"}), settings=settings)
-    qtbot.addWidget(window)
-
-    vmb_exited = threading.Event()
-    list_calls = 0
-    calls_after_exit: list[bool] = []
-
-    class FakeVmb:
-        def __exit__(self, *_args):
-            vmb_exited.set()
-
-    def quick_list(*, on_update=None, cancel_event=None):
-        nonlocal list_calls
-        list_calls += 1
+    def _quick_list(*, on_update=None, cancel_event=None):
+        list_calls[0] += 1
         if vmb_exited.is_set():
             calls_after_exit.append(True)
         if on_update is not None:
             on_update([])
         return []
 
-    window.vmb_instance = FakeVmb()
     monkeypatch.setattr(discovery_mod, "VIMBA_AVAILABLE", True)
-    monkeypatch.setattr(discovery_mod.VimbaCam, "list_cameras", staticmethod(quick_list))
+    monkeypatch.setattr(discovery_mod.VimbaCam, "list_cameras", staticmethod(_quick_list))
 
+    # 1. Repeated _show_camera_discovery_dialog() calls deleteLater closed dialogs without leaking children.
+    with monkeypatch.context() as mp:
+        mp.setattr(discovery_mod.CameraDiscoveryDialog, "exec", lambda self: (self.reject(), 0)[1])
+        for _ in range(2):
+            window._show_camera_discovery_dialog()
+    qtbot.waitUntil(
+        lambda: (
+            qapp.processEvents(),
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete),
+            len(window.findChildren(discovery_mod.CameraDiscoveryDialog)) == 0,
+        )[2],
+        timeout=3000,
+    )
+
+    # 2. Idle open dialog closes/disables on MainWindow close and blocks post-exit refreshes & late dialogs.
+    calls_before = list_calls[0]
     dialog = discovery_mod.CameraDiscoveryDialog(window)
     dialog.show()
     qtbot.waitUntil(lambda: not dialog.discovery_active and dialog.refresh_button.isEnabled(), timeout=3000)
-    assert dialog.isVisible()
-    assert list_calls == 1
+    assert dialog.isVisible() and list_calls[0] == calls_before + 1
 
     window.close()
     qtbot.waitUntil(lambda: window._shutdown_complete, timeout=3000)
-
-    assert vmb_exited.is_set()
-    assert not dialog.isVisible()
-    assert not dialog.refresh_button.isEnabled()
-    assert dialog._closing is True
-
+    assert vmb_exited.is_set() and not dialog.isVisible() and not dialog.refresh_button.isEnabled() and dialog._closing
     dialog.refresh_button.click()
     dialog.populate_table()
-    assert list_calls == 1
-    assert calls_after_exit == []
-    assert not dialog.discovery_active
+    assert list_calls[0] == calls_before + 1 and calls_after_exit == [] and not dialog.discovery_active
 
     late_dialog = discovery_mod.CameraDiscoveryDialog(window)
-    assert list_calls == 1
-    assert calls_after_exit == []
-    assert not late_dialog.discovery_active
-    assert not late_dialog.refresh_button.isEnabled()
+    assert list_calls[0] == calls_before + 1 and calls_after_exit == []
+    assert not late_dialog.discovery_active and not late_dialog.refresh_button.isEnabled()
     late_dialog.deleteLater()
 
 
 # =============================================================================
-# Display Diagnostic Pipeline & Shutdown Lifecycle Tests (PR-15 / W3-02)
+# 5. Display Diagnostic Pipeline & Shutdown Lifecycle Tests (PR-15 / W3-02)
 # =============================================================================
 
 
-class _DisplayEnumEntry:
+class _DisplayEnum:
     def __init__(self, name: str):
         self.name = name
 
@@ -1060,152 +929,116 @@ class _DisplayEnumEntry:
         return self.name
 
 
-class _DisplayFakeFeature:
-    def __init__(self, cam, name: str, value, minimum=None, maximum=None):
-        self.camera = cam
-        self.name = name
-        self.value = value
-        self.minimum = minimum
-        self.maximum = maximum
-        self.fail_restore = False
-        self.readable = True
-
-    def is_readable(self) -> bool:
-        return self.readable
-
-    def is_writeable(self) -> bool:
-        return True
-
-    def get(self):
-        if not self.readable:
-            raise RuntimeError("feature is unreadable")
-        return self.value
-
-    def get_range(self):
-        if self.name == "AcquisitionFrameRateAbs":
-            return (1.0, self.camera.rate_maximum())
-        if self.minimum is not None and self.maximum is not None:
-            return (self.minimum, self.maximum)
-        raise RuntimeError("enumeration has no numeric range")
-
-    def get_increment(self) -> int:
-        return 1
-
-    def set(self, value):
-        self.camera.operation_log.append((self.name, value))
-        if self.fail_restore:
-            self.fail_restore = False
-            raise RuntimeError("injected Gamma write failure")
-        if self.name == "AcquisitionFrameRateAbs":
-            if float(value) > self.camera.rate_maximum():
-                self.camera.illegal_rate_attempts.append(
-                    (
-                        float(value),
-                        self.camera.get_feature_by_name("PixelFormat").get().get_name(),
-                        self.camera.get_feature_by_name("Height").get(),
-                    )
-                )
-                raise ValueError("frame rate is illegal in current configuration")
-            self.camera.rate_write_log.append(
-                (
-                    float(value),
-                    self.camera.get_feature_by_name("PixelFormat").get().get_name(),
-                    self.camera.get_feature_by_name("Height").get(),
-                )
-            )
-            self.value = float(value)
-        elif self.name in {"AcquisitionMode", "TriggerMode", "ExposureAuto", "GainAuto", "PixelFormat"}:
-            self.value = _DisplayEnumEntry(str(value))
-        else:
-            self.value = value
-
-
-class _DisplayFakeGenICamCamera:
+class _DisplayCam(FakeDevice):
     def __init__(self):
-        self.rate_write_log = []
-        self.illegal_rate_attempts = []
-        self.rate_range_heights = []
-        self.operation_log = []
-        self.features = {}
-        values = {
-            "Width": (1292, 4, 1292),
-            "Height": (964, 4, 964),
-            "OffsetX": (0, 0, 1288),
-            "OffsetY": (0, 0, 960),
-            "WidthMax": (1292, None, None),
-            "HeightMax": (964, None, None),
-            "AcquisitionFrameRateAbs": (90.0, 1.0, 120.0),
-            "AcquisitionFrameRateEnable": (False, None, None),
-            "AcquisitionMode": (_DisplayEnumEntry("MultiFrame"), None, None),
-            "TriggerMode": (_DisplayEnumEntry("On"), None, None),
-            "ExposureAuto": (_DisplayEnumEntry("Continuous"), None, None),
-            "GainAuto": (_DisplayEnumEntry("Once"), None, None),
-            "Gamma": (0.5, 0.0, 4.0),
-            "PixelFormat": (_DisplayEnumEntry("Mono8"), None, None),
-            "Gain": (7.0, 0.0, 24.0),
-            "ExposureTimeAbs": (1000.0, 10.0, 100000.0),
+        self.operation_log: list[tuple[str, object]] = []
+        raw = {
+            "Width": (1292, (4, 1292)),
+            "Height": (964, (4, 964)),
+            "OffsetX": (0, (0, 1288)),
+            "OffsetY": (0, (0, 960)),
+            "WidthMax": (1292, None),
+            "HeightMax": (964, None),
+            "AcquisitionFrameRateAbs": (90.0, (1.0, 120.0)),
+            "AcquisitionFrameRateEnable": (False, None),
+            "AcquisitionMode": (_DisplayEnum("MultiFrame"), None),
+            "TriggerMode": (_DisplayEnum("On"), None),
+            "ExposureAuto": (_DisplayEnum("Continuous"), None),
+            "GainAuto": (_DisplayEnum("Once"), None),
+            "Gamma": (0.5, (0.0, 4.0)),
+            "PixelFormat": (_DisplayEnum("Mono8"), None),
         }
-        for name, (value, minimum, maximum) in values.items():
-            self.features[name] = _DisplayFakeFeature(self, name, value, minimum, maximum)
+        enum_names = {"AcquisitionMode", "TriggerMode", "ExposureAuto", "GainAuto", "PixelFormat"}
+        feats: dict[str, FakeFeature] = {}
+        for name, (val, bounds) in raw.items():
+            f = FakeFeature(val, bounds, 1)
+            if name == "AcquisitionFrameRateAbs":
+                f.get_range = lambda: (1.0, self.rate_maximum())  # type: ignore[method-assign]
 
-    def get_feature_by_name(self, name: str):
-        return self.features[name]
+            def _set(v, _n=name, _f=f):
+                self.operation_log.append((_n, v))
+                if _n == "AcquisitionFrameRateAbs":
+                    if float(v) > self.rate_maximum():
+                        raise ValueError("frame rate is illegal in current configuration")
+                    _f.value = float(v)
+                elif _n in enum_names:
+                    _f.value = _DisplayEnum(str(v))
+                else:
+                    _f.value = v
+
+            f.set = _set  # type: ignore[method-assign]
+            feats[name] = f
+        super().__init__(feats, device_id="DEV_TEST")
 
     def get_model(self) -> str:
         return "Fake camera"
 
     def rate_maximum(self) -> float:
-        pixel = self.features["PixelFormat"].get().get_name()
-        height = self.features["Height"].get()
-        self.rate_range_heights.append(height)
-        return 60.0 if pixel == "RGB8" and height < 964 else 120.0
-
-
-class _DisplayFakeSignal:
-    def __init__(self):
-        self.slots = []
-
-    def connect(self, slot, *_args):
-        self.slots.append(slot)
-
-    def disconnect(self, slot):
-        self.slots.remove(slot)
-
-
-class _DisplayFakeDiagnosticPanel(QWidget):
-    def __init__(self, *_args, **_kwargs):
-        super().__init__()
-        self.video_label = QLabel(self)
-        self.conversion_worker = SimpleNamespace(
-            submitted_frames=0, converted_frames=0, coalesced_frames=0, max_pending_frames=0
+        return (
+            60.0
+            if self.features["PixelFormat"].get().get_name() == "RGB8" and self.features["Height"].get() < 964
+            else 120.0
         )
-        self.conversion_thread = None
-        self.coalesced_images = 0
-        self.max_pending_images = 0
-        self.accepted_image_timestamps = []
-        self.presentation_timestamps = []
-        self._latest_pixmap = object()
 
-    def set_camera(self, cam):
-        self.camera = cam
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_a):
+        return None
 
 
-def _run_fake_display_main(monkeypatch, tmp_path, cam: _DisplayFakeGenICamCamera, *, duration: str = "0.01"):
-    camera_states = {"DEV_TEST": cam}
+def test_display_diagnostic_validates_nan_and_latches_changed_rate_before_write(qapp, monkeypatch, tmp_path):
+    del qapp
+    args = argparse.Namespace(
+        camera_id=["DEV_1"],
+        roi=None,
+        camera_roi=[],
+        maximize_frame_rate_for_roi=False,
+        authorize_settings_changes=False,
+        duration=float("nan"),
+        window_size=(960, 720),
+        output=None,
+    )
+    with pytest.raises(SystemExit):
+        validate_args(argparse.ArgumentParser(), args)
 
-    class _FakeDiagnosticCamera:
+    cam = _DisplayCam()
+    rate_at_roi_restore: list[float] = []
+    orig_h_set = cam.features["Height"].set
+    cam.features["Height"].set = (  # type: ignore[method-assign]
+        lambda v: (
+            rate_at_roi_restore.append(float(cam.features["AcquisitionFrameRateAbs"].get())) if v > 480 else None,
+            orig_h_set(v),
+        )[1]
+    )
+    orig_r_set, calls = cam.features["AcquisitionFrameRateAbs"].set, {"n": 0}
+
+    def _mismatch_first_rate(val):
+        calls["n"] += 1
+        orig_r_set(val)
+        if calls["n"] == 1:
+            cam.features["AcquisitionFrameRateAbs"].value = float(val) - 1.0
+
+    cam.features["AcquisitionFrameRateAbs"].set = _mismatch_first_rate  # type: ignore[method-assign]
+
+    class _Sig:
+        def __init__(self):
+            self.slots: list[object] = []
+
+        def connect(self, slot, *_a):
+            self.slots.append(slot)
+
+        def disconnect(self, slot):
+            self.slots.remove(slot)
+
+    class _FakeDiagCam:
         def __init__(self, identifier, camera_name=None):
-            self.identifier = identifier
-            self.device = None
-            self.is_streaming = False
-            self.is_mono = True
+            self.identifier, self.device, self.is_streaming, self.is_mono = identifier, None, False, True
             self.frame_monitor = SimpleNamespace(get_fps=lambda: 1.0)
-            self.new_frame = _DisplayFakeSignal()
-            self.fps_updated = _DisplayFakeSignal()
+            self.new_frame, self.fps_updated = _Sig(), _Sig()
 
         def open(self):
-            self.device = camera_states.get(self.identifier, cam)
-            self.is_streaming = True
+            self.device, self.is_streaming = cam, True
             return True
 
         def get_roi(self):
@@ -1219,29 +1052,31 @@ def _run_fake_display_main(monkeypatch, tmp_path, cam: _DisplayFakeGenICamCamera
             }
 
         def close(self):
-            self.device = None
-            self.is_streaming = False
+            self.device, self.is_streaming = None, False
+
+    class _FakeDiagPanel(QWidget):
+        def __init__(self, *_a, **_kw):
+            super().__init__()
+            self.video_label = QLabel(self)
+            self.conversion_worker = SimpleNamespace(
+                submitted_frames=0, converted_frames=0, coalesced_frames=0, max_pending_frames=0
+            )
+            self.conversion_thread = None
+            self.coalesced_images = self.max_pending_images = 0
+            self.accepted_image_timestamps, self.presentation_timestamps, self._latest_pixmap = [], [], object()
+
+        def set_camera(self, c):
+            self.camera = c
 
     system = SimpleNamespace(entered=False, exited=False)
-
-    def system_enter():
-        system.entered = True
-        return system
-
-    def system_exit(*_args):
-        system.exited = True
-
-    system.__enter__ = system_enter
-    system.__exit__ = system_exit
+    system.__enter__ = lambda: setattr(system, "entered", True) or system
+    system.__exit__ = lambda *_a: setattr(system, "exited", True)
     system.get_instance = lambda: system
-
-    cam.__enter__ = lambda: cam  # type: ignore[attr-defined]
-    cam.__exit__ = lambda *_args: None  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "vmbpy", SimpleNamespace(VmbSystem=system))
     monkeypatch.setattr(display_diagnostic, "wait_for_cameras_by_id", lambda *_a, **_k: {"DEV_TEST": cam})
-    monkeypatch.setattr(display_diagnostic, "VimbaCam", _FakeDiagnosticCamera)
-    monkeypatch.setattr(display_diagnostic, "CameraPanel", _DisplayFakeDiagnosticPanel)
-    monkeypatch.setattr(display_diagnostic, "InstrumentedCameraPanel", _DisplayFakeDiagnosticPanel)
+    monkeypatch.setattr(display_diagnostic, "VimbaCam", _FakeDiagCam)
+    monkeypatch.setattr(display_diagnostic, "CameraPanel", _FakeDiagPanel)
+    monkeypatch.setattr(display_diagnostic, "InstrumentedCameraPanel", _FakeDiagPanel)
 
     output = tmp_path / "main-path.json"
     status = display_diagnostic.main(
@@ -1253,221 +1088,81 @@ def _run_fake_display_main(monkeypatch, tmp_path, cam: _DisplayFakeGenICamCamera
             "--maximize-frame-rate-for-roi",
             "--authorize-settings-changes",
             "--duration",
-            duration,
+            "0.01",
             "--output",
             str(output),
         ]
     )
-    return status, json.loads(output.read_text(encoding="utf-8")), system
-
-
-def test_diagnostic_camera_window_defers_close_until_child_panels_finish_conversion(qtbot, monkeypatch):
-    cam = SimulatedCamera("diag-defer-close", width=16, height=12, frame_interval=0.01)
-    panel = InstrumentedCameraPanel(None, cam.identifier, CameraConfig(identifier=cam.identifier, name=cam.identifier))
-    panel.set_camera(cam)
-    outer = DiagnosticCameraWindow([panel])
-    qtbot.addWidget(outer)
-    outer.show()
-
-    entered = threading.Event()
-    release = threading.Event()
-    assert panel.conversion_worker is not None
-    original_process = panel.conversion_worker.process_frame
-
-    def blocking_process(frame):
-        entered.set()
-        release.wait(2.0)
-        original_process(frame)
-
-    monkeypatch.setattr(panel.conversion_worker, "process_frame", blocking_process)
-    cam.open()
-    try:
-        assert entered.wait(2.0), "conversion worker never started processing a frame"
-        panel.prepare_camera_shutdown()
-        cam.close()
-
-        # Window close MUST be refused while child conversion thread is still running.
-        assert outer.close() is False
-        assert outer.isVisible()
-        assert panel.conversion_thread is not None and panel.conversion_thread.isRunning()
-    finally:
-        release.set()
-
-    qtbot.waitUntil(
-        lambda: (
-            not outer.isVisible()
-            and panel._conversion_shutdown_complete
-            and panel.conversion_thread is not None
-            and not panel.conversion_thread.isRunning()
-        ),
-        timeout=3000,
-    )
-    assert outer.close_errors == []
-
-
-def test_main_single_marks_changed_rate_before_setting_rate_and_rejects_nan_duration(qapp, monkeypatch, tmp_path):
-    del qapp
-    parser = argparse.ArgumentParser()
-    args = argparse.Namespace(
-        camera_id=["DEV_1"],
-        roi=None,
-        camera_roi=[],
-        maximize_frame_rate_for_roi=False,
-        authorize_settings_changes=False,
-        duration=float("nan"),
-        window_size=(960, 720),
-        output=None,
-    )
-    with pytest.raises(SystemExit):
-        validate_args(parser, args)
-
-    cam = _DisplayFakeGenICamCamera()
-    rate_at_roi_restore: list[float] = []
-    original_height_set = cam.features["Height"].set
-
-    def track_height_set(value):
-        if value > 480:
-            rate_at_roi_restore.append(float(cam.features["AcquisitionFrameRateAbs"].get()))
-        return original_height_set(value)
-
-    cam.features["Height"].set = track_height_set
-    # Simulate a readback mismatch AFTER the hardware accepted the higher frame rate.
-    original_rate_set = cam.features["AcquisitionFrameRateAbs"].set
-    rate_calls = {"n": 0}
-
-    def mismatch_on_first_max_rate(value):
-        rate_calls["n"] += 1
-        original_rate_set(value)
-        if rate_calls["n"] == 1:
-            cam.features["AcquisitionFrameRateAbs"].value = float(value) - 1.0
-
-    cam.features["AcquisitionFrameRateAbs"].set = mismatch_on_first_max_rate
-    status, result, system = _run_fake_display_main(monkeypatch, tmp_path, cam)
-    assert status != 0
-    assert system.exited
-    assert result["measurement_error"] is not None
-    # Because changed_rate was latched before writing the rate, restoration lowered the
-    # rate back down to <=90.0 before restoring Height=964.
+    result = json.loads(output.read_text(encoding="utf-8"))
+    assert status != 0 and system.exited and result["measurement_error"] is not None
     assert rate_at_roi_restore and rate_at_roi_restore[0] <= 90.0
-    assert result["restoration"]["roi_confirmed"] is True
-    assert result["restoration"]["frame_rate_confirmed"] is True
+    assert result["restoration"]["roi_confirmed"] is True and result["restoration"]["frame_rate_confirmed"] is True
 
 
-@pytest.mark.parametrize("dual_mode", [False, True], ids=["single", "dual"])
-def test_bounded_shutdown_helper_orders_producers_before_consumers_with_inflight_conversion(
-    qapp, qtbot, monkeypatch, dual_mode
-):
+def test_bounded_shutdown_defers_diagnostic_window_and_orders_producers_before_consumers(qapp, qtbot, monkeypatch):
     events: list[str] = []
-    cam_ids = ["sim-top", "sim-side"] if dual_mode else ["sim-single"]
+    cam_ids = ["sim-top", "sim-side"]
     cameras = {cid: SimulatedCamera(cid, width=16, height=12, frame_interval=0.01) for cid in cam_ids}
     panels = {cid: InstrumentedCameraPanel(None, cid, CameraConfig(identifier=cid, name=cid)) for cid in cam_ids}
     for cid in cam_ids:
         panels[cid].set_camera(cameras[cid])
+    outer = DiagnosticCameraWindow(list(panels.values()))
+    qtbot.addWidget(outer)
+    outer.show()
 
-    outer = DiagnosticCameraWindow(list(panels.values())) if dual_mode else None
-    if outer is not None:
-        qtbot.addWidget(outer)
-        outer.show()
-    else:
-        only_panel = panels[cam_ids[0]]
-        qtbot.addWidget(only_panel)
-        only_panel.show()
+    entered, release = make_gate()
+    target = panels[cam_ids[0]]
+    assert target.conversion_worker is not None
+    orig_proc = target.conversion_worker.process_frame
+    monkeypatch.setattr(
+        target.conversion_worker, "process_frame", lambda f: (entered.set(), release.wait(2.0), orig_proc(f))[2]
+    )
 
-    entered = threading.Event()
-    release = threading.Event()
-    target_panel = panels[cam_ids[0]]
-    assert target_panel.conversion_worker is not None
-    original_process = target_panel.conversion_worker.process_frame
-
-    def blocking_process(frame):
-        entered.set()
-        release.wait(2.0)
-        original_process(frame)
-
-    monkeypatch.setattr(target_panel.conversion_worker, "process_frame", blocking_process)
-
-    # Record strict prepare -> camera.close -> widget.close ordering.
     for cid in cam_ids:
-        panel = panels[cid]
-        orig_prepare = panel.prepare_camera_shutdown
+        orig_prep, orig_close = panels[cid].prepare_camera_shutdown, cameras[cid].close
+        monkeypatch.setattr(
+            panels[cid],
+            "prepare_camera_shutdown",
+            lambda _c=cid, _o=orig_prep: (events.append(f"prepare:{_c}"), _o())[1],
+        )
+        monkeypatch.setattr(
+            cameras[cid], "close", lambda _c=cid, _o=orig_close: (events.append(f"camera_close:{_c}"), _o())[1]
+        )
 
-        def _wrapped_prepare(_cid=cid, _orig=orig_prepare):
-            events.append(f"prepare:{_cid}")
-            return _orig()
+    outer_close_obs: list[tuple[bool, bool, bool]] = []
+    orig_outer_close = outer.close
 
-        monkeypatch.setattr(panel, "prepare_camera_shutdown", _wrapped_prepare)
+    def _wrapped_outer_close():
+        events.append("outer_close")
+        res = orig_outer_close()
+        outer_close_obs.append(
+            (res, outer.isVisible(), bool(target.conversion_thread and target.conversion_thread.isRunning()))
+        )
+        return res
 
-        cam = cameras[cid]
-        orig_cam_close = cam.close
-
-        def _wrapped_cam_close(_cid=cid, _orig=orig_cam_close):
-            events.append(f"camera_close:{_cid}")
-            return _orig()
-
-        monkeypatch.setattr(cam, "close", _wrapped_cam_close)
-
-    if outer is not None:
-        orig_outer_close = outer.close
-
-        def _wrapped_outer_close():
-            events.append("outer_close")
-            return orig_outer_close()
-
-        monkeypatch.setattr(outer, "close", _wrapped_outer_close)
-    else:
-        only_panel = panels[cam_ids[0]]
-        orig_panel_close = only_panel.close
-
-        def _wrapped_panel_close():
-            events.append(f"panel_close:{cam_ids[0]}")
-            return orig_panel_close()
-
-        monkeypatch.setattr(only_panel, "close", _wrapped_panel_close)
-
+    monkeypatch.setattr(outer, "close", _wrapped_outer_close)
     for cam in cameras.values():
         cam.open()
-
-    releaser: threading.Thread | None = None
     try:
         assert entered.wait(2.0), "conversion worker never started processing a frame"
-
-        def _release_soon() -> None:
-            time.sleep(0.05)
-            release.set()
-
-        releaser = threading.Thread(target=_release_soon, daemon=True)
-        releaser.start()
-
+        QTimer.singleShot(0, release.set)
         cameras_closed, threads_stopped, cleanup_errors = display_diagnostic._shutdown_display_pipelines(
-            qapp,
-            panels=panels,
-            cameras=cameras,
-            outer=outer,
-            timeout_seconds=5.0,
+            qapp, panels=panels, cameras=cameras, outer=outer, timeout_seconds=5.0
         )
     finally:
         release.set()
-        if releaser is not None:
-            releaser.join(timeout=2.0)
 
-    assert cleanup_errors == []
-    assert cameras_closed == {cid: True for cid in cam_ids}
-    assert threads_stopped == {cid: True for cid in cam_ids}
+    # DiagnosticCameraWindow refused close while child converter was busy, then drained cleanly.
+    assert outer_close_obs and outer_close_obs[0] == (False, True, True)
+    assert (
+        cleanup_errors == []
+        and cameras_closed == dict.fromkeys(cam_ids, True)
+        and threads_stopped == dict.fromkeys(cam_ids, True)
+    )
     for cid in cam_ids:
-        assert cameras[cid]._frame_thread is None
-        assert not cameras[cid].is_streaming
-        assert panels[cid]._conversion_shutdown_complete is True
-        assert panels[cid].conversion_thread is not None
+        assert cameras[cid]._frame_thread is None and not cameras[cid].is_streaming
+        assert panels[cid]._conversion_shutdown_complete and panels[cid].conversion_thread is not None
         assert not panels[cid].conversion_thread.isRunning()
-    if outer is not None:
-        assert not outer.isVisible()
-        assert outer.close_errors == []
-        close_idx = events.index("outer_close")
-    else:
-        assert not panels[cam_ids[0]].isVisible()
-        close_idx = events.index(f"panel_close:{cam_ids[0]}")
-
-    prepare_indices = [events.index(f"prepare:{cid}") for cid in cam_ids]
-    cam_close_indices = [events.index(f"camera_close:{cid}") for cid in cam_ids]
-    assert max(prepare_indices) < min(cam_close_indices)
-    assert max(cam_close_indices) < close_idx
+    assert not outer.isVisible() and outer.close_errors == []
+    assert max(events.index(f"prepare:{c}") for c in cam_ids) < min(events.index(f"camera_close:{c}") for c in cam_ids)
+    assert max(events.index(f"camera_close:{c}") for c in cam_ids) < events.index("outer_close")

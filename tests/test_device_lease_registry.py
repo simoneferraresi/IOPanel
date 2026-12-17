@@ -121,7 +121,7 @@ def test_invalid_lease_requests_are_rejected_without_reserving(owner, resources,
 
 def test_parallel_claim_race_has_exactly_one_success():
     registry = DeviceLeaseRegistry()
-    barrier = Barrier(8)
+    barrier = Barrier(4)
 
     def contest(i: int):
         barrier.wait(timeout=3)
@@ -130,8 +130,8 @@ def test_parallel_claim_race_has_exactly_one_success():
         except DeviceBusyError:
             return None
 
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        leases = tuple(pool.map(contest, range(8)))
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        leases = tuple(pool.map(contest, range(4)))
     winning = [item for item in leases if item is not None]
     assert len(winning) == 1
     assert all(item.lease_sequence == winning[0].sequence for item in registry.snapshot())

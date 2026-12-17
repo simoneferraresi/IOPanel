@@ -80,10 +80,14 @@ def _reset_ct400_window(w, *, backend: str = "simulation", input_port: int = 3) 
         p.set_instrument(None)
         p.set_ct400_operation_state("IDLE")
         p._calibration_blocked = False
+        p.load_defaults_from_config(cfg)
         p.input_port.setCurrentIndex(0)
     if w._control_panel is not None:
         w._control_panel.connected_speed_nm_s = None
         w._control_panel.scan_worker = w._control_panel.scan_thread = None
+        w._control_panel.motor_speed.setReadOnly(False)
+        w._control_panel.motor_speed.setToolTip("")
+        w._control_panel.scan_btn.setToolTip("")
     if w._alignment_tab is not None:
         a = w._alignment_tab
         a._active_mode, a._ct400_operation_state = None, "IDLE"
@@ -812,22 +816,18 @@ def test_motor_speed_is_locked_while_physical_ct400_connected_and_synced(ct400_w
     assert not panel.motor_speed.isReadOnly()
 
 
-@pytest.mark.parametrize("bad_speed", ["", "0", "-5", "abc"])
-def test_control_panel_rejects_invalid_or_nonpositive_motor_speed_before_scan(qtbot, monkeypatch, bad_speed):
-    device = DummyCT400(scan_duration=0)
-    panel = CT400ControlPanel(ScanSettings(), None, _config())
-    qtbot.addWidget(panel)
-    panel.set_instrument(device)
-    panel.motor_speed.setText(bad_speed)
-    criticals = []
+def test_control_panel_rejects_invalid_or_nonpositive_motor_speed_before_scan(monkeypatch, ct400_window):
+    panel = ct400_window.control_panel
+    panel.set_instrument(DummyCT400(scan_duration=0), simulated=True)
+    criticals: list[str] = []
     monkeypatch.setattr(control_panel_module.QMessageBox, "critical", lambda *args: criticals.append(args[-1]))
 
-    panel._start_scan()
-
-    assert not panel.scanning
-    assert panel.scan_worker is None
-    assert len(criticals) == 1
-    assert "speed" in criticals[0].lower()
+    for bad_speed in ("", "0", "-5", "abc"):
+        criticals.clear()
+        panel.motor_speed.setText(bad_speed)
+        panel._start_scan()
+        assert not panel.scanning and panel.scan_worker is None
+        assert len(criticals) == 1 and "speed" in criticals[0].lower()
 
 
 def test_unavailable_ct400_connect_action_remains_disabled(ct400_window):

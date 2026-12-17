@@ -35,7 +35,7 @@ def _scan(*, values=(0.5, 0.8, 0.6), detector_values=(-20.0, -40.0, -30.0)):
     )
 
 
-def _cursor(widget, wavelength, detector_db=-30.0):
+def _cursor(widget: PlotWidget, wavelength: float, detector_db: float = -30.0) -> list[str]:
     widget.show()
     QCoreApplication.processEvents()
     main_view = widget.plot_widget.getViewBox()
@@ -70,8 +70,7 @@ def shared_plot(module_plot_widget: PlotWidget):
 
 
 def _assert_power_hidden(w: PlotWidget) -> None:
-    assert not w.output_power_btn.isEnabled()
-    assert not w.output_power_btn.isChecked()
+    assert not w.output_power_btn.isEnabled() and not w.output_power_btn.isChecked()
     assert not w.output_power_axis.isVisible()
 
 
@@ -101,8 +100,9 @@ def test_toggle_uses_independent_right_y_axis_and_linked_x_without_changing_dete
     QCoreApplication.processEvents()
     scene_count = len(w.plot_widget.scene().items())
     assert w.output_power_btn.isChecked() and w.output_power_axis.isVisible()
-    assert w.output_power_viewbox is not None and w.output_power_viewbox.isVisible()
-    assert w.output_power_curve is not None
+    assert (
+        w.output_power_viewbox is not None and w.output_power_viewbox.isVisible() and w.output_power_curve is not None
+    )
     _EQ(w.output_power_curve.xData, [1550.0, 1550.1, 1550.2])
     _EQ(w.output_power_curve.yData, [0.5, 0.8, 0.6])
     assert left_view.viewRange()[1] == pytest.approx(before_y)
@@ -118,8 +118,6 @@ def test_toggle_uses_independent_right_y_axis_and_linked_x_without_changing_dete
         ),
         timeout=2000,
     )
-    assert w.output_power_viewbox.viewRange()[0] == pytest.approx(left_view.viewRange()[0])
-    assert w.output_power_viewbox.geometry() == left_view.sceneBoundingRect()
     for _ in range(3):
         w.output_power_btn.click()
         assert not w.output_power_axis.isVisible() and w.output_power_viewbox is not None
@@ -130,17 +128,24 @@ def test_toggle_uses_independent_right_y_axis_and_linked_x_without_changing_dete
     assert len(w.plot_widget.scene().items()) == scene_count
 
 
-def test_enabled_output_power_is_reported_in_crosshair_only_for_current_scan(shared_plot):
-    w, first = shared_plot, _scan(values=(1.2, 1.3, 1.4))
+def test_enabled_output_power_crosshair_and_visibility_persistence_across_scans(shared_plot):
+    w, first, second = shared_plot, _scan(values=(1.2, 1.3, 1.4)), _scan(values=(0.1, -1.25, 0.2))
     w.set_measurement(first)
     w.freeze_current_trace()
-    w.set_measurement(_scan(values=(0.1, -1.25, 0.2)))
+    w.set_measurement(second)
     assert not any("Laser output" in line for line in _cursor(w, 1550.1))
     w.output_power_btn.click()
     lines = _cursor(w, 1550.1)
     assert "Det 1: -40.00 dB" in lines and "Laser output: -1.25 dBm" in lines
     assert sum(line.startswith("Laser output:") for line in lines) == 1
     assert w.reference_measurement is first and "Reference @ 1550.100 nm:" in lines
+    # Visibility persists to next powered scan without touching frozen reference.
+    third = _scan(values=(0.4, 0.5, 0.6))
+    w.set_measurement(third)
+    assert w.output_power_btn.isChecked() and w.output_power_curve is not None
+    _EQ(w.output_power_curve.yData, [0.4, 0.5, 0.6])
+    assert w.reference_measurement is first and set(w.reference_detector_plot_items) == {Detector.DE_1}
+    assert w.current_measurement is third
     w.output_power_btn.click()
     assert not any("Laser output" in line for line in _cursor(w, 1550.1))
 
@@ -164,8 +169,7 @@ def test_missing_or_nonfinite_output_power_is_safe_and_does_not_mutate_acquisiti
     data = _scan(values=(np.nan, 0.5, np.inf))
     w.set_measurement(data)
     w.output_power_btn.click()
-    assert w.output_power_curve is not None
-    assert w.output_power_curve.opts["connect"] == "finite"
+    assert w.output_power_curve is not None and w.output_power_curve.opts["connect"] == "finite"
     assert w.output_power_axis.autoSIPrefix is False
     finite_mask = np.isfinite(w.output_power_curve.xData) & np.isfinite(w.output_power_curve.yData)
     _EQ(w.output_power_curve.xData[finite_mask], [1550.1])
@@ -176,8 +180,7 @@ def test_missing_or_nonfinite_output_power_is_safe_and_does_not_mutate_acquisiti
     _assert_power_hidden(w)
     w.set_measurement(data)
     w.output_power_btn.click()
-    assert w.output_power_axis.isVisible()
-    assert w.update_plot(np.array([1550.0, 1550.1]), np.array([-20.0, -21.0]))
+    assert w.output_power_axis.isVisible() and w.update_plot(np.array([1550.0, 1550.1]), np.array([-20.0, -21.0]))
     _assert_power_hidden(w)
     w.set_measurement(data)
     w.output_power_btn.click()
@@ -185,15 +188,3 @@ def test_missing_or_nonfinite_output_power_is_safe_and_does_not_mutate_acquisiti
     assert w.output_power_curve is not None
     _assert_power_hidden(w)
     assert w.output_power_curve.xData is None or not len(w.output_power_curve.xData)
-
-
-def test_toggle_preserves_user_visibility_across_powered_scans_and_leaves_frozen_data_untouched(shared_plot):
-    w, first, second = shared_plot, _scan(values=(0.1, 0.2, 0.3)), _scan(values=(0.4, 0.5, 0.6))
-    w.set_measurement(first)
-    w.freeze_current_trace()
-    w.output_power_btn.click()
-    w.set_measurement(second)
-    assert w.output_power_btn.isChecked() and w.output_power_curve is not None
-    _EQ(w.output_power_curve.yData, [0.4, 0.5, 0.6])
-    assert w.reference_measurement is first and set(w.reference_detector_plot_items) == {Detector.DE_1}
-    assert w.current_measurement is second

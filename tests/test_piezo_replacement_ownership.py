@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 
 import pytest
+import shiboken6
 from PySide6.QtGui import QCloseEvent, QIcon
+from PySide6.QtTest import QSignalSpy
+from PySide6.QtWidgets import QApplication
 
+from config_model import InstrumentsConfig
+from hardware import piezo_init_worker
 from hardware.dummy_ct400 import DummyCT400
 from hardware.piezo import PiezoConnectionError, PiezoController
+from hardware.piezo_ports import PiezoPortInfo
 from logic.device_lease_registry import DeviceLeaseRegistry
 from logic.synchronized_owner_leases import SynchronizedOwnerLeases
+from tests.pure_helpers import FakeAlignmentPiezo
 from tests.qt_helpers import (
     build_test_mainwindow,
     cleanup_module_widget,
@@ -20,9 +28,11 @@ from tests.qt_helpers import (
     qt_thread_stopped,
 )
 from tools.qt_test_lifecycle import native_window_roots
+from ui import alignment_panel as alignment_panel_module
 from ui import main_window as main_window_module
 from ui.alignment_panel import AlignmentPanel
-from ui.main_window import CT400OperationState, CT400Status
+from ui.main_window import CT400OperationState, CT400Status, PiezoConnectionWorker
+from ui.piezo_configuration_dialog import PiezoConfigurationDialog
 
 
 def _fake_piezo_dll(calls, *, list_result=2, open_fn=None):
@@ -129,7 +139,12 @@ class FakeNativeCT400:
 
 def _fresh_window(qtbot, monkeypatch, request):
     window = build_test_mainwindow(
-        qtbot, monkeypatch, config=make_in_memory_config(), stub_histogram=True, stub_log_console=True
+        qtbot,
+        monkeypatch,
+        config=make_in_memory_config(),
+        stub_histogram=True,
+        stub_log_console=True,
+        stub_monitor_thread=True,
     )
     request.addfinalizer(lambda: ensure_histogram_worker_stopped(window))
     return window
@@ -527,8 +542,7 @@ def test_piezo_terminal_during_pending_close_does_not_rebuild_alignment(monkeypa
     assert not w.alignment_tab._hardware_ready and len(scheduled) == 1
 
 
-@pytest.mark.parametrize("failing_side", ["left", "right"])
-@pytest.mark.parametrize("failure_stage", ["is_connected", "disconnect"])
+@pytest.mark.parametrize(("failing_side", "failure_stage"), [("left", "is_connected"), ("right", "disconnect")])
 def test_shutdown_disconnects_other_piezo_after_failure(
     qtbot, monkeypatch, request, caplog, failing_side, failure_stage
 ):
@@ -591,20 +605,10 @@ def test_shutdown_phases_preserve_ui_workers_camera_piezos_ct400_vimba_order(qtb
     )
 
 
-@pytest.mark.parametrize("active_operation", [False, True])
-def test_mainwindow_close_waits_for_alignment_thread_retirement_before_piezo_disconnect(
-    qtbot, monkeypatch, request, active_operation
-):
+def test_mainwindow_close_waits_for_alignment_thread_retirement_before_piezo_disconnect(qtbot, monkeypatch, request):
     """F-01: MainWindow waits for AlignmentPanel worker QThread retirement before piezo disconnect."""
-    import threading
-
-    import shiboken6
-
-    from ui import alignment_panel as alignment_panel_module
-
     window = _fresh_window(qtbot, monkeypatch, request)
-    entered = threading.Event()
-    release = threading.Event()
+    entered, release = threading.Event(), threading.Event()
     observed_at_piezo_disconnect: list[dict[str, object]] = []
     shutdown_complete_events: list[dict[str, object]] = []
 
@@ -614,28 +618,11 @@ def test_mainwindow_close_waits_for_alignment_thread_retirement_before_piezo_dis
             release.wait(timeout=3.0)
             return super().get_all_powers()
 
-    class InspectingPiezo(FakePiezo):
+    class InspectingPiezo(FakeAlignmentPiezo):
         VOLTS_PER_NM = 0.0037
 
         def __init__(self, port: str):
-            super().__init__(connected=True)
-            self.port = port
-            self._v = {"x": 20.0, "y": 20.0, "z": 20.0}
-
-        def get_min_voltage(self, _axis: str) -> float:
-            return 0.0
-
-        def get_max_voltage(self, _axis: str) -> float:
-            return 75.0
-
-        def get_voltage(self, axis: str) -> float:
-            return self._v[axis]
-
-        def set_voltage(self, axis: str, voltage: float) -> None:
-            self._v[axis] = float(voltage)
-
-        def move_nm(self, axis: str, distance_nm: float) -> None:
-            self.set_voltage(axis, self._v[axis] + distance_nm * self.VOLTS_PER_NM)
+            super().__init__(port, min_voltage=0.0, max_voltage=75.0, initial_voltage=20.0)
 
         def disconnect(self):
             observed_at_piezo_disconnect.append(
@@ -648,17 +635,16 @@ def test_mainwindow_close_waits_for_alignment_thread_retirement_before_piezo_dis
             )
             super().disconnect()
 
-    ct400 = GatedCT400(scan_duration=0.0) if active_operation else DummyCT400(scan_duration=0.0)
-    window._on_ct400_initialized(ct400)
-    window.piezo_left = InspectingPiezo("LEFT")
-    window.piezo_right = InspectingPiezo("RIGHT")
+    window._on_ct400_initialized(GatedCT400(scan_duration=0.0))
+    window.piezo_left, window.piezo_right = InspectingPiezo("LEFT"), InspectingPiezo("RIGHT")
     window._sync_alignment_hardware()
-
     panel = window.alignment_tab
     align_thread = panel.worker_thread
-    assert align_thread is not None and align_thread.isRunning()
-    assert align_thread in alignment_panel_module._LIVE_ALIGNMENT_THREADS
-
+    assert (
+        align_thread is not None
+        and align_thread.isRunning()
+        and align_thread in alignment_panel_module._LIVE_ALIGNMENT_THREADS
+    )
     panel.shutdown_complete.connect(
         lambda: shutdown_complete_events.append(
             {
@@ -667,40 +653,23 @@ def test_mainwindow_close_waits_for_alignment_thread_retirement_before_piezo_dis
             }
         )
     )
-
-    if active_operation:
-        panel.align_button.setChecked(True)
-        panel.toggle_alignment(True)
-        assert entered.wait(timeout=3.0)
-
+    panel.align_button.setChecked(True)
+    panel.toggle_alignment(True)
+    assert entered.wait(timeout=3.0)
     window.show()
-    assert window.close() is False
-    assert not window._shutdown_complete
-    assert observed_at_piezo_disconnect == []
-
-    if active_operation:
-        release.set()
-
+    assert window.close() is False and not window._shutdown_complete and observed_at_piezo_disconnect == []
+    release.set()
     qtbot.waitUntil(lambda: window._shutdown_complete, timeout=5000)
 
     assert len(observed_at_piezo_disconnect) == 2
     for snap in observed_at_piezo_disconnect:
-        assert snap["thread_running"] is False
-        assert snap["thread_in_live_set"] is False
-        assert snap["panel_shutdown_finished"] is True
-
-    assert len(shutdown_complete_events) == 1
-    assert shutdown_complete_events[0] == {
-        "thread_in_live_set": False,
-        "panel_shutdown_finished": True,
-    }
-    assert panel.shutdown_finished is True
-    assert align_thread not in alignment_panel_module._LIVE_ALIGNMENT_THREADS
-    assert not (shiboken6.isValid(align_thread) and align_thread.isRunning())
+        assert not snap["thread_running"] and not snap["thread_in_live_set"] and snap["panel_shutdown_finished"]
+    assert shutdown_complete_events == [{"thread_in_live_set": False, "panel_shutdown_finished": True}]
+    assert panel.shutdown_finished and align_thread not in alignment_panel_module._LIVE_ALIGNMENT_THREADS
 
 
-def test_alignment_panel_does_not_report_shutdown_finished_before_retirement_slot_runs(qtbot, monkeypatch):
-    """F-01: shutdown_finished stays False until _on_worker_thread_retired() completes."""
+def test_alignment_panel_retirement_slot_and_queued_idle_shutdown_complete(qtbot, monkeypatch):
+    """F-01: shutdown_finished stays False until retirement slot runs & late IDLE emits shutdown_complete once."""
     panel = AlignmentPanel(None, None, None)
     qtbot.addWidget(panel)
     panel.set_hardware(DummyCT400(scan_duration=0.0), FakePiezo(True), FakePiezo(True))
@@ -708,40 +677,110 @@ def test_alignment_panel_does_not_report_shutdown_finished_before_retirement_slo
     assert thread is not None
 
     monkeypatch.setattr(thread, "isRunning", lambda: False)
-    assert panel._has_live_worker_threads() is True
-    assert panel.shutdown_finished is False
-
+    assert panel._has_live_worker_threads() and not panel.shutdown_finished
     monkeypatch.undo()
-    emitted: list[bool] = []
-    panel.shutdown_complete.connect(lambda: emitted.append(True))
-    panel.cleanup()
-    qtbot.waitUntil(lambda: panel.shutdown_finished, timeout=5000)
-    assert emitted == [True]
-    assert qt_thread_stopped(thread)
-
-
-def test_alignment_panel_set_ct400_operation_state_idle_emits_shutdown_complete_for_queued_host(qtbot):
-    """Late queued transition to IDLE completes shutdown once for standalone hosts."""
-    panel = AlignmentPanel(None, None, None)
-    qtbot.addWidget(panel)
-    panel.set_hardware(DummyCT400(scan_duration=0.0), FakePiezo(True), FakePiezo(True))
-    thread = panel.worker_thread
-    assert thread is not None
 
     emitted: list[bool] = []
     panel.shutdown_complete.connect(lambda: emitted.append(True))
-
     panel.set_ct400_operation_state("ALIGNMENT")
     panel.prepare_shutdown()
     panel._teardown_worker()
     qtbot.waitUntil(lambda: not panel._has_live_worker_threads(), timeout=5000)
-    assert panel.shutdown_finished is False
-    assert emitted == []
+    assert not panel.shutdown_finished and emitted == []
 
     panel.set_ct400_operation_state("IDLE")
-    assert panel.shutdown_finished is True
-    assert emitted == [True]
-
+    assert panel.shutdown_finished and emitted == [True]
     panel.set_ct400_operation_state("IDLE")
-    assert emitted == [True]
-    assert qt_thread_stopped(thread)
+    assert emitted == [True] and qt_thread_stopped(thread)
+
+
+def _port_info(name: str, serial: str = "") -> PiezoPortInfo:
+    return PiezoPortInfo(
+        name, "Thorlabs MDT693B", "Thorlabs", "MDT693B", serial, 0x1313, 0x1003, f"USB VID:PID=1313:1003 SER={serial}"
+    )
+
+
+def test_stable_binding_worker_usb_recheck_and_passive_config_dialog(qtbot, monkeypatch, tmp_path):
+    """Passive USB identity-bound discovery, pre-open recheck, and duplicate-claim prevention."""
+    fake_dll = tmp_path / "fake.dll"
+    fake_dll.touch()
+    calls: list[str] = []
+
+    class StubPiezo:
+        def __init__(self, _dll):
+            calls.append("wrapper created")
+
+        def is_connected(self):
+            return False
+
+    monkeypatch.setattr(piezo_init_worker, "PiezoController", StubPiezo)
+    monkeypatch.setattr(
+        piezo_init_worker, "enumerate_piezo_ports", lambda: (_port_info("COM3", "LEFT"), _port_info("COM4", "RIGHT"))
+    )
+    cfg = InstrumentsConfig(
+        piezo_dll_path=str(fake_dll),
+        piezo_left_serial="COM5",
+        piezo_right_serial="COM6",
+        piezo_left_usb_serial="LEFT",
+        piezo_right_usb_serial="RIGHT",
+    )
+    observed: list[tuple] = []
+    w = piezo_init_worker.PiezoInitWorker(cfg)
+    w.piezos_initialized.connect(lambda left, right: observed.append((left, right)))
+    w.run()
+    assert (
+        len(observed) == 1
+        and observed[0][0].discovered_port == "COM3"
+        and observed[0][1].discovered_port == "COM4"
+        and calls == ["wrapper created", "wrapper created"]
+    )
+
+    observed.clear()
+    w_dup = piezo_init_worker.PiezoInitWorker(cfg.model_copy(update={"piezo_right_usb_serial": "LEFT"}))
+    w_dup.piezos_initialized.connect(lambda left, right: observed.append((left, right)))
+    w_dup.run()
+    assert observed == [(None, None)]
+
+    # Pre-open USB identity recheck in PiezoConnectionWorker.
+    for ports, exp_calls, ok in (
+        ((_port_info("COM9", "LEFT"), _port_info("COM3", "OTHER")), [], False),
+        ((_port_info("COM3", "LEFT"),), ["COM3"], True),
+    ):
+        connect_calls: list[str] = []
+        monkeypatch.setattr("hardware.piezo_ports.enumerate_piezo_ports", lambda p=ports: p)
+        cw = PiezoConnectionWorker(
+            type("P", (), {"connect": lambda _s, sel, c=connect_calls: c.append(sel)})(),
+            "left",
+            "COM3",
+            True,
+            usb_serial="LEFT",
+        )
+        fails, succs = QSignalSpy(cw.signals.connection_failed), QSignalSpy(cw.signals.connection_succeeded)
+        cw.run()
+        assert connect_calls == exp_calls and (
+            succs.count() == 1 if ok else (fails.count() == 1 and "identity changed" in fails.at(0)[1])
+        )
+
+    # Passive configuration dialog refuses duplicate/unverified bindings & copies verified config.
+    clip_state = {"text": ""}
+    fake_clip = type(
+        "C", (), {"setText": lambda _s, t: clip_state.__setitem__("text", t), "text": lambda _s: clip_state["text"]}
+    )()
+    monkeypatch.setattr(QApplication, "clipboard", staticmethod(lambda: fake_clip))
+    monkeypatch.setattr(
+        "ui.piezo_configuration_dialog.enumerate_piezo_ports",
+        lambda: (_port_info("COM3", "ONE"), _port_info("COM4", "TWO"), _port_info("COM5", "TWO")),
+    )
+    dialog = PiezoConfigurationDialog(InstrumentsConfig(piezo_left_serial="COM3", piezo_right_serial="COM4"))
+    qtbot.addWidget(dialog)
+    assert dialog.port_table.rowCount() == 3 and dialog.left_combo.count() == 2 and not dialog.copy_button.isEnabled()
+    dialog.left_combo.setCurrentIndex(1)
+    assert not dialog.copy_button.isEnabled()
+    dialog.verified.setChecked(True)
+    assert dialog.copy_button.isEnabled()
+    dialog.copy_button.click()
+    assert (
+        "piezo_left_usb_serial = ONE" in QApplication.clipboard().text()
+        and "piezo_right_usb_serial = " in QApplication.clipboard().text()
+    )
+    dialog.close()

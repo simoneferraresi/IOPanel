@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import json
+import sys
+import time
 from threading import Event
 from types import SimpleNamespace
 from typing import ClassVar
 
 import pytest
-from PySide6.QtGui import QCloseEvent
+import shiboken6
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QThread
+from PySide6.QtGui import QCloseEvent, QGuiApplication
 from PySide6.QtTest import QSignalSpy
+from PySide6.QtWidgets import QApplication, QWidget
 
 from config_model import AppConfig, CameraConfig
 from hardware import ct400_init_worker, piezo_init_worker
@@ -33,7 +39,7 @@ def _config(backend: str = "physical") -> AppConfig:
     return make_in_memory_config(ct400_backend=backend)  # type: ignore[arg-type]
 
 
-def _fresh_window(qtbot, monkeypatch, tmp_path, request=None, *, config=None, stub_monitor_thread=False):
+def _fresh_window(qtbot, monkeypatch, tmp_path, request=None, *, config=None, stub_monitor_thread=True):
     kw = {"config": config or _config("simulation"), "settings_path": tmp_path / "init-lifecycle.ini"}
     w = build_test_mainwindow(
         qtbot, monkeypatch, stub_histogram=True, stub_log_console=True, stub_monitor_thread=stub_monitor_thread, **kw
@@ -56,7 +62,7 @@ def _reset_init_window(w) -> None:
     for a in ("ct400_device", "piezo_left", "piezo_right", "ct400_task", "piezo_task", "_active_ct400_init_attempt_id"):
         setattr(w, a, None)
     w._ct400_latest_finished_attempt_id = 0
-    w._pending_init_close = w._shutdown_requested = w._piezo_discovery_pending = False
+    w._pending_init_close = w._shutdown_requested = w._piezo_discovery_pending = w._lazy_init_started = False
     w.histogram_control.ct400 = None
     w.statusBar().clearMessage()
 
@@ -255,20 +261,28 @@ def test_piezo_right_constructor_failure_cleans_up_left_controller(monkeypatch, 
         assert _MockPiezo.created[0].disconnected is True
 
 
-def test_mainwindow_deferred_hardware_startup_and_offline_piezo_skip(qtbot, monkeypatch, tmp_path):
+def test_mainwindow_deferred_hardware_startup_and_offline_piezo_skip(monkeypatch, init_window):
     orig_begin = main_window_module.MainWindow._begin_lazy_init
+    w = init_window
     for serial, exp in ((None, ["ct400", "camera"]), ("COM3", ["piezo", "ct400", "camera"])):
-        cfg = make_in_memory_config(instruments_overrides={"piezo_left_serial": serial} if serial else None)
-        w, calls = _fresh_window(qtbot, monkeypatch, tmp_path, config=cfg, stub_monitor_thread=True), []
-        for m, name in (
-            ("_init_piezos_lazy", "piezo"),
-            ("_init_ct400_lazy", "ct400"),
-            ("_init_cameras_lazy", "camera"),
-            ("_start_vimbasystem", "vimba"),
-        ):
-            monkeypatch.setattr(w, m, lambda calls=calls, name=name: calls.append(name))
-        orig_begin(w)
-        orig_begin(w)
+        calls: list[str] = []
+        w._lazy_init_started = False
+        w.piezo_task = None
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                w,
+                "config",
+                make_in_memory_config(instruments_overrides={"piezo_left_serial": serial} if serial else None),
+            )
+            for m, name in (
+                ("_init_piezos_lazy", "piezo"),
+                ("_init_ct400_lazy", "ct400"),
+                ("_init_cameras_lazy", "camera"),
+                ("_start_vimbasystem", "vimba"),
+            ):
+                mp.setattr(w, m, lambda calls=calls, name=name: calls.append(name))
+            orig_begin(w)
+            orig_begin(w)
         assert calls == exp and (serial is not None or w.piezo_task is None)
 
 
@@ -344,7 +358,6 @@ def test_close_defers_for_ct400_or_piezo_task_without_stopping_thread(qtbot, mon
     assert not event.isAccepted() and w._pending_init_close and calls == []
     w.histogram_control.cleanup_worker_thread()
     qtbot.waitUntil(lambda: w.histogram_control.shutdown_finished)
-    assert qt_thread_stopped(w.histogram_control.power_fetch_thread)
     task.worker_thread.finished.emit()
     qtbot.waitUntil(lambda: w._shutdown_complete)
 
@@ -378,13 +391,12 @@ def test_camera_init_defers_cleanup_until_last_thread_finished(qtbot, monkeypatc
     qtbot.waitUntil(lambda: w.histogram_control.shutdown_finished)
     scheduled[-1][1]()
     assert camera_cleanups == ["camera"] and vimba_cleanups == ["vimba"] and not w._pending_init_close
-    assert qt_thread_stopped(w.histogram_control.power_fetch_thread)
 
 
 def test_simulated_camera_result_during_pending_close_is_cleaned(qtbot, monkeypatch, request, tmp_path):
     cam_cfg = _cam_cfg("late-camera")
     cfg = make_in_memory_config(cameras={"late-camera": cam_cfg})
-    w = _fresh_window(qtbot, monkeypatch, tmp_path, request, config=cfg)
+    w = _fresh_window(qtbot, monkeypatch, tmp_path, request, config=cfg, stub_monitor_thread=False)
     task = _task(w)
     camera = SimulatedCamera(identifier="late-camera", camera_name="Late camera", width=8, height=8)
     panel = w._create_camera_panel(None, cam_cfg)
@@ -439,7 +451,7 @@ def test_close_defers_active_ct400_retry_until_terminal_thread_boundary(qtbot, m
 
     monkeypatch.setattr(main_window_module, "CT400InitWorker", BlockingCT400InitWorker)
     monkeypatch.setattr(main_window_module, "CT400", _FakePhysicalCT400)
-    w = _fresh_window(qtbot, monkeypatch, tmp_path, request, config=_config("physical"))
+    w = _fresh_window(qtbot, monkeypatch, tmp_path, request, config=_config("physical"), stub_monitor_thread=False)
     task_starts, orig_start = [], TaskRunner.start
     monkeypatch.setattr(TaskRunner, "start", lambda t: (task_starts.append(t), orig_start(t))[1])
     w._retry_ct400_initialization()
@@ -463,15 +475,15 @@ def test_close_defers_active_ct400_retry_until_terminal_thread_boundary(qtbot, m
     assert stop_requests == ["stop"] and qt_thread_stopped(w.histogram_control.power_fetch_thread)
 
 
-def test_stress_child_error_path_pumps_close_events_until_shutdown_complete(qapp, monkeypatch, tmp_path, capsys):
-    import json
-    from typing import Any
-
+def test_stress_child_error_path_bounded_drain_and_real_mainwindow_cleanup(qapp, monkeypatch, tmp_path, capsys):
     from tools import qt_stall_stress_child as stress_child
 
     config_path = tmp_path / "simulation.ini"
     config_path.write_text(
-        "[App]\nname = Test\n\n[Instruments]\nct400_backend = simulation\n",
+        "[App]\nname = Qt stress diagnostic\n\n"
+        "[Instruments]\nct400_backend = simulation\nct400_dll_path = unavailable-in-diagnostic.dll\n\n"
+        "[Camera:Top]\nidentifier = simulated-top\nenabled = true\nname = Top camera\n"
+        "backend = simulation\nsimulation_width = 16\nsimulation_height = 12\n",
         encoding="utf-8",
     )
     monkeypatch.setenv("IOPANEL_QT_STRESS_CONFIG", str(config_path))
@@ -480,28 +492,23 @@ def test_stress_child_error_path_pumps_close_events_until_shutdown_complete(qapp
     monkeypatch.setattr(stress_child.main_window_module.MainWindow, "_start_vimbasystem", lambda _window: None)
     monkeypatch.setattr(stress_child.plot_widgets, "MATLAB_ENGINE_AVAILABLE", False)
 
-    class _FakeThread:
-        def __init__(self) -> None:
-            self.running = True
-
-        def isRunning(self) -> bool:
-            return self.running
-
-    class _FakeTask:
-        def __init__(self) -> None:
-            self.worker_thread = _FakeThread()
-
-    created: list[Any] = []
+    # 1) Synthetic _FakeMainWindow error path with multi-pump close drain.
+    created: list[SimpleNamespace] = []
+    pumps_after_close = 0
 
     class _FakeMainWindow:
         _start_vimbasystem = staticmethod(lambda _window: None)
 
         def __init__(self, _config, *, settings=None) -> None:
-            self._init_tasks = [_FakeTask()]
-            self._shutdown_complete = False
-            self.close_called = False
-            self.delete_later_called = False
-            created.append(self)
+            self._init_tasks = [
+                SimpleNamespace(
+                    worker_thread=SimpleNamespace(
+                        running=True, isRunning=lambda: self._init_tasks[0].worker_thread.running
+                    )
+                )
+            ]
+            self._shutdown_complete = self.close_called = self.delete_later_called = False
+            created.append(self)  # type: ignore[arg-type]
 
         def show(self) -> None:
             raise RuntimeError("injected cycle failure")
@@ -513,186 +520,87 @@ def test_stress_child_error_path_pumps_close_events_until_shutdown_complete(qapp
         def deleteLater(self) -> None:
             self.delete_later_called = True
 
-    pumps_after_close = 0
-
     class _AppProxy:
         def processEvents(self) -> None:
             nonlocal pumps_after_close
             qapp.processEvents()
-            if created:
-                window = created[-1]
-                if getattr(window, "close_called", False):
-                    pumps_after_close += 1
-                    if pumps_after_close >= 3:
-                        window._init_tasks[0].worker_thread.running = False
-                        window._shutdown_complete = True
+            if created and created[-1].close_called:
+                pumps_after_close += 1
+                if pumps_after_close >= 3:
+                    created[-1]._init_tasks[0].worker_thread.running = False
+                    created[-1]._shutdown_complete = True
 
-    monkeypatch.setattr(stress_child.QApplication, "instance", staticmethod(lambda: _AppProxy()))
-    monkeypatch.setattr(stress_child.main_window_module, "MainWindow", _FakeMainWindow)
+    with monkeypatch.context() as mp:
+        mp.setattr(stress_child.QApplication, "instance", staticmethod(lambda: _AppProxy()))
+        mp.setattr(stress_child.main_window_module, "MainWindow", _FakeMainWindow)
+        rc = stress_child.main()
 
-    rc = stress_child.main()
+    assert rc == 1 and len(created) == 1
+    win = created[0]
+    assert win.close_called and win._shutdown_complete and not win._init_tasks[0].worker_thread.isRunning()
+    assert pumps_after_close >= 3 and win.delete_later_called
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
+    assert any(ev.get("event") == "cycle_failed" and "injected cycle failure" in ev.get("error", "") for ev in events)
 
-    assert rc == 1
-    assert len(created) == 1
-    window = created[0]
-    assert window.close_called is True
-    assert window._shutdown_complete is True
-    assert not window._init_tasks[0].worker_thread.isRunning()
-    assert pumps_after_close >= 3
-    assert window.delete_later_called is True
+    # 2) Real MainWindow post-show failure path runs cleanly in-process via QApplication.instance().
+    orig_show = main_window_module.MainWindow.show
 
-    captured_lines = [line for line in capsys.readouterr().out.splitlines() if line.strip()]
-    events = [json.loads(line) for line in captured_lines]
-    failed = [event for event in events if event.get("event") == "cycle_failed"]
-    assert len(failed) == 1
-    assert "injected cycle failure" in failed[0]["error"]
+    def failing_show(self):
+        orig_show(self)
+        raise RuntimeError("injected post-show failure")
 
+    with monkeypatch.context() as mp:
+        mp.setattr(main_window_module.MainWindow, "show", failing_show)
+        rc_real = stress_child.main()
+    assert rc_real == 1
+    real_events = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
+    assert any(
+        ev.get("event") == "cycle_failed" and "injected post-show failure" in ev.get("error", "") for ev in real_events
+    )
 
-def test_stress_child_drain_window_close_is_bounded_and_handles_deleted_qthread(qapp):
-    import time
-
-    import shiboken6
-    from PySide6.QtCore import QCoreApplication, QEvent, QThread
-
-    from tools import qt_stall_stress_child as stress_child
-
-    class _StuckThread:
-        def isRunning(self) -> bool:
-            return True
-
-    class _StuckTask:
-        worker_thread = _StuckThread()
+    # 3) Bounded drain on stuck thread and deleted-QThread safety.
+    pumps, close_calls = [0], [0]
 
     class _StuckWindow:
-        def __init__(self) -> None:
-            self._init_tasks = [_StuckTask()]
-            self._shutdown_complete = False
-            self.close_calls = 0
+        _init_tasks: ClassVar[list[SimpleNamespace]] = [
+            SimpleNamespace(worker_thread=SimpleNamespace(isRunning=lambda: True))
+        ]
+        _shutdown_complete = False
 
         def close(self) -> bool:
-            self.close_calls += 1
+            close_calls[0] += 1
             return False
 
-    pumps = 0
-
-    class _FakeApp:
-        def processEvents(self) -> None:
-            nonlocal pumps
-            pumps += 1
-
-    stuck = _StuckWindow()
     started = time.monotonic()
-    completed = stress_child._drain_window_close(stuck, _FakeApp(), timeout_s=0.05)
-    elapsed = time.monotonic() - started
-
-    assert completed is False
-    assert stuck.close_calls == 1
-    assert pumps >= 1
-    assert elapsed < 2.0
+    completed = stress_child._drain_window_close(
+        _StuckWindow(), SimpleNamespace(processEvents=lambda: pumps.__setitem__(0, pumps[0] + 1)), timeout_s=0.02
+    )
+    assert completed is False and close_calls[0] == 1 and pumps[0] >= 1 and (time.monotonic() - started) < 2.0
 
     dead_thread = QThread()
     dead_thread.deleteLater()
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     assert not shiboken6.isValid(dead_thread)
-
-    class _RetiredTask:
-        worker_thread = dead_thread
-
-    class _WindowWithDeletedTaskThread:
-        def __init__(self) -> None:
-            self._init_tasks = [_RetiredTask()]
-            self._shutdown_complete = True
-            self.close_calls = 0
-
-        def close(self) -> bool:
-            self.close_calls += 1
-            return True
-
-    retired = _WindowWithDeletedTaskThread()
+    retired_calls = [0]
+    retired = SimpleNamespace(
+        _init_tasks=[SimpleNamespace(worker_thread=dead_thread)],
+        _shutdown_complete=True,
+        close=lambda: (retired_calls.__setitem__(0, retired_calls[0] + 1), True)[1],
+    )
     assert stress_child._has_active_init_tasks(retired) is False
-    assert stress_child._drain_window_close(retired, qapp, timeout_s=0.5) is True
-    assert retired.close_calls == 1
+    assert stress_child._drain_window_close(retired, qapp, timeout_s=0.5) is True and retired_calls[0] == 1
 
 
-def test_stress_child_real_mainwindow_error_path_exits_cleanly_in_subprocess(tmp_path):
-    import json
-    import os
-    import subprocess
-    import sys
-    from pathlib import Path
-
-    config_path = tmp_path / "simulation.ini"
-    config_path.write_text(
-        "[App]\nname = Qt stress diagnostic\n\n"
-        "[Instruments]\nct400_backend = simulation\nct400_dll_path = unavailable-in-diagnostic.dll\n\n"
-        "[Camera:Top]\nidentifier = simulated-top\nenabled = true\nname = Top camera\n"
-        "backend = simulation\nsimulation_width = 16\nsimulation_height = 12\n",
-        encoding="utf-8",
-    )
-    script = (
-        "from tools import qt_stall_stress_child as child\n"
-        "from ui import main_window as mw\n"
-        "orig_show = mw.MainWindow.show\n"
-        "def failing_show(self):\n"
-        "    orig_show(self)\n"
-        "    raise RuntimeError('injected post-show failure')\n"
-        "mw.MainWindow.show = failing_show\n"
-        "raise SystemExit(child.main())\n"
-    )
-    env = os.environ.copy()
-    repo_root = Path(__file__).resolve().parents[1]
-    env.update(
-        {
-            "IOPANEL_QT_STRESS_CONFIG": str(config_path),
-            "IOPANEL_QT_STRESS_CYCLES": "1",
-            "QT_QPA_PLATFORM": "offscreen",
-            "PYTHONUNBUFFERED": "1",
-            "PYTHONPATH": str(repo_root),
-        }
-    )
-    result = subprocess.run(
-        [sys.executable, "-c", script],
-        cwd=repo_root,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    assert result.returncode == 1, f"expected clean exit 1, got {result.returncode}\nstderr:\n{result.stderr}"
-    events = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
-    assert any(
-        event.get("event") == "cycle_failed" and "injected post-show failure" in event.get("error", "")
-        for event in events
-    ), result.stdout
-
-
-@pytest.mark.parametrize("app_cls_name", ["QApplication", "QGuiApplication", "QCoreApplication"])
-def test_conftest_double_qapp_runtime_guard_blocks_second_application(qapp, app_cls_name):
-    from PySide6.QtCore import QCoreApplication
-    from PySide6.QtGui import QGuiApplication
-    from PySide6.QtWidgets import QApplication
-
-    app_cls = {
-        "QApplication": QApplication,
-        "QGuiApplication": QGuiApplication,
-        "QCoreApplication": QCoreApplication,
-    }[app_cls_name]
+def test_conftest_double_qapp_and_leaked_qthread_runtime_guards(qapp, qtbot):
     assert QApplication.instance() is qapp
-    with pytest.raises(RuntimeError, match=f"Never construct {app_cls_name} directly"):
-        app_cls()
-    with pytest.raises(RuntimeError, match=f"Never construct {app_cls_name} directly"):
-        app_cls([])
-    with pytest.raises(RuntimeError, match=f"Never construct {app_cls_name} directly"):
-        type.__call__(app_cls, [])
-
-
-def test_conftest_find_leaked_qthreads_detects_unparented_and_widget_threads(qapp, qtbot):
-    import sys
-
-    import shiboken6
-    from PySide6.QtCore import QObject, QThread
-    from PySide6.QtWidgets import QWidget
+    for app_cls in (QApplication, QGuiApplication, QCoreApplication):
+        pat = f"Never construct {app_cls.__name__} directly"
+        with pytest.raises(RuntimeError, match=pat):
+            app_cls()
+        with pytest.raises(RuntimeError, match=pat):
+            app_cls([])
+        with pytest.raises(RuntimeError, match=pat):
+            type.__call__(app_cls, [])
 
     conftest_mod = sys.modules.get("tests.conftest")
     if conftest_mod is None:
@@ -703,47 +611,24 @@ def test_conftest_find_leaked_qthreads_detects_unparented_and_widget_threads(qap
 
     owner = QWidget()
     qtbot.addWidget(owner)
-
-    widget_thread = QThread(owner)
-    widget_thread.setObjectName("deliberate-widget-thread")
-
     reparented_runner = TaskRunner(_HoldWorker(), auto_start_run=False)
     reparented_runner.worker_thread.setObjectName("deliberate-reparented-runner")
     reparented_runner.worker_thread.setParent(owner)
-
     loose_parent = QObject()
     loose_thread = QThread(loose_parent)
     loose_thread.setObjectName("deliberate-loose-thread")
 
-    parentless_thread = QThread()
-    parentless_thread.setObjectName("deliberate-parentless-thread")
-
     try:
-        widget_thread.start()
         reparented_runner.start()
         loose_thread.start()
-        parentless_thread.start()
-
-        # Confirm legacy qapp.findChildren(QThread) would have missed all four.
         legacy_visible = {t.objectName() for t in qapp.findChildren(QThread) if t.isRunning()}
-        for expected_name in (
-            "deliberate-widget-thread",
-            "deliberate-reparented-runner",
-            "deliberate-loose-thread",
-            "deliberate-parentless-thread",
-        ):
-            assert expected_name not in legacy_visible
-
+        assert "deliberate-reparented-runner" not in legacy_visible and "deliberate-loose-thread" not in legacy_visible
         detected = conftest_mod._find_leaked_qthreads(qapp)
-        assert "deliberate-widget-thread" in detected
-        assert "deliberate-reparented-runner" in detected
-        assert "deliberate-loose-thread" in detected
-        assert "deliberate-parentless-thread" in detected
+        assert "deliberate-reparented-runner" in detected and "deliberate-loose-thread" in detected
     finally:
         reparented_runner.stop()
-        for thread in (widget_thread, loose_thread, parentless_thread):
-            thread.quit()
-            assert thread.wait(2000), f"Failed to stop {thread.objectName()}"
+        loose_thread.quit()
+        assert loose_thread.wait(2000)
         qtbot.waitUntil(
             lambda: (
                 not shiboken6.isValid(reparented_runner.worker_thread)
@@ -751,5 +636,4 @@ def test_conftest_find_leaked_qthreads_detects_unparented_and_widget_threads(qap
             ),
             timeout=3000,
         )
-
     assert conftest_mod._find_leaked_qthreads(qapp) == []

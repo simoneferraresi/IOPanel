@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 import shiboken6
 from PySide6.QtCore import QCoreApplication, QEvent, Signal
-from PySide6.QtGui import QOffscreenSurface, QOpenGLContext
+from PySide6.QtGui import QCloseEvent, QOffscreenSurface, QOpenGLContext
 from PySide6.QtWidgets import QLabel, QMessageBox, QRadioButton, QWidget
 
 from tests.qt_helpers import build_test_mainwindow, close_and_delete_widget, make_settings
@@ -119,25 +119,9 @@ def test_window_defers_alignment_viewer_until_selected_and_reuses_it(qtbot, tmp_
     w.close()
 
 
-def test_pending_map_replay_keeps_title_and_updates_colorbar(shared_panel, monkeypatch):
-    _, _, _, title = _pending_map(shared_panel)
-    _install_viewer_stub(shared_panel, monkeypatch)
-    viewer = shared_panel.plot3d_widget
-    assert viewer.thread() == shared_panel.thread() and viewer.updates
-    assert viewer.title_label.text() == title and shared_panel._pending_mapping is None
-
-
-def test_immediate_map_title_keeps_micrometre_unit(shared_panel, monkeypatch):
+def test_map_replay_immediate_title_and_unvisited_latest_copy(shared_panel, monkeypatch):
     monkeypatch.setattr(QMessageBox, "information", lambda *args: None)
-    _install_viewer_stub(shared_panel, monkeypatch)
-    viewer = shared_panel.plot3d_widget
-    shared_panel.on_mapping_finished(np.array([0.0, 1.0]), np.array([0.0, 2.0]), np.array([[0.0, 1.0], [2.0, 3.0]]))
-    assert viewer.title_label.text() == "Power Map (Peak: 3.000 mW at X=1.00, Y=2.00 \u00b5m)"
-    assert shared_panel._pending_mapping is None
-
-
-def test_unvisited_panel_retains_only_the_latest_copied_map(shared_panel, monkeypatch):
-    monkeypatch.setattr(QMessageBox, "information", lambda *args: None)
+    # 1) Unvisited panel retains only the latest deep-copied snapshot.
     x, y = np.array([0.0, 1.0]), np.array([0.0, 2.0])
     shared_panel.on_mapping_finished(x, y, np.ones((2, 2)))
     first_snapshot = shared_panel._pending_mapping
@@ -146,6 +130,18 @@ def test_unvisited_panel_retains_only_the_latest_copied_map(shared_panel, monkey
     assert shared_panel._pending_mapping is not first_snapshot and len(shared_panel._pending_mapping) == 4
     assert shared_panel._pending_mapping[2].max() == 4.0
     assert shared_panel._pending_mapping[0] is not x and shared_panel._pending_mapping[2] is not second_grid
+
+    # 2) Pending map replays with title when viewer initializes.
+    _, _, _, title = _pending_map(shared_panel)
+    _install_viewer_stub(shared_panel, monkeypatch)
+    viewer = shared_panel.plot3d_widget
+    assert viewer.thread() == shared_panel.thread() and viewer.updates
+    assert viewer.title_label.text() == title and shared_panel._pending_mapping is None
+
+    # 3) Immediate map updates keep micrometre unit in title.
+    shared_panel.on_mapping_finished(np.array([0.0, 1.0]), np.array([0.0, 2.0]), np.array([[0.0, 1.0], [2.0, 3.0]]))
+    assert viewer.title_label.text() == "Power Map (Peak: 3.000 mW at X=1.00, Y=2.00 \u00b5m)"
+    assert shared_panel._pending_mapping is None
 
 
 def test_viewer_construction_failure_preserves_placeholder_and_retries(shared_panel, monkeypatch):
@@ -188,16 +184,28 @@ def test_immediate_map_render_failure_retains_latest_snapshot_and_recovers(share
     assert recovered is created[1] and recovered.title_label.text() == title and shared_panel._pending_mapping is None
 
 
-def test_alignment_panel_coupling_radios_are_exclusive(shared_panel):
-    assert isinstance(shared_panel.butt_coupling_cb, QRadioButton) and isinstance(
-        shared_panel.top_coupling_cb, QRadioButton
-    )
+def test_alignment_panel_coupling_radios_and_cleanup_call_plot3d_cleanup(shared_panel):
+    assert isinstance(shared_panel.butt_coupling_cb, QRadioButton)
+    assert isinstance(shared_panel.top_coupling_cb, QRadioButton)
     assert shared_panel.coupling_button_group.exclusive()
     assert shared_panel.butt_coupling_cb.isChecked() and not shared_panel.top_coupling_cb.isChecked()
     shared_panel.set_hardware_ready(True)
     shared_panel.top_coupling_cb.click()
     assert shared_panel.top_coupling_cb.isChecked() and not shared_panel.butt_coupling_cb.isChecked()
     assert shared_panel._alignment_settings().coupling_type == "top"
+
+    # W2-09: AlignmentPanel.cleanup() and closeEvent() must release the 3D viewer via cleanup().
+    cleanup_calls = 0
+
+    class _TrackedPlot3D(QWidget):
+        def cleanup(self) -> None:
+            nonlocal cleanup_calls
+            cleanup_calls += 1
+
+    shared_panel._plot3d_widget = _TrackedPlot3D(shared_panel._plot_host)
+    assert shared_panel.cleanup() is True and cleanup_calls == 1
+    shared_panel.closeEvent(QCloseEvent())
+    assert cleanup_calls == 2
 
 
 @functools.cache
@@ -225,28 +233,9 @@ def _offscreen_gl_capability_error():
         surface.destroy()
 
 
-def test_real_gl_render_requires_a_usable_context(qtbot):
-    if err := _offscreen_gl_capability_error():
-        pytest.skip(err)
-    from ui.plot_3d_widget import Plot3DWidget
-
-    viewer = Plot3DWidget()
-    qtbot.addWidget(viewer)
-    viewer.resize(320, 240)
-    viewer.show()
-    qtbot.waitUntil(lambda: viewer.view.isValid(), timeout=1500)
-    viewer.update_plot(np.array([0.0, 1.0]), np.array([0.0, 1.0]), np.array([[0.0, 1.0], [1.0, 3.0]]))
-    assert viewer.view.opts["distance"] == pytest.approx(2.5) and viewer.view.opts["center"].z() == pytest.approx(0.15)
-    assert (viewer.x_label.text, viewer.y_label.text, viewer.z_label.text) == (
-        "X (\u00b5m)",
-        "Y (\u00b5m)",
-        "Power (a.u.)",
-    )
-    QCoreApplication.processEvents()
-    assert viewer.view.isValid()
-
-
-def test_real_viewer_restored_map_title_survives_failure_then_retry(qtbot, tmp_path, monkeypatch):
+def test_real_viewer_restored_map_title_survives_failure_then_retry_with_usable_gl_context(
+    qtbot, tmp_path, monkeypatch
+):
     if err := _offscreen_gl_capability_error():
         pytest.skip(err)
     monkeypatch.setattr(QMessageBox, "information", lambda *args: None)
@@ -264,7 +253,6 @@ def test_real_viewer_restored_map_title_survives_failure_then_retry(qtbot, tmp_p
         return orig_factory()
 
     monkeypatch.setattr(panel, "_create_plot3d_widget", fail_once)
-    window.setUpdatesEnabled(False)
     window.show()
     window.tab_widget.setCurrentIndex(2)
     qtbot.waitUntil(lambda: "viewer unavailable" in panel._plot_placeholder.text())
@@ -273,33 +261,19 @@ def test_real_viewer_restored_map_title_survives_failure_then_retry(qtbot, tmp_p
     window.tab_widget.setCurrentIndex(0)
     window.tab_widget.setCurrentIndex(2)
     qtbot.waitUntil(lambda: panel._plot3d_widget is not None)
+    w3d = panel._plot3d_widget
+    qtbot.waitUntil(lambda: w3d.view.isValid(), timeout=1500)
     QCoreApplication.processEvents()
 
-    w3d = panel._plot3d_widget
     assert attempts == 2 and w3d.title_label.text() == title and panel._pending_mapping is None
     assert w3d.surface_plot is not None
     assert all(item in w3d.view.items for item in (w3d.grid_item, w3d.x_axis, w3d.y_axis, w3d.z_axis))
     assert (w3d.x_label.text, w3d.y_label.text, w3d.z_label.text) == ("X (\u00b5m)", "Y (\u00b5m)", "Power (a.u.)")
     assert panel.colorbar_widget.min_label.text() == "0.000 mW" and panel.colorbar_widget.max_label.text() == "3.000 mW"
+
+    # Real OpenGL context remains usable and updates camera framing accurately on follow-up render.
+    w3d.update_plot(np.array([0.0, 1.0]), np.array([0.0, 1.0]), np.array([[0.0, 1.0], [1.0, 3.0]]))
+    assert w3d.view.opts["distance"] == pytest.approx(2.5) and w3d.view.opts["center"].z() == pytest.approx(0.15)
+    QCoreApplication.processEvents()
+    assert w3d.view.isValid()
     window.close()
-
-
-def test_alignment_panel_cleanup_and_close_event_call_plot3d_cleanup(qtbot):
-    """W2-09: AlignmentPanel.cleanup() and closeEvent() must release the 3D viewer via cleanup()."""
-    cleanup_calls = 0
-
-    class _TrackedPlot3D(QWidget):
-        def cleanup(self) -> None:
-            nonlocal cleanup_calls
-            cleanup_calls += 1
-
-    panel = AlignmentPanel(None, None, None)
-    qtbot.addWidget(panel)
-    fake_viewer = _TrackedPlot3D(panel._plot_host)
-    panel._plot3d_widget = fake_viewer
-
-    assert panel.cleanup() is True
-    assert cleanup_calls == 1
-
-    assert panel.close() is True
-    assert cleanup_calls == 2

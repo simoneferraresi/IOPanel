@@ -16,7 +16,7 @@ from tests.qt_helpers import (
 from ui import main_window as main_window_module
 
 
-def _build_cam_window(qtbot, monkeypatch, config, *, disable_lazy_init=True):
+def _build_cam_window(qtbot, monkeypatch, config, *, disable_lazy_init=True, show=False):
     return build_test_mainwindow(
         qtbot,
         monkeypatch,
@@ -26,11 +26,11 @@ def _build_cam_window(qtbot, monkeypatch, config, *, disable_lazy_init=True):
         stub_log_console=True,
         stub_monitor_thread=True,
         stub_vimba=False,
-        show=True,
+        show=show,
     )
 
 
-def _start_with_config(qtbot, monkeypatch, cameras):
+def _start_with_config(qtbot, monkeypatch, cameras, *, show=False):
     config = make_in_memory_config(
         instruments_overrides={"ct400_dll_path": "unavailable-in-test-environment.dll"},
         cameras=cameras,
@@ -43,7 +43,7 @@ def _start_with_config(qtbot, monkeypatch, cameras):
         "_start_vimbasystem",
         lambda w: (vimba_start_attempts.append(True), w._init_cameras_lazy())[1],
     )
-    return _build_cam_window(qtbot, monkeypatch, config, disable_lazy_init=False), vimba_start_attempts
+    return _build_cam_window(qtbot, monkeypatch, config, disable_lazy_init=False, show=show), vimba_start_attempts
 
 
 def _wait_for_camera_tasks(qtbot, window):
@@ -92,6 +92,7 @@ def test_mainwindow_keeps_simulated_camera_when_physical_initialization_fails(qt
             },
             "physical-camera-2": {"enabled": True, "name": "Physical camera"},
         },
+        show=True,
     )
     qtbot.waitUntil(lambda: len(window.cameras) == 1, timeout=4000)
     qtbot.waitUntil(

@@ -1,160 +1,116 @@
-"""Regression tests for camera frame analysis, bit-depth scaling, and VimbaCam safety."""
+"""Zero-Qt camera frame analysis, capabilities/ROI, exact-ID discovery, and PR-15 lab CLI guard tests."""
 
 from __future__ import annotations
 
+import json
+import subprocess
+import sys
+import textwrap
 import threading
-import time
-import types
+from itertools import count
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
 
 import numpy as np
 import pytest
-from PySide6.QtCore import Qt
 
-from hardware import camera as camera_mod
-from hardware.camera import VimbaCam
-from hardware.camera_analysis import analyze_frames
+from hardware.camera_analysis import analyze_frames, frame_timing_metrics
 from hardware.camera_capabilities import (
+    FEATURE_ALIASES,
     ROI,
-    FeatureCapability,
+    apply_roi,
+    inspect_camera,
+    inspect_feature,
     inspect_view_mode_geometry,
     read_roi,
-    resolve_feature_aliases,
+    validate_roi,
 )
+from hardware.camera_discovery import (
+    CameraDiscoveryCancelled,
+    CameraNotFoundError,
+    poll_camera_list,
+    wait_for_camera_by_id,
+    wait_for_cameras_by_id,
+)
+from tests.pure_helpers import CountingDevice, CountingFeature, FakeDevice, FakeFeature, VirtualClock
+from tools import _vimba_stream_diagnostic as stream_diagnostic
+from tools import camera_characterize as characterize
+from tools import camera_lab_validate
+from tools import vimba_b2_top_stream as vimba_top
+from tools import vimba_b3_side_stream as vimba_side
+from tools import vimba_b4_postrun_settings as vimba_postrun
+from tools.camera_lab_validate import build_summary, run_baseline
+
+REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 
 
-class _FakeFeature:
-    def __init__(self, value, bounds=None, increment=None, writable=True, readable=True, entries=()):
-        self.value = value
-        self.bounds = bounds
-        self.increment = increment
-        self.writable = writable
-        self.readable = readable
-        self.entries = entries
-        self.set_calls: list[object] = []
-
-    def get(self):
-        if not self.readable:
-            raise RuntimeError("read denied")
-        return self.value
-
-    def set(self, value):
-        if not self.writable:
-            raise RuntimeError("write denied")
-        self.set_calls.append(value)
-        self.value = value
-
-    def is_readable(self):
-        return self.readable
-
-    def is_writeable(self):
-        return self.writable
-
-    def get_range(self):
-        if self.bounds is None:
-            raise RuntimeError("no numeric range")
-        return self.bounds
-
-    def get_increment(self):
-        return self.increment
-
-    def get_unit(self):
-        return ""
-
-    def get_available_entries(self):
-        return self.entries
+# =============================================================================
+# 1. Frame Analysis, Bit-Depth Scaling, Centroid & Timing Metrics
+# =============================================================================
 
 
-class _FakeDevice:
-    def __init__(self, features: dict[str, _FakeFeature]):
-        self.features = features
-
-    def get_feature_by_name(self, name: str):
-        if name not in self.features:
-            raise KeyError(name)
-        return self.features[name]
-
-    def get_id(self) -> str:
-        return "DEV_FAKE"
-
-
-def test_analyze_frames_vmbpy_mono8_3d_square_asymmetric_centroid():
-    """IOP-090 / NEW-002: (H, W, 1) VmbPy Mono8 frames must normalize to 2D before centroid math."""
+def test_analyze_frames_vmbpy_mono8_3d_square_nonsquare_and_roi():
+    """IOP-090 / NEW-002: (H, W, 1) VmbPy Mono8 frames normalize to 2D for square, non-square, and ROI centroids."""
     frame_2d = np.zeros((16, 16), dtype=np.uint8)
-    frame_2d[2, 12] = 200  # x=12, y=2 (asymmetric to catch silent 3D broadcasting bug)
-    frame_3d = frame_2d[:, :, np.newaxis]
-
+    frame_2d[2, 12] = 200  # asymmetric (x=12, y=2) catches 3D broadcasting bug
     result_2d = analyze_frames([frame_2d, frame_2d], centroid=True)
-    result_3d = analyze_frames([frame_3d, frame_3d], centroid=True)
+    result_3d = analyze_frames([frame_2d[:, :, np.newaxis], frame_2d[:, :, np.newaxis]], centroid=True)
+    for key in ("centroid_mean_x", "centroid_mean_y", "mean_intensity", "integrated_signal_mean"):
+        assert result_3d[key] == pytest.approx(result_2d[key])
+    assert (result_3d["centroid_mean_x"], result_3d["centroid_mean_y"]) == (pytest.approx(12.0), pytest.approx(2.0))
 
-    assert result_3d["centroid_mean_x"] == pytest.approx(12.0)
-    assert result_3d["centroid_mean_y"] == pytest.approx(2.0)
-    assert result_3d["centroid_mean_x"] == pytest.approx(result_2d["centroid_mean_x"])
-    assert result_3d["centroid_mean_y"] == pytest.approx(result_2d["centroid_mean_y"])
-    assert result_3d["mean_intensity"] == pytest.approx(result_2d["mean_intensity"])
-    assert result_3d["integrated_signal_mean"] == pytest.approx(result_2d["integrated_signal_mean"])
-
-
-def test_analyze_frames_vmbpy_mono8_3d_nonsquare_sensor_and_roi():
-    """IOP-090 / NEW-002: Non-square (H, W, 1) frames and ROIs must not fail broadcasting."""
-    frame = np.zeros((24, 36, 1), dtype=np.uint8)
-    frame[13, 19, 0] = 220  # Full-frame coordinates (x=19, y=13)
-
-    full = analyze_frames([frame], centroid=True)
-    assert full["centroid_mean_x"] == pytest.approx(19.0)
-    assert full["centroid_mean_y"] == pytest.approx(13.0)
-
-    roi_nonsquare = analyze_frames([frame], signal_roi=(10, 5, 14, 12), centroid=True)
-    assert roi_nonsquare["centroid_mean_x"] == pytest.approx(19.0)
-    assert roi_nonsquare["centroid_mean_y"] == pytest.approx(13.0)
-
-    roi_square = analyze_frames([frame], signal_roi=(10, 5, 12, 12), centroid=True)
-    assert roi_square["centroid_mean_x"] == pytest.approx(19.0)
-    assert roi_square["centroid_mean_y"] == pytest.approx(13.0)
+    nonsquare = np.zeros((24, 36, 1), dtype=np.uint8)
+    nonsquare[13, 19, 0] = 220
+    for roi in (None, (10, 5, 14, 12), (10, 5, 12, 12)):
+        res = analyze_frames([nonsquare], signal_roi=roi, centroid=True)
+        assert (res["centroid_mean_x"], res["centroid_mean_y"]) == (pytest.approx(19.0), pytest.approx(13.0))
 
 
-def test_analyze_frames_color_bgr8_and_bgra8_excludes_alpha():
-    """IOP-090: 3-channel color and 4-channel BGRA frames compute 2D centroid without alpha bias."""
+def test_analyze_frames_color_uint16_metrics_timing_and_invalid_inputs():
+    """IOP-090 / IOP-029 / SCI-008: BGR8/BGRA8 alpha exclusion, uint16 saturation scaling, SNR, pacing & rejections."""
     bgr = np.zeros((16, 20, 3), dtype=np.uint8)
     bgr[3, 14, :] = (180, 120, 60)
-
     bgra = np.zeros((16, 20, 4), dtype=np.uint8)
-    bgra[:, :, 3] = 255  # Opaque alpha everywhere must NOT affect centroid or saturation
+    bgra[:, :, 3] = 255
     bgra[3, 14, :3] = (180, 120, 60)
-
-    res_bgr = analyze_frames([bgr], centroid=True)
-    res_bgra = analyze_frames([bgra], centroid=True)
-
-    assert res_bgr["centroid_mean_x"] == pytest.approx(14.0)
-    assert res_bgr["centroid_mean_y"] == pytest.approx(3.0)
-    assert res_bgra["centroid_mean_x"] == pytest.approx(14.0)
-    assert res_bgra["centroid_mean_y"] == pytest.approx(3.0)
+    res_bgr, res_bgra = analyze_frames([bgr], centroid=True), analyze_frames([bgra], centroid=True)
+    assert (res_bgr["centroid_mean_x"], res_bgr["centroid_mean_y"]) == (pytest.approx(14.0), pytest.approx(3.0))
+    assert (res_bgra["centroid_mean_x"], res_bgra["centroid_mean_y"]) == (pytest.approx(14.0), pytest.approx(3.0))
     assert res_bgra["near_saturated_fraction"] == pytest.approx(0.0)
 
+    mid_12, full_12, full_16 = (np.full((16, 16), v, dtype=np.uint16) for v in (1000, 4095, 65535))
+    assert analyze_frames([mid_12])["near_saturated_fraction"] == pytest.approx(0.0)
+    assert analyze_frames([full_12])["near_saturated_fraction"] == pytest.approx(0.0)
+    assert analyze_frames([full_16])["near_saturated_fraction"] == pytest.approx(1.0)
+    assert analyze_frames([mid_12], bit_depth=12)["near_saturated_fraction"] == pytest.approx(0.0)
+    assert analyze_frames([full_12], bit_depth=12)["near_saturated_fraction"] == pytest.approx(1.0)
 
-def test_analyze_frames_rejects_invalid_channel_count_and_empty_frames():
+    # Synthetic image metrics, centroid sigma, and frame pacing.
+    metrics = analyze_frames(
+        [np.full((4, 4), v, dtype=np.uint8) for v in (10, 12, 14)], saturation_threshold=13, near_zero_threshold=1
+    )
+    assert metrics["mean_intensity"] == pytest.approx(12) and metrics["temporal_sigma"] == pytest.approx(
+        1.633, abs=0.01
+    )
+    assert metrics["temporal_snr"] == pytest.approx(12 / 1.633, abs=0.01)
+    assert metrics["near_saturated_fraction"] == pytest.approx(1 / 3)
+    assert analyze_frames([np.zeros((2, 2), dtype=np.uint8)])["temporal_snr"] is None
+    c_frames = [np.zeros((7, 7), dtype=np.uint8) for _ in range(3)]
+    for f, cx in zip(c_frames, (2, 3, 4), strict=True):
+        f[3, cx] = 100
+    c_res = analyze_frames(c_frames, centroid=True)
+    assert (c_res["centroid_mean_x"], c_res["centroid_mean_y"]) == (pytest.approx(3), pytest.approx(3))
+    assert c_res["centroid_sigma_x"] == pytest.approx(np.std((2, 3, 4)))
+    pacing = frame_timing_metrics((0, 0.1, 0.2, 0.4), (10, 11, 13, 14))
+    assert pacing.measured_fps == pytest.approx(7.5) and pacing.median_interval_ms == pytest.approx(100)
+    assert pacing.max_interval_ms == pytest.approx(200) and pacing.frame_id_gaps == 1
+
+    # Invalid inputs: empty frames, unsupported channels, non-finite/bool thresholds & bit depth.
     with pytest.raises(ValueError, match="at least one non-empty 2D frame"):
         analyze_frames([])
-    with pytest.raises(ValueError, match="Unsupported frame channel count"):
-        analyze_frames([np.zeros((8, 8, 2), dtype=np.uint8)], centroid=True)
-    with pytest.raises(ValueError, match="Unsupported frame channel count"):
-        analyze_frames([np.zeros((8, 8, 5), dtype=np.uint8)], centroid=True)
-
-
-def test_analyze_frames_uint16_default_and_explicit_bit_depth_saturation():
-    """IOP-029 / SCI-008: uint16 mid-scale frames must not report 100% saturation against 250."""
-    mid_12bit = np.full((16, 16), 1000, dtype=np.uint16)
-    full_12bit = np.full((16, 16), 4095, dtype=np.uint16)
-    full_16bit = np.full((16, 16), 65535, dtype=np.uint16)
-
-    assert analyze_frames([mid_12bit])["near_saturated_fraction"] == pytest.approx(0.0)
-    assert analyze_frames([full_12bit])["near_saturated_fraction"] == pytest.approx(0.0)
-    assert analyze_frames([full_16bit])["near_saturated_fraction"] == pytest.approx(1.0)
-
-    assert analyze_frames([mid_12bit], bit_depth=12)["near_saturated_fraction"] == pytest.approx(0.0)
-    assert analyze_frames([full_12bit], bit_depth=12)["near_saturated_fraction"] == pytest.approx(1.0)
-
-
-def test_analyze_frames_rejects_non_finite_and_bool_thresholds():
+    for ch_count in (2, 5):
+        with pytest.raises(ValueError, match="Unsupported frame channel count"):
+            analyze_frames([np.zeros((8, 8, ch_count), dtype=np.uint8)], centroid=True)
     frame = np.full((8, 8), 100, dtype=np.uint8)
     for bad in (float("nan"), float("inf"), float("-inf"), True, False):
         with pytest.raises(ValueError):
@@ -164,422 +120,949 @@ def test_analyze_frames_rejects_non_finite_and_bool_thresholds():
             analyze_frames([frame], bit_depth=bad_bits)  # type: ignore[arg-type]
 
 
-def test_restore_view_mode_baseline_lowers_rate_before_roi_expand_and_skips_restart_by_default():
-    """IOP-028 / HW-009: Lower FPS before ROI enlargement, skip stream restart on shutdown by default."""
-    events: list[tuple[object, ...]] = []
-    features: dict[str, _FakeFeature] = {}
+# =============================================================================
+# 2. Capabilities, ROI Inspection & Bounded SDK Calls
+# =============================================================================
 
-    class _LoggedFeature(_FakeFeature):
-        def __init__(self, name: str, value, bounds=None, increment=None):
-            super().__init__(value, bounds, increment)
-            self.name = name
 
-        def set(self, value):
-            events.append(("write", self.name, value))
-            if self.name == "Height" and int(value) > 480 and float(features["AcquisitionFrameRate"].value) > 25.0:
-                raise RuntimeError("Rate exceeds legal full-frame maximum")
-            super().set(value)
-
-    class _DynamicRate(_LoggedFeature):
-        def get_range(self):
-            return 1.0, (50.0 if int(features["Height"].value) <= 480 else 25.0)
-
-    features.update(
+def test_feature_inspection_capability_reports_roi_and_sdk_call_budget():
+    """IOP-021: Targeted view-mode/ROI helpers stay <=30 SDK calls; reports never write and handle native enums."""
+    device = FakeDevice(
         {
-            "Width": _LoggedFeature("Width", 1292, (1, 1292), 1),
-            "Height": _LoggedFeature("Height", 480, (1, 964), 1),
-            "OffsetX": _LoggedFeature("OffsetX", 0, (0, 1292), 1),
-            "OffsetY": _LoggedFeature("OffsetY", 242, (0, 964), 1),
-            "WidthMax": _FakeFeature(1292),
-            "HeightMax": _FakeFeature(964),
-            "AcquisitionFrameRate": _DynamicRate("AcquisitionFrameRate", 45.0, (1.0, 50.0), 0.1),
-            "AcquisitionFrameRateEnable": _LoggedFeature("AcquisitionFrameRateEnable", True),
+            "GainRaw": FakeFeature(12, (0, 255), 1, writable=False),
+            "ExposureTime": FakeFeature(1000.0, (10.0, 100000.0), 2.0, unit="us"),
+            "ExposureAuto": FakeFeature("Off", entries=("Off", "Once")),
+            "Hidden": FakeFeature(3, (0, 5), readable=False),
         }
     )
+    gain = inspect_feature(device, FEATURE_ALIASES["gain"])
+    assert (gain.name, gain.value, gain.minimum, gain.maximum, gain.increment) == ("GainRaw", 12, 0, 255, 1)
+    assert gain.readable and not gain.writable and gain.value_type == "integer"
+    assert inspect_feature(device, FEATURE_ALIASES["exposure"]).name == "ExposureTime"
+    assert inspect_feature(device, ("Missing",)).available is False
+    auto = inspect_feature(device, ("ExposureAuto",))
+    assert auto.values == ("Off", "Once") and auto.value_type == "enum"
+    assert inspect_feature(device, ("Hidden",)).readable is False
 
-    class _StreamingDevice(_FakeDevice):
-        def stop_streaming(self):
-            events.append(("stop",))
+    feat = FakeFeature(24, (0, 30), 0.1)
+    report = inspect_camera(FakeDevice({"Gain": feat}))
+    assert (
+        report["features"]["gain"]["value"] == 24
+        and feat.value == 24
+        and report["features"]["width"]["available"] is False
+    )
 
-        def start_streaming(self, *_args, **_kwargs):
-            events.append(("start",))
+    class NativeEnum:
+        name = "Continuous"
 
-    cam = VimbaCam("restore-order")
-    cam.device = _StreamingDevice(features)
-    cam.is_streaming = True
-    baseline = {
-        "roi": ROI(1292, 964, 0, 0),
-        "rate": 20.0,
-        "enable": FeatureCapability("AcquisitionFrameRateEnable", True, True, True, "bool", False),
-    }
+        def __deepcopy__(self, _memo):
+            raise ValueError("ctypes objects containing pointers cannot be pickled")
 
-    cam.restore_view_mode_baseline(baseline)
+    enum_val = NativeEnum()
+    enum_rep = inspect_camera(FakeDevice({"AcquisitionMode": FakeFeature(enum_val, entries=(enum_val,))}))
+    assert json.dumps(enum_rep) and enum_rep["features"]["acquisition_mode"]["value"] == "Continuous"
+    assert enum_rep["features"]["acquisition_mode"]["values"] == ["Continuous"]
+    num = inspect_camera(FakeDevice({"Gain": FakeFeature(12.5, (0.0, 24.0), 0.1)}))["features"]["gain"]
+    assert (num["value"], num["minimum"], num["maximum"], num["increment"]) == (12.5, 0.0, 24.0, 0.1)
 
-    rate_idx = next(i for i, ev in enumerate(events) if ev[:2] == ("write", "AcquisitionFrameRate"))
-    height_idx = next(i for i, ev in enumerate(events) if ev[:2] == ("write", "Height"))
-    assert events[0] == ("stop",)
-    assert rate_idx < height_idx
-    assert ("start",) not in events
-    assert cam.is_streaming is False
-    assert features["Height"].value == 964
-    assert features["AcquisitionFrameRate"].value == pytest.approx(20.0)
-    assert features["AcquisitionFrameRateEnable"].value is False
+    specs = (
+        ("width", "Width", 1280, (16, 1296), 8),
+        ("height", "Height", 480, (8, 968), 8),
+        ("offset_x", "OffsetX", 0, (0, 1280), 8),
+        ("offset_y", "OffsetY", 0, (0, 960), 4),
+        ("width_max", "WidthMax", 1296, None, None),
+        ("height_max", "HeightMax", 968, None, None),
+    )
+    caps = {k: inspect_feature(FakeDevice({f: FakeFeature(v, b, i)}), (f,)) for k, f, v, b, i in specs}
+    validate_roi(ROI(1280, 480, 8, 240), caps)
+    with pytest.raises(ValueError, match="increment"):
+        validate_roi(ROI(1279, 480, 8, 240), caps)
+    roi_dev = FakeDevice({f: FakeFeature(v, b, i) for _k, f, v, b, i in specs})
+    roi_dev.features["Height"].set(960)
+    requested = ROI(1280, 480, 0, 240)
+    original = apply_roi(roi_dev, requested)
+    assert read_roi(roi_dev) == requested
+    apply_roi(roi_dev, original)
+    assert read_roi(roi_dev) == ROI(1280, 960, 0, 0)
 
-    # Explicit restart_streaming=True restarts the stream when requested.
-    events.clear()
-    features["Height"].value = 480
-    features["AcquisitionFrameRate"].value = 45.0
-    cam.is_streaming = True
-    cam.restore_view_mode_baseline(baseline, restart_streaming=True)
-    assert events[-1] == ("start",)
-    assert cam.is_streaming is True
-
-
-def test_apply_view_mode_rollback_lowers_rate_and_preserves_unrecognized_enable():
-    """IOP-028 / NEW-003: Rollback lowers rate before ROI expand and never writes Off for unrecognized enum."""
-    events: list[tuple[object, ...]] = []
-    features: dict[str, _FakeFeature] = {}
-    fail_high_rate = {"armed": True}
-
-    class _LoggedFeature(_FakeFeature):
-        def __init__(self, name: str, value, bounds=None, increment=None, entries=()):
-            super().__init__(value, bounds, increment, entries=entries)
-            self.name = name
-
-        def set(self, value):
-            events.append(("write", self.name, value))
-            if self.name == "AcquisitionFrameRate" and fail_high_rate["armed"] and float(value) > 40.0:
-                fail_high_rate["armed"] = False
-                # Simulate rate already raised to 40, then failing on target write
-                self.value = 40.0
-                raise RuntimeError("injected target rate write failure")
-            if self.name == "Height" and int(value) > 480 and float(features["AcquisitionFrameRate"].value) > 30.0:
-                raise RuntimeError("Cannot expand ROI while rate > 30")
-            super().set(value)
-
-    class _DynamicRate(_LoggedFeature):
-        def get_range(self):
-            return 1.0, (60.0 if int(features["Height"].value) <= 480 else 30.0)
-
-    features.update(
+    counted = CountingDevice(
         {
-            "Width": _LoggedFeature("Width", 1292, (1, 1292), 1),
-            "Height": _LoggedFeature("Height", 964, (1, 964), 1),
-            "OffsetX": _LoggedFeature("OffsetX", 0, (0, 1292), 1),
-            "OffsetY": _LoggedFeature("OffsetY", 0, (0, 964), 1),
-            "WidthMax": _FakeFeature(1292),
-            "HeightMax": _FakeFeature(964),
-            "AcquisitionFrameRate": _DynamicRate("AcquisitionFrameRate", 25.0, (1.0, 30.0), 0.1),
-            "AcquisitionFrameRateEnable": _LoggedFeature(
-                "AcquisitionFrameRateEnable", "Basic", entries=("Off", "Basic", "On")
-            ),
+            "Width": CountingFeature(1292, (1, 1292), 1),
+            "Height": CountingFeature(964, (1, 964), 1),
+            "OffsetX": CountingFeature(0, (0, 1292), 1),
+            "OffsetY": CountingFeature(0, (0, 964), 1),
+            "WidthMax": CountingFeature(1292),
+            "HeightMax": CountingFeature(964),
         }
     )
-
-    class _StreamingDevice(_FakeDevice):
-        def stop_streaming(self):
-            events.append(("stop",))
-
-        def start_streaming(self, *_args, **_kwargs):
-            events.append(("start",))
-
-    cam = VimbaCam("rollback-unrecognized-enable")
-    cam.device = _StreamingDevice(features)
-    cam.is_streaming = True
-
-    with pytest.raises(RuntimeError, match="injected target rate write failure"):
-        cam.apply_view_mode(1292, 480, maximize_rate=True)
-
-    # ROI was rolled back to 964 without hitting the rate > 30 guard, and "Basic" was NOT overwritten with "Off".
-    assert features["Height"].value == 964
-    assert features["AcquisitionFrameRate"].value == pytest.approx(25.0)
-    assert features["AcquisitionFrameRateEnable"].value == "Basic"
-    assert features["AcquisitionFrameRateEnable"].set_calls == []
+    roi = read_roi(counted)
+    geom = inspect_view_mode_geometry(counted)
+    assert roi == ROI(1292, 964, 0, 0) and geom["width_max"]["value"] == 1292 and geom["height_max"]["value"] == 964
+    assert geom["offset_x"]["minimum"] == 0 and geom["offset_y"]["increment"] == 1 and counted.sdk_calls <= 30
 
 
-def test_exposure_time_abs_alias_and_optional_auto_features_on_sfnc_camera():
-    """IOP-028 / HW-009: Concrete alias 'ExposureTimeAbs' resolves SFNC 'ExposureTime'; auto features are optional."""
-    assert resolve_feature_aliases("ExposureTimeAbs") == ("ExposureTimeAbs", "ExposureTime")
-    exposure = _FakeFeature(1500.0, (10.0, 100000.0), 1.0)
-    gain = _FakeFeature(4.0, (0.0, 24.0), 0.5)
-    cam = VimbaCam("sfnc-cam")
-    cam.device = _FakeDevice({"ExposureTime": exposure, "Gain": gain})
-
-    assert cam.get_feature_range("ExposureTimeAbs") == (10.0, 100000.0)
-    assert cam.is_feature_writable("ExposureTimeAbs") is True
-    assert cam.set_exposure(2500.0) is True
-    assert exposure.value == pytest.approx(2500.0)
-    assert cam.set_gain(6.0) is True
-    assert gain.value == pytest.approx(6.0)
+# =============================================================================
+# 3. Bounded Exact-ID Camera Discovery
+# =============================================================================
 
 
-def test_vimba_cam_rejects_non_finite_and_bool_parameter_writes():
-    """BLIND-002: Hardware setters reject NaN, +/-Inf, and bool before touching SDK features."""
-    exposure = _FakeFeature(1000.0, (10.0, 50000.0), 1.0)
-    gain = _FakeFeature(2.0, (0.0, 24.0), 0.1)
-    gamma = _FakeFeature(1.0, (0.4, 2.4), 0.01)
-    rate = _FakeFeature(20.0, (1.0, 30.0), 0.1)
-    cam = VimbaCam("non-finite")
-    cam.device = _FakeDevice(
-        {
-            "ExposureTime": exposure,
-            "Gain": gain,
-            "Gamma": gamma,
-            "AcquisitionFrameRate": rate,
-        }
+class _DiscoveryCam:
+    def __init__(self, camera_id: str) -> None:
+        self.camera_id, self.enter_calls = camera_id, 0
+
+    def get_id(self) -> str:
+        return self.camera_id
+
+    def __enter__(self):
+        self.enter_calls += 1
+        return self
+
+
+class _SeqSystem:
+    def __init__(self, snapshots) -> None:
+        self.snapshots, self.polls = list(snapshots), 0
+
+    def get_all_cameras(self):
+        self.polls += 1
+        return self.snapshots[min(self.polls - 1, len(self.snapshots) - 1)]
+
+
+def test_discovery_exact_id_matching_shared_deadline_timeouts_and_list_polling():
+    top, side = _DiscoveryCam("DEV_000F315B9CE1"), _DiscoveryCam("DEV_000F315BA8F9")
+    sims = [_DiscoveryCam(f"DEV_Cam{i}") for i in (1, 2, 3)]
+
+    # Immediate and delayed single-camera exact match + simulator non-substitution.
+    for snaps, kw, polls, sleeps in (
+        ([[top]], {}, 1, []),
+        ([[], [], [top]], {"timeout_s": 2, "poll_interval_s": 0.25}, 3, [0.25, 0.25]),
+        ([sims, sims, [*sims, top]], {"timeout_s": 2}, 3, [0.25, 0.25]),
+    ):
+        sys_obj, clock = _SeqSystem(snaps), VirtualClock()
+        assert wait_for_camera_by_id(sys_obj, top.camera_id, **kw, **clock.as_kwargs()) is top
+        assert sys_obj.polls == polls and clock.sleeps == sleeps
+    assert all(c.enter_calls == 0 for c in sims)
+
+    # Single-camera timeout reports missing + visible IDs without opening any camera.
+    sys_to = _SeqSystem([sims])
+    with pytest.raises(CameraNotFoundError) as caught:
+        wait_for_camera_by_id(sys_to, top.camera_id, timeout_s=0.5, poll_interval_s=0.25, **VirtualClock().as_kwargs())
+    msg = str(caught.value)
+    assert top.camera_id in msg and "0.5s" in msg and "DEV_Cam1" in msg
+    assert sys_to.polls == 3 and all(c.enter_calls == 0 for c in sims)
+
+    # Two-camera shared deadline success and partial-missing timeout.
+    sys_dual, clock = _SeqSystem([[sims[0]], [sims[0], top], [sims[0], top, side]]), VirtualClock()
+    res = wait_for_cameras_by_id(
+        sys_dual, [top.camera_id, side.camera_id], timeout_s=1, poll_interval_s=0.25, **clock.as_kwargs()
     )
+    assert res == {top.camera_id: top, side.camera_id: side} and sys_dual.polls == 3 and clock.now == 0.5
+    assert sims[0].enter_calls == top.enter_calls == side.enter_calls == 0
 
-    for bad in (float("nan"), float("inf"), float("-inf"), True, False):
-        assert cam.set_exposure(bad) is False  # type: ignore[arg-type]
-        assert cam.set_gain(bad) is False  # type: ignore[arg-type]
-        assert cam.set_gamma(bad) is False  # type: ignore[arg-type]
-        assert cam.set_frame_rate(bad) is False  # type: ignore[arg-type]
+    sys_miss, clock2 = _SeqSystem([[sims[0]], [sims[0], top]]), VirtualClock()
+    with pytest.raises(CameraNotFoundError) as caught2:
+        wait_for_cameras_by_id(
+            sys_miss, [top.camera_id, side.camera_id], timeout_s=0.5, poll_interval_s=0.25, **clock2.as_kwargs()
+        )
+    assert caught2.value.missing_ids == (side.camera_id,) and clock2.now == 0.5 and sys_miss.polls == 3
 
-    assert exposure.set_calls == []
-    assert gain.set_calls == []
-    assert gamma.set_calls == []
-    assert rate.set_calls == []
-
-
-def test_set_pixel_format_prefers_mono8_and_pascal_case_bgr8_no_rgb8_swap(monkeypatch):
-    """IOP-029 / TEST-004: PascalCase VmbPy PixelFormat.Bgr8 selected cleanly without RGB8 swap."""
-
-    class _Fmt:
-        def __init__(self, name: str):
-            self.name = name
-
-        def __repr__(self) -> str:
-            return f"PixelFormat.{self.name}"
-
-    mono8 = _Fmt("Mono8")
-    rgb8 = _Fmt("Rgb8")
-    bgr8 = _Fmt("Bgr8")
-    bgra8 = _Fmt("Bgra8")
-
-    fake_pf = types.SimpleNamespace(Mono8=mono8, Bgr8=bgr8, Bgra8=bgra8)
-    monkeypatch.setattr(camera_mod, "PixelFormat", fake_pf)
-    monkeypatch.setattr(camera_mod, "OPENCV_PIXEL_FORMATS", (mono8, bgr8, bgra8))
-    monkeypatch.setattr(camera_mod, "MONO_PIXEL_FORMATS", (mono8,))
-    monkeypatch.setattr(camera_mod, "COLOR_PIXEL_FORMATS", (rgb8, bgr8, bgra8))
-    monkeypatch.setattr(
-        camera_mod,
-        "intersect_pixel_formats",
-        lambda first, second: tuple(item for item in first if item in second),
+    # Manual list polling publishes arrivals incrementally.
+    updates: list[list[str]] = []
+    polled = poll_camera_list(
+        _SeqSystem([[], [sims[0]], [sims[0], top]]),
+        timeout_s=0.5,
+        poll_interval_s=0.25,
+        on_update=lambda cams: updates.append([c.get_id() for c in cams]),
+        **VirtualClock().as_kwargs(),
     )
-
-    class _PixelDevice:
-        def __init__(self, formats):
-            self._formats = formats
-            self.selected = None
-
-        def get_pixel_formats(self):
-            return list(self._formats)
-
-        def set_pixel_format(self, fmt):
-            self.selected = fmt
-
-    # Color camera exposing [Rgb8, Bgra8, Bgr8] selects Bgr8 (never Rgb8).
-    color_dev = _PixelDevice([rgb8, bgra8, bgr8])
-    cam = VimbaCam("color-pascal")
-    cam.device = color_dev
-    cam._set_pixel_format()
-    assert color_dev.selected is bgr8
-    assert cam.is_mono is False
-
-    # Color camera without Bgr8 falls back to Bgra8 (still OpenCV-compatible).
-    bgra_dev = _PixelDevice([rgb8, bgra8])
-    cam2 = VimbaCam("color-bgra")
-    cam2.device = bgra_dev
-    cam2._set_pixel_format()
-    assert bgra_dev.selected is bgra8
-    assert cam2.is_mono is False
-
-    # Monochrome camera prefers Mono8.
-    mono_dev = _PixelDevice([mono8, bgr8])
-    cam3 = VimbaCam("mono-pascal")
-    cam3.device = mono_dev
-    cam3._set_pixel_format()
-    assert mono_dev.selected is mono8
-    assert cam3.is_mono is True
+    assert updates == [[], ["DEV_Cam1"], ["DEV_Cam1", top.camera_id]]
+    assert [c.get_id() for c in polled] == ["DEV_Cam1", top.camera_id]
 
 
-def test_frame_handler_decoupled_from_feature_lock_and_avoids_dead_buffer(monkeypatch):
-    """IOP-021 / IOP-051: _frame_handler requeues without self.lock, skips frame_buffer, detaches on flip."""
-    monkeypatch.setattr(camera_mod, "FrameStatus", types.SimpleNamespace(Complete="Complete"))
-    cam = VimbaCam("decoupled", flip_horizontal=True)
-    cam.device = object()
-    with cam._frame_callback_condition:
-        cam._is_closing = False
-        cam._stream_accepting_frames = True
+def test_discovery_cancellation_and_parameter_validation():
+    """IOP-084 / GAP-001: Pre-set & mid-poll cancel exit cleanly; invalid timeout/interval fail before polling."""
+    pre_set = threading.Event()
+    pre_set.set()
+    sys_zero = _SeqSystem([[]])
+    with pytest.raises(CameraDiscoveryCancelled):
+        wait_for_camera_by_id(sys_zero, "DEV_000F315B9CE1", cancel_event=pre_set)
+    assert sys_zero.polls == 0
 
-    source = np.arange(16, dtype=np.uint8).reshape(4, 4)
-    emitted: list[np.ndarray] = []
-    requeued: list[object] = []
-    cam.new_frame.connect(emitted.append, Qt.ConnectionType.DirectConnection)
+    for bad_timeout in (float("nan"), float("inf"), float("-inf"), -0.1, True, False):
+        with pytest.raises(ValueError, match="timeout_s"):
+            wait_for_cameras_by_id(sys_zero, ["DEV_1"], timeout_s=bad_timeout)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="timeout_s"):
+            poll_camera_list(sys_zero, timeout_s=bad_timeout)  # type: ignore[arg-type]
+    for bad_interval in (float("nan"), float("inf"), float("-inf"), 0.0, -0.5, True, False):
+        with pytest.raises(ValueError, match="poll_interval_s"):
+            wait_for_camera_by_id(sys_zero, "DEV_1", poll_interval_s=bad_interval)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="poll_interval_s"):
+            poll_camera_list(sys_zero, poll_interval_s=bad_interval)  # type: ignore[arg-type]
+    assert sys_zero.polls == 0
 
-    class _FakeFrame:
-        def get_status(self):
-            return camera_mod.FrameStatus.Complete
+    event, waiting, sys_wait, caught = threading.Event(), threading.Event(), _SeqSystem([[], []]), []
 
-        def as_opencv_image(self):
-            return source
+    class _NotifyingCancel:
+        def is_set(self):
+            return event.is_set()
 
-    class _FakeCamArg:
-        def queue_frame(self, frame):
-            requeued.append(frame)
+        def wait(self, timeout):
+            waiting.set()
+            return event.wait(timeout)
 
-    # Hold cam.lock on this thread while running _frame_handler on a worker thread: must NOT deadlock!
-    worker_done = threading.Event()
-    worker_error: list[BaseException] = []
-
-    def run_callback():
+    def _run():
         try:
-            cam._frame_handler(_FakeCamArg(), None, _FakeFrame())  # type: ignore[arg-type]
-        except BaseException as exc:  # noqa: BLE001
-            worker_error.append(exc)
-        finally:
-            worker_done.set()
+            wait_for_camera_by_id(
+                sys_wait, "DEV_000F315B9CE1", timeout_s=10, poll_interval_s=1, cancel_event=_NotifyingCancel()
+            )
+        except CameraDiscoveryCancelled as exc:
+            caught.append(exc)
 
-    cam.lock.lock()
+    worker = threading.Thread(target=_run, daemon=True)
+    worker.start()
     try:
-        t = threading.Thread(target=run_callback, daemon=True)
-        t.start()
-        assert worker_done.wait(timeout=2.0), "_frame_handler deadlocked waiting on cam.lock!"
-        t.join(timeout=2.0)
+        assert waiting.wait(timeout=5)
+        event.set()
+        worker.join(timeout=5)
+        assert not worker.is_alive() and len(caught) == 1 and sys_wait.polls == 1
     finally:
-        cam.lock.unlock()
-
-    assert worker_error == []
-    assert len(requeued) == 1
-    assert len(emitted) == 1
-    assert np.array_equal(emitted[0], np.fliplr(source))
-    assert not np.may_share_memory(emitted[0], source)
-    assert cam.frame_buffer.get_latest_frame() is None
+        event.set()
+        worker.join(timeout=5)
 
 
-def test_vimba_cam_concurrent_open_and_close_releases_device_without_leak(monkeypatch):
-    """NEW-006: close() during _open_device_internal() must exit the entered device cleanly."""
-    cam = VimbaCam("open-close-race")
-    monkeypatch.setattr(camera_mod, "VIMBA_AVAILABLE", True)
+# =============================================================================
+# 4. PR-15 Lab CLI Guards, Camera Characterize, Lab Validate & Import Boundaries
+# =============================================================================
 
-    entered_event = threading.Event()
-    proceed_event = threading.Event()
-    exit_calls = 0
+_SYNTHETIC_TOP_ID = "DEV_SYNTHETIC_TOP"
+_SYNTHETIC_SIDE_ID = "DEV_SYNTHETIC_SIDE"
 
-    class _RacingCamera:
+
+class _NativeEnum:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+
+class _CharFeature(FakeFeature):
+    def __init__(self, value, *, minimum=0, maximum=100, increment=1, entries=("Off", "Once", "Continuous")) -> None:
+        super().__init__(value, (minimum, maximum), increment, unit="us", entries=entries)
+
+    def get(self):
+        return _NativeEnum(self.value) if isinstance(self.value, str) and self.value in {"Off", "Once"} else self.value
+
+    def set(self, value) -> None:
+        self.value = value.name if isinstance(value, _NativeEnum) else value
+
+
+class _DynamicOffsetFeature(_CharFeature):
+    def __init__(self, cam, dim_name: str, max_name: str, value: int = 0, *, minimum: int = 0, increment: int = 1):
+        super().__init__(value, minimum=minimum, maximum=0, increment=increment)
+        self.camera, self.dim_name, self.max_name = cam, dim_name, max_name
+
+    def get_range(self):
+        hi = max(
+            self.bounds[0],
+            int(self.camera.features[self.max_name].value) - int(self.camera.features[self.dim_name].value),
+        )
+        return self.bounds[0], hi
+
+    def set(self, value) -> None:
+        lo, hi = self.get_range()
+        if not lo <= int(value) <= hi:
+            raise ValueError(f"offset {value} outside dynamic range [{lo}, {hi}]")
+        self.value = int(value)
+
+
+class _CharCamera(FakeDevice):
+    def __init__(
+        self,
+        *,
+        with_roi: bool = False,
+        width_max: int = 640,
+        height_max: int = 480,
+        width: int | None = None,
+        height: int | None = None,
+        offset_x: int = 0,
+        offset_y: int = 0,
+        increment: int = 1,
+        offset_min: int = 0,
+    ) -> None:
+        feats: dict[str, FakeFeature] = {
+            "AcquisitionMode": _CharFeature("Continuous"),
+            "TriggerMode": _CharFeature("Off"),
+            "Gain": _CharFeature(4.0, minimum=0, maximum=10, increment=1),
+            "ExposureTime": _CharFeature(2000.0, minimum=100, maximum=10000, increment=100),
+            "GainAuto": _CharFeature("Continuous"),
+            "ExposureAuto": _CharFeature("Once"),
+            "AcquisitionFrameRate": _CharFeature(30.0),
+        }
+        super().__init__(feats, device_id="FAKE-CAMERA")
+        if with_roi:
+            w = width_max if width is None else width
+            h = height_max if height is None else height
+            self.features.update(
+                {
+                    "Width": _CharFeature(w, minimum=increment, maximum=width_max, increment=increment),
+                    "Height": _CharFeature(h, minimum=increment, maximum=height_max, increment=increment),
+                    "WidthMax": _CharFeature(width_max),
+                    "HeightMax": _CharFeature(height_max),
+                    "BinningHorizontal": _CharFeature(1),
+                    "BinningVertical": _CharFeature(1),
+                    "AcquisitionFrameRateEnable": _CharFeature("Off", entries=("Off", "On")),
+                }
+            )
+            self.features["OffsetX"] = _DynamicOffsetFeature(
+                self, "Width", "WidthMax", offset_x, minimum=offset_min, increment=increment
+            )
+            self.features["OffsetY"] = _DynamicOffsetFeature(
+                self, "Height", "HeightMax", offset_y, minimum=offset_min, increment=increment
+            )
+            rate = _CharFeature(30.0, minimum=1.0, maximum=120.0, increment=1.0)
+            rate.get_range = lambda: (1.0, 60.0 if self.features["Height"].value > 240 else 120.0)  # type: ignore[method-assign]
+            self.features["AcquisitionFrameRate"] = rate
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return None
+
+    def get_model(self) -> str:
+        return "Fake"
+
+
+class _FakeVmbCtx:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return None
+
+    @classmethod
+    def get_instance(cls):
+        return cls()
+
+
+def _bind_char_cam(monkeypatch, cam: _CharCamera) -> _CharCamera:
+    monkeypatch.setitem(sys.modules, "vmbpy", SimpleNamespace(VmbSystem=_FakeVmbCtx))
+    monkeypatch.setattr(characterize, "wait_for_cameras_by_id", lambda *_a, **_k: {"FAKE-CAMERA": cam})
+    return cam
+
+
+def test_no_private_lab_camera_ids_are_hardcoded_in_vimba_tools():
+    assert vimba_top.APPROVED_CAMERA_ID is None and vimba_side.APPROVED_CAMERA_ID is None
+    for module in (vimba_top, vimba_side, vimba_postrun, characterize, camera_lab_validate):
+        assert "DEV_000F" not in Path(module.__file__).read_text(encoding="utf-8")
+
+
+def test_centered_roi_sub_roi_dynamic_offsets_and_nonzero_minimum():
+    # Sub-ROI with and without WidthMax/HeightMax never computes negative offsets.
+    for with_max in (True, False):
+        feats = {
+            "BinningHorizontal": _CharFeature(1, minimum=1, maximum=4),
+            "BinningVertical": _CharFeature(1, minimum=1, maximum=4),
+            "OffsetX": _CharFeature(100, minimum=0, maximum=1276, increment=2),
+            "OffsetY": _CharFeature(50, minimum=0, maximum=948, increment=2),
+        }
+        if with_max:
+            feats["WidthMax"], feats["HeightMax"] = _CharFeature(1292), _CharFeature(964)
+        cam = FakeDevice(feats)
+        roi = characterize._centered_roi(cam, ROI(640, 480, 100, 50), 1292, 480)
+        if with_max:
+            assert roi == ROI(1292, 480, 0, 242)
+            with pytest.raises(ValueError, match="exceeds sensor width"):
+                characterize._centered_roi(cam, ROI(640, 480, 100, 50), 2000, 480)
+        else:
+            assert roi.offset_x >= 0 and roi.offset_y >= 0
+
+    # Dynamic GenICam SFNC offset ranges [min, DimMax - Dim] from full, partial, and nonzero-min sensors.
+    cam_full = _CharCamera(with_roi=True, width_max=1292, height_max=964, increment=2)
+    assert cam_full.features["OffsetX"].get_range() == (0, 0) and cam_full.features["OffsetY"].get_range() == (0, 0)
+    for target, expected in ((ROI(1292, 480, 0, 242), ROI(1292, 480, 0, 242)),):
+        roi_strip = characterize._centered_roi(cam_full, read_roi(cam_full), target.width, target.height)
+        assert roi_strip == expected
+        apply_roi(cam_full, roi_strip)
+        assert read_roi(cam_full) == expected
+    apply_roi(cam_full, ROI(1292, 964, 0, 0))
+    roi_center = characterize._centered_roi(cam_full, read_roi(cam_full), 640, 480)
+    assert roi_center == ROI(640, 480, 326, 242)
+    apply_roi(cam_full, roi_center)
+    assert read_roi(cam_full) == roi_center
+
+    cam_partial = _CharCamera(
+        with_roi=True, width_max=1292, height_max=964, width=1292, height=720, offset_y=122, increment=2
+    )
+    assert cam_partial.features["OffsetY"].get_range() == (0, 244)
+    roi_narrow = characterize._centered_roi(cam_partial, read_roi(cam_partial), 1292, 240)
+    assert roi_narrow == ROI(1292, 240, 0, 362)
+    apply_roi(cam_partial, roi_narrow)
+    assert read_roi(cam_partial) == roi_narrow
+
+    cam_min = _CharCamera(with_roi=True, width_max=100, height_max=100, increment=2, offset_min=4)
+    assert characterize._centered_roi(cam_min, read_roi(cam_min), 48, 48) == ROI(48, 48, 26, 26)
+
+
+def test_auto_once_disables_auto_before_manual_restore_and_simultaneous_stop_resilience(monkeypatch):
+    # 1. ExposureAuto='Off' must precede restoring ExposureTime on locked GenICam cameras.
+    cam = _CharCamera()
+    cam.features["ExposureAuto"] = _CharFeature("Off")
+    cam.features["GainAuto"] = _CharFeature("Off")
+    write_order: list[tuple[str, object]] = []
+    for name in ("ExposureAuto", "GainAuto", "ExposureTime", "Gain"):
+        feat = cam.features[name]
+        orig_set = feat.set
+
+        def _guarded(val, _n=name, _orig=orig_set):
+            if _n == "ExposureTime" and cam.features["ExposureAuto"].value != "Off":
+                raise RuntimeError("ExposureTime locked while ExposureAuto active")
+            if _n == "Gain" and cam.features["GainAuto"].value != "Off":
+                raise RuntimeError("Gain locked while GainAuto active")
+            write_order.append((_n, val))
+            _orig(val)
+
+        feat.set = _guarded  # type: ignore[method-assign]
+
+    _bind_char_cam(monkeypatch, cam)
+    monkeypatch.setattr(
+        characterize, "_capture", lambda *_a, **_k: ([np.zeros((2, 2), dtype=np.uint8)], [0.0, 0.1], [1, 2], 0)
+    )
+    monkeypatch.setattr(characterize, "analyze_frames", lambda *_a, **_k: {})
+    monkeypatch.setattr(characterize, "frame_timing_metrics", lambda *_a: SimpleNamespace(__dict__={}))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "camera_characterize",
+            "--camera-id",
+            "FAKE-CAMERA",
+            "--auto-once",
+            "exposure",
+            "--authorize-settings-changes",
+            "--frames",
+            "1",
+        ],
+    )
+    assert characterize.main() == 0
+    assert cam.features["ExposureAuto"].value == "Off" and cam.features["ExposureTime"].value == 2000.0
+    after_once = write_order[write_order.index(("ExposureAuto", "Once")) + 1 :]
+    assert after_once.index(("ExposureAuto", "Off")) < after_once.index(("ExposureTime", 2000.0))
+
+    # 2. _capture_simultaneous stops cam1 even if stopping cam2 raises.
+    class _DualCam:
+        def __init__(self, cid: str, *, fail_stop: bool = False):
+            self._id, self.fail_stop, self.stopped = cid, fail_stop, False
+
+        def get_id(self) -> str:
+            return self._id
+
+        def start_streaming(self, _handler, buffer_count=5):
+            pass
+
+        def stop_streaming(self):
+            self.stopped = True
+            if self.fail_stop:
+                raise RuntimeError("cam2 stop_streaming failed")
+
+    c1, c2 = _DualCam("CAM1"), _DualCam("CAM2", fail_stop=True)
+    monkeypatch.setitem(sys.modules, "vmbpy", SimpleNamespace(FrameStatus=SimpleNamespace(Complete=0)))
+    monkeypatch.setattr(characterize.threading.Event, "wait", lambda _s, _t=None: True)
+    with pytest.raises(RuntimeError, match="cam2 stop_streaming failed"):
+        characterize._capture_simultaneous([c1, c2], 0.01)
+    assert c1.stopped and c2.stopped
+
+
+def test_characterize_roi_error_uint16_autoscaling_nested_output_and_nonfinite_rejection(monkeypatch, tmp_path):
+    # 1. Enum FrameRateEnable restored and error JSON written when ROI stream capture raises.
+    roi_cam = _bind_char_cam(monkeypatch, _CharCamera(with_roi=True))
+    monkeypatch.setattr(characterize, "_capture", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("stream boom")))
+    roi_out = tmp_path / "roi.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "camera_characterize",
+            "--camera-id",
+            "FAKE-CAMERA",
+            "--stream-test",
+            "--roi",
+            "320x240",
+            "--authorize-settings-changes",
+            "--maximize-frame-rate-for-roi",
+            "--output",
+            str(roi_out),
+        ],
+    )
+    with pytest.raises(RuntimeError, match="stream boom"):
+        characterize.main()
+    assert roi_cam.features["AcquisitionFrameRateEnable"].value == "Off"
+    assert "stream boom" in json.loads(roi_out.read_text(encoding="utf-8"))["error"]
+
+    # 2. Saturation threshold defaults to None and autoscales uint16 + nested output path created on read-only success.
+    _bind_char_cam(monkeypatch, _CharCamera())
+    observed: list[float | None] = []
+    real_analyze = characterize.analyze_frames
+    monkeypatch.setattr(
+        characterize,
+        "analyze_frames",
+        lambda *a, **kw: (observed.append(kw.get("saturation_threshold")), real_analyze(*a, **kw))[1],
+    )
+    u16 = [np.full((4, 4), 300, dtype=np.uint16), np.full((4, 4), 300, dtype=np.uint16)]
+    monkeypatch.setattr(characterize, "_capture", lambda *_a, **_k: (u16, [0.0, 0.1], [1, 2], 0))
+    u16_out = tmp_path / "uint16-sweep.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "camera_characterize",
+            "--camera-id",
+            "FAKE-CAMERA",
+            "--quality-sweep",
+            "--authorize-settings-changes",
+            "--gain-values",
+            "5",
+            "--exposure-values-us",
+            "2100",
+            "--frames",
+            "2",
+            "--output",
+            str(u16_out),
+        ],
+    )
+    assert characterize.main() == 0 and observed == [None]
+    assert json.loads(u16_out.read_text(encoding="utf-8"))["measurements"][0]["image"]["near_saturated_fraction"] == 0.0
+
+    nested = tmp_path / "nested" / "subdir" / "readonly-report.json"
+    monkeypatch.setattr(sys, "argv", ["camera_characterize", "--camera-id", "FAKE-CAMERA", "--output", str(nested)])
+    assert characterize.main() == 0 and nested.is_file()
+    saved = json.loads(nested.read_text(encoding="utf-8"))
+    assert saved["mode"] == "read-only" and saved["acquisition_started"] is False
+
+    # 3. Non-finite CLI thresholds rejected upfront before touching VmbSystem or discovery.
+    monkeypatch.setitem(
+        sys.modules,
+        "vmbpy",
+        SimpleNamespace(
+            VmbSystem=SimpleNamespace(get_instance=lambda: (_ for _ in ()).throw(AssertionError("opened VmbSystem")))
+        ),
+    )
+    monkeypatch.setattr(
+        characterize, "wait_for_cameras_by_id", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("ran discovery"))
+    )
+    for flag in ("--saturation-threshold", "--near-zero-threshold"):
+        for raw_val in ("nan", "inf", "-inf"):
+            monkeypatch.setattr(sys, "argv", ["camera_characterize", "--camera-id", "FAKE-CAMERA", flag, raw_val])
+            with pytest.raises(SystemExit) as exc:
+                characterize.main()
+            assert exc.value.code == 2
+
+
+def test_lab_validate_summary_and_vmbsystem_exit_truthfulness(tmp_path: Path, monkeypatch):
+    base_rep = {
+        "timestamp": "2026-12-05T00:00:00Z",
+        "repository_sha": "deadbeef",
+        "requested_cameras": [{"id": "CAM_A", "label": "Top"}],
+        "stages": {"characterization": {"status": "PASS", "exit_code": 0}},
+        "resources": {"camera_closes": {}, "vmbsystem_exit": "PASS"},
+        "settings_modified": True,
+        "exit_code": 0,
+    }
+    md_mod = build_summary(base_rep)
+    assert (
+        "No camera feature settings were modified" not in md_mod and "Camera feature settings were modified" in md_mod
+    )
+    assert "No camera feature settings were modified by the baseline." in build_summary(
+        {**base_rep, "settings_modified": False}
+    )
+
+    # 1. Failing VmbSystem.__exit__ marks vmbsystem_exit as FAIL:.
+    class _FailExitSys:
         def __enter__(self):
-            entered_event.set()
-            assert proceed_event.wait(timeout=3.0)
             return self
 
-        def __exit__(self, *_args):
-            nonlocal exit_calls
-            exit_calls += 1
+        def __exit__(self, *_a):
+            raise RuntimeError("simulated VmbSystem.__exit__ failure")
 
-        def start_streaming(self, *_args, **_kwargs):
-            raise AssertionError("start_streaming must not be called after concurrent close()")
+        def get_all_cameras(self):
+            return []
 
-        def stop_streaming(self):
-            return None
-
-    class _FakeVmbSystem:
-        @staticmethod
-        def get_instance():
-            return object()
-
-    monkeypatch.setattr(camera_mod, "VmbSystem", _FakeVmbSystem)
-    monkeypatch.setattr(camera_mod, "wait_for_camera_by_id", lambda *_a, **_kw: _RacingCamera())
-
-    open_result: list[bool] = []
-    opener = threading.Thread(target=lambda: open_result.append(cam.open()), daemon=True)
-    opener.start()
-    assert entered_event.wait(timeout=3.0)
-
-    # Close while open() is still inside __enter__() (before self.device is assigned).
-    cam.close()
-    proceed_event.set()
-    opener.join(timeout=3.0)
-    assert not opener.is_alive()
-
-    assert open_result == [False]
-    assert exit_calls == 1
-    assert cam.device is None
-    assert cam.is_streaming is False
-
-
-def test_vimba_cam_recover_once_aborts_immediately_on_discovery_cancel_event():
-    """BLIND-011: Setting _discovery_cancel_event aborts recover_once() promptly without clearing the event."""
-    cam = VimbaCam("cancel-recover")
-    cam._RECOVERY_DELAY_SECONDS = 5.0
-    cancel_event = threading.Event()
-    cam.set_discovery_cancel_event(cancel_event)
-
-    timer = threading.Timer(0.05, cancel_event.set)
-    timer.start()
-    started = time.perf_counter()
-    try:
-        ok = cam.recover_once()
-    finally:
-        timer.cancel()
-    elapsed = time.perf_counter() - started
-
-    assert ok is False
-    assert elapsed < 1.5
-    assert cancel_event.is_set() is True
-
-
-def test_inspect_view_mode_geometry_and_read_roi_minimize_sdk_calls():
-    """IOP-021: Targeted view-mode geometry & ROI helpers avoid full 218-call inspect_camera() storm."""
-    sdk_calls = 0
-
-    class _CountingFeature(_FakeFeature):
-        def _bump(self):
-            nonlocal sdk_calls
-            sdk_calls += 1
-
-        def get(self):
-            self._bump()
-            return super().get()
-
-        def is_readable(self):
-            self._bump()
-            return super().is_readable()
-
-        def is_writeable(self):
-            self._bump()
-            return super().is_writeable()
-
-        def get_range(self):
-            self._bump()
-            return super().get_range()
-
-        def get_increment(self):
-            self._bump()
-            return super().get_increment()
-
-    class _CountingDevice(_FakeDevice):
-        def get_feature_by_name(self, name: str):
-            nonlocal sdk_calls
-            sdk_calls += 1
-            return super().get_feature_by_name(name)
-
-    device = _CountingDevice(
-        {
-            "Width": _CountingFeature(1292, (1, 1292), 1),
-            "Height": _CountingFeature(964, (1, 964), 1),
-            "OffsetX": _CountingFeature(0, (0, 1292), 1),
-            "OffsetY": _CountingFeature(0, (0, 964), 1),
-            "WidthMax": _CountingFeature(1292),
-            "HeightMax": _CountingFeature(964),
-        }
+    out1 = tmp_path / "fail_exit"
+    out1.mkdir()
+    monkeypatch.setattr(
+        camera_lab_validate,
+        "wait_for_cameras_by_id",
+        lambda *_a, **_k: (_ for _ in ()).throw(CameraNotFoundError(("MISSING_CAM",), 0.0, ())),
     )
+    with pytest.raises(RuntimeError, match="VmbSystem.__exit__"):
+        run_baseline(
+            [("MISSING_CAM", "Top")],
+            out1,
+            1.0,
+            environment_reporter=lambda: {"python": "3.12.8", "vmbpy": "1.2.2"},
+            vmb_system_factory=_FailExitSys,
+        )
+    s1 = json.loads((out1 / "summary.json").read_text(encoding="utf-8"))
+    assert s1["resources"]["vmbsystem_exit"].startswith("FAIL:") and s1["exit_code"] == 1
 
-    roi = read_roi(device)
-    geom = inspect_view_mode_geometry(device)
+    # 2. Body exception with healthy VmbSystem.__exit__ preserves vmbsystem_exit == PASS.
+    class _HealthyExitSys:
+        exited = False
 
-    assert roi == ROI(1292, 964, 0, 0)
-    assert geom["width_max"]["value"] == 1292
-    assert geom["height_max"]["value"] == 964
-    assert geom["offset_x"]["minimum"] == 0
-    assert geom["offset_y"]["increment"] == 1
-    assert sdk_calls <= 30
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            self.exited = True
+            return False
+
+        def get_all_cameras(self):
+            return []
+
+    out2, healthy = tmp_path / "body_err", _HealthyExitSys()
+    out2.mkdir()
+    real_write = camera_lab_validate._write_json
+    monkeypatch.setattr(
+        camera_lab_validate,
+        "discover_exact",
+        lambda _s, req: {
+            "status": "FAIL",
+            "requested_ids": req,
+            "time_to_discovery_seconds": {},
+            "visible_ids": [],
+            "missing_ids": req,
+            "elapsed_seconds": 0.0,
+            "cameras": {},
+        },
+    )
+    monkeypatch.setattr(
+        camera_lab_validate,
+        "_write_json",
+        lambda p, d: (
+            (_ for _ in ()).throw(OSError("simulated discovery.json write failure"))
+            if p.name == "discovery.json"
+            else real_write(p, d)
+        ),
+    )
+    with pytest.raises(OSError, match="simulated discovery.json write failure"):
+        run_baseline(
+            [("MISSING_CAM", "Top")],
+            out2,
+            1.0,
+            environment_reporter=lambda: {"python": "3.12.8", "vmbpy": "1.2.2"},
+            vmb_system_factory=lambda: healthy,
+        )
+    s2 = json.loads((out2 / "summary.json").read_text(encoding="utf-8"))
+    assert healthy.exited and s2["resources"]["vmbsystem_exit"] == "PASS" and s2["exit_code"] == 1
+    assert "simulated discovery.json write failure" in s2["error"]
+
+
+class _DiagCamera:
+    def __init__(
+        self,
+        camera_id: str,
+        *,
+        mode: str = "Continuous",
+        trigger: str = "Off",
+        frame_count: int = 10,
+        fail_start: bool = False,
+        fail_metadata: bool = False,
+        fail_requeue: bool = False,
+        fail_exit: bool = False,
+        postrun_features: dict[str, object] | None = None,
+    ) -> None:
+        self.camera_id, self.mode, self.trigger, self.frame_count = camera_id, mode, trigger, frame_count
+        self.fail_start, self.fail_metadata, self.fail_requeue, self.fail_exit = (
+            fail_start,
+            fail_metadata,
+            fail_requeue,
+            fail_exit,
+        )
+        self._postrun = postrun_features
+        self.entered = self.exited = False
+        self.start_calls = self.stop_calls = 0
+        self.requeued: list[int] = []
+        self.buffer_counts: list[int] = []
+
+    def __enter__(self):
+        self.entered = True
+        return self
+
+    def __exit__(self, *_a):
+        self.exited = True
+        if self.fail_exit:
+            raise RuntimeError("camera close failed")
+        return False
+
+    def get_id(self) -> str:
+        return self.camera_id
+
+    def get_model(self) -> str:
+        return "Fake Mako"
+
+    def get_feature_by_name(self, name: str) -> FakeFeature:
+        if self._postrun is not None:
+            if name not in self._postrun:
+                raise KeyError(name)
+            return FakeFeature(self._postrun[name], bounds=(0.4, 2.4), writable=True)
+        return FakeFeature(self.mode if name == "AcquisitionMode" else self.trigger if name == "TriggerMode" else "10")
+
+    def start_streaming(self, *, handler, buffer_count: int) -> None:
+        self.start_calls += 1
+        self.buffer_counts.append(buffer_count)
+        if self.fail_start:
+            raise RuntimeError("stream start failed")
+        for idx in range(self.frame_count):
+            frame = SimpleNamespace(
+                index=idx,
+                get_status=lambda: "Complete",
+                get_width=(
+                    (lambda: (_ for _ in ()).throw(RuntimeError("frame metadata unavailable")))
+                    if self.fail_metadata
+                    else (lambda: 8)
+                ),
+                get_height=lambda: 8,
+                get_pixel_format=lambda: "Mono8",
+                get_id=lambda _i=idx: _i,
+                get_timestamp=lambda _i=idx: _i * 1000,
+                as_numpy_ndarray=lambda: np.arange(64, dtype=np.uint8).reshape(8, 8),
+            )
+            handler(self, None, frame)
+
+    def stop_streaming(self) -> None:
+        self.stop_calls += 1
+
+    def queue_frame(self, frame) -> None:
+        self.requeued.append(frame.index)
+        if self.fail_requeue:
+            raise RuntimeError("frame requeue failed")
+
+
+class _DiagSystem:
+    def __init__(self, cam: _DiagCamera | None) -> None:
+        self.camera, self.entered, self.exited, self.requested_ids = cam, False, False, []
+
+    def __enter__(self):
+        self.entered = True
+        return self
+
+    def __exit__(self, *_a):
+        self.exited = True
+        return False
+
+    def get_version(self) -> str:
+        return "fake-vmbc"
+
+    def get_camera_by_id(self, camera_id: str) -> _DiagCamera:
+        self.requested_ids.append(camera_id)
+        if self.camera is None:
+            raise RuntimeError("approved camera unavailable")
+        return self.camera
+
+
+def _install_diag_sdk(monkeypatch, cam: _DiagCamera | None) -> _DiagSystem:
+    system = _DiagSystem(cam)
+    sdk = ModuleType("vmbpy")
+    sdk.FrameStatus = SimpleNamespace(Complete="Complete")  # type: ignore[attr-defined]
+    sdk.VmbSystem = SimpleNamespace(get_instance=lambda: system)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "vmbpy", sdk)
+    monkeypatch.setattr(stream_diagnostic, "version", lambda _n: "fake-vmbpy")
+    ticks = count()
+    monkeypatch.setattr(
+        stream_diagnostic, "time", SimpleNamespace(monotonic=lambda: next(ticks) / 1000, sleep=lambda _s: None)
+    )
+    return system
+
+
+def test_vimba_stream_diagnostics_approved_id_nonpassive_failures_deadline_and_postrun(monkeypatch, capsys):
+    def _run(launcher, cid: str) -> int:
+        monkeypatch.setattr(sys, "argv", ["camera-diagnostic", "--camera-id", cid])
+        return launcher.main()
+
+    # 1. Approved camera streams cleanly; wrong ID fails with exit 2 before importing vmbpy; SDK mismatch/missing fail cleanly.
+    for launcher, cid, label, wrong in (
+        (vimba_top, _SYNTHETIC_TOP_ID, "Top", _SYNTHETIC_SIDE_ID),
+        (vimba_side, _SYNTHETIC_SIDE_ID, "Side", _SYNTHETIC_TOP_ID),
+    ):
+        monkeypatch.setattr(launcher, "APPROVED_CAMERA_ID", cid)
+        cam = _DiagCamera(cid)
+        sys_ok = _install_diag_sdk(monkeypatch, cam)
+        assert _run(launcher, cid) == 0 and sys_ok.requested_ids == [cid]
+        assert sys_ok.entered and sys_ok.exited and cam.entered and cam.exited
+        assert cam.start_calls == 1 and cam.stop_calls == 1
+        assert cam.buffer_counts == [stream_diagnostic.FRAME_BUFFER_COUNT]
+        assert cam.requeued == list(range(stream_diagnostic.TARGET_COMPLETE_FRAMES))
+        assert f"RESULT: PASS — {label} camera streaming path only" in capsys.readouterr().out
+
+        monkeypatch.delitem(sys.modules, "vmbpy", raising=False)
+        with pytest.raises(SystemExit) as err:
+            _run(launcher, wrong)
+        assert err.value.code == 2 and "vmbpy" not in sys.modules
+
+        bad_cam = _DiagCamera("different-sdk-camera-id")
+        sys_mis = _install_diag_sdk(monkeypatch, bad_cam)
+        assert _run(launcher, cid) == 1 and sys_mis.exited and not bad_cam.entered and bad_cam.start_calls == 0
+        sys_none = _install_diag_sdk(monkeypatch, None)
+        assert _run(launcher, cid) == 1 and sys_none.requested_ids == [cid] and sys_none.exited
+
+    # 2. Non-passive settings refuse streaming (exit 2); start/callback/requeue/close errors & deadline stop cleanly.
+    for mode, trigger in (("SingleFrame", "Off"), ("Continuous", "On")):
+        cam = _DiagCamera(_SYNTHETIC_TOP_ID, mode=mode, trigger=trigger)
+        sys_np = _install_diag_sdk(monkeypatch, cam)
+        assert _run(vimba_top, _SYNTHETIC_TOP_ID) == 2 and sys_np.exited and cam.exited and cam.start_calls == 0
+        assert "RESULT: NOT RUN" in capsys.readouterr().out
+
+    for failure in ("start", "callback", "requeue", "close"):
+        cam = _DiagCamera(
+            _SYNTHETIC_TOP_ID,
+            fail_start=failure == "start",
+            fail_metadata=failure == "callback",
+            fail_requeue=failure == "requeue",
+            fail_exit=failure == "close",
+        )
+        sys_f = _install_diag_sdk(monkeypatch, cam)
+        assert _run(vimba_top, _SYNTHETIC_TOP_ID) == 1 and sys_f.exited and cam.exited and cam.stop_calls == 1
+        assert "RESULT: FAIL" in capsys.readouterr().out
+
+    cam_empty = _DiagCamera(_SYNTHETIC_SIDE_ID, frame_count=0)
+    sys_dl = _install_diag_sdk(monkeypatch, cam_empty)
+    with monkeypatch.context() as mp:
+        mp.setattr(stream_diagnostic, "MAX_ACQUISITION_SECONDS", 0.0)
+        assert (
+            _run(vimba_side, _SYNTHETIC_SIDE_ID) == 1
+            and cam_empty.stop_calls == 1
+            and cam_empty.exited
+            and sys_dl.exited
+        )
+
+    with monkeypatch.context() as mp:
+        mp.delitem(sys.modules, "vmbpy", raising=False)
+        mp.setattr(stream_diagnostic, "MAX_ACQUISITION_SECONDS", float("nan"))
+        with pytest.raises(ValueError, match="MAX_ACQUISITION_SECONDS"):
+            _run(vimba_top, _SYNTHETIC_TOP_ID)
+        assert "vmbpy" not in sys.modules
+
+    # 3. b4 postrun runs read-only with fake SDK and prints MATCH comparison.
+    post_cam = _DiagCamera(
+        _SYNTHETIC_TOP_ID,
+        postrun_features={
+            "AcquisitionMode": "Continuous",
+            "TriggerMode": "Off",
+            "ExposureTime": 16955.0,
+            "Gain": 30.0,
+            "PixelFormat": "Mono8",
+            "Width": 1292,
+            "Height": 964,
+            "AcquisitionFrameRate": 30.335204,
+            "ExposureAuto": "Off",
+            "GainAuto": "Off",
+            "Gamma": 1.0,
+        },
+    )
+    post_sys = _install_diag_sdk(monkeypatch, post_cam)
+    monkeypatch.setattr(vimba_postrun, "version", lambda _n: "fake-vmbpy")
+    monkeypatch.setattr(vimba_postrun.time, "sleep", lambda _s: None)
+    assert vimba_postrun.main(["--camera-id", f"{_SYNTHETIC_TOP_ID}=Top", "--discovery-wait", "0"]) == 0
+    out = capsys.readouterr().out
+    assert f"Top ({_SYNTHETIC_TOP_ID})" in out and "comparison=MATCH" in out
+    assert post_sys.entered and post_sys.exited and post_cam.entered and post_cam.exited
+
+
+def test_cli_launchers_and_vmbpy_adapter_import_boundaries_in_single_batched_subprocess() -> None:
+    """Single pure subprocess checking CLI launcher import/--help guards AND hardware.camera VmbPy adapter boundaries."""
+    script = textwrap.dedent(
+        """
+        import contextlib, importlib, importlib.abc, importlib.util, io, runpy, sys, types
+        from pathlib import Path
+
+        # Phase 1: CLI launchers must not import vmbpy or numpy on import / --help / missing --camera-id.
+        import tools.vimba_b2_top_stream
+        import tools.vimba_b3_side_stream
+        import tools.vimba_b4_postrun_settings
+        import tools._vimba_stream_diagnostic
+        assert "vmbpy" not in sys.modules and "numpy" not in sys.modules
+
+        tools_dir = Path("tools").resolve()
+        if str(tools_dir) not in sys.path:
+            sys.path.insert(0, str(tools_dir))
+
+        def run_cli(fn, argv):
+            out, err, old = io.StringIO(), io.StringIO(), sys.argv[:]
+            sys.argv = argv
+            try:
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    try:
+                        fn()
+                    except SystemExit as exc:
+                        return exc.code, out.getvalue(), err.getvalue()
+            finally:
+                sys.argv = old
+            raise AssertionError(f"Expected SystemExit for {argv!r}")
+
+        b4 = str(tools_dir / "vimba_b4_postrun_settings.py")
+        code, _o, err = run_cli(lambda: runpy.run_path(b4, run_name="__main__"), [b4])
+        assert code == 2 and "--camera-id" in err, (code, err)
+
+        for mod_name, flag in (
+            ("tools.vimba_b2_top_stream", "--camera-id"),
+            ("tools.vimba_b3_side_stream", "--camera-id"),
+            ("tools.vimba_b4_postrun_settings", "--camera-id"),
+            ("tools.camera_characterize", "--camera-id"),
+            ("tools.camera_lab_validate", "--camera"),
+        ):
+            sp = str(tools_dir / f"{mod_name.split('.', 1)[1]}.py")
+            for mode_fn, arg0 in (
+                (lambda p=sp: runpy.run_path(p, run_name="__main__"), sp),
+                (lambda m=mod_name: runpy.run_module(m, run_name="__main__"), mod_name),
+            ):
+                code, out, _e = run_cli(mode_fn, [arg0, "--help"])
+                assert code == 0 and flag in out, (mod_name, code, out)
+        assert "vmbpy" not in sys.modules
+
+        # Phase 2: hardware.camera VmbPy adapter import boundaries (present / VmbSystemError / ImportError / unexpected).
+        base_meta = list(sys.meta_path)
+
+        def reset():
+            sys.meta_path[:] = base_meta
+            for mod in ("hardware.camera", "vmbpy", "vmbpy.error"):
+                sys.modules.pop(mod, None)
+
+        reset()
+        vmbpy = types.ModuleType("vmbpy")
+        names = "COLOR_PIXEL_FORMATS MONO_PIXEL_FORMATS OPENCV_PIXEL_FORMATS Camera Frame FrameStatus PixelFormat Stream VmbCameraError VmbSystem VmbSystemError intersect_pixel_formats".split()
+        for name in names:
+            setattr(vmbpy, name, () if name.endswith("FORMATS") else type(name, (), {}))
+        sys.modules["vmbpy"] = vmbpy
+        mod = importlib.import_module("hardware.camera")
+        assert mod.VIMBA_AVAILABLE and mod.VmbSystem is vmbpy.VmbSystem
+
+        def install_vmbpy_error(exc):
+            reset()
+            class Loader:
+                def create_module(self, spec): return None
+                def exec_module(self, module): raise exc
+            class Finder(importlib.abc.MetaPathFinder):
+                def find_spec(self, fullname, path=None, target=None):
+                    return importlib.util.spec_from_loader(fullname, Loader()) if fullname == "vmbpy" else None
+            sys.meta_path.insert(0, Finder())
+
+        class VmbSystemError(Exception): pass
+        VmbSystemError.__module__ = "vmbpy.error"
+        err_mod = types.ModuleType("vmbpy.error")
+        err_mod.VmbSystemError = VmbSystemError
+        for exc in (VmbSystemError("matching VmbC runtime unavailable"), ImportError("VmbPy is not installed")):
+            install_vmbpy_error(exc)
+            sys.modules["vmbpy.error"] = err_mod
+            mod = importlib.import_module("hardware.camera")
+            assert not mod.VIMBA_AVAILABLE and isinstance(mod.VIMBA_IMPORT_ERROR, type(exc))
+
+        install_vmbpy_error(RuntimeError("unexpected adapter import defect"))
+        try:
+            importlib.import_module("hardware.camera")
+        except RuntimeError as error:
+            assert str(error) == "unexpected adapter import defect"
+        else:
+            raise AssertionError("Unexpected VmbPy import error was suppressed")
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script], cwd=REPOSITORY_ROOT, capture_output=True, text=True, timeout=30, check=False
+    )
+    assert result.returncode == 0, f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"

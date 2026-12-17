@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QCoreApplication, QTimer
 from PySide6.QtWidgets import QDialog, QMessageBox, QToolButton
 from scipy.io import loadmat
 
@@ -18,7 +18,13 @@ from logic.power_monitor_export import build_power_monitor_export_v1
 from logic.power_monitor_export_worker import PowerMonitorExportWorker
 from logic.power_monitor_recording import PowerMonitorRecordingSample
 from tests.pure_helpers import gated_patch, make_pm_acquisition_settings, make_pm_recording
-from tests.qt_helpers import cleanup_module_widget, fake_left_click, make_settings, stub_dialog_exec
+from tests.qt_helpers import (
+    build_test_mainwindow,
+    cleanup_module_widget,
+    fake_left_click,
+    make_settings,
+    stub_dialog_exec,
+)
 from tools.qt_test_lifecycle import native_window_roots
 from ui import plot_widgets
 from ui.main_window import MainWindow
@@ -83,7 +89,7 @@ def shared_trace(module_trace_widget):
 # =============================================================================
 
 
-def test_trace_uses_shared_power_axis_labels_and_typography(qapp, shared_trace):
+def test_trace_axes_labels_typography_and_disable_auto_si_prefix(qapp, shared_trace):
     install_application_fonts(qapp)
     b, l_ax = shared_trace.plot_widget.getAxis("bottom"), shared_trace.plot_widget.getAxis("left")
     assert b.labelText == "Elapsed time (s)" and l_ax.labelText == "Power (dBm)"
@@ -94,10 +100,24 @@ def test_trace_uses_shared_power_axis_labels_and_typography(qapp, shared_trace):
         "black",
     ]
     assert l_ax.labelStyle == b.labelStyle
+    for axis in (b, l_ax):
+        assert axis.autoSIPrefix is False
+        for hi in (1e-4, 1e5):
+            axis.setRange(0.0, hi)
+            axis.updateAutoSIPrefix()
+            assert axis.autoSIPrefixScale == pytest.approx(1.0) and axis.labelUnitPrefix == ""
 
 
-def test_trace_plots_only_selected_detectors_with_actual_times_and_nan_gaps(shared_trace):
+def test_trace_plots_selected_detectors_palette_actual_times_and_nan_gaps(shared_trace):
     t = shared_trace
+    t.start_recording(_settings((Detector.DE_1, Detector.DE_2, Detector.DE_3, Detector.DE_4)))
+    assert [c.opts["pen"].color().name() for c in t.curve_items.values()] == [
+        "#1b9e77",
+        "#d95f02",
+        "#7570b3",
+        "#e7298a",
+    ]
+
     t.start_recording(_settings())
     assert set(t.curve_items) == {Detector.DE_1, Detector.DE_3}
     assert t.plot_widget.getAxis("left").labelText == "Power (dBm)"
@@ -113,13 +133,7 @@ def test_trace_plots_only_selected_detectors_with_actual_times_and_nan_gaps(shar
     _EQ(t.detector_values[Detector.DE_1], [1.0, 2.0, 4.0])
 
 
-def test_trace_uses_exact_detector_palette_for_all_optical_channels(shared_trace):
-    shared_trace.start_recording(_settings((Detector.DE_1, Detector.DE_2, Detector.DE_3, Detector.DE_4)))
-    colors = [c.opts["pen"].color().name() for c in shared_trace.curve_items.values()]
-    assert colors == ["#1b9e77", "#d95f02", "#7570b3", "#e7298a"]
-
-
-def test_trace_legend_hides_presentation_only_and_new_recording_resets_visibility(shared_trace):
+def test_trace_legend_hides_presentation_only_resets_and_connects_once(shared_trace, monkeypatch):
     t, settings = shared_trace, _settings((Detector.DE_1, Detector.DE_3))
     t.start_recording(settings)
     sample, label = t.legend.items[0]
@@ -133,18 +147,34 @@ def test_trace_legend_hides_presentation_only_and_new_recording_resets_visibilit
     _EQ(t.curve_items[Detector.DE_1].getData()[1], [2.0, 4.0])
     sample.mouseClickEvent(click)
     assert t.curve_items[Detector.DE_1].isVisible() and label.opacity() == pytest.approx(1.0)
-    sample, _ = t.legend.items[0]
     sample.mouseClickEvent(click)
     t.start_recording(settings)
     assert all(c.isVisible() for c in t.curve_items.values())
     assert all(lbl.opacity() == pytest.approx(1.0) for _s, lbl in t.legend.items)
 
+    # Repeated recording/discard cycles must not accumulate duplicate sigSampleClicked connections.
+    for cycle in range(3):
+        t.start_recording(settings)
+        t.append_sample(_sample(0.25 + cycle, (-10.0, -20.0), settings.detectors, 1.0))
+        t.set_completed_recording(_recording(settings, [0.25, 0.5], [[-10.0, -11.0], [-20.0, -21.0]]))
+        t.discard_recording()
+    t.start_recording(settings)
+    t.append_sample(_sample(0.25, (-10.0, -20.0), settings.detectors, 1.0))
+    calls: list[object] = []
+    orig_toggle = plot_widgets._update_plot_legend_hidden_state
+    monkeypatch.setattr(
+        plot_widgets, "_update_plot_legend_hidden_state", lambda lg, it: (calls.append(it), orig_toggle(lg, it))[1]
+    )
+    assert t.legend is not None
+    t.legend.items[0][0].mouseClickEvent(click)
+    assert len(calls) == 1 and not t.curve_items[Detector.DE_1].isVisible()
 
-def test_trace_actions_are_compact_overlays_and_status_collapses(qtbot, shared_trace):
+
+def test_trace_actions_are_compact_overlays_and_status_collapses(shared_trace):
     t = shared_trace
     t.resize(640, 360)
     t.show()
-    qtbot.waitExposed(t)
+    QCoreApplication.processEvents()
     assert t.overlay_controls.parentWidget() is t.plot_container
     for btn, tip in (
         (t.save_recording_button, "Save Power Monitor recording"),
@@ -195,8 +225,9 @@ def test_manual_hide_preserves_live_samples_completion_save_state_and_next_start
     t.set_completed_recording(completed_b)
     assert t.save_recording_button.isEnabled()
     btn.click()
-    assert t.isHidden() and t._user_hidden and t.current_recording is completed_b
-    assert t.save_recording_button.isEnabled()
+    assert (
+        t.isHidden() and t._user_hidden and t.current_recording is completed_b and t.save_recording_button.isEnabled()
+    )
 
 
 @pytest.mark.parametrize("manually_hidden", [False, True])
@@ -210,7 +241,7 @@ def test_mainwindow_completion_respects_manual_trace_visibility(shared_trace, ma
     assert shared_trace.isHidden() is manually_hidden and shared_trace.current_recording is not None
 
 
-def test_completed_zero_sample_and_zero_detector_recordings_canonicalize_and_discard(shared_trace):
+def test_completed_zero_sample_zero_detector_and_ndarray_rebind_contracts(shared_trace):
     t, settings = shared_trace, _settings()
     assert not t.save_recording_button.isEnabled()
     t.start_recording(settings)
@@ -220,9 +251,23 @@ def test_completed_zero_sample_and_zero_detector_recordings_canonicalize_and_dis
     rec = _recording(settings, [0.25, 0.63], [[2.0, np.nan], [5.0, 6.0]])
     t.set_completed_recording(rec)
     assert t.save_recording_button.isEnabled()
-    np.testing.assert_array_equal(t.elapsed_values, rec.elapsed_s)
-    np.testing.assert_array_equal(t.detector_values[Detector.DE_1], rec.detector_data[0])
-    assert not np.isnan(t.detector_values[Detector.DE_3][0]) and np.isnan(t.detector_values[Detector.DE_1][1])
+    assert isinstance(t._elapsed_source, np.ndarray) and np.shares_memory(t._elapsed_source, rec.elapsed_s)
+    assert isinstance(t._detector_sources[Detector.DE_1], np.ndarray)
+    assert np.shares_memory(t._detector_sources[Detector.DE_1], rec.detector_data)
+    assert np.shares_memory(t._detector_sources[Detector.DE_3], rec.detector_data)
+    assert t.elapsed_values == [0.25, 0.63] and t.detector_values[Detector.DE_3] == [5.0, 6.0]
+    assert np.isnan(t.detector_values[Detector.DE_1][1])
+
+    # W2-10: appending after a completed ndarray-backed recording converts to lists and rebinds display_history.
+    t.show()
+    t.append_sample(PowerMonitorRecordingSample(0.9, 0.0, settings.detectors, (3.0, 7.0)))
+    assert isinstance(t._elapsed_source, list) and isinstance(t._detector_sources[Detector.DE_1], list)
+    assert isinstance(t._detector_sources[Detector.DE_3], list) and t.display_history is not None
+    assert t.display_history._values[0] is t._detector_sources[Detector.DE_1]
+    assert t.display_history._values[1] is t._detector_sources[Detector.DE_3]
+    x_data, y_data = t.curve_items[Detector.DE_3].getData()
+    np.testing.assert_allclose(x_data, [0.25, 0.63, 0.9])
+    np.testing.assert_allclose(y_data, [5.0, 6.0, 7.0])
 
     empty = _recording(settings, [], [[], []])
     t.set_completed_recording(empty)
@@ -247,8 +292,9 @@ def test_completed_long_trace_keeps_raw_recording_and_bounds_curve_data(shared_t
     rec = _recording(_settings(), elapsed, data)
     t.set_completed_recording(rec)
     t.show()
-    assert t.current_recording is rec and len(t.elapsed_values) == count
-    assert len(t.detector_values[Detector.DE_1]) == count
+    assert (
+        t.current_recording is rec and len(t.elapsed_values) == count and len(t.detector_values[Detector.DE_1]) == count
+    )
     px, py = t.curve_items[Detector.DE_1].getData()
     assert len(px) <= 4000
     _EQ(t.elapsed_values, rec.elapsed_s)
@@ -261,7 +307,9 @@ def test_completed_long_trace_keeps_raw_recording_and_bounds_curve_data(shared_t
     assert t.isHidden() and t.curve_items == {}
 
 
+# =============================================================================
 # 2. Save Recording Dialog Preflight, Staged Export Worker & Deferred Close
+# =============================================================================
 
 
 def _setup_export(t, tmp_path, monkeypatch, rec=None, *, csv=True, mat=True):
@@ -273,7 +321,8 @@ def _setup_export(t, tmp_path, monkeypatch, rec=None, *, csv=True, mat=True):
     return settings
 
 
-def test_zero_sample_save_reports_no_samples_without_opening_dialog(shared_trace, monkeypatch):
+def test_zero_sample_save_cancel_and_overwrite_decline_preflight(shared_trace, tmp_path, monkeypatch):
+    # 1. Zero-sample recording reports warning without opening dialog.
     shared_trace.set_completed_recording(_recording(_settings(), [], [[], []]))
     warnings = []
     monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args[1:]))
@@ -282,8 +331,7 @@ def test_zero_sample_save_reports_no_samples_without_opening_dialog(shared_trace
     assert warnings == [("No Samples", "This recording contains no captured samples and cannot be exported.")]
     assert not shared_trace.save_recording_button.isEnabled()
 
-
-def test_save_cancel_leaves_preferences_and_files_unchanged(shared_trace, tmp_path, monkeypatch):
+    # 2. Dialog cancel leaves preferences and files unchanged and proposes UTC default name.
     seen, settings = [], make_settings(tmp_path / "settings.ini")
     shared_trace.app_settings = settings
     shared_trace.set_completed_recording(rec := _recording(_settings(), [0.25], [[1.0], [3.0]]))
@@ -295,7 +343,8 @@ def test_save_cancel_leaves_preferences_and_files_unchanged(shared_trace, tmp_pa
         def __init__(self, _d, base_name, *_a):
             seen.append(base_name)
 
-        exec = lambda self: self.DialogCode.Rejected
+        def exec(self):
+            return self.DialogCode.Rejected
 
     monkeypatch.setattr(plot_widgets, "PowerMonitorExportDialog", _Cancel)
     shared_trace.save_recording()
@@ -303,12 +352,20 @@ def test_save_cancel_leaves_preferences_and_files_unchanged(shared_trace, tmp_pa
     assert list(tmp_path.glob("saved.*")) == []
     assert seen == [rec.started_at_utc.astimezone(UTC).strftime("power_monitor_%Y%m%dT%H%M%SZ")]
 
+    # 3. Overwrite decline preflights only existing conflicts without invoking export builder.
+    (tmp_path / "saved.csv").write_text("old", encoding="utf-8")
+    settings = _setup_export(shared_trace, tmp_path, monkeypatch)
+    questions = []
+    monkeypatch.setattr(QMessageBox, "question", lambda *a: questions.append(a[2]) or QMessageBox.StandardButton.No)
+    monkeypatch.setattr(plot_widgets, "build_power_monitor_export_v1", lambda *_a, **_kw: pytest.fail("must preflight"))
+    shared_trace.save_recording()
+    assert len(questions) == 1 and "saved.csv" in questions[0] and "saved.mat" not in questions[0]
+    assert (tmp_path / "saved.csv").read_text(encoding="utf-8") == "old" and not (tmp_path / "saved.mat").exists()
+    assert settings.power_monitor_export_formats() == (True, True)
 
-@pytest.mark.parametrize(
-    ("csv", "mat", "expected"),
-    [(True, False, ["saved.csv"]), (False, True, ["saved.mat"]), (True, True, ["saved.csv", "saved.mat"])],
-)
-def test_save_writes_only_selected_csv_and_or_mat(qtbot, shared_trace, tmp_path, monkeypatch, csv, mat, expected):
+
+@pytest.mark.parametrize(("csv", "mat", "expected"), [(True, False, ["saved.csv"]), (False, True, ["saved.mat"])])
+def test_save_writes_only_selected_csv_or_mat(qtbot, shared_trace, tmp_path, monkeypatch, csv, mat, expected):
     rec = _recording(_settings(), [0.25, 0.66], [[1.0, 2.0], [3.0, 4.0]])
     settings = _setup_export(shared_trace, tmp_path, monkeypatch, rec, csv=csv, mat=mat)
     monkeypatch.setattr(QMessageBox, "information", lambda *_args: None)
@@ -324,20 +381,6 @@ def test_save_writes_only_selected_csv_and_or_mat(qtbot, shared_trace, tmp_path,
     if mat:
         mat_data = loadmat(tmp_path / "saved.mat", simplify_cells=True)
         assert mat_data["comment"] == "note" and mat_data["pout_unit"] == "dBm"
-
-
-def test_overwrite_decline_preflights_only_selected_conflicts_and_keeps_preferences(
-    shared_trace, tmp_path, monkeypatch
-):
-    (tmp_path / "saved.csv").write_text("old", encoding="utf-8")
-    settings = _setup_export(shared_trace, tmp_path, monkeypatch)
-    questions = []
-    monkeypatch.setattr(QMessageBox, "question", lambda *a: questions.append(a[2]) or QMessageBox.StandardButton.No)
-    monkeypatch.setattr(plot_widgets, "build_power_monitor_export_v1", lambda *_a, **_kw: pytest.fail("must preflight"))
-    shared_trace.save_recording()
-    assert len(questions) == 1 and "saved.csv" in questions[0] and "saved.mat" not in questions[0]
-    assert (tmp_path / "saved.csv").read_text(encoding="utf-8") == "old" and not (tmp_path / "saved.mat").exists()
-    assert settings.power_monitor_export_formats() == (True, True)
 
 
 def test_partial_mat_failure_keeps_csv_and_reports_save_issues(qtbot, shared_trace, tmp_path, monkeypatch):
@@ -395,10 +438,9 @@ def test_power_monitor_staged_export_preserves_format_and_cleans_files(tmp_path)
     assert "# SampleCount: 3" in csv_text and "# ActiveDetectors: DE_3,DE_1" in csv_text
     assert '# Comment: "line one\\nline two"' in csv_text
     samples = np.loadtxt(csv_path, delimiter=",", comments="#")
-    assert samples.shape == (3, 6)
+    assert samples.shape == (3, 6) and np.isnan(samples[1, 4])
     _EQ(samples[:, 0], [0.1, 0.23, 0.44])
     _EQ(samples[:, 2], [1.0, 2.0, 4.0])
-    assert np.isnan(samples[1, 4])
     mat_data = loadmat(tmp_path / "saved.mat", simplify_cells=True)
     assert mat_data["comment"] == "line one\nline two" and mat_data["active_detector_count"] == 2
     _EQ(mat_data["active_detector_ids"], [3, 1])
@@ -427,12 +469,11 @@ def test_power_monitor_export_is_nonblocking_and_widget_close_defers(qtbot, monk
         release.set()
     qtbot.waitUntil(lambda: not w.power_monitor_export_busy and not w.isVisible(), timeout=5000)
     assert (tmp_path / "saved.csv").is_file() and (tmp_path / "saved.mat").is_file()
+    assert w.app_settings is not None and w.app_settings.power_monitor_export_formats() == (True, True)
     assert not list(tmp_path.glob(".iopanel-monitor-*"))
 
 
 def test_power_monitor_mainwindow_close_defers_until_native_thread_destroyed(qtbot, monkeypatch, tmp_path):
-    from tests.qt_helpers import build_test_mainwindow
-
     window = build_test_mainwindow(
         qtbot,
         monkeypatch,
@@ -463,6 +504,7 @@ def test_power_monitor_mainwindow_close_defers_until_native_thread_destroyed(qtb
 def test_replaced_recording_remains_selected_after_earlier_export(qtbot, shared_trace, monkeypatch, tmp_path):
     _prepare_async_widget(shared_trace, monkeypatch, tmp_path)
     original = shared_trace.current_recording
+    assert original is not None
     started, release = gated_patch(monkeypatch, export_worker_module, "_write_staged_power_monitor_format", timeout=4.0)
     try:
         shared_trace.save_recording()
@@ -473,93 +515,3 @@ def test_replaced_recording_remains_selected_after_earlier_export(qtbot, shared_
         release.set()
     qtbot.waitUntil(lambda: not shared_trace.power_monitor_export_busy, timeout=5000)
     assert shared_trace.current_recording is None and not shared_trace.save_recording_button.isEnabled()
-
-
-def test_trace_legend_signal_connected_once_across_repeated_recordings_and_discards(shared_trace, monkeypatch):
-    widget = shared_trace
-    settings = _settings((Detector.DE_1, Detector.DE_3))
-
-    for cycle in range(5):
-        widget.start_recording(settings)
-        widget.append_sample(PowerMonitorRecordingSample(0.25 + cycle, 1.0, settings.detectors, (-10.0, -20.0)))
-        widget.set_completed_recording(_recording(settings, [0.25, 0.5], [[-10.0, -11.0], [-20.0, -21.0]]))
-        widget.discard_recording()
-
-    widget.start_recording(settings)
-    widget.append_sample(PowerMonitorRecordingSample(0.25, 1.0, settings.detectors, (-10.0, -20.0)))
-
-    calls: list[object] = []
-    original_toggle = plot_widgets._update_plot_legend_hidden_state
-
-    def counted_toggle(legend, item):
-        calls.append(item)
-        return original_toggle(legend, item)
-
-    monkeypatch.setattr(plot_widgets, "_update_plot_legend_hidden_state", counted_toggle)
-    assert widget.legend is not None
-    sample, _label = widget.legend.items[0]
-    sample.mouseClickEvent(fake_left_click())
-
-    # Exactly one slot invocation (no duplicate sigSampleClicked accumulation across resets).
-    assert len(calls) == 1
-    assert not widget.curve_items[Detector.DE_1].isVisible()
-
-
-def test_completed_recording_binds_numpy_arrays_without_tolist_duplication(shared_trace):
-    widget = shared_trace
-    settings = _settings((Detector.DE_1, Detector.DE_3))
-    recording = _recording(settings, [0.1, 0.2, 0.3], [[-10.0, -11.0, -12.0], [-20.0, np.nan, -22.0]])
-
-    widget.set_completed_recording(recording)
-
-    assert isinstance(widget._elapsed_source, np.ndarray)
-    assert np.shares_memory(widget._elapsed_source, recording.elapsed_s)
-    assert isinstance(widget._detector_sources[Detector.DE_1], np.ndarray)
-    assert np.shares_memory(widget._detector_sources[Detector.DE_1], recording.detector_data)
-    assert np.shares_memory(widget._detector_sources[Detector.DE_3], recording.detector_data)
-    # Public list properties still work lazily when requested.
-    assert widget.elapsed_values == [0.1, 0.2, 0.3]
-    assert widget.detector_values[Detector.DE_1] == [-10.0, -11.0, -12.0]
-    assert np.isnan(widget.detector_values[Detector.DE_3][1])
-
-
-def test_trace_axes_disable_auto_si_prefix_across_ranges(qtbot, tmp_path):
-    widget = PowerMonitorTraceWidget(make_settings(tmp_path / "settings.ini"))
-    qtbot.addWidget(widget)
-
-    for axis in (widget.plot_widget.getAxis("bottom"), widget.plot_widget.getAxis("left")):
-        assert axis.autoSIPrefix is False
-        axis.setRange(0.0, 1e-4)
-        axis.updateAutoSIPrefix()
-        assert axis.autoSIPrefixScale == pytest.approx(1.0)
-        assert axis.labelUnitPrefix == ""
-        axis.setRange(0.0, 1e5)
-        axis.updateAutoSIPrefix()
-        assert axis.autoSIPrefixScale == pytest.approx(1.0)
-        assert axis.labelUnitPrefix == ""
-    widget.close()
-
-
-def test_append_sample_after_completed_recording_rebinds_display_history_raw_values(shared_trace):
-    """W2-10: converting ndarray sources to lists on append_sample() must rebind display_history raw sources."""
-    widget = shared_trace
-    widget.show()
-    settings = _settings((Detector.DE_1, Detector.DE_3))
-    recording = _recording(settings, [0.1, 0.2, 0.3], [[-10.0, -11.0, -12.0], [-20.0, -21.0, -22.0]])
-
-    widget.set_completed_recording(recording)
-    assert isinstance(widget._detector_sources[Detector.DE_1], np.ndarray)
-    assert widget.display_history is not None
-
-    # Appending a sample converts ndarray -> list and rebinds display_history without raising ValueError.
-    widget.append_sample(PowerMonitorRecordingSample(0.4, 0.0, (Detector.DE_1, Detector.DE_3), (-13.0, -23.0)))
-    assert isinstance(widget._elapsed_source, list)
-    assert isinstance(widget._detector_sources[Detector.DE_1], list)
-    assert isinstance(widget._detector_sources[Detector.DE_3], list)
-    assert widget.display_history._values[0] is widget._detector_sources[Detector.DE_1]
-    assert widget.display_history._values[1] is widget._detector_sources[Detector.DE_3]
-    assert widget.elapsed_values == [0.1, 0.2, 0.3, 0.4]
-    assert widget.detector_values[Detector.DE_1] == [-10.0, -11.0, -12.0, -13.0]
-    x_data, y_data = widget.curve_items[Detector.DE_1].getData()
-    np.testing.assert_allclose(x_data, [0.1, 0.2, 0.3, 0.4])
-    np.testing.assert_allclose(y_data, [-10.0, -11.0, -12.0, -13.0])

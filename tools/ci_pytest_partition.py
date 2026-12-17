@@ -66,20 +66,27 @@ CAMERA_FILES = frozenset(
     {
         "test_mainwindow_concurrent_simulated_acquisition.py",
         "test_mainwindow_ct400_shg_lifecycle.py",
+        "test_mainwindow_physical_camera_failures.py",
     }
 )
 
-# Isolate native pyqtgraph creation and scan/monitor plotting regressions.
+# Isolate native pyqtgraph/OpenGL plotting and async scan import/export GUI regressions.
 PLOT_PREFIXES = ("test_plot", "test_power_monitor", "test_scan_overlay", "test_scan_import_async")
 PLOT_FILES = frozenset(
     {
+        "test_lazy_alignment_viewer.py",
         "test_scan_export_async.py",
-        "test_pm5020_monitor.py",
     }
 )
 
-# Group Qt instrument panels, monitors, and piezo/EDFA/SHG lifecycles.
+# Group Qt instrument panels, monitors, alignment/laser safety, and piezo/EDFA/SHG lifecycles.
 INSTRUMENT_PREFIXES = ("test_ct400", "test_piezo", "test_pm5020", "test_edfa", "test_shg")
+INSTRUMENT_FILES = frozenset(
+    {
+        "test_alignment_worker.py",
+        "test_laser_power_safety.py",
+    }
+)
 
 # Tests requiring Win32 native window activation/focus, desktop OpenGL, or native resize geometry.
 # Run serialized in a single QT_QPA_PLATFORM=windows worker during --run-parallel
@@ -92,39 +99,49 @@ NATIVE_WINDOWS_FOCUS_FILES = frozenset(
         "test_plot_scan_output_power.py",
     }
 )
-_OFFSCREEN_SHARD_COUNT = 4
-_DEFAULT_MODULE_WEIGHT = 0.15
+_OFFSCREEN_SHARD_COUNT = 6
+_PURE_SHARD_COUNT = 2
+_DEFAULT_MODULE_WEIGHT = 0.10
 _MODULE_RUNTIME_WEIGHTS: dict[str, float] = {
-    "test_startup_import_boundaries.py": 2.1,
-    "test_mainwindow_camera_integration.py": 1.9,
-    "test_mainwindow_ct400_shg_lifecycle.py": 1.6,
-    "test_windows_packaging.py": 1.5,
-    "test_plot_widget_lifetime.py": 1.4,
-    "test_pm5020_monitor.py": 1.4,
-    "test_ci_pytest_partition.py": 1.2,
-    "test_power_monitor_trace_widget.py": 1.0,
-    "test_plot_widgets.py": 1.0,
-    "test_mainwindow_navigation.py": 1.0,
-    "test_scan_export_async.py": 0.75,
-    "test_camera_qt_lifecycle.py": 0.7,
-    "test_matlab_engine_manager.py": 0.65,
-    "test_camera_driver.py": 0.65,
-    "test_mainwindow_concurrent_simulated_acquisition.py": 0.6,
-    "test_matlab_startup_process_lifetime.py": 0.6,
-    "test_mainwindow_physical_camera_failures.py": 0.55,
-    "test_scan_import_async_gui.py": 0.5,
-    "test_ct400_connection_state.py": 0.5,
-    "test_piezo_replacement_ownership.py": 0.5,
-    "test_check_environment.py": 0.45,
-    "test_ct400_supervised_campaign.py": 0.4,
-    "test_control_panel_scan.py": 0.35,
-    "test_edfa_panel.py": 0.35,
-    "test_mainwindow_init_lifecycle.py": 0.3,
-    "test_shg_owner_integration_qt.py": 0.25,
-    "test_log_console.py": 0.25,
-    "test_scan_worker.py": 0.25,
-    "test_histogram_control_panel.py": 0.25,
-    "test_scan_detector_selection.py": 0.20,
+    "test_startup_import_boundaries.py": 2.40,
+    "test_app_exception_handling.py": 2.05,
+    "test_windows_packaging.py": 2.00,
+    "test_mainwindow_camera_integration.py": 1.99,
+    "test_lazy_alignment_viewer.py": 1.87,
+    "test_ci_pytest_partition.py": 1.85,
+    "test_pm5020_monitor.py": 1.56,
+    "test_plot_widget_lifetime.py": 1.48,
+    "test_mainwindow_ct400_shg_lifecycle.py": 1.13,
+    "test_mainwindow_navigation.py": 1.04,
+    "test_scan_export_async.py": 1.02,
+    "test_plot_widgets.py": 1.01,
+    "test_mainwindow_shutdown_lifecycle.py": 1.01,
+    "test_camera_qt_lifecycle.py": 0.82,
+    "test_matlab_engine_manager.py": 0.82,
+    "test_power_monitor_trace_widget.py": 0.80,
+    "test_scan_import.py": 0.70,
+    "test_camera_analysis.py": 0.60,
+    "test_ct400_supervised_campaign.py": 0.55,
+    "test_piezo_replacement_ownership.py": 0.51,
+    "test_ct400_connection_state.py": 0.45,
+    "test_mainwindow_concurrent_simulated_acquisition.py": 0.45,
+    "test_mainwindow_physical_camera_failures.py": 0.44,
+    "test_ct400_safe_state_parity.py": 0.43,
+    "test_mainwindow_init_lifecycle.py": 0.43,
+    "test_shg_owner_integration_qt.py": 0.35,
+    "test_pr09_unsaved_and_leases.py": 0.34,
+    "test_edfa_panel.py": 0.33,
+    "test_plot_scan_output_power.py": 0.32,
+    "test_alignment_worker.py": 0.29,
+    "test_camera_driver.py": 0.27,
+    "test_ct400_calibration.py": 0.27,
+    "test_ct400_driver.py": 0.27,
+    "test_laser_power_safety.py": 0.25,
+    "test_camera_panel_ui.py": 0.23,
+    "test_ui_chrome.py": 0.21,
+    "test_control_panel_scan.py": 0.19,
+    "test_simulated_synchronized_acquisition.py": 0.17,
+    "test_app_settings.py": 0.14,
 }
 
 
@@ -188,6 +205,14 @@ def _repo_module_index(root: Path) -> dict[str, Path]:
     return mapping
 
 
+def _is_usefixtures_call(func: ast.expr) -> bool:
+    while isinstance(func, ast.Attribute):
+        if "usefixtures" in func.attr:
+            return True
+        func = func.value
+    return isinstance(func, ast.Name) and "usefixtures" in func.id
+
+
 def _parse_module_imports_and_qt_fixtures(path: Path) -> tuple[frozenset[str], bool]:
     key_path = os.path.abspath(path)
     st = os.stat(key_path)
@@ -202,36 +227,69 @@ def _parse_module_imports_and_qt_fixtures(path: Path) -> tuple[frozenset[str], b
     imports: set[str] = set()
     uses_qt_fixture = False
 
-    for node in ast.walk(tree):
+    # Imports and function defs can only appear in statement blocks, never inside expressions.
+    stack: list[ast.stmt] = list(tree.body)
+    while stack:
+        node = stack.pop()
         if isinstance(node, ast.Import):
             for alias in node.names:
                 imports.add(alias.name)
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            imports.add(node.module)
-            for alias in node.names:
-                if alias.name != "*":
-                    imports.add(f"{node.module}.{alias.name}")
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            arg_names = {
-                *(arg.arg for arg in node.args.posonlyargs),
-                *(arg.arg for arg in node.args.args),
-                *(arg.arg for arg in node.args.kwonlyargs),
-            }
-            if _QT_FIXTURE_NAMES.intersection(arg_names):
-                uses_qt_fixture = True
-            for decorator in node.decorator_list:
-                if isinstance(decorator, ast.Call) and "usefixtures" in ast.unparse(decorator.func):
-                    for arg in decorator.args:
-                        if (
-                            isinstance(arg, ast.Constant)
-                            and isinstance(arg.value, str)
-                            and arg.value in _QT_FIXTURE_NAMES
-                        ):
-                            uses_qt_fixture = True
+            continue
+        if isinstance(node, ast.ImportFrom):
+            if node.module:
+                imports.add(node.module)
+                for alias in node.names:
+                    if alias.name != "*":
+                        imports.add(f"{node.module}.{alias.name}")
+            continue
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if not uses_qt_fixture:
+                args = node.args
+                if any(arg.arg in _QT_FIXTURE_NAMES for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs)):
+                    uses_qt_fixture = True
+                else:
+                    for decorator in node.decorator_list:
+                        if isinstance(decorator, ast.Call) and _is_usefixtures_call(decorator.func):
+                            for arg in decorator.args:
+                                if (
+                                    isinstance(arg, ast.Constant)
+                                    and isinstance(arg.value, str)
+                                    and arg.value in _QT_FIXTURE_NAMES
+                                ):
+                                    uses_qt_fixture = True
+                                    break
+                            if uses_qt_fixture:
+                                break
+            stack.extend(node.body)
+            continue
+        if isinstance(node, ast.ClassDef):
+            stack.extend(node.body)
+            continue
+        body = getattr(node, "body", None)
+        if body:
+            stack.extend(body)
+        orelse = getattr(node, "orelse", None)
+        if orelse:
+            stack.extend(orelse)
+        finalbody = getattr(node, "finalbody", None)
+        if finalbody:
+            stack.extend(finalbody)
+        handlers = getattr(node, "handlers", None)
+        if handlers:
+            for handler in handlers:
+                stack.extend(handler.body)
+        cases = getattr(node, "cases", None)
+        if cases:
+            for case in cases:
+                stack.extend(case.body)
 
     result = (frozenset(imports), uses_qt_fixture)
     _AST_IMPORT_CACHE[cache_key] = result
     return result
+
+
+def _has_forbidden_pure_import(imports: frozenset[str]) -> bool:
+    return any(target.split(".", 1)[0] in _FORBIDDEN_PURE_IMPORT_ROOTS for target in imports)
 
 
 def is_pure_zero_qt_module(path: Path, root: Path = REPOSITORY_ROOT) -> bool:
@@ -255,7 +313,7 @@ def is_pure_zero_qt_module(path: Path, root: Path = REPOSITORY_ROOT) -> bool:
     except (OSError, SyntaxError):
         return False
 
-    if uses_qt_fixture:
+    if uses_qt_fixture or _has_forbidden_pure_import(direct_imports):
         if is_default_repo:
             _PURE_MODULE_CACHE[pure_cache_key] = False
         return False
@@ -271,12 +329,6 @@ def is_pure_zero_qt_module(path: Path, root: Path = REPOSITORY_ROOT) -> bool:
             continue
         visited.add(target)
 
-        top_root = target.split(".", 1)[0]
-        if top_root in _FORBIDDEN_PURE_IMPORT_ROOTS:
-            if is_default_repo:
-                _PURE_MODULE_CACHE[pure_cache_key] = False
-            return False
-
         parts = target.split(".")
         for length in range(1, len(parts) + 1):
             candidate = ".".join(parts[:length])
@@ -286,6 +338,10 @@ def is_pure_zero_qt_module(path: Path, root: Path = REPOSITORY_ROOT) -> bool:
                 try:
                     sub_imports, _ = _parse_module_imports_and_qt_fixtures(local_file)
                 except (OSError, SyntaxError):
+                    if is_default_repo:
+                        _PURE_MODULE_CACHE[pure_cache_key] = False
+                    return False
+                if _has_forbidden_pure_import(sub_imports):
                     if is_default_repo:
                         _PURE_MODULE_CACHE[pure_cache_key] = False
                     return False
@@ -303,7 +359,7 @@ def _qt_domain_group_for_name(name: str) -> str:
         return "camera"
     if name in PLOT_FILES or name.startswith(PLOT_PREFIXES):
         return "plot"
-    if name.startswith(INSTRUMENT_PREFIXES):
+    if name in INSTRUMENT_FILES or name.startswith(INSTRUMENT_PREFIXES):
         return "instruments"
     return "core"
 
@@ -313,6 +369,13 @@ def group_for_module(path: Path, root: Path = REPOSITORY_ROOT) -> str:
     if full_path.is_file() and is_pure_zero_qt_module(full_path, root=root):
         return "pure"
     return _qt_domain_group_for_name(path.name)
+
+
+def _group_modules(modules: Sequence[str], root: Path = REPOSITORY_ROOT) -> dict[str, list[str]]:
+    grouped: dict[str, list[str]] = {group: [] for group in GROUPS}
+    for mod_path in modules:
+        grouped[group_for_module(Path(mod_path), root=root)].append(mod_path)
+    return grouped
 
 
 def discover_modules(root: Path = REPOSITORY_ROOT) -> list[str]:
@@ -367,6 +430,8 @@ def collect_nodeids(paths: list[str], root: Path = REPOSITORY_ROOT) -> list[str]
         "--disable-warnings",
         "-p",
         "no:cacheprovider",
+        "-p",
+        "no:pytest-qt",
         *paths,
     ]
     env = os.environ.copy()
@@ -397,12 +462,20 @@ def collect_nodeids(paths: list[str], root: Path = REPOSITORY_ROOT) -> list[str]
 def verify_partition_coverage(root: Path = REPOSITORY_ROOT) -> dict[str, int]:
     """Single-pass collection verification ensuring exact bijection and >=1 node per module (TEST-007)."""
     modules = discover_modules(root)
-    grouped = {group: paths_for_group(group, root=root, modules=modules) for group in GROUPS}
-    assigned = [name for group in GROUPS for name in grouped[group]]
-    if len(assigned) != len(set(assigned)) or set(assigned) != set(modules):
-        raise AssertionError("CI module partitions contain duplicates or do not cover the tests directory")
-
-    all_nodes = collect_nodeids(["tests"], root=root)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        collect_future = pool.submit(collect_nodeids, ["tests"], root=root)
+        try:
+            grouped = _group_modules(modules, root=root)
+            for group in GROUPS:
+                if not grouped[group]:
+                    raise ValueError(f"No modules assigned to required pytest group {group!r}")
+            assigned = [name for group in GROUPS for name in grouped[group]]
+            if len(assigned) != len(set(assigned)) or set(assigned) != set(modules):
+                raise AssertionError("CI module partitions contain duplicates or do not cover the tests directory")
+            all_nodes = collect_future.result()
+        except Exception:
+            collect_future.cancel()
+            raise
     nodes_by_module: dict[str, list[str]] = {}
     for nodeid in all_nodes:
         module_rel = nodeid.split("::", 1)[0]
@@ -447,7 +520,7 @@ def _lpt_pack(paths: Sequence[str], max_shards: int) -> list[tuple[str, ...]]:
 def build_parallel_shards(root: Path = REPOSITORY_ROOT) -> list[ParallelShard]:
     """Plan disjoint local parallel shards keeping Win32 focus/clipboard tests serialized in 1 worker."""
     modules = discover_modules(root)
-    grouped = {group: paths_for_group(group, root=root, allow_empty=True, modules=modules) for group in GROUPS}
+    grouped = _group_modules(modules, root=root)
 
     native_windows_paths: list[str] = []
     offscreen_paths: list[str] = []
@@ -477,7 +550,7 @@ def build_parallel_shards(root: Path = REPOSITORY_ROOT) -> list[ParallelShard]:
                 )
             )
     if grouped["pure"]:
-        for index, bucket in enumerate(_lpt_pack(grouped["pure"], 2), start=1):
+        for index, bucket in enumerate(_lpt_pack(grouped["pure"], _PURE_SHARD_COUNT), start=1):
             planned.append(
                 ParallelShard(
                     name="pure" if index == 1 else f"pure-{index}",

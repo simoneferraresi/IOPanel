@@ -23,7 +23,6 @@ from tools.qt_test_lifecycle import native_window_roots
 from ui import control_panel as control_panel_module
 from ui import main_window as main_window_module
 from ui import shg_synchronized_panel as shg_module
-from ui.main_window import CT400OperationState
 
 
 def _prepare_alignment_panel(w, device=None):
@@ -111,32 +110,18 @@ def _configure_scan_panel(w) -> None:
 
 
 def _reset_lifecycle_window(w) -> threading.Event:
-    w._ct400_error_reset_timer.stop()
-    w._lazy_init_timer.stop()
-    if w._alignment_tab is not None:
-        a = w._alignment_tab
-        a._active_mode, a._ct400_operation_state = None, "IDLE"
-        a._shutdown_requested = False
-        a._shutdown_complete_emitted = False
-        a._close_pending = False
-        a._safety_quarantined = False
-        a._last_safety_issue = None
-        a.clear_hardware()
+    qth.reset_mainwindow_for_reuse(w)
     for cb in w.histogram_control.detector_cbs:
         cb.setChecked(False)
-    for a in ("_ct400_operation_lease", "ct400_device", "_pending_ct400_device_replacement"):
-        setattr(w, a, None)
-    w._ct400_connected_laser_input = w._ct400_cleanup_laser_input = None
-    w._ct400_operation_state, w.is_ct400_connected_state = CT400OperationState.IDLE, False
-    w._ct400_connection_configured = w._ct400_scan_state_uncertain = False
     if w._pm5020_panel is not None:
         pm = w._pm5020_panel
         pm._configuration_timer.setInterval(0)
         pm.backend_mode, pm.worker._simulator_factory = "simulation", DummyPM5020
-        pm._sync_active = pm._monitor_session = pm._paused = False
     if w._shg_tab is not None:
         w._shg_tab._timer.stop()
         w._shg_tab._token = None
+        w._shg_tab._request = None
+        w._shg_tab._update_recovery_controls()
     gate = threading.Event()
     w._on_ct400_initialized(qth.GatedDummyCT400(gate))
     _configure_scan_panel(w)
@@ -157,7 +142,7 @@ def shared_lifecycle_window(qapp, tmp_path_factory):
     prev = native_window_roots(qapp)
     cfg = qth.make_in_memory_config(app_name="CT400 SHG lifecycle test")
     s = qth.make_settings(tmp_path_factory.mktemp("mod-ct400-shg") / "prefs.ini")
-    kw = {"stub_histogram": True, "stub_log_console": True, "stub_monitor_thread": True, "show": True}
+    kw = {"stub_histogram": True, "stub_log_console": True, "stub_monitor_thread": True, "show": False}
     w = qth.build_test_mainwindow(qapp, config=cfg, settings=s, register_qtbot=False, **kw)
     _reset_lifecycle_window(w).set()
     try:
@@ -389,9 +374,14 @@ def test_close_during_alignment_waits_for_cleanup_before_ct400_close(qtbot, monk
             w.close()
 
 
-@pytest.mark.parametrize("connected", [True, False])
+@pytest.mark.parametrize("connected", [True, False, None], ids=["connected", "disconnected", "absent"])
 def test_shutdown_releases_initialized_ct400_and_only_disables_when_connected(qtbot, monkeypatch, tmp_path, connected):
     w, _g = _fresh_window(qtbot, monkeypatch, tmp_path, inject_dummy=False)
+    if connected is None:
+        w.ct400_device = None
+        w.close()
+        qtbot.waitUntil(lambda: w._shutdown_complete)
+        return
     events = []
     dev = qth.fake_physical_ct400(events)
     w.ct400_device, w.is_ct400_connected_state = dev, connected
@@ -410,14 +400,6 @@ def test_shutdown_releases_initialized_ct400_and_only_disables_when_connected(qt
     qtbot.waitUntil(lambda: w._shutdown_complete)
     exp = ("cmd_laser", {"laser_input": LaserInput.LI_3, "enable": Enable.DISABLE, "wavelength": 1532.5, "power": 0.75})
     assert events == [exp, ("close", 73)] and dev.handle is None
-
-
-def test_shutdown_without_ct400_is_harmless(qtbot, monkeypatch, tmp_path):
-    w, _g = _fresh_window(qtbot, monkeypatch, tmp_path, show=True, inject_dummy=False)
-    w.ct400_device = None
-    w.close()
-    qtbot.waitUntil(lambda: w._shutdown_complete)
-    assert not w.isVisible()
 
 
 def test_failed_disconnect_is_not_treated_as_confirmed_and_shutdown_retries_disable(qtbot, monkeypatch, tmp_path):
@@ -462,7 +444,7 @@ def _start_blocking_conn(qtbot, w, rel, failure, connect):
 def test_ct400_connection_operation_restores_controls_and_defers_close(
     qtbot, monkeypatch, tmp_path, connect, failure, configured, controls_enabled
 ):
-    w, _g = _fresh_window(qtbot, monkeypatch, tmp_path, show=True, inject_dummy=False)
+    w, _g = _fresh_window(qtbot, monkeypatch, tmp_path, show=False, inject_dummy=False)
     assert w.cameras == [] and w.camera_panels == {}
     rel1, rel2, cp, hc = threading.Event(), threading.Event(), w.control_panel, w.histogram_control
     d = w.config.scan_defaults
@@ -482,14 +464,14 @@ def test_ct400_connection_operation_restores_controls_and_defers_close(
         assert w._ct400_connection_configured is configured and w.ct400_connect_action.isEnabled()
         assert cp.scan_btn.isEnabled() is controls_enabled and hc.monitor_btn.isEnabled() is controls_enabled
         ev2, dev2, _act2 = _start_blocking_conn(qtbot, w, rel2, failure, connect)
-        w.close()
-        assert w.isVisible() and w._pending_ct400_operation_close and dev2.handle == 73
+        assert w.close() is False
+        assert not w._shutdown_complete and w._pending_ct400_operation_close and dev2.handle == 73
         assert "Waiting for CT400 connection operation" in w.statusBar().currentMessage()
         assert not any(e[0] == "close" for e in ev2) and sum(e[0] == "laser_started" for e in ev2) == (
             0 if connect else 1
         )
         rel2.set()
-        qtbot.waitUntil(lambda: not w.isVisible() and w._shutdown_complete, timeout=4000)
+        qtbot.waitUntil(lambda: w._shutdown_complete, timeout=4000)
         assert w._ct400_operation_state.name == "IDLE" and not w._pending_ct400_operation_close
         assert ev2[-1] == ("close", 73, False) and sum(e[0] == "close" for e in ev2) == 1
         ls = [e for e in ev2 if e[0] == "laser_started"]
@@ -499,7 +481,7 @@ def test_ct400_connection_operation_restores_controls_and_defers_close(
     finally:
         rel1.set()
         rel2.set()
-        if w.isVisible():
+        if not w._shutdown_complete:
             w.close()
 
 
@@ -565,9 +547,9 @@ def test_shg_pm_failure_aborts_cleanly_without_archive(qtbot, monkeypatch, tmp_p
     assert all(i.owner is None for i in w.device_lease_registry.snapshot()) and not dest.exists()
 
 
-def test_shg_timeout_quarantines_both_resources_without_untrusted_release(qtbot, monkeypatch, tmp_path):
-    w, gate = _fresh_window(qtbot, monkeypatch, tmp_path, init_pm5020=True)
-    shg, finished, d = w.shg_tab, QSignalSpy(w.shg_tab.finished), tmp_path / "timed-out"
+def test_shg_timeout_quarantines_both_resources_without_untrusted_release(qtbot, tmp_path, shg_lifecycle_window):
+    w, gate, shg = shg_lifecycle_window
+    finished, d = QSignalSpy(shg.finished), tmp_path / "timed-out"
     snaps = w.device_lease_registry.snapshot
     try:
         shg.start_capture(destination_root=d)
@@ -582,7 +564,9 @@ def test_shg_timeout_quarantines_both_resources_without_untrusted_release(qtbot,
         assert not d.exists()
     finally:
         gate.set()
-        w.close()
+        if shg.quarantined:
+            shg.confirm_operator_recovery(operator_confirmed=True)
+            qtbot.waitUntil(lambda: w.pm5020_panel.worker._sync_token is None, timeout=3000)
 
 
 class _PendingCallback(QObject):
@@ -617,7 +601,7 @@ def test_shg_worker_returns_tree_discards_callbacks_and_destroys_on_gui(
     _install_observed_sync_worker(monkeypatch, events)
     is_sd = outcome == "shutdown"
     w, gate = (
-        _fresh_window(qtbot, monkeypatch, tmp_path, show=True, init_pm5020=True)
+        _fresh_window(qtbot, monkeypatch, tmp_path, show=False, init_pm5020=True)
         if is_sd
         else (shared_lifecycle_window, _reset_lifecycle_window(shared_lifecycle_window))
     )
