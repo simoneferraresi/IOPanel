@@ -247,7 +247,7 @@ provides-extras = ["test", "dev", "typecheck", "lint"]
 [package.metadata.requires-dev]
 lab = [
     { name = "matlabengine", marker = "python_full_version == '3.12.*' and platform_machine == 'AMD64' and sys_platform == 'win32'", specifier = "==24.2.2" },
-    { name = "vmbpy", marker = "python_full_version == '3.12.*' and platform_machine == 'AMD64' and sys_platform == 'win32'", specifier = "==1.2.2" },
+    { name = "vmbpy", marker = "python_full_version == '3.12.*' and platform_machine == 'AMD64' and sys_platform == 'win32'", specifier = "==1.2.3" },
 ]
 
 [[package]]
@@ -918,8 +918,8 @@ wheels = [
 
 [[package]]
 name = "vmbpy"
-version = "1.2.2"
+version = "1.2.3"
 source = { registry = "https://pypi.org/simple" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/2d/ed/5bb4ab69e6412d5da6034d44bafd4eb68f0b9b0f36c732cf7d9dad9242bc/vmbpy-1.2.2-py3-none-win_amd64.whl", hash = "sha256:5c41b5887946e42af8638316638a7deb7e4bff71c19acf54e8c332d9fa7295b0", size = 1483685, upload-time = "2026-07-09T12:46:48.699Z" },
+    { url = "https://files.pythonhosted.org/packages/b2/47/39f672c1f0c4f56bfb99179293cb8ac46788c95d0469f030968153d0d5a8/vmbpy-1.2.3-py3-none-win_amd64.whl", hash = "sha256:64f55912e15d5e1a8fc01b1814dc1de907b7921820fb40633e2ea24a19a19c2c", size = 1606004, upload-time = "2026-10-06T09:09:37.164Z" },
 ]
