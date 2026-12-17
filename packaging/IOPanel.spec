@@ -13,7 +13,7 @@ if not icon_path.is_file():
     raise FileNotFoundError(f"Required Windows application icon not found: {icon_path}")
 
 CORE_DISTRIBUTIONS = (
-    "PySide6",
+    "PySide6-Essentials",
     "numpy",
     "pyqtgraph",
     "scipy",
@@ -107,16 +107,10 @@ def _collect_core_metadata() -> list[tuple[str, str]]:
     collected: list[tuple[str, str]] = []
     seen: set[str] = set()
     for dist_name in CORE_DISTRIBUTIONS:
-        target = dist_name
-        if dist_name == "PySide6":
-            try:
-                importlib.metadata.distribution("PySide6")
-            except importlib.metadata.PackageNotFoundError:
-                target = "PySide6-Essentials"
-        if target.lower() not in seen:
-            collected.extend(copy_metadata(target))
-            seen.add(target.lower())
-    for extra_qt_meta in ("PySide6-Essentials", "shiboken6"):
+        if dist_name.lower() not in seen:
+            collected.extend(copy_metadata(dist_name))
+            seen.add(dist_name.lower())
+    for extra_qt_meta in ("shiboken6",):
         if extra_qt_meta.lower() not in seen:
             try:
                 importlib.metadata.distribution(extra_qt_meta)

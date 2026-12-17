@@ -29,7 +29,7 @@ from config_model import AppConfig, ConfigSemanticError
 
 # Keep synchronized with pyproject.toml [project.dependencies].
 CORE_DEPENDENCY_SPECS: tuple[tuple[str, str, str], ...] = (
-    ("PySide6", "==", "6.12.0"),
+    ("PySide6-Essentials", "==", "6.12.0"),
     ("numpy", ">=", "1.23.0"),
     ("pyqtgraph", ">=", "0.13.0"),
     ("scipy", ">=", "1.9.0"),

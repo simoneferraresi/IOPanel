@@ -350,7 +350,18 @@ def test_frozen_opengl_routing_unavailable_surface_and_lab_dependency_group(
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert project["tool"]["uv"]["default-groups"] == ["lab"]
     core_deps = [dep.lower() for dep in project["project"]["dependencies"]]
-    assert not any(dep.startswith(("vmbpy", "matlabengine")) for dep in core_deps)
+    assert "pyside6-essentials==6.12.0" in core_deps
+    assert not any(
+        dep.startswith(("vmbpy", "matlabengine", "pyside6==", "pyside6-addons", "pyside6-pdf", "pyside6-webengine"))
+        for dep in core_deps
+    )
+    lock_packages = {
+        pkg["name"].lower(): pkg["version"]
+        for pkg in tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8")).get("package", [])
+    }
+    assert lock_packages.get("pyside6-essentials") == "6.12.0"
+    assert lock_packages.get("shiboken6") == "6.12.0"
+    assert not ({"pyside6", "pyside6-addons", "pyside6-pdf", "pyside6-webengine"} & set(lock_packages))
     extras = project["project"]["optional-dependencies"]
     assert "camera" not in extras and "matlab" not in extras
     lab = project["dependency-groups"]["lab"]
