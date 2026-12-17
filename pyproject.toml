@@ -79,6 +79,20 @@ exclude = [
     ".venv",
 ]
 
+[tool.ruff.lint]
+extend-select = ["PT", "TID251"]
+ignore = ["PT011", "PT018", "PT019"]
+
+[tool.ruff.lint.per-file-ignores]
+# Apply pytest-style and test-hygiene bans strictly inside tests/.
+"!tests/**" = ["PT", "TID251"]
+# Canonical frame-pacer helper lives in tests/qt_helpers.py.
+"tests/qt_helpers.py" = ["TID251"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"time.sleep".msg = "Avoid real sleeps in tests; use threading.Event, qtbot.waitUntil, or a fake clock (use # noqa: TID251 only for justified zero-delay yields)."
+"PySide6.QtTest.QTest.qWait".msg = "Avoid blind qWait sleeps in tests; synchronize via signals or qtbot.waitUntil."
+
 [tool.uv]
 required-version = "==0.13.4"
 # Security floors for transitive developer-tool dependencies.

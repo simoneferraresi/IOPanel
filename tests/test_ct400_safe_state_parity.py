@@ -753,7 +753,11 @@ def test_monitor_panel_close_waits_for_native_retirement(qtbot, active):
 
 def test_mainwindow_close_retains_device_until_blocked_read_retires(qtbot, monkeypatch, tmp_path):
     w = build_test_mainwindow(
-        qtbot, monkeypatch, settings_path=tmp_path / "m.ini", stub_histogram=True, stub_log_console=True, show=True
+        qtbot,
+        monkeypatch,
+        settings_path=tmp_path / "m.ini",
+        stub_monitor_thread=False,
+        show=True,
     )
     dev = DummyCT400(scan_duration=0)
     w._on_ct400_initialized(dev)

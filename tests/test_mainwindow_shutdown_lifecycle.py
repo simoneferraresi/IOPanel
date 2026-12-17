@@ -635,13 +635,13 @@ def test_power_fetch_worker_ct400_swap_is_thread_safe():
             worker.set_instrument(fake if toggle else None)
             toggle = not toggle
             swap_count += 1
-            time.sleep(0)
+            time.sleep(0)  # noqa: TID251
 
     def fetch_loop():
         started.wait(timeout=2.0)
         for _ in range(150):
             worker.fetch_power()
-            time.sleep(0)
+            time.sleep(0)  # noqa: TID251
 
     swapper, fetcher = threading.Thread(target=swap_loop), threading.Thread(target=fetch_loop)
     swapper.start()

@@ -1,4 +1,13 @@
-"""Strictly zero-Qt shared factories, fake hardware doubles, virtual clock, and thread gates."""
+"""Strictly zero-Qt shared factories, fake hardware doubles, virtual clock, and thread gates.
+
+Reusable catalog (import from ``tests.pure_helpers``; keep all imports lazy for heavy packages like ``scipy``):
+- Config & scan fixtures: ``make_in_memory_config``, ``make_sim_camera_config``, ``make_scan_acquisition_settings``,
+  ``make_scan_measurement``, ``make_imported_scan``, ``write_scan_csv``, ``mat_bytes_from_dict``, ``save_scan_fixture``.
+- Power monitor fixtures: ``make_pm_acquisition_settings``, ``make_pm_recording``.
+- Hardware doubles: ``FakeFeature``, ``FakeDevice``, ``CountingFeature``, ``CountingDevice``,
+  ``FakeTLPMX``, ``FakeAlignmentPiezo``.
+- Deterministic sync: ``VirtualClock``, ``make_gate``, ``gated_patch``.
+"""
 
 from __future__ import annotations
 

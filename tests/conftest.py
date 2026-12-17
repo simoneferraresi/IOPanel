@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import gc
+import random
 import sys
 import threading
 from pathlib import Path
@@ -82,10 +83,32 @@ def _classify_module_tier(path: Path) -> int:
     return tier
 
 
+def pytest_addoption(parser: pytest.Parser) -> None:
+    group = parser.getgroup("iopanel")
+    group.addoption(
+        "--reverse-order",
+        action="store_true",
+        default=False,
+        help="Reverse test execution order within each tier to catch shared-fixture state leaks.",
+    )
+    group.addoption(
+        "--shuffle-seed",
+        action="store",
+        type=int,
+        default=None,
+        help="Deterministically shuffle test execution order within each tier using the given integer seed.",
+    )
+
+
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     """Run all zero-Qt pure-Python tests before initializing QApplication, preserving intra-file order."""
     if config.option.collectonly:
         return
+
+    reverse_order = bool(config.getoption("--reverse-order", default=False))
+    shuffle_seed = config.getoption("--shuffle-seed", default=None)
+    if reverse_order and shuffle_seed is not None:
+        raise pytest.UsageError("Specify at most one of --reverse-order or --shuffle-seed.")
 
     def sort_key(item: pytest.Item) -> int:
         path = Path(str(item.path))
@@ -94,7 +117,24 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
             return 2
         return tier
 
-    items.sort(key=sort_key)
+    if not reverse_order and shuffle_seed is None:
+        items.sort(key=sort_key)
+        return
+
+    buckets: dict[int, list[pytest.Item]] = {}
+    for item in items:
+        buckets.setdefault(sort_key(item), []).append(item)
+
+    rng = random.Random(shuffle_seed) if shuffle_seed is not None else None
+    reordered: list[pytest.Item] = []
+    for tier in sorted(buckets):
+        bucket = buckets[tier]
+        if reverse_order:
+            bucket.reverse()
+        elif rng is not None:
+            rng.shuffle(bucket)
+        reordered.extend(bucket)
+    items[:] = reordered
 
 
 def _drain_qt(app: Any) -> None:
@@ -223,8 +263,16 @@ def _finalize_qt_session(app: Any) -> None:
 @pytest.fixture(scope="session", autouse=True)
 def qt_settings_session_isolation(tmp_path_factory: pytest.TempPathFactory, request: pytest.FixtureRequest):
     """Redirect default QSettings to a session INI directory before test #1 without booting QApplication."""
-    if not request.config.pluginmanager.hasplugin("qt"):
+    if not request.config.pluginmanager.hasplugin("pytest-qt"):
         yield None
+        if not request.config.option.collectonly:
+            leaked = sorted(
+                name for name in sys.modules if name.split(".", 1)[0] in {"PySide6", "shiboken6", "pyqtgraph", "OpenGL"}
+            )
+            assert not leaked, (
+                "Zero-Qt (-p no:pytest-qt) session imported Qt/OpenGL modules: "
+                f"{leaked[:10]}. Keep pure modules free of Qt/OpenGL imports."
+            )
         return
     from PySide6.QtCore import QCoreApplication, QSettings
 

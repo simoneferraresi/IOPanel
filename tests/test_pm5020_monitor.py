@@ -14,7 +14,6 @@ from PySide6.QtCore import QCoreApplication, QLocale, QSettings, QSignalBlocker,
 from PySide6.QtGui import QDoubleValidator
 from PySide6.QtTest import QSignalSpy
 from PySide6.QtWidgets import QMessageBox
-from scipy.io import loadmat
 from shiboken6 import isValid
 
 import ui.pm5020_panel as pm_mod
@@ -1148,6 +1147,8 @@ def test_save_traces_csv_mat_and_backward_ntp_step(qtbot, shared_panel, tmp_path
     data = np.loadtxt(csv_path, delimiter=",")
     assert data.shape == (2, 4) and data[0, 2] == 1e-3 and np.isnan(data[0, 3])
     assert np.isnan(data[1, 2]) and data[1, 3] == 2e-9 and "test export" in csv_path.read_text(encoding="utf-8")
+    from scipy.io import loadmat
+
     _EQ(loadmat(mat_path)["sample_channel_id"].ravel(), (1, 2))
 
     # 2. Backward NTP wall-clock step saves cleanly with warning metadata and marks saved.
