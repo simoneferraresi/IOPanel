@@ -23,7 +23,7 @@ from tools import check_environment as diagnostics
 ROOT = Path(__file__).resolve().parents[1]
 
 _VALID_CORE_VERSIONS: dict[str, str] = {
-    "PySide6": "6.12.0",
+    "PySide6-Essentials": "6.12.0",
     "numpy": "2.5.3",
     "pyqtgraph": "0.14.0",
     "scipy": "1.18.1",
@@ -116,9 +116,11 @@ def test_python_dependency_and_optional_package_checks(monkeypatch: pytest.Monke
     monkeypatch.setattr(
         diagnostics,
         "_version",
-        lambda pkg: "6.11.2" if pkg == "PySide6" else _VALID_CORE_VERSIONS.get(pkg),
+        lambda pkg: "6.11.2" if pkg == "PySide6-Essentials" else _VALID_CORE_VERSIONS.get(pkg),
     )
-    assert _statuses(diagnostics._dependency_checks())["dependency.pyside6"] == diagnostics.Status.MISCONFIGURED
+    assert (
+        _statuses(diagnostics._dependency_checks())["dependency.pyside6-essentials"] == diagnostics.Status.MISCONFIGURED
+    )
     monkeypatch.setattr(
         diagnostics,
         "_version",
