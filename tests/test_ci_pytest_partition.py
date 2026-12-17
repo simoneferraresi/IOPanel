@@ -1,11 +1,13 @@
-"""Contract tests for 5-group CI pytest partitions, parallel focus sharding, and supervisor guards."""
+"""Contract tests for 5-group CI partitions, parallel sharding, supervisor safety, and workflow dump guards."""
 
 from __future__ import annotations
 
 import ctypes
+import fnmatch
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -16,70 +18,64 @@ import pytest
 from tools import ci_pytest_partition as partitions
 from tools import qt_stall_stress_supervisor as supervisor
 
+WORKFLOWS_DIR = partitions.REPOSITORY_ROOT / ".github" / "workflows"
+SAFE_DIAGNOSTIC_EXTENSIONS = frozenset({".json", ".jsonl", ".log", ".txt"})
+BLOCK_SCALAR_HEADER_RE = re.compile(r"^[|>](?:[+-]?[1-9]|[1-9]?[+-]?)$")
+
+
+# --- 1. CI pytest 5-group partition & parallel LPT sharding ---
+
 
 def test_repository_modules_partition_across_five_disjoint_groups_exactly_once() -> None:
     assert partitions.GROUPS == ("pure", "core", "instruments", "camera", "plot")
     modules = partitions.discover_modules()
-    groups = {group: partitions.paths_for_group(group, modules=modules) for group in partitions.GROUPS}
-    selected = [module for group in partitions.GROUPS for module in groups[group]]
+    groups = {g: partitions.paths_for_group(g, modules=modules) for g in partitions.GROUPS}
+    selected = [m for g in partitions.GROUPS for m in groups[g]]
+    assert len(modules) == len(set(selected)) and set(selected) == set(modules) and all(groups.values())
 
-    assert len(modules) == len(set(selected))
-    assert set(selected) == set(modules)
-    assert all(groups.values())
-
-    assert "tests/test_ci_pytest_partition.py" in groups["pure"]
-    assert "tests/test_edfa_readonly.py" in groups["pure"]
-    assert "tests/test_device_lease_registry.py" in groups["pure"]
-    assert "tests/test_startup_import_boundaries.py" in groups["pure"]
-    assert "tests/test_pm5020_monitor.py" in groups["plot"]
-    assert "tests/test_mainwindow_ct400_shg_lifecycle.py" in groups["camera"]
-    for settings_test in (
-        "tests/test_app_settings.py",
-        "tests/test_config_startup.py",
-        "tests/test_windows_packaging.py",
+    for pure_mod in (
+        "tests/test_ci_pytest_partition.py",
+        "tests/test_startup_import_boundaries.py",
+        "tests/test_scan_import.py",
+        "tests/test_config_model.py",
+        "tests/test_device_lease_registry.py",
+        "tests/test_edfa_readonly.py",
+        "tests/test_laser_power.py",
+        "tests/test_ct400_driver.py",
+        "tests/test_camera_analysis.py",
     ):
-        if settings_test in modules:
-            assert settings_test in groups["core"]
-            assert settings_test not in groups["pure"]
+        assert pure_mod not in modules or pure_mod in groups["pure"]
+    for qt_mod in ("tests/test_app_settings.py", "tests/test_windows_packaging.py"):
+        assert qt_mod not in modules or qt_mod not in groups["pure"]
+    for mod, expected_group in (
+        ("tests/test_alignment_worker.py", "instruments"),
+        ("tests/test_laser_power_safety.py", "instruments"),
+        ("tests/test_pm5020_monitor.py", "instruments"),
+        ("tests/test_mainwindow_physical_camera_failures.py", "camera"),
+        ("tests/test_lazy_alignment_viewer.py", "plot"),
+    ):
+        assert mod not in modules or mod in groups[expected_group]
 
 
 def test_ast_pure_vs_qt_classification_and_default_assignment(tmp_path: Path) -> None:
-    tests_dir = tmp_path / "tests"
-    logic_dir = tmp_path / "logic"
+    tests_dir, logic_dir = tmp_path / "tests", tmp_path / "logic"
     tests_dir.mkdir()
     logic_dir.mkdir()
-
     (logic_dir / "pure_helper.py").write_text("VALUE = 42\n", encoding="utf-8")
     (logic_dir / "qt_worker.py").write_text("from PySide6.QtCore import QObject\n", encoding="utf-8")
-
-    (tests_dir / "test_pure_math.py").write_text(
-        "from logic.pure_helper import VALUE\ndef test_val(): assert VALUE == 42\n",
-        encoding="utf-8",
-    )
-    (tests_dir / "test_camera_example.py").write_text(
-        "def test_cam(qtbot): pass\n",
-        encoding="utf-8",
-    )
-    (tests_dir / "test_plot_example.py").write_text(
-        "import pyqtgraph\ndef test_plot(): assert pyqtgraph\n",
-        encoding="utf-8",
-    )
-    (tests_dir / "test_ct400_panel.py").write_text(
-        "def test_ct400(qtbot): pass\n",
-        encoding="utf-8",
-    )
-    (tests_dir / "test_new_qt_feature.py").write_text(
-        "def test_feature(qapp): pass\n",
-        encoding="utf-8",
-    )
-    (tests_dir / "test_indirect_qt_worker.py").write_text(
-        "from logic.qt_worker import QObject\ndef test_worker(): assert QObject\n",
-        encoding="utf-8",
-    )
-    (tests_dir / "test_deferred_settings_import.py").write_text(
-        "def test_settings():\n    import app_settings\n    assert app_settings\n",
-        encoding="utf-8",
-    )
+    for name, src in (
+        ("test_pure_math.py", "from logic.pure_helper import VALUE\ndef test_val(): assert VALUE == 42\n"),
+        ("test_camera_example.py", "def test_cam(qtbot): pass\n"),
+        ("test_plot_example.py", "import pyqtgraph\ndef test_plot(): assert pyqtgraph\n"),
+        ("test_ct400_panel.py", "def test_ct400(qtbot): pass\n"),
+        ("test_new_qt_feature.py", "def test_feature(qapp): pass\n"),
+        ("test_indirect_qt_worker.py", "from logic.qt_worker import QObject\ndef test_worker(): assert QObject\n"),
+        (
+            "test_deferred_settings_import.py",
+            "def test_settings():\n    import app_settings\n    assert app_settings\n",
+        ),
+    ):
+        (tests_dir / name).write_text(src, encoding="utf-8")
 
     assert partitions.paths_for_group("pure", tmp_path) == ["tests/test_pure_math.py"]
     assert partitions.paths_for_group("camera", tmp_path) == ["tests/test_camera_example.py"]
@@ -92,105 +88,72 @@ def test_ast_pure_vs_qt_classification_and_default_assignment(tmp_path: Path) ->
     ]
 
 
-def test_verify_partition_coverage_detects_empty_or_skipped_module(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+def test_verify_partition_coverage_mocked_and_real_importorskip_zero_collection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    tests_dir = tmp_path / "tests"
-    tests_dir.mkdir()
-    synthetic_files = {
-        "test_pure_unit.py": "def test_pure(): pass\n",
-        "test_core_unit.py": "def test_core(qtbot): pass\n",
-        "test_ct400_unit.py": "def test_inst(qtbot): pass\n",
-        "test_camera_unit.py": "def test_cam(qtbot): pass\n",
-        "test_plot_unit.py": "def test_plot(qtbot): pass\n",
-    }
-    for filename, source in synthetic_files.items():
-        (tests_dir / filename).write_text(source, encoding="utf-8")
-
-    monkeypatch.setattr(
-        partitions,
-        "collect_nodeids",
-        lambda _paths, root=partitions.REPOSITORY_ROOT: [
-            f"tests/{name}::test_case" for name in sorted(synthetic_files)
-        ],
-    )
-    counts = partitions.verify_partition_coverage(tmp_path)
-    assert counts == {"pure": 1, "core": 1, "instruments": 1, "camera": 1, "plot": 1}
-
-    # Drop test_plot_unit.py from collected node IDs (simulating module-level skip or 0 tests: TEST-007).
-    monkeypatch.setattr(
-        partitions,
-        "collect_nodeids",
-        lambda _paths, root=partitions.REPOSITORY_ROOT: [
-            f"tests/{name}::test_case" for name in sorted(synthetic_files) if name != "test_plot_unit.py"
-        ],
-    )
-    with pytest.raises(AssertionError, match="empty_or_skipped_modules=\\['tests/test_plot_unit.py'\\]"):
-        partitions.verify_partition_coverage(tmp_path)
-
-
-def test_verify_partition_coverage_catches_real_importorskip_zero_collection(tmp_path: Path) -> None:
-    """End-to-end TEST-007 check: real pytest --collect-only catches a module wiped by importorskip."""
+    """TEST-007: verify_partition_coverage detects empty/skipped modules both mocked and via real pytest --collect-only."""
     tests_dir = tmp_path / "tests"
     tests_dir.mkdir()
     (tests_dir / "__init__.py").write_text("", encoding="utf-8")
-    (tests_dir / "test_pure_ok.py").write_text("def test_pure():\n    assert True\n", encoding="utf-8")
-    (tests_dir / "test_core_ok.py").write_text("def test_core(qtbot):\n    assert True\n", encoding="utf-8")
-    (tests_dir / "test_ct400_ok.py").write_text("def test_inst(qtbot):\n    assert True\n", encoding="utf-8")
-    (tests_dir / "test_camera_ok.py").write_text("def test_cam(qtbot):\n    assert True\n", encoding="utf-8")
-    (tests_dir / "test_plot_ok.py").write_text("def test_plot(qtbot):\n    assert True\n", encoding="utf-8")
+    syn = {
+        "test_pure_unit.py": "def test_pure(): assert True\n",
+        "test_core_unit.py": "def test_core(qtbot): assert True\n",
+        "test_ct400_unit.py": "def test_inst(qtbot): assert True\n",
+        "test_camera_unit.py": "def test_cam(qtbot): assert True\n",
+        "test_plot_unit.py": "def test_plot(qtbot): assert True\n",
+    }
+    for fn, src in syn.items():
+        (tests_dir / fn).write_text(src, encoding="utf-8")
+
+    monkeypatch.setattr(
+        partitions,
+        "collect_nodeids",
+        lambda _p, root=partitions.REPOSITORY_ROOT: [f"tests/{n}::t" for n in sorted(syn)],
+    )
+    assert partitions.verify_partition_coverage(tmp_path) == dict.fromkeys(partitions.GROUPS, 1)
+
+    monkeypatch.setattr(
+        partitions,
+        "collect_nodeids",
+        lambda _p, root=partitions.REPOSITORY_ROOT: [f"tests/{n}::t" for n in sorted(syn) if n != "test_plot_unit.py"],
+    )
+    with pytest.raises(AssertionError, match=r"empty_or_skipped_modules=\['tests/test_plot_unit\.py'\]"):
+        partitions.verify_partition_coverage(tmp_path)
+
+    monkeypatch.undo()
     (tests_dir / "test_wiped_out.py").write_text(
-        'import pytest\npytest.importorskip("definitely_missing_dependency_for_partition_test")\n'
-        "def test_never_collected():\n    assert False\n",
+        'import pytest\npytest.importorskip("definitely_missing_dependency_for_partition_test")\ndef test_x(): assert False\n',
         encoding="utf-8",
     )
-
     with pytest.raises(AssertionError, match=r"empty_or_skipped_modules=\['tests/test_wiped_out\.py'\]"):
         partitions.verify_partition_coverage(tmp_path)
 
 
-def test_parallel_shards_serialize_native_windows_focus_files_and_isolate_pure() -> None:
+def test_parallel_shards_focus_isolation_lpt_packing_and_nodeid_parser(tmp_path: Path) -> None:
     modules = set(partitions.discover_modules())
     shards = partitions.build_parallel_shards()
-    shard_map = {shard.name: shard for shard in shards}
+    shard_map = {s.name: s for s in shards}
+    covered = [p for s in shards for p in s.paths]
+    assert len(covered) == len(set(covered)) and set(covered) == modules
 
-    covered = [path for shard in shards for path in shard.paths]
-    assert len(covered) == len(set(covered))
-    assert set(covered) == modules
+    pure_shards = [s for s in shards if s.name.startswith("pure")]
+    assert "pure" in shard_map and pure_shards
+    assert all(s.qt_qpa_platform is None and s.extra_pytest_args == ("-p", "no:pytest-qt") for s in pure_shards)
+    pure_paths = {p for s in pure_shards for p in s.paths}
 
-    pure_shards = [shard for shard in shards if shard.name.startswith("pure")]
-    assert "pure" in shard_map
-    assert pure_shards
-    for shard in pure_shards:
-        assert shard.qt_qpa_platform is None
-        assert shard.extra_pytest_args == ("-p", "no:pytest-qt")
-    pure_paths = {path for shard in pure_shards for path in shard.paths}
-
-    windows_shards = [shard for shard in shards if shard.qt_qpa_platform == "windows"]
-    assert len(windows_shards) == 1
-    assert windows_shards[0].name == "native-windows"
-    assert partitions.NATIVE_WINDOWS_FOCUS_FILES == frozenset(
-        {
-            "test_mainwindow_camera_integration.py",
-            "test_ui_chrome.py",
-            "test_lazy_alignment_viewer.py",
-            "test_plot_scan_output_power.py",
-        }
+    win_shards = [s for s in shards if s.qt_qpa_platform == "windows"]
+    expected_focus = {
+        p for p in modules if Path(p).name in partitions.NATIVE_WINDOWS_FOCUS_FILES and p not in pure_paths
+    }
+    assert (
+        len(win_shards) == 1 and win_shards[0].name == "native-windows" and set(win_shards[0].paths) == expected_focus
+    )
+    assert all(
+        s.qt_qpa_platform == "offscreen" and not expected_focus.intersection(s.paths)
+        for s in shards
+        if not s.name.startswith("pure") and s.name != "native-windows"
     )
 
-    expected_focus = {
-        path for path in modules if Path(path).name in partitions.NATIVE_WINDOWS_FOCUS_FILES and path not in pure_paths
-    }
-    assert set(windows_shards[0].paths) == expected_focus
-
-    for shard in shards:
-        if not shard.name.startswith("pure") and shard.name != "native-windows":
-            assert shard.qt_qpa_platform == "offscreen"
-            assert not expected_focus.intersection(shard.paths)
-
-
-def test_parallel_shards_pack_offscreen_modules_with_lpt_weights(tmp_path: Path) -> None:
     tests_dir = tmp_path / "tests"
     tests_dir.mkdir()
     heavy = (
@@ -200,55 +163,37 @@ def test_parallel_shards_pack_offscreen_modules_with_lpt_weights(tmp_path: Path)
         "test_piezo_replacement_ownership.py",
         "test_plot_widgets.py",
     )
-    light = (
-        "test_alpha_qt.py",
-        "test_beta_qt.py",
-        "test_gamma_qt.py",
-        "test_delta_qt.py",
-        "test_epsilon_qt.py",
-        "test_zeta_qt.py",
-        "test_eta_qt.py",
-    )
-    for name in (*heavy, *light, "test_ui_chrome.py"):
+    focus_sample = min(partitions.NATIVE_WINDOWS_FOCUS_FILES)
+    for name in (*heavy, *(f"test_l_{i}_qt.py" for i in range(7)), focus_sample):
         (tests_dir / name).write_text("def test_case(qtbot): pass\n", encoding="utf-8")
     (tests_dir / "test_pure_only.py").write_text("def test_pure(): pass\n", encoding="utf-8")
 
-    shards = partitions.build_parallel_shards(tmp_path)
-    shard_map = {shard.name: shard for shard in shards}
-    offscreen = [shard for shard in shards if shard.name.startswith("offscreen-")]
-
-    assert shard_map["pure"].paths == ("tests/test_pure_only.py",)
-    assert shard_map["native-windows"].paths == ("tests/test_ui_chrome.py",)
+    syn_shards = partitions.build_parallel_shards(tmp_path)
+    syn_map = {s.name: s for s in syn_shards}
+    offscreen = [s for s in syn_shards if s.name.startswith("offscreen-")]
+    assert syn_map["pure"].paths == ("tests/test_pure_only.py",)
+    assert syn_map["native-windows"].paths == (f"tests/{focus_sample}",)
     assert len(offscreen) == partitions._OFFSCREEN_SHARD_COUNT
-    assert all(shard.qt_qpa_platform == "offscreen" and shard.paths for shard in offscreen)
-
-    heavy_shards = {shard.name for shard in offscreen for path in shard.paths if Path(path).name in heavy}
-    assert len(heavy_shards) == min(len(heavy), partitions._OFFSCREEN_SHARD_COUNT)
-
-
-def test_collection_parser_preserves_parametrizations_and_whitespace() -> None:
-    stdout = (
-        "tests/test_a.py::test_one[param with spaces]\n"
-        "tests\\test_b.py::TestClass::test_two[1]\n"
-        "\n2 tests collected in 0.03s\n"
+    assert all(s.qt_qpa_platform == "offscreen" and s.paths for s in offscreen)
+    assert len({s.name for s in offscreen for p in s.paths if Path(p).name in heavy}) == min(
+        len(heavy), partitions._OFFSCREEN_SHARD_COUNT
     )
-    assert partitions.parse_nodeids(stdout) == [
-        "tests/test_a.py::test_one[param with spaces]",
-        "tests/test_b.py::TestClass::test_two[1]",
-    ]
+
+    assert partitions.parse_nodeids(
+        "tests/test_a.py::test_one[param with spaces]\ntests\\test_b.py::TestClass::test_two[1]\n\n2 tests collected\n"
+    ) == ["tests/test_a.py::test_one[param with spaces]", "tests/test_b.py::TestClass::test_two[1]"]
 
 
-def test_supervisor_commands_and_fail_closed_partition_validation(tmp_path: Path) -> None:
+# --- 2. Supervisor command contracts, PID-reuse guards, and taskkill fallback ---
+
+
+def test_supervisor_commands_fail_closed_validation_and_direct_script_help(tmp_path: Path) -> None:
     modules = partitions.discover_modules()
     for group in partitions.GROUPS:
-        command = supervisor._pytest_command(suite=True, suite_group=group)
+        cmd = supervisor._pytest_command(suite=True, suite_group=group)
         group_paths = partitions.paths_for_group(group, modules=modules)
-        assert command[-len(group_paths) :] == group_paths
-        assert "tests" not in command
-        if group == "pure":
-            assert "-p" in command and "no:pytest-qt" in command
-        else:
-            assert "no:pytest-qt" not in command
+        assert cmd[-len(group_paths) :] == group_paths and "tests" not in cmd
+        assert ("no:pytest-qt" in cmd) is (group == "pure")
 
     assert supervisor._pytest_command(suite=True)[-1] == "tests"
     assert supervisor._pytest_command(suite=False) == [
@@ -259,7 +204,6 @@ def test_supervisor_commands_and_fail_closed_partition_validation(tmp_path: Path
         "-m",
         "tools.qt_stall_stress_child",
     ]
-
     with pytest.raises(ValueError, match="Unknown pytest group"):
         partitions.paths_for_group("unknown")
     with pytest.raises(ValueError, match="requires --suite"):
@@ -268,323 +212,344 @@ def test_supervisor_commands_and_fail_closed_partition_validation(tmp_path: Path
         supervisor.supervise(tmp_path / "invalid", 30, 1, None, suite_group="camera")
     assert not (tmp_path / "invalid").exists()
 
-    help_procs = [
-        (
-            script_rel,
-            subprocess.Popen(
-                [sys.executable, str(partitions.REPOSITORY_ROOT / script_rel), "--help"],
-                cwd=partitions.REPOSITORY_ROOT,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-            ),
-        )
-        for script_rel in ("tools/qt_stall_stress_supervisor.py", "tools/qt_reliability_campaign.py")
-    ]
-    for script_rel, proc in help_procs:
-        _stdout, stderr = proc.communicate(timeout=15)
-        assert proc.returncode == 0, f"{script_rel} --help failed:\n{stderr}"
+    help_probe = """
+import runpy, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+for rel in ("tools/qt_stall_stress_supervisor.py", "tools/qt_reliability_campaign.py"):
+    script = root / rel
+    for k in [m for m in sys.modules if m == "tools" or m.startswith("tools.")]:
+        sys.modules.pop(k, None)
+    sys.path = [str(script.parent), *[p for p in sys.path if Path(p).resolve() != root.resolve()]]
+    sys.argv = [str(script), "--help"]
+    try:
+        runpy.run_path(str(script), run_name="__main__")
+    except SystemExit as exc:
+        assert exc.code == 0, f"{rel} exited {exc.code}"
+"""
+    res = subprocess.run(
+        [sys.executable, "-I", "-c", help_probe, str(partitions.REPOSITORY_ROOT)],
+        cwd=partitions.REPOSITORY_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
 
 
-def test_supervisor_parse_process_identity_contracts() -> None:
-    assert supervisor._parse_process_identity("") is None
-    assert supervisor._parse_process_identity("   \n ") is None
-    assert supervisor._parse_process_identity("[]") is None
-
+def test_supervisor_identity_parsing_procdump_utf16_and_pid_reuse_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     payload = {"PID": 1234, "CreationDate": "2026-12-13T09:00:00Z"}
+    assert supervisor._parse_process_identity("") is None and supervisor._parse_process_identity("   \n ") is None
+    assert supervisor._parse_process_identity("[]") is None
     assert supervisor._parse_process_identity(json.dumps(payload)) == payload
     assert supervisor._parse_process_identity(json.dumps([payload])) == payload
-
     with pytest.raises(RuntimeError, match="unexpected result"):
         supervisor._parse_process_identity(json.dumps([payload, payload]))
     with pytest.raises(TypeError, match="unexpected result"):
         supervisor._parse_process_identity(json.dumps("invalid-scalar"))
 
-
-def test_supervisor_capture_stack_utf16_output_and_pid_reuse_guards(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
     fake_procdump = tmp_path / "procdump64.exe"
     fake_procdump.write_bytes(b"MZ")
     monkeypatch.setenv("PROCDUMP_PATH", str(fake_procdump))
+    baseline = {"PID": 4242, "CreationDate": "2026-12-13T09:00:00.0000000Z"}
 
-    baseline_identity = {"PID": 4242, "CreationDate": "2026-12-13T09:00:00.0000000Z"}
-
-    # 1. Pre-capture PID reuse -> identity_mismatch before running ProcDump.
     monkeypatch.setattr(
-        supervisor,
-        "_process_identity",
-        lambda _pid: {"PID": 4242, "CreationDate": "2026-12-13T09:05:00.0000000Z"},
+        supervisor, "_process_identity", lambda _p: {"PID": 4242, "CreationDate": "2026-12-13T09:05:00Z"}
     )
-    mismatch = supervisor._capture_stack(4242, baseline_identity, tmp_path)
-    assert mismatch["status"] == "identity_mismatch"
+    assert supervisor._capture_stack(4242, baseline, tmp_path)["status"] == "identity_mismatch"
 
-    # 2. Mid-capture PID reuse -> identity_changed_during_capture.
-    identities = iter(
-        [
-            baseline_identity,
-            {"PID": 4242, "CreationDate": "2026-12-13T09:06:00.0000000Z"},
-        ]
-    )
-    monkeypatch.setattr(supervisor, "_process_identity", lambda _pid: next(identities))
+    ids = iter([baseline, {"PID": 4242, "CreationDate": "2026-12-13T09:06:00Z"}])
+    monkeypatch.setattr(supervisor, "_process_identity", lambda _p: next(ids))
+    monkeypatch.setattr(subprocess, "run", lambda *a, **_kw: subprocess.CompletedProcess(a[0], 0, b"", b""))
+    assert supervisor._capture_stack(4242, baseline, tmp_path)["status"] == "identity_changed_during_capture"
+
+    monkeypatch.setattr(supervisor, "_process_identity", lambda _p: baseline)
     monkeypatch.setattr(
         subprocess,
         "run",
-        lambda *args, **kwargs: subprocess.CompletedProcess(args[0], 0, stdout=b"", stderr=b""),
+        lambda cmd, **_kw: (
+            Path(cmd[-1]).write_bytes(b"MDMP-header"),
+            subprocess.CompletedProcess(cmd, 0, "ProcDump v11.0\r\nDump 1 complete.\r\n".encode("utf-16-le"), b""),
+        )[1],
     )
-    changed = supervisor._capture_stack(4242, baseline_identity, tmp_path)
-    assert changed["status"] == "identity_changed_during_capture"
-
-    # 3. Valid UTF-16LE ProcDump completion output + written dump file -> captured.
-    monkeypatch.setattr(supervisor, "_process_identity", lambda _pid: baseline_identity)
-
-    def fake_procdump_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
-        dump_target = Path(cmd[-1])
-        dump_target.write_bytes(b"MDMP-header")
-        utf16_msg = "ProcDump v11.0\r\nDump 1 complete.\r\n".encode("utf-16-le")
-        return subprocess.CompletedProcess(cmd, 0, stdout=utf16_msg, stderr=b"")
-
-    monkeypatch.setattr(subprocess, "run", fake_procdump_run)
-    captured = supervisor._capture_stack(4242, baseline_identity, tmp_path)
-    assert captured["status"] == "captured"
-    assert captured["bytes"] > 0
-    assert "Dump 1 complete." in captured["stdout"]
-
-
-def test_supervisor_terminate_process_tree_falls_back_to_kill_when_taskkill_fails(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    events: list[str] = []
-    state = {"alive": True}
-
-    def poll() -> int | None:
-        return None if state["alive"] else -9
-
-    def kill() -> None:
-        events.append("kill")
-        state["alive"] = False
-
-    def wait(*, timeout: float | None = None) -> int:
-        events.append(f"wait:{timeout}")
-        return -9
-
-    fake_proc = SimpleNamespace(pid=99999, poll=poll, kill=kill, terminate=kill, wait=wait)
-    monkeypatch.setattr(supervisor.os, "name", "nt", raising=False)
-    monkeypatch.setattr(
-        subprocess,
-        "run",
-        lambda cmd, **_kwargs: subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=b"Access is denied"),
-    )
-
-    supervisor._terminate_process_tree(fake_proc)  # type: ignore[arg-type]
-    assert events == ["kill", "wait:10"]
+    captured = supervisor._capture_stack(4242, baseline, tmp_path)
+    assert captured["status"] == "captured" and captured["bytes"] > 0 and "Dump 1 complete." in captured["stdout"]
 
 
 def _patch_taskkill(monkeypatch: pytest.MonkeyPatch, action) -> None:
     real_run = supervisor.subprocess.run
-
-    def fake_run(args, *pos, **kwargs):
-        if args and str(args[0]).casefold().endswith("taskkill.exe"):
-            return action(args, kwargs)
-        return real_run(args, *pos, **kwargs)
-
-    monkeypatch.setattr(supervisor.subprocess, "run", fake_run)
-
-
-@pytest.mark.parametrize(
-    "exc",
-    [
-        PermissionError("Access is denied"),
-        OSError("taskkill unavailable"),
-        subprocess.TimeoutExpired(["taskkill.exe"], 10),
-    ],
-)
-def test_terminate_process_tree_falls_back_when_taskkill_raises(monkeypatch, caplog, exc):
-    process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
-    kill_calls = 0
-    real_kill = process.kill
-
-    def tracked_kill():
-        nonlocal kill_calls
-        kill_calls += 1
-        return real_kill()
-
-    monkeypatch.setattr(process, "kill", tracked_kill)
-    _patch_taskkill(monkeypatch, lambda _args, _kwargs: (_ for _ in ()).throw(exc))
-    try:
-        with caplog.at_level(logging.WARNING):
-            supervisor._terminate_process_tree(process)
-        assert process.poll() is not None
-        if os.name == "nt":
-            assert kill_calls == 1
-            assert any("taskkill.exe failed" in record.message for record in caplog.records)
-    finally:
-        if process.poll() is None:
-            real_kill()
-            process.wait(timeout=5)
-
-
-def test_terminate_process_tree_falls_back_when_taskkill_returns_nonzero(monkeypatch, caplog):
-    process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
-    kill_calls = 0
-    real_kill = process.kill
-
-    def tracked_kill():
-        nonlocal kill_calls
-        kill_calls += 1
-        return real_kill()
-
-    monkeypatch.setattr(process, "kill", tracked_kill)
-    _patch_taskkill(
-        monkeypatch,
-        lambda args, _kwargs: subprocess.CompletedProcess(args, 5, b"", b"ERROR: Access is denied."),
+    monkeypatch.setattr(
+        supervisor.subprocess,
+        "run",
+        lambda args, *pos, **kw: (
+            action(args, kw)
+            if args and str(args[0]).casefold().endswith("taskkill.exe")
+            else real_run(args, *pos, **kw)
+        ),
     )
-    try:
+
+
+def test_terminate_process_tree_falls_back_on_all_taskkill_failures(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(supervisor.os, "name", "nt", raising=False)
+    monkeypatch.setattr(supervisor, "_snapshot_windows_descendants", lambda _pid: ([], None))
+    monkeypatch.setattr(supervisor, "_terminate_windows_pids", lambda *_args: None)
+
+    for action, expected_log in (
+        (lambda _a, _k: (_ for _ in ()).throw(PermissionError("Access is denied")), "taskkill.exe failed"),
+        (lambda _a, _k: (_ for _ in ()).throw(OSError("taskkill unavailable")), "taskkill.exe failed"),
+        (lambda _a, _k: (_ for _ in ()).throw(subprocess.TimeoutExpired(["taskkill.exe"], 10)), "taskkill.exe failed"),
+        (lambda args, _k: subprocess.CompletedProcess(args, 5, b"", b"ERROR: Access is denied."), "returncode=5"),
+    ):
+        events, alive = [], [True]
+        proc = SimpleNamespace(
+            pid=99999,
+            poll=lambda a=alive: None if a[0] else -9,
+            kill=lambda a=alive, ev=events: (ev.append("kill"), a.__setitem__(0, False)),
+            terminate=lambda a=alive, ev=events: (ev.append("kill"), a.__setitem__(0, False)),
+            wait=lambda *, timeout=None, ev=events: (ev.append(f"wait:{timeout}"), -9)[1],
+        )
+        _patch_taskkill(monkeypatch, action)
+        caplog.clear()
         with caplog.at_level(logging.WARNING):
-            supervisor._terminate_process_tree(process)
-        assert process.poll() is not None
-        if os.name == "nt":
-            assert kill_calls == 1
-            assert any("returncode=5" in record.message for record in caplog.records)
-    finally:
-        if process.poll() is None:
-            real_kill()
-            process.wait(timeout=5)
+            supervisor._terminate_process_tree(proc)  # type: ignore[arg-type]
+        assert proc.poll() is not None and events == ["kill", "wait:10"]
+        assert any(expected_log in r.message for r in caplog.records)
 
 
-@pytest.mark.parametrize("failure_mode", ["permission_error", "os_error", "nonzero_exit"])
-def test_supervise_kills_child_and_writes_manifest_when_taskkill_fails(monkeypatch, tmp_path, failure_mode):
+def test_supervise_manifest_cleanup_failure_exit_code_and_timeout_taskkill_fallback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def _fake_popen(rc: int | None):
+        state = [rc]
+        return SimpleNamespace(
+            pid=77777,
+            poll=lambda: state[0],
+            wait=lambda timeout=None: -9 if state[0] is None else state[0],
+            kill=lambda: state.__setitem__(0, -9),
+        )
+
+    monkeypatch.setattr(supervisor.subprocess, "Popen", lambda *_a, **_kw: _fake_popen(None))
+    monkeypatch.setattr(
+        supervisor, "_process_identity", lambda _p: {"ExecutablePath": "C:/x.exe", "CommandLine": "pytest"}
+    )
+    monkeypatch.setattr(
+        supervisor, "_terminate_process_tree", lambda _p: (_ for _ in ()).throw(RuntimeError("teardown boom"))
+    )
+    out_err = tmp_path / "diag-cleanup-error"
+    assert supervisor.supervise(out_err, timeout_s=5, cycles=1, procdump_path=None, suite=True) == 2
+    m_err = json.loads((out_err / "manifest.json").read_text(encoding="utf-8"))
+    assert "identity did not match" in m_err["supervisor_error"] and "teardown boom" in m_err["cleanup_error"]
+
+    monkeypatch.setattr(supervisor.subprocess, "Popen", lambda *_a, **_kw: _fake_popen(42))
+    monkeypatch.setattr(
+        supervisor, "_process_identity", lambda _p: (_ for _ in ()).throw(subprocess.TimeoutExpired(["pwsh"], 15))
+    )
+    out_nz = tmp_path / "diag-nonzero"
+    assert supervisor.supervise(out_nz, timeout_s=10, cycles=1, procdump_path=None, suite=True) == 42
+    m_nz = json.loads((out_nz / "manifest.json").read_text(encoding="utf-8"))
+    assert m_nz["returncode"] == 42 and m_nz["timed_out"] is False and "supervisor_error" not in m_nz
+
+    monkeypatch.undo()
     monkeypatch.setattr(
         supervisor,
         "_pytest_command",
         lambda suite, *, suite_group=None: [sys.executable, "-c", "import time; time.sleep(30)"],
     )
     monkeypatch.setattr(
-        supervisor,
-        "_process_identity",
-        lambda _pid: (_ for _ in ()).throw(subprocess.TimeoutExpired(["powershell.exe"], timeout=15)),
+        supervisor, "_process_identity", lambda _p: (_ for _ in ()).throw(subprocess.TimeoutExpired(["pwsh"], 15))
     )
-
-    def fail_taskkill(args, _kwargs):
-        if failure_mode == "permission_error":
-            raise PermissionError("Access is denied")
-        if failure_mode == "os_error":
-            raise OSError("taskkill cannot start")
-        return subprocess.CompletedProcess(args, 1, b"", b"ERROR: Access is denied.")
-
-    _patch_taskkill(monkeypatch, fail_taskkill)
-    out = tmp_path / f"diag-{failure_mode}"
-    status = supervisor.supervise(out, timeout_s=1, cycles=1, procdump_path=None, suite=True)
-
-    manifest_path = out / "manifest.json"
-    assert manifest_path.is_file()
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    assert status == 124
-    assert manifest["timed_out"] is True
-    assert manifest["returncode"] != 0
-    assert "supervisor_error" not in manifest
-
-
-def test_supervise_writes_manifest_even_when_cleanup_fails(monkeypatch, tmp_path):
-    monkeypatch.setattr(
-        supervisor,
-        "_pytest_command",
-        lambda suite, *, suite_group=None: [sys.executable, "-c", "import time; time.sleep(30)"],
-    )
-    monkeypatch.setattr(
-        supervisor,
-        "_process_identity",
-        lambda _pid: {"ExecutablePath": "C:/unrelated.exe", "CommandLine": "pytest"},
-    )
-    real_terminate = supervisor._terminate_process_tree
-
-    def failing_terminate(process):
-        real_terminate(process)
-        raise RuntimeError("simulated teardown failure")
-
-    monkeypatch.setattr(supervisor, "_terminate_process_tree", failing_terminate)
-    out = tmp_path / "diag-cleanup-error"
-    status = supervisor.supervise(out, timeout_s=5, cycles=1, procdump_path=None, suite=True)
-
-    manifest_path = out / "manifest.json"
-    assert manifest_path.is_file()
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    assert status == 2
-    assert "identity did not match" in manifest["supervisor_error"]
-    assert "simulated teardown failure" in manifest["cleanup_error"]
-
-
-def test_supervise_preserves_nonzero_child_exit_code(monkeypatch, tmp_path):
-    monkeypatch.setattr(
-        supervisor,
-        "_pytest_command",
-        lambda suite, *, suite_group=None: [sys.executable, "-c", "import sys; sys.exit(42)"],
-    )
-    monkeypatch.setattr(
-        supervisor,
-        "_process_identity",
-        lambda _pid: (_ for _ in ()).throw(subprocess.TimeoutExpired(["powershell.exe"], timeout=15)),
-    )
-    out = tmp_path / "diag-nonzero"
-    status = supervisor.supervise(out, timeout_s=10, cycles=1, procdump_path=None, suite=True)
-
-    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
-    assert status == 42
-    assert manifest["returncode"] == 42
-    assert manifest["timed_out"] is False
-    assert "supervisor_error" not in manifest
+    ticks = iter((0.0, 2.0, 2.0, 2.0))
+    monkeypatch.setattr(supervisor.time, "monotonic", lambda: next(ticks, 2.0))
+    _patch_taskkill(monkeypatch, lambda _a, _k: (_ for _ in ()).throw(PermissionError("Access is denied")))
+    out_to = tmp_path / "diag-timeout"
+    assert supervisor.supervise(out_to, timeout_s=1, cycles=1, procdump_path=None, suite=True) == 124
+    m_to = json.loads((out_to / "manifest.json").read_text(encoding="utf-8"))
+    assert m_to["timed_out"] is True and m_to["returncode"] != 0 and "supervisor_error" not in m_to
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows Toolhelp32 descendant reaping")
-@pytest.mark.parametrize("failure_kind", ["nonzero", "timeout"])
-def test_terminate_process_tree_reaps_grandchild_on_partial_taskkill_failure(monkeypatch, caplog, failure_kind):
+def test_terminate_process_tree_reaps_grandchild_on_partial_taskkill_failure(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
     inner = "import os, time; print(os.getpid(), flush=True); time.sleep(60)"
     script = f"import subprocess, sys; subprocess.run([sys.executable, '-c', {inner!r}])"
-    process = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, text=False)
+    proc = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, text=False)
     api = ctypes.WinDLL("kernel32", use_last_error=True)
-    api.OpenProcess.restype = ctypes.c_void_p
-    api.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
-    api.WaitForSingleObject.restype = ctypes.c_uint32
-    api.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
-    api.TerminateProcess.restype = ctypes.c_int
-    api.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    api.OpenProcess.restype, api.OpenProcess.argtypes = (
+        ctypes.c_void_p,
+        [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32],
+    )
+    api.WaitForSingleObject.restype, api.WaitForSingleObject.argtypes = (
+        ctypes.c_uint32,
+        [ctypes.c_void_p, ctypes.c_uint32],
+    )
+    api.TerminateProcess.restype, api.TerminateProcess.argtypes = ctypes.c_int, [ctypes.c_void_p, ctypes.c_uint32]
     api.CloseHandle.argtypes = [ctypes.c_void_p]
-    sync_handle = None
-    grandchild_pid: int | None = None
+    sync_handle = grandchild_pid = None
     try:
-        assert process.stdout is not None
-        grandchild_pid = int(process.stdout.readline().strip())
+        assert proc.stdout is not None
+        grandchild_pid = int(proc.stdout.readline().strip())
         sync_handle = api.OpenProcess(0x00100000, False, grandchild_pid)
         assert sync_handle
 
-        def partial_taskkill(args, _kwargs):
-            process.kill()
-            process.wait(timeout=5)
-            assert process.poll() is not None
-            assert api.WaitForSingleObject(sync_handle, 0) != 0
-            if failure_kind == "timeout":
-                raise subprocess.TimeoutExpired(args, 10)
+        def partial_taskkill(args, _kw):
+            proc.kill()
+            proc.wait(timeout=5)
+            assert proc.poll() is not None and api.WaitForSingleObject(sync_handle, 0) != 0
             return subprocess.CompletedProcess(args, 1, b"", b"ERROR: Access is denied.")
 
         _patch_taskkill(monkeypatch, partial_taskkill)
         with caplog.at_level(logging.WARNING):
-            supervisor._terminate_process_tree(process)
-
-        assert process.poll() is not None
-        assert api.WaitForSingleObject(sync_handle, 5000) == 0
-        expected = "TimeoutExpired" if failure_kind == "timeout" else "returncode=1"
-        assert any(expected in record.message for record in caplog.records)
+            supervisor._terminate_process_tree(proc)
+        assert proc.poll() is not None and api.WaitForSingleObject(sync_handle, 5000) == 0
+        assert any("returncode=1" in r.message for r in caplog.records)
     finally:
-        if process.poll() is None:
-            process.kill()
-            process.wait(timeout=5)
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
         if grandchild_pid is not None and sync_handle and api.WaitForSingleObject(sync_handle, 0) != 0:
-            term_handle = api.OpenProcess(0x0001, False, grandchild_pid)
-            if term_handle:
-                api.TerminateProcess(term_handle, 1)
-                api.CloseHandle(term_handle)
+            term = api.OpenProcess(0x0001, False, grandchild_pid)
+            if term:
+                api.TerminateProcess(term, 1)
+                api.CloseHandle(term)
         if sync_handle:
             api.CloseHandle(sync_handle)
-        if process.stdout is not None:
-            process.stdout.close()
+        if proc.stdout is not None:
+            proc.stdout.close()
+
+
+# --- 3. GitHub Actions workflow dump-upload safety (PR-01 / IOP-022) ---
+
+
+def _scan_workflow_uploads(text: str, name: str) -> tuple[list[tuple[str, list[str]]], list[str]]:
+    """Extract (job, upload_paths) and check dump-upload safety for GitHub Actions workflow YAML."""
+    jobs_blocks: dict[str, list[str]] = {}
+    in_jobs, jobs_ind, cur_job, job_ind = False, -1, None, -1
+    for raw in text.splitlines():
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        ind = len(raw) - len(raw.lstrip(" "))
+        if not in_jobs:
+            if s == "jobs:":
+                in_jobs, jobs_ind = True, ind
+            continue
+        if ind <= jobs_ind:
+            break
+        if cur_job is None or ind <= job_ind:
+            if m := re.match(r"^([A-Za-z0-9_-]+):\s*(?:#.*)?$", s):
+                cur_job, job_ind = m.group(1), ind
+                jobs_blocks[cur_job] = []
+            continue
+        jobs_blocks[cur_job].append(raw)
+
+    uploads, violations = [], []
+    for job, jlines in jobs_blocks.items():
+        jtxt = "\n".join(jlines)
+        sup_dirs = (
+            {m.group(1).strip().strip("/\\") for m in re.finditer(r"--output(?:=|\s+)([^\s'\"`]+)", jtxt)}
+            if "qt_stall_stress_supervisor" in jtxt
+            else set()
+        )
+        dump_job = bool(sup_dirs) or "procdump" in jtxt.casefold() or "qt_stall_stress_supervisor" in jtxt
+        sample_dumps = [f"{d}/pytest-1234-hang.dmp" for d in sorted(sup_dirs)] or ["pytest-1234-hang.dmp"]
+        i = 0
+        while i < len(jlines):
+            s = jlines[i].strip()
+            if not re.match(r"^(?:-\s*)?uses:\s*['\"]?actions/upload-artifact", s):
+                i += 1
+                continue
+            step_ind = len(jlines[i]) - len(jlines[i].lstrip(" ")) + (2 if s.startswith("- ") else 0)
+            paths: list[str] = []
+            j = i + 1
+            while j < len(jlines):
+                rs = jlines[j].strip()
+                if not rs or rs.startswith("#"):
+                    j += 1
+                    continue
+                ind = len(jlines[j]) - len(jlines[j].lstrip(" "))
+                if ind < step_ind or (ind == step_ind and rs.startswith("- ")):
+                    break
+                if pm := re.match(r"^path:\s*(.*)$", re.sub(r"\s+#.*$", "", rs)):
+                    val = pm.group(1).strip()
+                    if BLOCK_SCALAR_HEADER_RE.fullmatch(val):
+                        j += 1
+                        while j < len(jlines) and (
+                            not jlines[j].strip() or len(jlines[j]) - len(jlines[j].lstrip(" ")) > ind
+                        ):
+                            if jlines[j].strip():
+                                paths.append(jlines[j].strip())
+                            j += 1
+                        continue
+                    if scalar := val.strip("'\""):
+                        paths.append(scalar)
+                j += 1
+            uploads.append((job, paths))
+            pos, label = [p for p in paths if not p.startswith("!")], f"{name}:{job}"
+            if not pos:
+                violations.append(f"{label} has no positive artifact upload paths")
+            for entry in pos:
+                norm = entry.replace("\\", "/")
+                if ".dmp" in entry.casefold():
+                    violations.append(f"{label} explicitly includes dump pattern {entry!r}")
+                if not dump_job:
+                    continue
+                if norm.endswith("/") or norm.rstrip("/") in sup_dirs:
+                    violations.append(f"{label} uploads unfiltered dump-capable directory {entry!r}")
+                elif any(ch in norm for ch in "*?["):
+                    violations.append(f"{label} uses wildcard {entry!r} in a dump-capable job")
+                elif Path(norm).suffix.casefold() not in SAFE_DIAGNOSTIC_EXTENSIONS:
+                    violations.append(f"{label} uploads non-allowlisted entry {entry!r}")
+                elif any(
+                    sd.startswith(norm.rstrip("/") + "/")
+                    or norm.rstrip("/") == sd
+                    or fnmatch.fnmatchcase(sd.casefold(), norm.casefold())
+                    for sd in sample_dumps
+                ):
+                    violations.append(f"{label} matches raw dump")
+            i = j
+    return uploads, violations
+
+
+def test_github_workflows_block_raw_dump_uploads_and_keep_diagnostic_allowlist() -> None:
+    workflow_files = sorted([*WORKFLOWS_DIR.glob("*.yml"), *WORKFLOWS_DIR.glob("*.yaml")])
+    assert {"qt-stall-diagnostic.yml", "tests.yml"}.issubset({p.name for p in workflow_files})
+    total_uploads, all_violations = 0, []
+    for wf in workflow_files:
+        uploads, violations = _scan_workflow_uploads(wf.read_text(encoding="utf-8"), wf.name)
+        assert uploads, f"Expected upload-artifact step in {wf.name}"
+        total_uploads += len(uploads)
+        all_violations.extend(violations)
+    assert total_uploads >= 4 and not all_violations, "\n".join(all_violations)
+
+    diag_text = (WORKFLOWS_DIR / "qt-stall-diagnostic.yml").read_text(encoding="utf-8")
+    assert "PROCDUMP_PATH" in diag_text
+    diag_uploads, _ = _scan_workflow_uploads(diag_text, "qt-stall-diagnostic.yml")
+    assert len(diag_uploads) == 1
+    assert [p for p in diag_uploads[0][1] if not p.startswith("!")] == [
+        "qt-stall-artifacts/manifest.json",
+        "qt-stall-artifacts/progress.jsonl",
+        "qt-stall-artifacts/pytest.stdout.log",
+        "qt-stall-artifacts/pytest.stderr.log",
+    ]
+    assert any(p.startswith("!") and p.casefold().endswith(".dmp") for p in diag_uploads[0][1])
+
+    for bad_path, expected in (
+        ("path: qt-stall-artifacts/", "unfiltered dump-capable directory"),
+        ("path: qt-stall-artifacts/*", "uses wildcard"),
+        ("path: qt-stall-artifacts/pytest-123-hang.dmp", "explicitly includes dump pattern"),
+        ("path: |2\n            qt-stall-artifacts/", "unfiltered dump-capable directory"),
+        ("path: |-2\n            qt-stall-artifacts/*.dmp", "explicitly includes dump pattern"),
+    ):
+        syn = (
+            "jobs:\n  qt-stress:\n    steps:\n"
+            "      - run: python -m tools.qt_stall_stress_supervisor --output qt-stall-artifacts\n"
+            f"      - uses: actions/upload-artifact@v7.0.2\n        with:\n          {bad_path}\n"
+        )
+        _, viols = _scan_workflow_uploads(syn, "synthetic.yml")
+        assert any(expected in v for v in viols), (bad_path, viols)

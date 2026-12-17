@@ -1,45 +1,26 @@
-"""Regression tests for CT400 laser power safety, locale-safe validators, and disable paths."""
+"""Regression tests for CT400 laser power safety, locale-safe validators, and disable paths (PR-02)."""
 
 from __future__ import annotations
 
 from types import SimpleNamespace
 
 import pytest
-from PySide6.QtCore import QLocale, QSettings
+from PySide6.QtCore import QLocale
 from PySide6.QtGui import QValidator
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QMessageBox
 
-from app_settings import AppSettings
 from config_model import AppConfig
 from hardware.alignment_worker import AlignmentSettings, AlignmentWorker, MappingSettings
-from hardware.ct400 import CT400
-from hardware.ct400_types import Enable, LaserInput, LaserSource
+from hardware.ct400_types import Enable, LaserInput
 from hardware.dummy_ct400 import DummyCT400
-from logic.laser_power import (
-    DEFAULT_MAX_LASER_POWER_MW,
-    DEFAULT_MIN_LASER_POWER_MW,
-    convert_display_power_text,
-    dbm_to_mw,
-    format_power_for_unit,
-    format_wavelength_nm,
-    laser_power_to_mw,
-    parse_laser_power_mw,
-    resolve_laser_source,
-    resolve_safe_disable_parameters,
-    validate_laser_power_mw,
-)
+from logic.laser_power import DEFAULT_MAX_LASER_POWER_MW, DEFAULT_MIN_LASER_POWER_MW, format_wavelength_nm
 from logic.scan_settings import ScanSettings
+from tests.qt_helpers import build_test_mainwindow, cleanup_module_widget
+from tools.qt_test_lifecycle import native_window_roots
 from ui.alignment_panel import AlignmentPanel
 from ui.camera_widgets import ParameterControl
-from ui.control_panel import (
-    CT400ConnectionWorker,
-    CT400ControlPanel,
-    HistogramControlPanel,
-    ScanWorker,
-)
-from ui.ct400_calibration_campaign import CT400SupervisedCampaignDialog
-from ui.main_window import MainWindow
+from ui.control_panel import CT400ConnectionWorker, CT400ControlPanel, HistogramControlPanel, ScanWorker
 
 
 class _RecordingCT400(DummyCT400):
@@ -64,262 +45,102 @@ def _shutdown_histogram_panel(qtbot, panel: HistogramControlPanel) -> None:
     qtbot.waitUntil(lambda: panel.shutdown_finished, timeout=3000)
 
 
-# ---------------------------------------------------------------------------
-# Pure-Python logic/laser_power.py tests
-# ---------------------------------------------------------------------------
-
-
-def test_laser_power_conversion_and_bounds():
-    assert parse_laser_power_mw("-10", "dBm") == pytest.approx(0.1)
-    assert parse_laser_power_mw("0", "dBm") == pytest.approx(1.0)
-    assert parse_laser_power_mw("10", "dBm") == pytest.approx(10.0)
-    assert parse_laser_power_mw("16.989", "dBm") <= DEFAULT_MAX_LASER_POWER_MW
-    assert parse_laser_power_mw("0.1", "mW") == pytest.approx(0.1)
-    assert parse_laser_power_mw("50.0", "mW") == pytest.approx(50.0)
-
-    for text, unit in (
-        ("50", "dBm"),
-        ("16.99", "dBm"),
-        ("-10.1", "dBm"),
-        ("5000", "dBm"),
-        ("0", "mW"),
-        ("-5.0", "mW"),
-        ("50.1", "mW"),
-        ("500", "mW"),
-        ("nan", "mW"),
-        ("inf", "dBm"),
-        ("-inf", "mW"),
-        ("1,5", "mW"),
-        ("1_0", "mW"),
-        ("1.0", "W"),
-        ("1.0", "dbm"),
-        ("", "mW"),
-    ):
-        with pytest.raises(ValueError):
-            parse_laser_power_mw(text, unit)
-
-    with pytest.raises(TypeError):
-        laser_power_to_mw(True, "mW")  # type: ignore[arg-type]
-
-
-def test_display_unit_conversion_preserves_power_and_bounds():
-    converted_20 = convert_display_power_text("20", "mW", "dBm")
-    assert converted_20 is not None
-    assert parse_laser_power_mw(converted_20, "dBm") == pytest.approx(20.0, rel=1e-3)
-    round_trip = convert_display_power_text(converted_20, "dBm", "mW")
-    assert round_trip is not None
-    assert parse_laser_power_mw(round_trip, "mW") == pytest.approx(20.0, rel=1e-3)
-
-    # Upper cap (50 mW) must never round above 50.0 mW in dBm display form.
-    converted_50 = convert_display_power_text("50", "mW", "dBm")
-    assert converted_50 is not None
-    assert parse_laser_power_mw(converted_50, "dBm") <= DEFAULT_MAX_LASER_POWER_MW
-    assert parse_laser_power_mw(converted_50, "dBm") == pytest.approx(50.0, rel=1e-3)
-
-    # Lower cap (-10 dBm = 0.1 mW) round-trips cleanly.
-    assert convert_display_power_text("0.1", "mW", "dBm") == "-10"
-    assert convert_display_power_text("-10", "dBm", "mW") == "0.1"
-    assert format_power_for_unit(1.0, "dBm") == "0"
-
-    # Negative mW must clear rather than becoming a valid negative dBm!
-    assert convert_display_power_text("-5.0", "mW", "dBm") == ""
-    # Below-min positive mW stays below-min in dBm rather than jumping into valid range.
-    below_min_dbm = convert_display_power_text("0.05", "mW", "dBm")
-    assert below_min_dbm is not None
-    with pytest.raises(ValueError):
-        parse_laser_power_mw(below_min_dbm, "dBm")
-
-
-def test_format_power_for_unit_narrow_bounds_and_high_decimals_terminate_within_cap():
-    # Narrow bounds (min_mw == max_mw == 50.0): upper safety cap <= max_mw must always win.
-    narrow = format_power_for_unit(50.0, "dBm", decimals=3, min_mw=50.0, max_mw=50.0)
-    assert narrow == "16.989"
-    assert dbm_to_mw(float(narrow)) <= 50.0
-
-    # High decimals (>= 17) where 10**-decimals < float ULP must terminate cleanly within cap.
-    for decimals in (17, 20, 25):
-        formatted = format_power_for_unit(0.101, "dBm", decimals=decimals, min_mw=0.1, max_mw=0.101)
-        assert dbm_to_mw(float(formatted)) <= 0.101
-        formatted_narrow = format_power_for_unit(0.101, "dBm", decimals=decimals, min_mw=0.101, max_mw=0.101)
-        assert dbm_to_mw(float(formatted_narrow)) <= 0.101
-
-
-def test_convert_display_power_text_never_promotes_out_of_range_values_into_valid_bounds(qtbot):
-    # Pure-Python outward rounding guarantees invalid inputs remain invalid in target unit.
-    low_to_dbm = convert_display_power_text("0.09999", "mW", "dBm")
-    assert low_to_dbm is not None
-    with pytest.raises(ValueError):
-        parse_laser_power_mw(low_to_dbm, "dBm")
-
-    high_to_mw = convert_display_power_text("16.98972", "dBm", "mW")
-    assert high_to_mw is not None
-    with pytest.raises(ValueError):
-        parse_laser_power_mw(high_to_mw, "mW")
-
-    high_mw_to_dbm = convert_display_power_text("50.0001", "mW", "dBm")
-    assert high_mw_to_dbm is not None
-    with pytest.raises(ValueError):
-        parse_laser_power_mw(high_mw_to_dbm, "dBm")
-
-    low_dbm_to_mw = convert_display_power_text("-10.0001", "dBm", "mW")
-    assert low_dbm_to_mw is not None
-    with pytest.raises(ValueError):
-        parse_laser_power_mw(low_dbm_to_mw, "mW")
-
-    # End-to-end GUI unit toggle also keeps out-of-range inputs unacceptable.
-    panel = CT400ControlPanel(ScanSettings(), None, AppConfig(instruments={"ct400_backend": "simulation"}))
-    qtbot.addWidget(panel)
-    panel.set_laser_power_input("0.09999", "mW")
-    assert panel.laser_power.hasAcceptableInput() is False
-    panel.power_unit.setCurrentText("dBm")
-    assert panel.laser_power.hasAcceptableInput() is False
-
-    panel.set_laser_power_input("16.98972", "dBm")
-    assert panel.laser_power.hasAcceptableInput() is False
-    panel.power_unit.setCurrentText("mW")
-    assert panel.laser_power.hasAcceptableInput() is False
-
-
-@pytest.mark.parametrize(
-    ("power_value", "power_unit"),
-    [
-        ("16.9897", "dBm"),
-        ("0.1234", "mW"),
-    ],
-)
-def test_high_precision_valid_config_defaults_load_with_acceptable_ui_validators(
-    qtbot, monkeypatch, tmp_path, power_value, power_unit
-):
-    cfg = AppConfig.from_ini_dict(
-        {
-            "Instruments": {"ct400_backend": "simulation"},
-            "ScanDefaults": {
-                "start_wavelength_nm": "1550.1234",
-                "end_wavelength_nm": "1560.5678",
-                "safe_parking_wavelength": "1550.1234",
-                "laser_power": power_value,
-                "power_unit": power_unit,
-            },
-            "HistogramDefaults": {
-                "wavelength_nm": "1550.1234",
-                "laser_power": power_value,
-                "power_unit": power_unit,
-            },
-        }
-    )
-
-    # Standalone panels load formatted defaults immediately with Acceptable validator state.
+@pytest.fixture(scope="module")
+def shared_safety_panels(qapp):
+    prev = native_window_roots(qapp)
+    cfg = AppConfig(instruments={"ct400_backend": "simulation"})
     scan_panel = CT400ControlPanel(ScanSettings(), None, cfg)
-    hist_panel = HistogramControlPanel(None, cfg)
     align_panel = AlignmentPanel(None, None, None, config=cfg)
-    qtbot.addWidget(scan_panel)
-    qtbot.addWidget(hist_panel)
-    qtbot.addWidget(align_panel)
     try:
-        assert scan_panel.initial_wl.hasAcceptableInput() is True
-        assert scan_panel.final_wl.hasAcceptableInput() is True
-        assert scan_panel.laser_power.hasAcceptableInput() is True
-        assert DEFAULT_MIN_LASER_POWER_MW <= scan_panel._get_laser_power_mw() <= DEFAULT_MAX_LASER_POWER_MW
-
-        assert hist_panel.wavelength_input.hasAcceptableInput() is True
-        assert hist_panel.laser_power.hasAcceptableInput() is True
-        assert DEFAULT_MIN_LASER_POWER_MW <= hist_panel._get_laser_power_mw() <= DEFAULT_MAX_LASER_POWER_MW
-
-        assert align_panel.wavelength_input.hasAcceptableInput() is True
-        assert align_panel.power_input.hasAcceptableInput() is True
-        assert DEFAULT_MIN_LASER_POWER_MW <= align_panel._get_laser_power_mw() <= DEFAULT_MAX_LASER_POWER_MW
-        assert align_panel._alignment_settings().laser_wavelength_nm == pytest.approx(1550.123)
+        yield scan_panel, align_panel
     finally:
-        _shutdown_histogram_panel(qtbot, hist_panel)
-
-    # MainWindow config loading also preserves Acceptable validator state across panels.
-    monkeypatch.setattr(MainWindow, "_begin_lazy_init", lambda _self: None)
-    settings = AppSettings(QSettings(str(tmp_path / "prefs.ini"), QSettings.Format.IniFormat))
-    window = MainWindow(cfg, settings=settings)
-    qtbot.addWidget(window)
-    try:
-        assert window.histogram_control.wavelength_input.hasAcceptableInput() is True
-        assert window.histogram_control.laser_power.hasAcceptableInput() is True
-        assert window.control_panel.initial_wl.hasAcceptableInput() is True
-        assert window.control_panel.final_wl.hasAcceptableInput() is True
-        assert window.control_panel.laser_power.hasAcceptableInput() is True
-        assert window.alignment_tab.wavelength_input.hasAcceptableInput() is True
-        assert window.alignment_tab.power_input.hasAcceptableInput() is True
-        assert format_wavelength_nm(1550.1234) == "1550.123"
-    finally:
-        window.close()
-        qtbot.waitUntil(lambda: window._shutdown_complete, timeout=3000)
+        cleanup_module_widget(scan_panel, qapp, prev)
+        cleanup_module_widget(align_panel, qapp, prev)
 
 
-def test_resolve_laser_source_fails_closed():
-    for member in LaserSource:
-        assert resolve_laser_source(member.name) is member
+def test_gui_unit_toggle_bounds_and_high_precision_config_defaults(qtbot, monkeypatch, tmp_path, shared_safety_panels):
+    scan_panel, _align = shared_safety_panels
+    # Out-of-range inputs stay unacceptable across unit toggle.
+    for val, src, dst in (("0.09999", "mW", "dBm"), ("16.98972", "dBm", "mW")):
+        scan_panel.set_laser_power_input(val, src)
+        assert scan_panel.laser_power.hasAcceptableInput() is False
+        scan_panel.power_unit.setCurrentText(dst)
+        assert scan_panel.laser_power.hasAcceptableInput() is False
 
-    for invalid in ("NON_EXISTENT_LASER", "LS_TunicsT100S_HP", "LS_Agilent ", ""):
-        with pytest.raises(ValueError, match="Unknown tunics_laser_type"):
-            resolve_laser_source(invalid)
+    # High-precision valid config defaults load Acceptable across standalone panels (both units) & MainWindow.
+    for idx, (power_value, power_unit) in enumerate((("16.9897", "dBm"), ("0.1234", "mW"))):
+        cfg = AppConfig.from_ini_dict(
+            {
+                "Instruments": {"ct400_backend": "simulation"},
+                "ScanDefaults": {
+                    "start_wavelength_nm": "1550.1234",
+                    "end_wavelength_nm": "1560.5678",
+                    "safe_parking_wavelength": "1550.1234",
+                    "laser_power": power_value,
+                    "power_unit": power_unit,
+                },
+                "HistogramDefaults": {
+                    "wavelength_nm": "1550.1234",
+                    "laser_power": power_value,
+                    "power_unit": power_unit,
+                },
+            }
+        )
+        sp = CT400ControlPanel(ScanSettings(), None, cfg)
+        hp = HistogramControlPanel(None, cfg)
+        ap = AlignmentPanel(None, None, None, config=cfg)
+        qtbot.addWidget(sp)
+        qtbot.addWidget(hp)
+        qtbot.addWidget(ap)
+        try:
+            assert (
+                sp.initial_wl.hasAcceptableInput()
+                and sp.final_wl.hasAcceptableInput()
+                and sp.laser_power.hasAcceptableInput()
+            )
+            assert DEFAULT_MIN_LASER_POWER_MW <= sp._get_laser_power_mw() <= DEFAULT_MAX_LASER_POWER_MW
+            assert hp.wavelength_input.hasAcceptableInput() and hp.laser_power.hasAcceptableInput()
+            assert DEFAULT_MIN_LASER_POWER_MW <= hp._get_laser_power_mw() <= DEFAULT_MAX_LASER_POWER_MW
+            assert ap.wavelength_input.hasAcceptableInput() and ap.power_input.hasAcceptableInput()
+            assert DEFAULT_MIN_LASER_POWER_MW <= ap._get_laser_power_mw() <= DEFAULT_MAX_LASER_POWER_MW
+            assert ap._alignment_settings().laser_wavelength_nm == pytest.approx(1550.123)
+        finally:
+            _shutdown_histogram_panel(qtbot, hp)
+
+        if idx == 0:
+            window = build_test_mainwindow(
+                qtbot,
+                monkeypatch,
+                config=cfg,
+                settings_path=tmp_path / "hp.ini",
+                stub_histogram=True,
+                stub_log_console=True,
+                stub_monitor_thread=True,
+            )
+            try:
+                assert (
+                    window.histogram_control.wavelength_input.hasAcceptableInput()
+                    and window.histogram_control.laser_power.hasAcceptableInput()
+                )
+                assert (
+                    window.control_panel.initial_wl.hasAcceptableInput()
+                    and window.control_panel.final_wl.hasAcceptableInput()
+                    and window.control_panel.laser_power.hasAcceptableInput()
+                )
+                assert (
+                    window.alignment_tab.wavelength_input.hasAcceptableInput()
+                    and window.alignment_tab.power_input.hasAcceptableInput()
+                )
+                assert format_wavelength_nm(1550.1234) == "1550.123"
+            finally:
+                window.close()
+                qtbot.waitUntil(lambda w=window: w._shutdown_complete, timeout=3000)
 
 
-def test_resolve_safe_disable_parameters_converts_dbm_and_uses_parking_wl():
-    cfg = AppConfig.from_ini_dict(
-        {
-            "ScanDefaults": {
-                "min_wavelength_nm": "1260.0",
-                "max_wavelength_nm": "1360.0",
-                "start_wavelength_nm": "1280.0",
-                "end_wavelength_nm": "1320.0",
-                "safe_parking_wavelength": "1310.0",
-                "laser_power": "-10.0",
-                "power_unit": "dBm",
-            },
-            "HistogramDefaults": {"wavelength_nm": "1310.0"},
-        }
-    )
-    params = resolve_safe_disable_parameters(cfg.scan_defaults)
-    assert params.wavelength_nm == 1310.0
-    assert params.power_mw == pytest.approx(0.1)
-
-
-def test_resolve_safe_disable_parameters_without_config_bounds_active_wavelength():
-    # In-band active wavelength is preserved when no explicit ScanDefaults config is provided.
-    in_band = resolve_safe_disable_parameters(None, active_wavelength_nm=1530.0)
-    assert in_band.wavelength_nm == 1530.0
-    assert in_band.power_mw == pytest.approx(1.0)
-
-    # None, out-of-band, non-finite, negative, or bool values fall back safely to 1550.0 nm.
-    for bad_wl in (None, 1700.0, 999999.0, float("nan"), float("inf"), -50.0, 0.0, True):
-        fallback = resolve_safe_disable_parameters(None, active_wavelength_nm=bad_wl)  # type: ignore[arg-type]
-        assert fallback.wavelength_nm == 1550.0
-        assert fallback.power_mw == pytest.approx(1.0)
-
-
-def test_alignment_worker_without_config_never_sends_out_of_band_wavelength_on_disable():
-    spy = _RecordingCT400()
-    fake_piezo = SimpleNamespace(get_voltage=lambda _axis: 5.0)
-    worker = AlignmentWorker(spy, fake_piezo, fake_piezo, config=None)  # type: ignore[arg-type]
-    finished_statuses = []
-    worker.alignment_finished.connect(lambda status, *_rest: finished_statuses.append(status))
-    worker.begin_operation()
-
-    bad_settings = AlignmentSettings(999999.0, 1.0, "mW", 1, 1, 100.0, 1, "butt")
-    worker.run_alignment(bad_settings)
-
-    assert len(finished_statuses) == 1
-    assert finished_statuses[0].startswith("Error:")
-    assert not any(call[1] is Enable.ENABLE for call in spy.recorded_cmd_lasers)
-    disable_calls = [call for call in spy.recorded_cmd_lasers if call[1] is Enable.DISABLE]
-    assert disable_calls == [(LaserInput.LI_1, Enable.DISABLE, 1550.0, pytest.approx(1.0))]
-    worker.deleteLater()
-
-
-# ---------------------------------------------------------------------------
-# Qt GUI: unit toggle, negative dBm, bounds rejection, and locale safety
-# ---------------------------------------------------------------------------
-
-
-def test_control_and_monitor_panels_allow_negative_dbm_and_convert_on_unit_toggle(qtbot, monkeypatch):
-    monkeypatch.setattr(QMessageBox, "critical", lambda *_a, **_kw: QMessageBox.StandardButton.Ok)
-    monkeypatch.setattr(QMessageBox, "warning", lambda *_a, **_kw: QMessageBox.StandardButton.Ok)
+def test_panels_negative_dbm_unit_toggle_and_hazardous_input_rejection(qtbot, monkeypatch, shared_safety_panels):
+    dialogs: list[object] = []
+    monkeypatch.setattr(QMessageBox, "critical", lambda *a: dialogs.append(a) or QMessageBox.StandardButton.Ok)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a: dialogs.append(a) or QMessageBox.StandardButton.Ok)
 
     cfg = AppConfig.from_ini_dict(
         {
@@ -329,169 +150,105 @@ def test_control_and_monitor_panels_allow_negative_dbm_and_convert_on_unit_toggl
         }
     )
     spy = _RecordingCT400()
-    scan_panel = CT400ControlPanel(ScanSettings(), spy, cfg)
-    hist_panel = HistogramControlPanel(spy, cfg)
-    qtbot.addWidget(scan_panel)
-    qtbot.addWidget(hist_panel)
+    sp = CT400ControlPanel(ScanSettings(), spy, cfg)
+    hp = HistogramControlPanel(spy, cfg)
+    ap = AlignmentPanel(None, None, None, config=cfg)
+    qtbot.addWidget(sp)
+    qtbot.addWidget(hp)
+    qtbot.addWidget(ap)
 
     try:
-        # Initial validator bounds match initial dBm config immediately.
-        assert scan_panel.power_unit.currentText() == "dBm"
-        assert hist_panel.power_unit.currentText() == "dBm"
-        assert scan_panel.laser_power.validator().bottom() == pytest.approx(-10.0)
-        assert hist_panel.laser_power.validator().bottom() == pytest.approx(-10.0)
-
-        # Typing "-10" in dBm mode yields -10 dBm = 0.1 mW (never +10 dBm = 10 mW!).
-        hist_panel.laser_power.clear()
-        QTest.keyClicks(hist_panel.laser_power, "-10")
-        hist_panel.wavelength_input.setText("1550.0")
-        assert hist_panel.laser_power.text() == "-10"
-        assert hist_panel.laser_power.hasAcceptableInput() is True
-        assert hist_panel._get_laser_power_mw() == pytest.approx(0.1)
-        assert hist_panel._apply_monitoring_settings() is True
+        # Initial dBm bounds & typing "-10" in dBm yields 0.1 mW (never 10 mW).
+        assert sp.power_unit.currentText() == hp.power_unit.currentText() == ap.power_unit_combo.currentText() == "dBm"
+        assert sp.laser_power.validator().bottom() == pytest.approx(-10.0)
+        assert hp.laser_power.validator().bottom() == pytest.approx(-10.0)
+        hp.laser_power.clear()
+        QTest.keyClicks(hp.laser_power, "-10")
+        hp.wavelength_input.setText("1550.0")
+        assert hp.laser_power.text() == "-10" and hp.laser_power.hasAcceptableInput()
+        assert hp._get_laser_power_mw() == pytest.approx(0.1) and hp._apply_monitoring_settings() is True
         assert spy.recorded_cmd_lasers[-1][3] == pytest.approx(0.1)
 
-        # Toggling 20 mW <-> dBm preserves physical power (~20 mW, never 100 mW).
-        scan_panel.power_unit.setCurrentText("mW")
-        scan_panel.laser_power.setText("20")
-        mw_before = scan_panel._get_laser_power_mw()
-        scan_panel.power_unit.setCurrentText("dBm")
-        mw_after = scan_panel._get_laser_power_mw()
-        assert mw_before == pytest.approx(20.0)
-        assert mw_after == pytest.approx(20.0, rel=1e-3)
-        assert scan_panel.laser_power.hasAcceptableInput() is True
+        # Unit toggle 20 mW -> dBm & 50 mW -> dBm preserves physical power & stays <= cap.
+        for panel_obj, unit_box, edit in (
+            (sp, sp.power_unit, sp.laser_power),
+            (ap, ap.power_unit_combo, ap.power_input),
+        ):
+            unit_box.setCurrentText("mW")
+            edit.setText("20")
+            unit_box.setCurrentText("dBm")
+            assert panel_obj._get_laser_power_mw() == pytest.approx(20.0, rel=1e-3)
+        sp.power_unit.setCurrentText("mW")
+        sp.laser_power.setText("50")
+        sp.power_unit.setCurrentText("dBm")
+        assert sp.laser_power.hasAcceptableInput() and sp._get_laser_power_mw() <= DEFAULT_MAX_LASER_POWER_MW
 
-        # Toggling 50 mW -> dBm stays <= 50 mW and remains Acceptable.
-        scan_panel.power_unit.setCurrentText("mW")
-        scan_panel.laser_power.setText("50")
-        scan_panel.power_unit.setCurrentText("dBm")
-        assert scan_panel.laser_power.hasAcceptableInput() is True
-        assert scan_panel._get_laser_power_mw() <= DEFAULT_MAX_LASER_POWER_MW
-    finally:
-        _shutdown_histogram_panel(qtbot, hist_panel)
+        # Scan panel rejects hazardous & non-finite inputs.
+        spy.recorded_cmd_lasers.clear()
+        for sw, ew, p_txt, p_unit in (
+            ("nan", "1560.0", "1.0", "mW"),
+            ("1550.0", "nan", "1.0", "mW"),
+            ("1700", "1710", "1.0", "mW"),
+            ("15", "1560.0", "1.0", "mW"),
+            ("1560.0", "1550.0", "1.0", "mW"),
+            ("1550.0", "1560.0", "-5.0", "mW"),
+            ("1550.0", "1560.0", "50", "dBm"),
+            ("1550.0", "1560.0", "500", "mW"),
+            ("1550.0", "1560.0", "nan", "mW"),
+            ("1550.0", "1560.0", "1,5", "mW"),
+        ):
+            dialogs.clear()
+            sp.initial_wl.setText(sw)
+            sp.final_wl.setText(ew)
+            sp.resolution.setText("10")
+            sp.motor_speed.setText("10")
+            sp.set_laser_power_input(p_txt, p_unit)
+            sp._start_scan()
+            assert (
+                not sp.scanning
+                and sp.scan_thread is None
+                and spy.recorded_set_scans == []
+                and spy.recorded_cmd_lasers == []
+                and dialogs
+            )
 
+        # Monitor panel rejects hazardous & non-finite inputs.
+        for wl, p_txt, p_unit in (
+            ("1550.0", "50", "dBm"),
+            ("1550.0", "60", "mW"),
+            ("1550.0", "500", "mW"),
+            ("1550.0", "-5.0", "mW"),
+            ("1550.0", "nan", "mW"),
+            ("1550.0", "1,5", "mW"),
+            ("1700", "1.0", "mW"),
+            ("15", "1.0", "mW"),
+            ("nan", "1.0", "mW"),
+        ):
+            dialogs.clear()
+            hp.wavelength_input.setText(wl)
+            hp.set_laser_power_input(p_txt, p_unit)
+            assert hp._apply_monitoring_settings() is False and spy.recorded_cmd_lasers == [] and dialogs
 
-@pytest.mark.parametrize(
-    ("start_wl", "end_wl", "power_text", "power_unit"),
-    [
-        ("nan", "1560.0", "1.0", "mW"),
-        ("1550.0", "nan", "1.0", "mW"),
-        ("1700", "1710", "1.0", "mW"),
-        ("15", "1560.0", "1.0", "mW"),
-        ("1560.0", "1550.0", "1.0", "mW"),
-        ("1550.0", "1560.0", "-5.0", "mW"),
-        ("1550.0", "1560.0", "50", "dBm"),
-        ("1550.0", "1560.0", "500", "mW"),
-        ("1550.0", "1560.0", "nan", "mW"),
-        ("1550.0", "1560.0", "1,5", "mW"),
-    ],
-)
-def test_scan_panel_rejects_hazardous_and_non_finite_inputs(
-    qtbot, monkeypatch, start_wl, end_wl, power_text, power_unit
-):
-    dialogs = []
-    monkeypatch.setattr(QMessageBox, "critical", lambda *a: dialogs.append(a))
-    spy = _RecordingCT400()
-    panel = CT400ControlPanel(ScanSettings(), spy, AppConfig(instruments={"ct400_backend": "simulation"}))
-    qtbot.addWidget(panel)
+        # Alignment panel negative dBm, settings rejection, toggle_mapping rejection & worker _prepare_laser/_shutdown_laser.
+        ap.set_hardware_ready(True)
+        ap.power_unit_combo.setCurrentText("dBm")
+        ap.power_input.clear()
+        QTest.keyClicks(ap.power_input, "-10")
+        ap.wavelength_input.setText("1550.0")
+        assert ap._get_laser_power_mw() == pytest.approx(0.1) and ap._alignment_settings().power_unit == "dBm"
+        ap.wavelength_input.setText("1700")
+        with pytest.raises(ValueError):
+            ap._alignment_settings()
+        ap.wavelength_input.setText("1550.0")
+        ap.set_laser_power_input("50", "dBm")
+        with pytest.raises(ValueError):
+            ap._alignment_settings()
 
-    panel.initial_wl.setText(start_wl)
-    panel.final_wl.setText(end_wl)
-    panel.resolution.setText("10")
-    panel.motor_speed.setText("10")
-    panel.set_laser_power_input(power_text, power_unit)
-
-    panel._start_scan()
-
-    assert panel.scanning is False
-    assert panel.scan_thread is None
-    assert spy.recorded_set_scans == []
-    assert spy.recorded_cmd_lasers == []
-    assert dialogs
-
-
-@pytest.mark.parametrize(
-    ("wavelength", "power_text", "power_unit"),
-    [
-        ("1550.0", "50", "dBm"),
-        ("1550.0", "60", "mW"),
-        ("1550.0", "500", "mW"),
-        ("1550.0", "-5.0", "mW"),
-        ("1550.0", "nan", "mW"),
-        ("1550.0", "1,5", "mW"),
-        ("1700", "1.0", "mW"),
-        ("15", "1.0", "mW"),
-        ("nan", "1.0", "mW"),
-    ],
-)
-def test_monitor_panel_rejects_hazardous_and_non_finite_inputs(qtbot, monkeypatch, wavelength, power_text, power_unit):
-    dialogs = []
-    monkeypatch.setattr(QMessageBox, "critical", lambda *a: dialogs.append(a))
-    spy = _RecordingCT400()
-    panel = HistogramControlPanel(spy, AppConfig(instruments={"ct400_backend": "simulation"}))
-    qtbot.addWidget(panel)
-
-    try:
-        panel.wavelength_input.setText(wavelength)
-        panel.set_laser_power_input(power_text, power_unit)
-        assert panel._apply_monitoring_settings() is False
-        assert spy.recorded_cmd_lasers == []
-        assert dialogs
-    finally:
-        _shutdown_histogram_panel(qtbot, panel)
-
-
-def test_alignment_panel_and_worker_enforce_bounds_negative_dbm_and_unit_toggle(qtbot):
-    cfg = AppConfig.from_ini_dict(
-        {
-            "Instruments": {"ct400_backend": "simulation"},
-            "ScanDefaults": {
-                "laser_power": "-10.0",
-                "power_unit": "dBm",
-                "safe_parking_wavelength": "1530.0",
-            },
-        }
-    )
-    panel = AlignmentPanel(None, None, None, config=cfg)
-    qtbot.addWidget(panel)
-    panel.set_hardware_ready(True)
-
-    # Initial dBm unit accepts "-10" cleanly as -10 dBm = 0.1 mW.
-    assert panel.power_unit_combo.currentText() == "dBm"
-    panel.power_input.clear()
-    QTest.keyClicks(panel.power_input, "-10")
-    panel.wavelength_input.setText("1550.0")
-    assert panel.power_input.text() == "-10"
-    assert panel._get_laser_power_mw() == pytest.approx(0.1)
-    settings = panel._alignment_settings()
-    assert settings.laser_power == pytest.approx(-10.0)
-    assert settings.power_unit == "dBm"
-
-    # Switching 20 mW -> dBm preserves physical power (~20 mW).
-    panel.power_unit_combo.setCurrentText("mW")
-    panel.power_input.setText("20")
-    panel.power_unit_combo.setCurrentText("dBm")
-    assert panel._get_laser_power_mw() == pytest.approx(20.0, rel=1e-3)
-
-    # Out-of-range Intermediate inputs are rejected by _alignment_settings().
-    panel.wavelength_input.setText("1700")
-    with pytest.raises(ValueError):
-        panel._alignment_settings()
-
-    panel.wavelength_input.setText("1550.0")
-    panel.set_laser_power_input("50", "dBm")
-    with pytest.raises(ValueError):
-        panel._alignment_settings()
-
-    # toggle_mapping() also blocks invalid wavelength/power inputs before emitting.
-    mapping_requests = []
-    panel.start_mapping_requested.connect(mapping_requests.append)
-    panel._can_start_operation = lambda: True  # type: ignore[method-assign]
-    warnings_shown = []
-    orig_critical = QMessageBox.critical
-    QMessageBox.critical = staticmethod(lambda *a: warnings_shown.append(a))  # type: ignore[assignment]
-    try:
-        for bad_wl, bad_power, bad_unit in (
+        map_reqs: list[object] = []
+        ap.start_mapping_requested.connect(map_reqs.append)
+        ap._can_start_operation = lambda: True  # type: ignore[method-assign]
+        dialogs.clear()
+        for bad_wl, bad_p, bad_u in (
             ("1700", "1.0", "mW"),
             ("nan", "1.0", "mW"),
             ("1550.0", "50", "dBm"),
@@ -499,35 +256,29 @@ def test_alignment_panel_and_worker_enforce_bounds_negative_dbm_and_unit_toggle(
             ("1550.0", "nan", "mW"),
             ("1550.0", "1,5", "mW"),
         ):
-            panel.wavelength_input.setText(bad_wl)
-            panel.set_laser_power_input(bad_power, bad_unit)
-            panel.map_button.setChecked(True)
-            panel.toggle_mapping(True)
-            assert panel.map_button.isChecked() is False
+            ap.wavelength_input.setText(bad_wl)
+            ap.set_laser_power_input(bad_p, bad_u)
+            ap.map_button.setChecked(True)
+            ap.toggle_mapping(True)
+            assert not ap.map_button.isChecked()
+        assert map_reqs == [] and len(dialogs) == 6
+
+        worker = AlignmentWorker(spy, None, None, config=cfg)  # type: ignore[arg-type]
+        for bad_s in (
+            AlignmentSettings(1550.0, 50.0, "dBm", 1, 1, 100.0, 1, "butt"),
+            AlignmentSettings(1700.0, 1.0, "mW", 1, 1, 100.0, 1, "butt"),
+            AlignmentSettings(float("nan"), 1.0, "mW", 1, 1, 100.0, 1, "butt"),
+            AlignmentSettings(1550.0, -5.0, "mW", 1, 1, 100.0, 1, "butt"),
+            MappingSettings(1550.0, 1.0, "W", 1, -100, 100, 50, -100, 100, 50, 1, "left"),
+        ):
+            with pytest.raises(ValueError):
+                worker._prepare_laser(bad_s)
+        assert spy.recorded_cmd_lasers == []
+        worker._shutdown_laser(AlignmentSettings(1565.0, 20.0, "mW", 2, 1, 100.0, 1, "butt"))
+        assert spy.recorded_cmd_lasers == [(LaserInput.LI_2, Enable.DISABLE, 1530.0, pytest.approx(0.1))]
+        worker.deleteLater()
     finally:
-        QMessageBox.critical = orig_critical  # type: ignore[assignment]
-    assert mapping_requests == []
-    assert len(warnings_shown) == 6
-
-    # AlignmentWorker._prepare_laser independently blocks hazardous settings.
-    spy = _RecordingCT400()
-    worker = AlignmentWorker(spy, None, None, config=cfg)  # type: ignore[arg-type]
-    for bad_settings in (
-        AlignmentSettings(1550.0, 50.0, "dBm", 1, 1, 100.0, 1, "butt"),
-        AlignmentSettings(1700.0, 1.0, "mW", 1, 1, 100.0, 1, "butt"),
-        AlignmentSettings(float("nan"), 1.0, "mW", 1, 1, 100.0, 1, "butt"),
-        AlignmentSettings(1550.0, -5.0, "mW", 1, 1, 100.0, 1, "butt"),
-        MappingSettings(1550.0, 1.0, "W", 1, -100, 100, 50, -100, 100, 50, 1, "left"),
-    ):
-        with pytest.raises(ValueError):
-            worker._prepare_laser(bad_settings)
-    assert spy.recorded_cmd_lasers == []
-
-    # AlignmentWorker._shutdown_laser uses safe_parking_wavelength & converted mW power.
-    valid_high = AlignmentSettings(1565.0, 20.0, "mW", 2, 1, 100.0, 1, "butt")
-    worker._shutdown_laser(valid_high)
-    assert spy.recorded_cmd_lasers == [(LaserInput.LI_2, Enable.DISABLE, 1530.0, pytest.approx(0.1))]
-    worker.deleteLater()
+        _shutdown_histogram_panel(qtbot, hp)
 
 
 def test_c_locale_enforced_under_italian_default_locale_across_all_panels(qtbot):
@@ -535,52 +286,39 @@ def test_c_locale_enforced_under_italian_default_locale_across_all_panels(qtbot)
     QLocale.setDefault(QLocale(QLocale.Language.Italian, QLocale.Country.Italy))
     try:
         cfg = AppConfig(instruments={"ct400_backend": "simulation"})
-        scan_panel = CT400ControlPanel(ScanSettings(), None, cfg)
-        hist_panel = HistogramControlPanel(None, cfg)
-        align_panel = AlignmentPanel(None, None, None, config=cfg)
+        sp = CT400ControlPanel(ScanSettings(), None, cfg)
+        hp = HistogramControlPanel(None, cfg)
+        ap = AlignmentPanel(None, None, None, config=cfg)
         cam_param = ParameterControl("Exposure", 0.0, 100.0, 10.0, decimals=2)
-        qtbot.addWidget(scan_panel)
-        qtbot.addWidget(hist_panel)
-        qtbot.addWidget(align_panel)
-        qtbot.addWidget(cam_param)
-
+        for w in (sp, hp, ap, cam_param):
+            qtbot.addWidget(w)
         try:
-            float_fields = (
-                (scan_panel.laser_power, "1.5", "1,5"),
-                (scan_panel.initial_wl, "1550.5", "1550,5"),
-                (scan_panel.final_wl, "1555.5", "1555,5"),
-                (hist_panel.laser_power, "1.5", "1,5"),
-                (hist_panel.wavelength_input, "1550.5", "1550,5"),
-                (align_panel.power_input, "1.5", "1,5"),
-                (align_panel.wavelength_input, "1550.5", "1550,5"),
+            for field, valid_dot, invalid_comma in (
+                (sp.laser_power, "1.5", "1,5"),
+                (sp.initial_wl, "1550.5", "1550,5"),
+                (sp.final_wl, "1555.5", "1555,5"),
+                (hp.laser_power, "1.5", "1,5"),
+                (hp.wavelength_input, "1550.5", "1550,5"),
+                (ap.power_input, "1.5", "1,5"),
+                (ap.wavelength_input, "1550.5", "1550,5"),
                 (cam_param.edit, "12.5", "12,5"),
-            )
-            for field, valid_dot, invalid_comma in float_fields:
+            ):
                 validator = field.validator()
-                assert validator is not None
-                assert validator.locale().decimalPoint() == "."
+                assert validator is not None and validator.locale().decimalPoint() == "."
                 assert validator.validate(valid_dot, len(valid_dot))[0] == QValidator.State.Acceptable
                 assert validator.validate(invalid_comma, len(invalid_comma))[0] == QValidator.State.Invalid
 
-            # ParameterControl reverts cleanly on comma or NaN text.
-            cam_param.edit.setText("12,5")
-            cam_param._handle_edit_change()
-            assert cam_param.value() == pytest.approx(10.0)
-            cam_param.edit.setText("nan")
-            cam_param._handle_edit_change()
-            assert cam_param.value() == pytest.approx(10.0)
+            for bad_txt in ("12,5", "nan"):
+                cam_param.edit.setText(bad_txt)
+                cam_param._handle_edit_change()
+                assert cam_param.value() == pytest.approx(10.0)
         finally:
-            _shutdown_histogram_panel(qtbot, hist_panel)
+            _shutdown_histogram_panel(qtbot, hp)
     finally:
         QLocale.setDefault(previous_locale)
 
 
-# ---------------------------------------------------------------------------
-# Disable-path parity & fail-closed laser source resolution
-# ---------------------------------------------------------------------------
-
-
-def test_disable_paths_convert_dbm_and_honor_safe_parking_wavelength(qtbot, monkeypatch, tmp_path):
+def test_disable_paths_and_connection_worker_fail_closed(qtbot, monkeypatch, tmp_path):
     cfg = AppConfig.from_ini_dict(
         {
             "Instruments": {"ct400_backend": "simulation"},
@@ -599,65 +337,84 @@ def test_disable_paths_convert_dbm_and_honor_safe_parking_wavelength(qtbot, monk
         }
     )
 
-    # 1. CT400ConnectionWorker disconnect
-    conn_calls = []
-    conn_dev = SimpleNamespace(cmd_laser=lambda **kwargs: conn_calls.append(kwargs))
-    conn_worker = CT400ConnectionWorker(conn_dev, cfg, connect=False, laser_input=LaserInput.LI_2)  # type: ignore[arg-type]
-    conn_worker.run()
+    # 1. AlignmentWorker without config never sends out-of-band wavelength on disable.
+    spy_nc = _RecordingCT400()
+    fake_p = SimpleNamespace(get_voltage=lambda _ax: 5.0)
+    w_nc = AlignmentWorker(spy_nc, fake_p, fake_p, config=None)  # type: ignore[arg-type]
+    statuses: list[str] = []
+    w_nc.alignment_finished.connect(lambda st, *_r: statuses.append(st))
+    w_nc.begin_operation()
+    w_nc.run_alignment(AlignmentSettings(999999.0, 1.0, "mW", 1, 1, 100.0, 1, "butt"))
+    assert len(statuses) == 1 and statuses[0].startswith("Error:")
+    assert not any(c[1] is Enable.ENABLE for c in spy_nc.recorded_cmd_lasers)
+    assert [c for c in spy_nc.recorded_cmd_lasers if c[1] is Enable.DISABLE] == [
+        (LaserInput.LI_1, Enable.DISABLE, 1550.0, pytest.approx(1.0))
+    ]
+    w_nc.deleteLater()
+
+    # 2. CT400ConnectionWorker disconnect & fail-closed on unknown tunics_laser_type.
+    conn_calls: list[dict] = []
+    CT400ConnectionWorker(
+        SimpleNamespace(cmd_laser=lambda **kw: conn_calls.append(kw)), cfg, connect=False, laser_input=LaserInput.LI_2
+    ).run()  # type: ignore[arg-type]
     assert conn_calls == [
-        {
-            "laser_input": LaserInput.LI_2,
-            "enable": Enable.DISABLE,
-            "wavelength": 1530.0,
-            "power": pytest.approx(0.1),
-        }
+        {"laser_input": LaserInput.LI_2, "enable": Enable.DISABLE, "wavelength": 1530.0, "power": pytest.approx(0.1)}
     ]
 
-    # 2. CT400ControlPanel -> ScanWorker disable path
+    bad_cfg = AppConfig.from_ini_dict({"Instruments": {"ct400_backend": "simulation"}})
+    bad_cfg.instruments.tunics_laser_type = "LS_TunicsT100S_HP"
+    set_calls, fail_msgs = [], []
+    bad_cw = CT400ConnectionWorker(
+        SimpleNamespace(set_laser=lambda **kw: set_calls.append(kw)), bad_cfg, connect=True, laser_input=LaserInput.LI_1
+    )  # type: ignore[arg-type]
+    bad_cw.signals.connection_failed.connect(lambda msg, _t, _d: fail_msgs.append(msg))
+    bad_cw.run()
+    assert set_calls == [] and len(fail_msgs) == 1 and "Unknown tunics_laser_type" in fail_msgs[0]
+
+    # 3. ScanWorker, HistogramControlPanel, and MainWindow disable paths & non-double-conversion of dBm defaults.
     spy = _RecordingCT400()
-    scan_panel = CT400ControlPanel(ScanSettings(), spy, cfg)
-    qtbot.addWidget(scan_panel)
-    scan_panel.initial_wl.setText("1550.0")
-    scan_panel.final_wl.setText("1551.0")
-    scan_panel.resolution.setText("100")
-    scan_panel.motor_speed.setText("10")
-    scan_panel.set_laser_power_input("-10", "dBm")
-    scan_panel._start_scan()
-    qtbot.waitUntil(lambda: not scan_panel.scanning and scan_panel.scan_thread is None, timeout=3000)
-    disable_calls = [call for call in spy.recorded_cmd_lasers if call[1] is Enable.DISABLE]
-    assert len(disable_calls) == 2
-    assert all(wl == 1530.0 and power == pytest.approx(0.1) for _inp, _en, wl, power in disable_calls)
-
-    # Direct ScanWorker construction also rejects invalid raw negative disable_power.
-    with pytest.raises(ValueError):
-        ScanWorker(spy, 1550.0, 1551.0, 10, 1.0, LaserInput.LI_1, disable_wl=1530.0, disable_power=-10.0)
-
-    # 3. HistogramControlPanel._perform_laser_disable
-    spy2 = _RecordingCT400()
-    hist_panel = HistogramControlPanel(spy2, cfg)
-    qtbot.addWidget(hist_panel)
+    window = build_test_mainwindow(
+        qtbot,
+        monkeypatch,
+        config=cfg,
+        settings_path=tmp_path / "dis.ini",
+        stub_histogram=True,
+        stub_log_console=True,
+        stub_monitor_thread=True,
+    )
     try:
-        assert hist_panel._perform_laser_disable() is True
+        assert (
+            window.histogram_control.power_unit.currentText() == "dBm"
+            and window.histogram_control.laser_power.text() == "-10"
+            and window.histogram_control.laser_power.hasAcceptableInput()
+        )
+        assert (
+            window.control_panel.power_unit.currentText() == "dBm"
+            and window.control_panel.laser_power.text() == "-10"
+            and window.control_panel.laser_power.hasAcceptableInput()
+        )
+
+        sp = window.control_panel
+        sp.set_instrument(spy, simulated=True)
+        sp.initial_wl.setText("1550.0")
+        sp.final_wl.setText("1551.0")
+        sp.resolution.setText("100")
+        sp.motor_speed.setText("10")
+        sp.set_laser_power_input("-10", "dBm")
+        sp._start_scan()
+        qtbot.waitUntil(lambda: not sp.scanning and sp.scan_thread is None, timeout=3000)
+        disables = [c for c in spy.recorded_cmd_lasers if c[1] is Enable.DISABLE]
+        assert len(disables) == 2 and all(wl == 1530.0 and p == pytest.approx(0.1) for _i, _e, wl, p in disables)
+        with pytest.raises(ValueError):
+            ScanWorker(spy, 1550.0, 1551.0, 10, 1.0, LaserInput.LI_1, disable_wl=1530.0, disable_power=-10.0)
+
+        spy2 = _RecordingCT400()
+        window.histogram_control.set_instrument(spy2, simulated=True)
+        assert window.histogram_control._perform_laser_disable() is True
         assert spy2.recorded_cmd_lasers[-1] == (LaserInput.LI_2, Enable.DISABLE, 1530.0, pytest.approx(0.1))
-    finally:
-        _shutdown_histogram_panel(qtbot, hist_panel)
 
-    # 4. MainWindow._disable_configured_ct400_input_for_shutdown and config loading
-    monkeypatch.setattr(MainWindow, "_begin_lazy_init", lambda _self: None)
-    settings = AppSettings(QSettings(str(tmp_path / "prefs.ini"), QSettings.Format.IniFormat))
-    window = MainWindow(cfg, settings=settings)
-    qtbot.addWidget(window)
-    try:
-        # Config defaults loaded in dBm must NOT be double-converted.
-        assert window.histogram_control.power_unit.currentText() == "dBm"
-        assert window.histogram_control.laser_power.text() == "-10"
-        assert window.histogram_control.laser_power.hasAcceptableInput() is True
-        assert window.control_panel.power_unit.currentText() == "dBm"
-        assert window.control_panel.laser_power.text() == "-10"
-        assert window.control_panel.laser_power.hasAcceptableInput() is True
-
-        shutdown_calls = []
-        window.ct400_device = SimpleNamespace(cmd_laser=lambda **kwargs: shutdown_calls.append(kwargs))  # type: ignore[assignment]
+        shutdown_calls: list[dict] = []
+        window.ct400_device = SimpleNamespace(cmd_laser=lambda **kw: shutdown_calls.append(kw))  # type: ignore[assignment]
         window._ct400_cleanup_laser_input = LaserInput.LI_2
         assert window._disable_configured_ct400_input_for_shutdown() is True
         assert shutdown_calls == [
@@ -671,83 +428,5 @@ def test_disable_paths_convert_dbm_and_honor_safe_parking_wavelength(qtbot, monk
     finally:
         window.ct400_device = None
         window._ct400_cleanup_laser_input = None
-        window.close()
-        qtbot.waitUntil(lambda: window._shutdown_complete, timeout=3000)
-
-
-def test_connection_worker_fails_closed_on_unknown_tunics_laser_type():
-    cfg = AppConfig.from_ini_dict({"Instruments": {"ct400_backend": "simulation"}})
-    # Simulate an unvalidated/mutated in-memory config value reaching the worker.
-    cfg.instruments.tunics_laser_type = "LS_TunicsT100S_HP"
-    set_laser_calls = []
-    failed_messages = []
-    device = SimpleNamespace(set_laser=lambda **kwargs: set_laser_calls.append(kwargs))
-    worker = CT400ConnectionWorker(device, cfg, connect=True, laser_input=LaserInput.LI_1)  # type: ignore[arg-type]
-    worker.signals.connection_failed.connect(lambda msg, _tok, _dev: failed_messages.append(msg))
-
-    worker.run()
-
-    assert set_laser_calls == []
-    assert len(failed_messages) == 1
-    assert "Unknown tunics_laser_type" in failed_messages[0]
-
-
-def test_supervised_campaign_preflight_enforces_power_cap_and_restores_dbm_without_conversion(
-    qtbot, monkeypatch, tmp_path
-):
-    monkeypatch.setattr(MainWindow, "_begin_lazy_init", lambda _self: None)
-    cfg = AppConfig.from_ini_dict({"Instruments": {"ct400_backend": "simulation"}})
-    cfg.scan_defaults.min_wavelength_nm = 1530.0
-    cfg.scan_defaults.max_wavelength_nm = 1565.0
-    cfg.scan_defaults.speed_nm_s = 10
-    settings = AppSettings(QSettings(str(tmp_path / "prefs.ini"), QSettings.Format.IniFormat))
-    window = MainWindow(cfg, settings=settings)
-    qtbot.addWidget(window)
-    device = CT400.__new__(CT400)
-    device.handle = 1
-    device.dll = SimpleNamespace(CT400_Close=lambda _handle: 0)
-    device.cmd_laser = lambda **_kwargs: None  # type: ignore[method-assign]
-    window._on_ct400_initialized(device)
-    window.control_panel.input_port.setCurrentIndex(window.control_panel.input_port.findData(LaserInput.LI_1))
-    window._handle_ct400_connection_success("Connected", LaserInput.LI_1)
-    window._ct400_connected_speed_nm_s = 10
-
-    dialog = CT400SupervisedCampaignDialog(window)
-    qtbot.addWidget(dialog)
-    dialog.export_directory.setText(str(tmp_path / "campaign"))
-    dialog.confirm_safe.setChecked(True)
-
-    try:
-        # 50 dBm (100,000 mW) is blocked in preflight.
-        window.control_panel.set_laser_power_input("50", "dBm")
-        with pytest.raises(ValueError):
-            dialog._validate_preflight()
-
-        # Even if _get_laser_power_mw were bypassed, preflight enforces validate_laser_power_mw.
-        monkeypatch.setattr(window.control_panel, "_get_laser_power_mw", lambda: 100000.0)
-        with pytest.raises(ValueError, match="outside allowed bounds"):
-            dialog._validate_preflight()
-        monkeypatch.undo()
-
-        # Restoring dBm fields does not double-convert the displayed text.
-        window.control_panel.set_laser_power_input("3", "dBm")
-        dialog._original_fields = {
-            "start": "1550.0",
-            "end": "1560.0",
-            "resolution": "1",
-            "speed": "10",
-            "power": "-10",
-            "power_unit": "dBm",
-            "input_port": LaserInput.LI_1,
-            "detectors": window.control_panel._selected_scan_detectors(),
-        }
-        window.control_panel.set_laser_power_input("1", "mW")
-        dialog._restore_fields()
-        assert window.control_panel.power_unit.currentText() == "dBm"
-        assert window.control_panel.laser_power.text() == "-10"
-        assert window.control_panel._get_laser_power_mw() == pytest.approx(DEFAULT_MIN_LASER_POWER_MW)
-        assert validate_laser_power_mw(window.control_panel._get_laser_power_mw()) == pytest.approx(0.1)
-    finally:
-        window._ct400_error_reset_timer.stop()
         window.close()
         qtbot.waitUntil(lambda: window._shutdown_complete, timeout=3000)

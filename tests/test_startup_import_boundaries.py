@@ -80,7 +80,6 @@ def _is_type_checking_guard(node: ast.expr) -> bool:
 
 
 def _extract_import_time_targets(tree: ast.Module, known_modules: set[str]) -> set[str]:
-    """Collect module names imported at module import time (excluding def bodies and TYPE_CHECKING)."""
     targets: set[str] = set()
 
     def walk_stmts(stmts: list[ast.stmt]) -> None:
@@ -88,29 +87,24 @@ def _extract_import_time_targets(tree: ast.Module, known_modules: set[str]) -> s
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
             if isinstance(stmt, ast.Import):
-                for alias in stmt.names:
-                    targets.add(alias.name)
+                targets.update(alias.name for alias in stmt.names)
             elif isinstance(stmt, ast.ImportFrom) and stmt.module:
                 targets.add(stmt.module)
-                for alias in stmt.names:
-                    candidate = f"{stmt.module}.{alias.name}"
-                    if candidate in known_modules:
-                        targets.add(candidate)
+                targets.update(
+                    f"{stmt.module}.{a.name}" for a in stmt.names if f"{stmt.module}.{a.name}" in known_modules
+                )
             elif isinstance(stmt, ast.If):
-                if _is_type_checking_guard(stmt.test):
-                    continue
-                walk_stmts(stmt.body)
-                walk_stmts(stmt.orelse)
-            elif isinstance(stmt, ast.ClassDef):
+                if not _is_type_checking_guard(stmt.test):
+                    walk_stmts(stmt.body)
+                    walk_stmts(stmt.orelse)
+            elif isinstance(stmt, (ast.ClassDef, ast.With, ast.AsyncWith)):
                 walk_stmts(stmt.body)
             elif isinstance(stmt, (ast.Try, ast.TryStar)):
                 walk_stmts(stmt.body)
-                for handler in stmt.handlers:
-                    walk_stmts(handler.body)
+                for h in stmt.handlers:
+                    walk_stmts(h.body)
                 walk_stmts(stmt.orelse)
                 walk_stmts(stmt.finalbody)
-            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
-                walk_stmts(stmt.body)
             elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
                 walk_stmts(stmt.body)
                 walk_stmts(stmt.orelse)
@@ -138,9 +132,9 @@ def _transitive_closure(start: str, graph: dict[str, set[str]]) -> set[str]:
                 visited.add(target)
                 if target in graph:
                     queue.append(target)
-            prefix_parts = target.split(".")
-            for length in range(1, len(prefix_parts)):
-                parent = ".".join(prefix_parts[:length])
+            parts = target.split(".")
+            for length in range(1, len(parts)):
+                parent = ".".join(parts[:length])
                 if parent in graph and parent not in visited:
                     visited.add(parent)
                     queue.append(parent)
@@ -148,26 +142,22 @@ def _transitive_closure(start: str, graph: dict[str, set[str]]) -> set[str]:
 
 
 def test_static_production_import_closures_preserve_architectural_boundaries() -> None:
-    """Prove import-time isolation algebraically across all 82 non-empty production modules."""
+    """Prove import-time isolation algebraically across all non-empty production modules."""
     graph = _build_import_graph()
     assert "app" in graph and "ui.main_window" in graph
 
     for module_name in PURE_ZERO_QT_MODULES:
         closure = _transitive_closure(module_name, graph)
         roots = {item.split(".")[0] for item in closure}
-        forbidden_roots = roots & {"PySide6", "pyqtgraph", "shiboken6", "OpenGL", "ui", "app", "app_settings", "vmbpy"}
-        assert not forbidden_roots, f"{module_name} transitively imports forbidden packages: {sorted(forbidden_roots)}"
+        forbidden = roots & {"PySide6", "pyqtgraph", "shiboken6", "OpenGL", "ui", "app", "app_settings", "vmbpy"}
+        assert not forbidden, f"{module_name} transitively imports forbidden packages: {sorted(forbidden)}"
         assert "matlab.engine" not in closure and "matlab" not in roots, f"{module_name} eagerly imports MATLAB"
 
     for module_name in sorted(name for name in graph if name.startswith("logic.")):
         closure = _transitive_closure(module_name, graph)
         roots = {item.split(".")[0] for item in closure}
-        assert not (roots & {"pyqtgraph", "OpenGL", "ui", "app", "app_settings"}), (
-            f"{module_name} imports GUI layer at module import time: {sorted(closure)}"
-        )
-        assert not any(item.startswith(("PySide6.QtWidgets", "PySide6.QtGui", "scipy.io")) for item in closure), (
-            f"{module_name} imports heavy widget/SciPy IO dependency at import time: {sorted(closure)}"
-        )
+        assert not (roots & {"pyqtgraph", "OpenGL", "ui", "app", "app_settings"}), f"{module_name} imports GUI layer"
+        assert not any(item.startswith(("PySide6.QtWidgets", "PySide6.QtGui", "scipy.io")) for item in closure)
         assert "matlab.engine" not in closure and "matlab" not in roots
 
     alignment_closure = _transitive_closure("ui.alignment_panel", graph)
@@ -182,8 +172,8 @@ def test_static_production_import_closures_preserve_architectural_boundaries() -
         for item in app_closure
     )
     assert "TLPMX" not in app_closure and "matlab.engine" not in app_closure
-    leaked_deferred = set(DEFERRED_STARTUP_MODULES).intersection(app_closure)
-    assert not leaked_deferred, f"app import closure eagerly loads deferred modules: {sorted(leaked_deferred)}"
+    leaked = set(DEFERRED_STARTUP_MODULES).intersection(app_closure)
+    assert not leaked, f"app import closure eagerly loads deferred modules: {sorted(leaked)}"
 
     lazy_tabs = ("ui.alignment_panel", "ui.pm5020_panel", "ui.edfa_panel", "ui.shg_synchronized_panel")
     for tab in lazy_tabs:
@@ -193,7 +183,7 @@ def test_static_production_import_closures_preserve_architectural_boundaries() -
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Production cold-start Qt boundary validated on Windows")
 def test_cold_process_staged_import_lazy_views_opengl_and_production_defaults(tmp_path: Path) -> None:
-    """Single cold subprocess verifying runtime sys.modules stages, lazy tab deltas, GL load, and delay defaults."""
+    """Single cold subprocess with one MainWindow verifying staged imports, lazy tabs, GL load, and delay defaults."""
     startup_json = tmp_path / "startup.json"
     probe_script = f"""
 import builtins
@@ -201,58 +191,39 @@ import importlib
 import sys
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 # Stage 1: zero-Qt leaf contracts must never load Qt, resources, or hardware SDKs.
 import application_icon_registry
 import logic.scan_settings
 assert not any(name == "PySide6" or name.startswith("PySide6.") for name in sys.modules)
-assert "resources.resources_rc" not in sys.modules
-assert "ui.application_icons" not in sys.modules
-assert "ui.control_panel" not in sys.modules
-assert "ui.plot_widgets" not in sys.modules
-assert "hardware.ct400" not in sys.modules
-assert "vmbpy" not in sys.modules
-assert "matlab.engine" not in sys.modules
+for forbidden in ("resources.resources_rc", "ui.application_icons", "ui.control_panel", "ui.plot_widgets", "hardware.ct400", "vmbpy", "matlab.engine"):
+    assert forbidden not in sys.modules, forbidden
 
 # Stage 2: cold app import defers optional I/O, SDKs, OpenGL, and all inactive views/dialogs.
 import app
 
 deferred = {DEFERRED_STARTUP_MODULES!r}
 assert not set(deferred).intersection(sys.modules), set(deferred).intersection(sys.modules)
-assert "scipy.io" not in sys.modules, "SciPy MAT IO imported eagerly during app import"
-assert "TLPMX" not in sys.modules, "Thorlabs TLPMX wrapper imported eagerly during app import"
-assert "matlab.engine" not in sys.modules, "MATLAB Engine imported eagerly during app import"
-assert "pyqtgraph.opengl" not in sys.modules, "pyqtgraph.opengl imported eagerly during app import"
-assert "OpenGL.GL" not in sys.modules, "PyOpenGL imported eagerly during app import"
-assert "pyqtgraph" in sys.modules
-assert "logic.scan_import" in sys.modules
-assert "logic.scan_export_worker" in sys.modules
-assert "logic.power_monitor_export_worker" in sys.modules
+for forbidden in ("scipy.io", "TLPMX", "matlab.engine", "pyqtgraph.opengl", "OpenGL.GL"):
+    assert forbidden not in sys.modules, f"{{forbidden}} imported eagerly during app import"
+for loaded in ("pyqtgraph", "logic.scan_import", "logic.scan_export_worker", "logic.power_monitor_export_worker"):
+    assert loaded in sys.modules, loaded
 
-# Verify real untouched production ScanWorker delay constant in a fresh process.
 from ui.control_panel import ScanSettings as LegacyScanSettings, ScanWorker
 from ui.plot_widgets import HistogramWidget, PlotWidget, ScanSettings as PlotScanSettings
 assert logic.scan_settings.ScanSettings is LegacyScanSettings is PlotScanSettings
 assert ScanWorker._LASER_COMMAND_DELAY_MS == 150, ScanWorker._LASER_COMMAND_DELAY_MS
 assert PlotWidget and HistogramWidget
-assert "matlab.engine" not in sys.modules
-assert "pyqtgraph.opengl" not in sys.modules
+assert "matlab.engine" not in sys.modules and "pyqtgraph.opengl" not in sys.modules
 
-# Stage 3: real MainWindow startup + first paint keeps deferred modules unloaded.
+# Stage 3 + 4 combined on ONE MainWindow via tools.benchmark_startup.characterize():
+# verifies first-paint + deferred init keep deferred modules unloaded, then exercises each lazy tab before close.
+from PySide6.QtCore import QCoreApplication, QEvent, QTimer
+from PySide6.QtWidgets import QApplication, QWidget
+import ui.main_window as mw_mod
 from tools.benchmark_startup import characterize
 
-characterize(Path({str(startup_json)!r}), parent_started=time.perf_counter())
-assert not set(deferred).intersection(sys.modules), set(deferred).intersection(sys.modules)
-
-# Stage 4: on a quiescent MainWindow, each lazy tab imports strictly its own view module(s).
-from unittest.mock import patch
-from PySide6.QtCore import QCoreApplication, QEvent, QEventLoop, QSettings, QTimer
-from PySide6.QtWidgets import QApplication, QWidget
-from config_model import InstrumentsConfig
-import ui.main_window as mw_mod
-
-qt_app = QApplication.instance()
-assert qt_app is not None
 panels = {{"ui.alignment_panel", "ui.pm5020_panel", "ui.edfa_panel", "ui.shg_synchronized_panel"}}
 
 class _StubHistWidget(QWidget):
@@ -273,17 +244,20 @@ class _NoThreadHistCtrl(mw_mod.HistogramControlPanel):
             if self._close_pending:
                 QTimer.singleShot(0, self, self.close)
 
-with (
-    patch.object(app.MainWindow, "_begin_lazy_init", lambda _self: None),
-    patch.object(mw_mod, "HistogramWidget", _StubHistWidget),
-    patch.object(mw_mod, "HistogramControlPanel", _NoThreadHistCtrl),
-):
-    settings = app.AppSettings(QSettings(str(Path({str(tmp_path / "probe.ini")!r})), QSettings.Format.IniFormat))
-    config = app.AppConfig(instruments=InstrumentsConfig(ct400_backend="simulation"), cameras={{}})
-    window = app.MainWindow(config, settings=settings)
-    try:
+lazy_tabs_checked = []
+orig_init = app.MainWindow.__init__
+orig_close = app.MainWindow.close
+
+def _fast_init(self, *args, **kwargs):
+    orig_init(self, *args, **kwargs)
+    self._lazy_init_timer.setInterval(1)
+
+def _close_with_lazy_tab_probe(self):
+    if not lazy_tabs_checked:
+        lazy_tabs_checked.append(True)
         assert not set(deferred).intersection(sys.modules), set(deferred).intersection(sys.modules)
-        manager = window.matlab_engine_manager
+        manager = self.matlab_engine_manager
+        real_import = builtins.__import__
 
         def spy_import(target_set, fn):
             builtins.__import__ = lambda name, *a, **kw: (target_set.add(name), real_import(name, *a, **kw))[1]
@@ -292,42 +266,37 @@ with (
             finally:
                 builtins.__import__ = real_import
 
-        real_import = builtins.__import__
         attempted_import, attempted_tab = set(), set()
         spy_import(attempted_import, lambda: importlib.import_module("ui.alignment_panel"))
         assert "ui.plot_widgets" not in attempted_import and "pyqtgraph" not in attempted_import
         assert panels.intersection(sys.modules) == {{"ui.alignment_panel"}}
-        align = spy_import(attempted_tab, lambda: window.alignment_tab)
-        assert align is window.tab_widget.widget(2) and window.alignment_tab is align
+        align = spy_import(attempted_tab, lambda: self.alignment_tab)
+        assert align is self.tab_widget.widget(2) and self.alignment_tab is align
         assert "ui.plot_widgets" not in attempted_tab and "pyqtgraph.opengl" not in sys.modules
         assert panels.intersection(sys.modules) == {{"ui.alignment_panel"}}
-        assert window.edfa_panel is window.tab_widget.widget(4) and window.edfa_panel is window.edfa_panel
+        assert self.edfa_panel is self.tab_widget.widget(4) and self.edfa_panel is self.edfa_panel
         assert panels.intersection(sys.modules) == {{"ui.alignment_panel", "ui.edfa_panel"}}
-        assert window.shg_tab is window.tab_widget.widget(5) and window.shg_tab is window.shg_tab
-        assert window.pm5020_panel is window.tab_widget.widget(3) and panels.intersection(sys.modules) == panels
-        assert window.matlab_engine_manager is manager
+        assert self.shg_tab is self.tab_widget.widget(5) and self.shg_tab is self.shg_tab
+        assert self.pm5020_panel is self.tab_widget.widget(3) and panels.intersection(sys.modules) == panels
+        assert self.matlab_engine_manager is manager
         assert "matlab.engine" not in sys.modules and "pyqtgraph.opengl" not in sys.modules
-    finally:
-        if not window.close():
-            loop = QEventLoop()
-            timer = QTimer()
-            timer.setSingleShot(True)
-            timer.timeout.connect(loop.quit)
-            window.shutdown_complete.connect(loop.quit)
-            timer.start(5000)
-            loop.exec()
-            timer.stop()
-            window.close()
-        assert window._shutdown_complete, "Probe MainWindow did not complete shutdown"
-        window.deleteLater()
-        qt_app.processEvents()
-        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    return orig_close(self)
+
+with (
+    patch.object(mw_mod, "HistogramWidget", _StubHistWidget),
+    patch.object(mw_mod, "HistogramControlPanel", _NoThreadHistCtrl),
+    patch.object(app.MainWindow, "__init__", _fast_init),
+    patch.object(app.MainWindow, "close", _close_with_lazy_tab_probe),
+):
+    characterize(Path({str(startup_json)!r}), parent_started=time.perf_counter())
+assert lazy_tabs_checked == [True], "Lazy-tab probe did not run"
 
 # Stage 5: explicit 3D widget construction loads OpenGL on demand, and campaign delay default is intact.
 from ui.plot_3d_widget import Plot3DWidget
+qt_app = QApplication.instance()
+assert qt_app is not None
 widget = Plot3DWidget()
-assert "pyqtgraph.opengl" in sys.modules
-assert "OpenGL.GL" in sys.modules
+assert "pyqtgraph.opengl" in sys.modules and "OpenGL.GL" in sys.modules
 widget.close()
 widget.deleteLater()
 qt_app.processEvents()

@@ -82,15 +82,11 @@ def test_monitor_start_rejects_missing_ct400_when_connected_flag_is_true(hist_pa
         assert "CT400 device reference is unavailable" in caplog.text
 
 
-def test_record_button_initial_state(hist_panel):
-    panel, _ = hist_panel
+def test_recording_captures_irregular_samples_and_manual_stop_keeps_monitoring(hist_panel, monkeypatch):
+    panel, device = hist_panel
     assert not panel._recording_active and not panel.record_btn.isEnabled() and panel.record_btn.text() == "Record"
     assert panel.record_btn.icon().cacheKey() == panel._record_icon.cacheKey() and not panel._record_icon.isNull()
     assert panel.recording_elapsed_label.isHidden() and panel.last_recording is None
-
-
-def test_recording_captures_irregular_samples_and_manual_stop_keeps_monitoring(hist_panel, monkeypatch):
-    panel, device = hist_panel
     times = iter([100.0, 100.25, 100.63, 101.0])
     monkeypatch.setattr("ui.control_panel.time.monotonic", lambda: next(times))
     emitted, displayed, started, samples, reads = [], [], [], [], []
@@ -193,15 +189,22 @@ def test_malformed_recording_sample_does_not_break_live_display_or_partially_app
 @pytest.mark.parametrize("stop_mode", ["monitor_stop", "manual_stop"])
 def test_recording_stop_recovers_when_finalization_fails(qtbot, hist_panel, monkeypatch, stop_mode):
     panel, _ = hist_panel
-    monkeypatch.setattr(
-        "ui.control_panel.PowerMonitorRecording",
-        lambda **_kw: (_ for _ in ()).throw(RuntimeError("controlled recording construction failure")),
-    )
-    emitted, discarded, finished = [], [], []
+    emitted, discarded, finished, errors = [], [], [], []
     with ExitStack() as stack:
         _connect_temp(stack, panel.recording_completed, emitted.append)
         _connect_temp(stack, panel.recording_discarded, lambda: discarded.append(True))
         _connect_temp(stack, panel.operation_finished, lambda: finished.append(True))
+        _connect_temp(stack, panel.recording_finalization_failed, errors.append)
+        if stop_mode == "manual_stop":
+            # Pre-seed an existing recording to verify failed finalization clears stale last_recording too.
+            _start_active_recording(panel)
+            panel._handle_worker_data_ready(PowerData(1.0, {Detector.DE_1: -10.0, Detector.DE_3: -20.0}))
+            panel._finalize_recording_safely(PowerMonitorRecordingStopReason.USER_STOPPED)
+            assert panel.last_recording is not None
+        monkeypatch.setattr(
+            "ui.control_panel.PowerMonitorRecording",
+            lambda **_kw: (_ for _ in ()).throw(RuntimeError("controlled recording construction failure")),
+        )
         _start_active_recording(panel)
         if stop_mode == "monitor_stop":
             panel._stop_monitoring()
@@ -212,10 +215,15 @@ def test_recording_stop_recovers_when_finalization_fails(qtbot, hist_panel, monk
             panel._toggle_recording()
             assert panel.monitoring and panel.timer.isActive() and panel.record_btn.isEnabled()
         assert not panel._recording_active and panel._recording_settings is None
-        assert emitted == [] and panel.record_btn.text() == "Record"
+        assert len(errors) == 1 and "controlled recording construction failure" in errors[0]
+        assert (len(emitted) == (1 if stop_mode == "manual_stop" else 0)) and panel.record_btn.text() == "Record"
         assert not panel.recording_error_label.isHidden()
         assert "controlled recording construction failure" in panel.recording_error_label.text()
         assert panel.last_recording is None
+        if stop_mode == "manual_stop":
+            panel._start_recording()
+            assert panel.recording_error_label.isHidden()
+            panel._clear_recording_state()
 
 
 def test_backward_ntp_step_preserves_power_monitor_recording_and_logs_warning(hist_panel, monkeypatch, caplog):
@@ -261,39 +269,3 @@ def test_backward_ntp_step_preserves_power_monitor_recording_and_logs_warning(hi
         np.testing.assert_allclose(recording.elapsed_s, [0.25, 0.75])
         assert panel.recording_error_label.isHidden()
         assert "stepped backward" in caplog.text.lower()
-
-
-def test_finalization_error_surfaces_explicit_banner_clears_last_recording_and_resets_on_new_recording(
-    hist_panel, monkeypatch
-):
-    panel, _ = hist_panel
-    times = iter([10.0, 10.5, 11.0, 20.0, 20.5, 21.0, 30.0])
-    monkeypatch.setattr("ui.control_panel.time.monotonic", lambda: next(times))
-    panel.monitoring = True
-    panel.timer.start()
-    panel._update_recording_button()
-
-    panel._start_recording()
-    panel._handle_worker_data_ready(PowerData(1.0, {Detector.DE_1: -10.0, Detector.DE_3: -20.0}))
-    panel._finalize_recording_safely(PowerMonitorRecordingStopReason.USER_STOPPED)
-    assert panel.last_recording is not None
-
-    errors = []
-    with ExitStack() as stack:
-        _connect_temp(stack, panel.recording_finalization_failed, errors.append)
-        panel._start_recording()
-        monkeypatch.setattr(
-            "ui.control_panel.PowerMonitorRecording",
-            lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("unexpected serialization bug")),
-        )
-        panel._finalize_recording_safely(PowerMonitorRecordingStopReason.USER_STOPPED)
-
-        assert panel.last_recording is None
-        assert len(errors) == 1
-        assert "unexpected serialization bug" in errors[0]
-        assert not panel.recording_error_label.isHidden()
-        assert "unexpected serialization bug" in panel.recording_error_label.text()
-
-        panel._start_recording()
-        assert panel.recording_error_label.isHidden()
-        panel._clear_recording_state()

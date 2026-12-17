@@ -8,27 +8,73 @@ from collections.abc import Callable, Iterable, Sequence
 from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Literal, cast, override
+from typing import TYPE_CHECKING, Any, cast, override
 from unittest.mock import patch
 
 import pytest
 import shiboken6
-from PySide6 import QtGui
 from PySide6.QtCore import QCoreApplication, QEvent, QSettings, Qt, QThread, QTimer
 from PySide6.QtWidgets import QComboBox, QDialog, QWidget
 
 from app_settings import AppSettings
-from config_model import AppConfig, CameraConfig, HistogramDefaults, InstrumentsConfig, ScanDefaults
-from hardware import ct400_init_worker
-from hardware.ct400 import CT400
-from hardware.ct400_types import Detector
+from hardware.ct400_types import Detector, Enable, LaserInput, LaserSource, PowerData, ScanWaitResult
 from hardware.dummy_ct400 import DummyCT400
-from hardware.simulated_camera import SimulatedCamera
+from hardware.interfaces import AbstractCT400
+from tests.pure_helpers import FakeAlignmentPiezo, make_in_memory_config, make_sim_camera_config
 from tools.qt_test_lifecycle import close_native_widget, native_window_roots
-from ui import main_window as main_window_module
-from ui.constants import MONITOR_TIMER_INTERVAL_MS, MSG_SCAN_READY
-from ui.control_panel import CT400ControlPanel, HistogramControlPanel
-from ui.plot_widgets import PlotWidget
+
+if TYPE_CHECKING:
+    from config_model import AppConfig
+    from hardware.ct400 import CT400
+    from hardware.simulated_camera import SimulatedCamera
+    from ui.control_panel import CT400ControlPanel
+    from ui.main_window import MainWindow
+    from ui.plot_widgets import PlotWidget
+
+    class FastSimulatedCamera(SimulatedCamera): ...
+
+
+__all__ = [
+    "ControlledFuture",
+    "FakeAlignmentPiezo",
+    "FakeEngine",
+    "FakeFuture",
+    "FastSimulatedCamera",
+    "GatedDummyCT400",
+    "NonSubclassProtocolCT400",
+    "StubHistogramWidget",
+    "StubLogConsole",
+    "build_test_mainwindow",
+    "cleanup_module_widget",
+    "close_and_delete_widget",
+    "ensure_histogram_worker_stopped",
+    "fake_left_click",
+    "fake_physical_ct400",
+    "make_in_memory_config",
+    "make_settings",
+    "make_sim_camera_config",
+    "qt_thread_stopped",
+    "reset_ct400_panel",
+    "reset_mainwindow_for_reuse",
+    "reset_plot_widget",
+    "runner_stopped",
+    "stub_dialog_exec",
+]
+
+
+def __getattr__(name: str) -> Any:
+    if name == "FastSimulatedCamera":
+        from hardware.simulated_camera import SimulatedCamera
+
+        class FastSimulatedCamera(SimulatedCamera):
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                if len(args) < 6:
+                    kwargs.setdefault("frame_interval", 0.005)
+                super().__init__(*args, **kwargs)
+
+        globals()[name] = FastSimulatedCamera
+        return FastSimulatedCamera
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def make_settings(path: Path) -> AppSettings:
@@ -38,66 +84,6 @@ def make_settings(path: Path) -> AppSettings:
         backend.clear()
         backend.sync()
     return AppSettings(backend)
-
-
-def make_in_memory_config(
-    *,
-    ct400_backend: Literal["physical", "simulation"] = "simulation",
-    cameras: dict[str, dict[str, Any] | CameraConfig] | None = None,
-    instruments_overrides: dict[str, Any] | None = None,
-    scan_defaults_overrides: dict[str, Any] | None = None,
-    histogram_defaults_overrides: dict[str, Any] | None = None,
-    app_name: str = "IOPanel Test",
-) -> AppConfig:
-    inst = {"ct400_backend": ct400_backend, **(instruments_overrides or {})}
-    cams: dict[str, CameraConfig] = {}
-    for key, val in (cameras or {}).items():
-        if isinstance(val, CameraConfig):
-            cams[val.identifier] = val
-        else:
-            cam_dict = {"identifier": key, "name": key, **val}
-            cams[cam_dict["identifier"]] = CameraConfig(**cam_dict)
-    return AppConfig(
-        name=app_name,
-        instruments=InstrumentsConfig(**inst),
-        scandefaults=ScanDefaults(**(scan_defaults_overrides or {})),
-        histogramdefaults=HistogramDefaults(**(histogram_defaults_overrides or {})),
-        cameras=cams,
-    )
-
-
-def make_sim_camera_config(
-    camera_count: int = 1,
-    *,
-    ct400_backend: Literal["physical", "simulation"] = "simulation",
-    app_name: str = "IOPanel integration test",
-) -> AppConfig:
-    if camera_count not in (0, 1, 2):
-        raise ValueError("camera_count must be 0, 1, or 2")
-    cams = {
-        ident: {
-            "identifier": ident,
-            "enabled": True,
-            "name": label,
-            "backend": "simulation",
-            "simulation_width": 16,
-            "simulation_height": 12,
-        }
-        for ident, label in (("simulated-top", "Top camera"), ("simulated-bottom", "Bottom camera"))[:camera_count]
-    }
-    return make_in_memory_config(
-        ct400_backend=ct400_backend,
-        instruments_overrides={"ct400_dll_path": "unavailable-in-test-environment.dll"},
-        cameras=cams,
-        app_name=app_name,
-    )
-
-
-class FastSimulatedCamera(SimulatedCamera):
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        if len(args) < 6:
-            kwargs.setdefault("frame_interval", 0.005)
-        super().__init__(*args, **kwargs)
 
 
 class StubHistogramWidget(QWidget):
@@ -111,14 +97,6 @@ class StubHistogramWidget(QWidget):
 
     def reset_maxima(self) -> None:
         pass
-
-    @override
-    def showEvent(self, event: QtGui.QShowEvent) -> None:
-        super().showEvent(event)
-
-    @override
-    def hideEvent(self, event: QtGui.QHideEvent) -> None:
-        super().hideEvent(event)
 
 
 class StubLogConsole(QWidget):
@@ -135,25 +113,37 @@ class StubLogConsole(QWidget):
         self.updates_stopped = True
 
 
-class _NoThreadHistogramControlPanel(HistogramControlPanel):
-    @override
-    def _setup_worker_and_timer(self) -> None:
-        self.power_fetch_worker.setParent(self)
-        self.timer.setInterval(MONITOR_TIMER_INTERVAL_MS)
-        self.timer.timeout.connect(self._request_power_fetch_from_worker)
-        self.power_fetch_thread.start = lambda *_args, **_kwargs: None  # type: ignore[method-assign]
-        self._worker_shutdown_complete = True
+_NO_THREAD_HISTOGRAM_PANEL_CLS: type[Any] | None = None
 
-    @override
-    def cleanup_worker_thread(self) -> None:
-        if self._worker_shutdown_requested:
-            return
-        self._worker_shutdown_requested = True
-        self.timer.stop()
-        self._worker_shutdown_complete = True
-        self.shutdown_complete.emit()
-        if self._close_pending:
-            QTimer.singleShot(0, self, self.close)
+
+def _no_thread_histogram_panel_cls() -> type[Any]:
+    global _NO_THREAD_HISTOGRAM_PANEL_CLS
+    if _NO_THREAD_HISTOGRAM_PANEL_CLS is None:
+        from ui.constants import MONITOR_TIMER_INTERVAL_MS
+        from ui.control_panel import HistogramControlPanel
+
+        class _NoThreadHistogramControlPanel(HistogramControlPanel):
+            @override
+            def _setup_worker_and_timer(self) -> None:
+                self.power_fetch_worker.setParent(self)
+                self.timer.setInterval(MONITOR_TIMER_INTERVAL_MS)
+                self.timer.timeout.connect(self._request_power_fetch_from_worker)
+                self.power_fetch_thread.start = lambda *_args, **_kwargs: None  # type: ignore[method-assign]
+                self._worker_shutdown_complete = True
+
+            @override
+            def cleanup_worker_thread(self) -> None:
+                if self._worker_shutdown_requested:
+                    return
+                self._worker_shutdown_requested = True
+                self.timer.stop()
+                self._worker_shutdown_complete = True
+                self.shutdown_complete.emit()
+                if self._close_pending:
+                    QTimer.singleShot(0, self, self.close)
+
+        _NO_THREAD_HISTOGRAM_PANEL_CLS = _NoThreadHistogramControlPanel
+    return _NO_THREAD_HISTOGRAM_PANEL_CLS
 
 
 def build_test_mainwindow(
@@ -170,7 +160,11 @@ def build_test_mainwindow(
     stub_vimba: bool = True,
     show: bool = False,
     register_qtbot: bool = True,
-) -> main_window_module.MainWindow:
+    suppress_unsaved_prompts: bool | None = None,
+) -> MainWindow:
+    from hardware import ct400_init_worker
+    from ui import main_window as main_window_module
+
     cfg = config if config is not None else make_in_memory_config()
     resolved_settings = (
         settings if settings is not None else (make_settings(settings_path) if settings_path else AppSettings())
@@ -189,9 +183,12 @@ def build_test_mainwindow(
             stack.enter_context(patch.object(main_window_module, "LogConsole", StubLogConsole))
         if stub_monitor_thread:
             stack.enter_context(
-                patch.object(main_window_module, "HistogramControlPanel", _NoThreadHistogramControlPanel)
+                patch.object(main_window_module, "HistogramControlPanel", _no_thread_histogram_panel_cls())
             )
-        window = main_window_module.MainWindow(cfg, settings=resolved_settings)
+        kwargs: dict[str, Any] = {"settings": resolved_settings}
+        if suppress_unsaved_prompts is not None:
+            kwargs["suppress_unsaved_prompts"] = suppress_unsaved_prompts
+        window = main_window_module.MainWindow(cfg, **kwargs)
 
     if disable_lazy_init:
         window._lazy_init_timer.stop()
@@ -273,21 +270,27 @@ def reset_plot_widget(widget: PlotWidget) -> None:
     widget.output_power_btn.setEnabled(False)
     widget._refresh_output_power_display()
     widget.cursor_label.setText("")
-    widget._last_crosshair_text = None
-    widget._user_adjusted_view = False
-    widget._completion_reported = False
-    widget._closing_for_export = False
-    widget._pending_matlab_fig = None
-    widget._matlab_fig_retry_count = 0
-    widget._saved_measurement_ref = None
-    widget._export_measurement = None
-    widget.saved_files_list, widget.error_list, widget.pending_saves = [], [], 0
+    for attr, val in (
+        ("_last_crosshair_text", None),
+        ("_user_adjusted_view", False),
+        ("_completion_reported", False),
+        ("_closing_for_export", False),
+        ("_pending_matlab_fig", None),
+        ("_matlab_fig_retry_count", 0),
+        ("_saved_measurement_ref", None),
+        ("_export_measurement", None),
+        ("pending_saves", 0),
+    ):
+        setattr(widget, attr, val)
+    widget.saved_files_list, widget.error_list = [], []
     widget.plot_widget.setToolTip("")
     widget.plot_widget.getViewBox().enableAutoRange()
     widget.set_plot_title("Wavelength Scan")
 
 
 def reset_ct400_panel(panel: CT400ControlPanel, device: Any = None) -> None:
+    from ui.constants import MSG_SCAN_READY
+
     if panel.scan_thread is not None and shiboken6.isValid(panel.scan_thread):
         panel.scan_thread.wait(3000)
     panel.config = make_in_memory_config()
@@ -298,16 +301,187 @@ def reset_ct400_panel(panel: CT400ControlPanel, device: Any = None) -> None:
     panel._reset_scan_ui()
     panel.scan_status_label.setText(MSG_SCAN_READY)
     panel._scan_warning_received = False
-    panel.initial_wl.setText("1550")
-    panel.final_wl.setText("1550.004")
-    panel.resolution.setText("1")
-    panel.motor_speed.setText("10")
-    panel.laser_power.setText("1")
+    for attr, val in (
+        ("initial_wl", "1550"),
+        ("final_wl", "1550.004"),
+        ("resolution", "1"),
+        ("motor_speed", "10"),
+        ("laser_power", "1"),
+    ):
+        getattr(panel, attr).setText(val)
     panel.power_unit.setCurrentIndex(0)
     panel.input_port.setCurrentIndex(0)
     for detector, cb in panel.scan_detector_cbs.items():
         cb.setChecked(detector is Detector.DE_1)
     panel.on_instrument_connected(True)
+
+
+_MW_FALSE_FLAGS = (
+    "_shutdown_requested",
+    "_shutdown_complete",
+    "_hardware_cleanup_complete",
+    "_in_close_event",
+    "_deferred_close_needed",
+    "_prompting_unsaved_on_close",
+    "_unsaved_close_confirmed",
+    "_pending_ct400_operation_close",
+    "_pending_scan_close",
+    "_pending_init_close",
+    "_pending_camera_lifecycle_close",
+    "_pending_camera_discovery_close",
+    "_pending_piezo_operation_close",
+    "_pending_edfa_close",
+    "_pending_pm5020_close",
+    "_pending_scan_import_close",
+    "_pending_scan_export_close",
+    "_pending_power_monitor_export_close",
+    "_piezo_discovery_pending",
+    "_ct400_connection_configured",
+    "_ct400_scan_state_uncertain",
+    "_ct400_recovery_disconnect_completed",
+    "is_ct400_connected_state",
+    "_scan_import_thread_stopped",
+)
+_MW_NONE_ATTRS = (
+    "_ct400_operation_lease",
+    "ct400_device",
+    "_pending_ct400_device_replacement",
+    "ct400_task",
+    "piezo_task",
+    "piezo_left",
+    "piezo_right",
+    "vmb_instance",
+    "_active_ct400_init_attempt_id",
+    "_ct400_connected_laser_input",
+    "_ct400_cleanup_laser_input",
+    "_ct400_pending_connect_speed",
+    "_ct400_connected_speed_nm_s",
+    "_ct400_next_connect_speed_override_nm_s",
+    "_scan_import_task",
+    "_scan_import_context",
+    "_scan_import_outcome",
+)
+
+
+def reset_mainwindow_for_reuse(window: MainWindow) -> None:
+    from logic.device_lease_registry import DeviceLeaseRegistry
+    from logic.synchronized_owner_leases import SynchronizedOwnerLeases
+    from ui import main_window as main_window_module
+    from ui.constants import MSG_SCAN_READY
+
+    window._ct400_error_reset_timer.stop()
+    window._lazy_init_timer.stop()
+    for attr in _MW_FALSE_FLAGS:
+        setattr(window, attr, False)
+    for attr in _MW_NONE_ATTRS:
+        setattr(window, attr, None)
+    for col in ("_piezo_operations_in_flight", "cameras", "_init_tasks", "_ct400_disposed_candidates"):
+        getattr(window, col).clear()
+    pm = window._pm5020_panel
+    if (
+        pm is not None
+        and shiboken6.isValid(pm)
+        and pm.worker._lease_registry is window.device_lease_registry
+        and all(item.owner is None and item.state is None for item in window.device_lease_registry.snapshot())
+    ):
+        window.synchronized_owner_leases = SynchronizedOwnerLeases(window.device_lease_registry)
+    else:
+        window.device_lease_registry = DeviceLeaseRegistry()
+        window.synchronized_owner_leases = SynchronizedOwnerLeases(window.device_lease_registry)
+        if pm is not None and shiboken6.isValid(pm):
+            pm.worker._lease_registry = window.device_lease_registry
+    window._ct400_latest_finished_attempt_id = window._ct400_connection_operation_token = 0
+    window._scan_import_generation = 0
+    window._ct400_uncertain_reason = ""
+    window._ct400_recovery_input_matches = True
+    window._ct400_operation_state = main_window_module.CT400OperationState.IDLE
+
+    cp = window._control_panel
+    if cp is not None and shiboken6.isValid(cp):
+        for attr, val in (
+            ("_shutdown_requested", False),
+            ("_calibration_owner", None),
+            ("_calibration_dispatch_armed", False),
+            ("_calibration_blocked", False),
+            ("connected_speed_nm_s", None),
+            ("scan_worker", None),
+            ("scan_thread", None),
+            ("_scan_warning_received", False),
+        ):
+            setattr(cp, attr, val)
+        cp.clear_next_scan_id()
+        cp.set_instrument(None)
+        cp.set_ct400_operation_state("IDLE")
+        cp._reset_scan_ui()
+        cp.load_defaults_from_config(window.config)
+        cp.scan_status_label.setText(MSG_SCAN_READY)
+
+    plot = window._plot_widget
+    if plot is not None and shiboken6.isValid(plot):
+        reset_plot_widget(plot)
+
+    hc = getattr(window, "histogram_control", None)
+    if hc is not None and shiboken6.isValid(hc):
+        for attr, val in (
+            ("_shutdown_requested", False),
+            ("_worker_shutdown_requested", False),
+            ("_monitor_stop_pending", False),
+            ("_monitor_starting", False),
+            ("monitoring", False),
+            ("_active_monitor_device", None),
+            ("_active_monitor_laser_input", None),
+            ("_monitor_laser_active", False),
+            ("_calibration_blocked", False),
+        ):
+            setattr(hc, attr, val)
+        hc.clear_safety_quarantine()
+        hc.discard_last_recording()
+        hc._clear_recording_state()
+        hc._clear_recording_error_banner()
+        hc.timer.stop()
+        hc.set_instrument(None)
+        hc.set_ct400_operation_state("IDLE")
+        hc.load_defaults_from_config(window.config)
+
+    trace = window.power_monitor_trace_widget
+    if trace is not None and shiboken6.isValid(trace):
+        trace.discard_recording()
+        trace._user_hidden = trace._closing_for_power_monitor_export = trace._pending_power_monitor_export_close = False
+
+    align = window._alignment_tab
+    if align is not None and shiboken6.isValid(align):
+        align._active_mode, align._ct400_operation_state = None, "IDLE"
+        align._shutdown_requested = align._shutdown_complete_emitted = align._close_pending = False
+        align.clear_safety_quarantine()
+        align.clear_hardware()
+        align.input_port_combo.setCurrentIndex(0)
+
+    pm = window._pm5020_panel
+    if pm is not None and shiboken6.isValid(pm):
+        for tmr in (pm._redraw_timer, pm._shutdown_timer, pm._configuration_timer):
+            tmr.stop()
+        for attr in (
+            "_shutdown_requested",
+            "_shutdown_dispatched",
+            "_shutdown_complete",
+            "_pending_widget_close",
+            "_trace_recording_active",
+            "_monitor_session",
+            "_paused",
+            "_sync_active",
+        ):
+            setattr(pm, attr, False)
+        pm.clear_trace_recording(confirm=False)
+
+    window._update_ct400_visuals(main_window_module.CT400Status.UNKNOWN, "Initializing...")
+    window._ct400_error_reset_timer.stop()
+    window._update_ct400_retry_action()
+    window._update_piezo_action("left")
+    window._update_piezo_action("right")
+    window._update_scan_import_actions()
+    window._update_pm5020_action()
+    window._update_edfa_action()
+    window.statusBar().clearMessage()
 
 
 def qt_thread_stopped(thread: QThread | None) -> bool:
@@ -330,29 +504,118 @@ class GatedDummyCT400(DummyCT400):
         self.progression_gate = progression_gate
 
 
-class FakeAlignmentPiezo:
-    VOLTS_PER_NM = 0.001
+class NonSubclassProtocolCT400(AbstractCT400):
+    """Strict AbstractCT400 test double (NOT a CT400 subclass and NOT DummyCT400)."""
 
-    def __init__(self, port: str = "fake-piezo") -> None:
-        self.port = port
+    def __init__(
+        self,
+        *,
+        fail_disable: bool = False,
+        fail_disable_on_call: int | None = None,
+        simulated: bool = False,
+        connected: bool = True,
+    ) -> None:
+        self.fail_disable, self.fail_disable_on_call = fail_disable, fail_disable_on_call
+        self._simulated, self._connected = simulated, connected
+        self.disable_attempts = self.stop_scan_calls = self.close_calls = 0
+        self.cmd_laser_calls: list[tuple[LaserInput, Enable, float, float]] = []
+        self.set_detector_array_calls: list[tuple[Enable, Enable, Enable, Enable]] = []
+        self.set_laser_calls: list[dict[str, object]] = []
 
-    def get_voltage(self, _axis: Any) -> float:
-        return 0.0
+    @property
+    @override
+    def is_simulated(self) -> bool:
+        return self._simulated
 
-    def set_voltage(self, _axis: Any, _value: float) -> None:
-        return None
+    @override
+    def is_connected(self) -> bool:
+        return self._connected
 
-    def move_nm(self, _axis: Any, _distance: Any) -> None:
-        return None
+    @override
+    def set_laser(
+        self,
+        laser_input: LaserInput,
+        enable: Enable,
+        gpib_address: int,
+        laser_type: LaserSource,
+        min_wavelength: float,
+        max_wavelength: float,
+        speed: int,
+    ) -> None:
+        self.set_laser_calls.append(
+            {
+                "laser_input": laser_input,
+                "enable": enable,
+                "gpib_address": gpib_address,
+                "laser_type": laser_type,
+                "min_wavelength": min_wavelength,
+                "max_wavelength": max_wavelength,
+                "speed": speed,
+            }
+        )
 
-    def get_min_voltage(self, _axis: Any) -> float:
-        return -100.0
+    @override
+    def cmd_laser(self, laser_input: LaserInput, enable: Enable, wavelength: float, power: float) -> None:
+        from hardware.ct400 import CT400CommunicationError
 
-    def get_max_voltage(self, _axis: Any) -> float:
-        return 100.0
+        self.cmd_laser_calls.append((laser_input, enable, wavelength, power))
+        if enable is Enable.DISABLE:
+            self.disable_attempts += 1
+            if self.fail_disable_on_call is not None:
+                if self.disable_attempts == self.fail_disable_on_call:
+                    raise CT400CommunicationError("simulated targeted CmdLaser(DISABLE) failure")
+            elif self.fail_disable:
+                raise CT400CommunicationError("simulated CmdLaser(DISABLE) failure")
+
+    @override
+    def set_sampling_res(self, resolution_pm: int) -> None:
+        pass
+
+    @override
+    def set_detector_array(self, det2: Enable, det3: Enable, det4: Enable, ext: Enable) -> None:
+        self.set_detector_array_calls.append((det2, det3, det4, ext))
+
+    @override
+    def set_external_synchronization(self, enable: Enable) -> None:
+        pass
+
+    @override
+    def set_scan(self, laser_power: float, min_wavelength: float, max_wavelength: float) -> None:
+        pass
+
+    @override
+    def start_scan(self) -> None:
+        pass
+
+    @override
+    def stop_scan(self) -> None:
+        self.stop_scan_calls += 1
+
+    @override
+    def scan_wait_end(self) -> ScanWaitResult:
+        return ScanWaitResult(0, "")
+
+    @override
+    def get_data_points(self, dets_used: list[Detector]) -> tuple[Any, Any]:
+        import numpy as np
+
+        wl = np.array([1550.0, 1550.5, 1551.0])
+        return wl, np.full((len(dets_used), len(wl)), -25.0)
+
+    @override
+    def get_all_powers(self) -> PowerData:
+        return PowerData(
+            -20.0, {Detector.DE_1: -30.0, Detector.DE_2: -40.0, Detector.DE_3: -50.0, Detector.DE_4: -60.0}
+        )
+
+    @override
+    def close(self) -> None:
+        self.close_calls += 1
 
 
 def fake_physical_ct400(events: list[Any] | None = None, *, handle: int = 73) -> CT400:
+    from hardware.ct400 import CT400
+
     device = CT400.__new__(CT400)
     device.handle = handle
     device.laser_calls = []  # type: ignore[attr-defined]
@@ -373,8 +636,8 @@ def fake_physical_ct400(events: list[Any] | None = None, *, handle: int = 73) ->
 
 
 class FakeFuture:
-    def __init__(self, *, cancel_result: bool = False) -> None:
-        self.complete, self.value, self.error = False, None, None
+    def __init__(self, *, cancel_result: bool = False, complete: bool = False, value: Any = None) -> None:
+        self.complete, self.value, self.error = complete, value, None
         self.cancel_result = cancel_result
         self.done_calls = self.result_calls = self.cancel_calls = 0
 
@@ -424,14 +687,17 @@ class ControlledFuture(FakeFuture):
 
 
 class FakeEngine:
-    def __init__(self) -> None:
+    def __init__(self, *, quit_error: BaseException | None = None) -> None:
         self.eval_calls = self.quit_calls = 0
+        self._quit_error = quit_error
 
     def eval(self, *_args: Any, **_kwargs: Any) -> None:
         self.eval_calls += 1
 
     def quit(self) -> None:
         self.quit_calls += 1
+        if self._quit_error is not None:
+            raise self._quit_error
 
 
 def stub_dialog_exec(
@@ -441,6 +707,7 @@ def stub_dialog_exec(
     *,
     accepted: bool = True,
     request_factory: Callable[..., Any] | None = None,
+    on_exec: Callable[[], Any] | None = None,
 ) -> None:
     class _StubDialog:
         DialogCode = QDialog.DialogCode
@@ -451,6 +718,8 @@ def stub_dialog_exec(
             )
 
         def exec(self) -> int:
+            if on_exec is not None:
+                on_exec()
             return int(self.DialogCode.Accepted if accepted else self.DialogCode.Rejected)
 
     monkeypatch.setattr(target_module, attr_name, _StubDialog)

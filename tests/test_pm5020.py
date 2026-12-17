@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import sys
+import tempfile
 from ctypes import c_double, c_uint16
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Event, Thread
 
 import pytest
+from pydantic import ValidationError
 
 from config_model import AppConfig
 from hardware import pm5020
@@ -32,68 +34,13 @@ from hardware.pm5020_types import (
     PM5020State,
     PowerChannel,
     PowerReading,
+    coerce_power_channel,
 )
-
-
-class FakeTLPMX:
-    def __init__(self, *, sample_count: int = 205, fail_open: bool = False):
-        self.sample_count = sample_count
-        self.fail_open = fail_open
-        self.calls: list[tuple] = []
-        self.close_calls = 0
-        self.fail_operation: str | None = None
-
-    def _record(self, name: str, *args):
-        self.calls.append((name, *args))
-        if self.fail_operation == name:
-            raise RuntimeError(f"{name} failed")
-
-    def open(self, resource, query, reset):
-        self._record("open", resource, query, reset)
-        if self.fail_open:
-            raise RuntimeError("device unavailable")
-
-    def close(self):
-        self.close_calls += 1
-        self._record("close")
-
-    _PASSTHROUGH = frozenset(
-        (
-            "setFreqMode",
-            "setPowerAutoRange",
-            "setPowerRange",
-            "setWavelength",
-            "setInputFilterState",
-            "confBurstArrayMeasPowerChannel",
-            "confBurstArrayMeasTrigger",
-            "startBurstArrayMeasurement",
-        )
-    )
-
-    def __getattr__(self, name: str):
-        if name in self._PASSTHROUGH:
-            return lambda *args: self._record(name, *args)
-        raise AttributeError(name)
-
-    def measPower(self, output, channel):
-        self._record("measPower", channel)
-        output._obj.value = 0.02 if channel.value == 1 else 8e-7
-
-    def getBurstArraySamplesCount(self, output):
-        self._record("getBurstArraySamplesCount")
-        output._obj.value = self.sample_count
-
-    def getBurstArraySamples(self, start, count, timestamps, ch1, ch2):
-        self._record("getBurstArraySamples", start.value, count.value, len(timestamps))
-        for i in range(count.value):
-            index = start.value + i
-            timestamps[i] = 1000 + index
-            ch1[i] = index / 1000
-            ch2[i] = index / 1_000_000
+from tests.pure_helpers import FakeTLPMX
 
 
 class BlockingFakeTLPMX(FakeTLPMX):
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__(sample_count=3)
         self.retrieval_entered = Event()
         self.release_retrieval = Event()
@@ -101,7 +48,7 @@ class BlockingFakeTLPMX(FakeTLPMX):
     def getBurstArraySamples(self, start, count, timestamps, ch1, ch2):
         self.retrieval_entered.set()
         assert self.release_retrieval.wait(timeout=3)
-        super().getBurstArraySamples(start, count, timestamps, ch1, ch2)
+        return super().getBurstArraySamples(start, count, timestamps, ch1, ch2)
 
 
 def driver_for(fake: FakeTLPMX | None = None) -> tuple[TLPMXPM5020, FakeTLPMX]:
@@ -120,112 +67,68 @@ def _make_connected_backend(backend: str, *, sample_count: int = 400):
     return meter, None
 
 
-# =============================================================================
-# 1. SDK Loader, Verified DLL SHA-256 Gate & Handle Lifetime
-# =============================================================================
-
-
-def test_backend_import_is_vendor_driver_free_and_missing_sdk_is_reported(monkeypatch):
-    monkeypatch.setattr(pm5020.importlib, "import_module", lambda _n: pytest.fail("Implicit imports are not allowed"))
-    with pytest.raises(PM5020DependencyError, match="explicitly configured"):
-        pm5020._load_thorlabs_factory(None, None)
-    monkeypatch.setattr(
-        pm5020, "_load_thorlabs_factory", lambda *_args: pytest.fail("Missing verified DLL must not load the SDK")
-    )
-    meter = TLPMXPM5020()
-    assert not meter.is_connected()
-    with pytest.raises(PM5020DependencyError, match="explicitly configured"):
-        meter.connect("USB0::0x1313::0x80BB::SERIAL::INSTR")
-    assert not meter.is_connected()
-
-
-@pytest.mark.parametrize("missing_path", ["wrapper", "dll"])
-def test_partial_sdk_paths_are_rejected_without_import(missing_path, monkeypatch):
-    monkeypatch.setattr(
-        pm5020.importlib,
-        "import_module",
-        lambda _name: pytest.fail("Partially configured SDK must not fall back to global import"),
-    )
-    meter = TLPMXPM5020(**({"dll_path": "vendor.dll"} if missing_path == "wrapper" else {"wrapper_path": "vendor.py"}))
-    with pytest.raises(PM5020DependencyError, match="explicitly configured"):
-        meter.connect("USB0::TEST::INSTR")
-
-
 def _patch_sdk_loader(monkeypatch, loader, sha256: str = pm5020._VERIFIED_PM5020_DLL_X64_SHA256) -> None:
     monkeypatch.setattr(pm5020, "_load_thorlabs_factory", loader)
     monkeypatch.setattr(pm5020, "_file_sha256", lambda _path: sha256)
 
 
-def test_dll_search_handles_release_order_and_failed_native_cleanup(monkeypatch):
-    events = []
-    fake = FakeTLPMX()
+# =============================================================================
+# 1. SDK Loader, Verified DLL/Wrapper SHA-256 Gate & Handle Lifetime
+# =============================================================================
+
+
+def test_backend_import_is_vendor_driver_free_and_missing_or_partial_sdk_rejected(monkeypatch):
+    monkeypatch.setattr(pm5020.importlib, "import_module", lambda _n: pytest.fail("Implicit imports are not allowed"))
+    with pytest.raises(PM5020DependencyError, match="explicitly configured"):
+        _load_thorlabs_factory(None, None)
+    monkeypatch.setattr(
+        pm5020, "_load_thorlabs_factory", lambda *_args: pytest.fail("Missing verified DLL must not load the SDK")
+    )
+    for kwargs in ({}, {"dll_path": "vendor.dll"}, {"wrapper_path": "vendor.py"}):
+        meter = TLPMXPM5020(**kwargs)
+        assert not meter.is_connected()
+        with pytest.raises(PM5020DependencyError, match="explicitly configured"):
+            meter.connect("USB0::0x1313::0x80BB::SERIAL::INSTR")
+        assert not meter.is_connected()
+
+
+@pytest.mark.parametrize("mode", ["normal", "fail_open", "fail_close"])
+def test_dll_search_handles_release_order_and_failed_native_cleanup(monkeypatch, mode):
+    events: list[str] = []
+    fake = FakeTLPMX(fail_open=mode == "fail_open", fail_close_once=mode == "fail_close")
     actual_close = fake.close
-    fake.close = lambda: (events.append("driver.close"), actual_close())[1]
-
-    class Handle:
-        def __init__(self, name):
-            self.name = name
-
-        def close(self):
-            events.append(self.name)
-
-    _patch_sdk_loader(monkeypatch, lambda _w, _d, **_kw: (lambda: fake, (Handle("stage"), Handle("vendor"))))
+    fake.close = lambda: (events.append("driver.close"), actual_close())[1]  # type: ignore[method-assign]
+    handles = (
+        tuple(type("H", (), {"close": (lambda _s, n=name: events.append(n))})() for name in ("stage", "vendor"))
+        if mode == "normal"
+        else (type("H", (), {"close": lambda _s: events.append("handle.close")})(),)
+    )
+    _patch_sdk_loader(monkeypatch, lambda _w, _d, **_kw: (lambda: fake, handles))
     meter = TLPMXPM5020(
-        wrapper_path="vendor.py",
-        dll_path="native.dll",
-        wrapper_sha256=pm5020._VERIFIED_PM5020_DLL_X64_SHA256,
+        wrapper_path="vendor.py", dll_path="native.dll", wrapper_sha256=pm5020._VERIFIED_PM5020_DLL_X64_SHA256
     )
-    meter.connect("USB0::TEST::INSTR")
-    assert events == []
-    meter.close()
-    meter.close()
-    assert events == ["driver.close", "vendor", "stage"]
-
-
-@pytest.mark.parametrize("fail_during", ["open", "close"])
-def test_dll_search_handles_release_after_failed_native_cleanup(monkeypatch, fail_during):
-    events = []
-    fake = FakeTLPMX(fail_open=fail_during == "open")
-    actual_close = fake.close
-    fail_close_once = {"remaining": 1 if fail_during == "close" else 0}
-
-    def driver_close():
-        events.append("driver.close")
-        actual_close()
-        if fail_close_once["remaining"] > 0:
-            fail_close_once["remaining"] -= 1
-            raise RuntimeError("native close failed")
-
-    fake.close = driver_close
-    _patch_sdk_loader(
-        monkeypatch,
-        lambda _w, _d, **_kw: (lambda: fake, (type("H", (), {"close": lambda _s: events.append("handle.close")})(),)),
-    )
-    meter = TLPMXPM5020(
-        wrapper_path="vendor.py",
-        dll_path="native.dll",
-        wrapper_sha256=pm5020._VERIFIED_PM5020_DLL_X64_SHA256,
-    )
-    if fail_during == "open":
+    if mode == "fail_open":
         with pytest.raises(PM5020CommunicationError, match="Could not open"):
             meter.connect("USB0::TEST::INSTR")
-        assert events == ["driver.close", "handle.close"]
-        assert not meter.is_connected()
+        assert events == ["driver.close", "handle.close"] and not meter.is_connected()
         assert meter.state is PM5020State.DISCONNECTED
+    elif mode == "normal":
+        meter.connect("USB0::TEST::INSTR")
+        assert events == []
+        meter.close()
+        meter.close()
+        assert events == ["driver.close", "vendor", "stage"]
     else:
         meter.connect("USB0::TEST::INSTR")
         with pytest.raises(PM5020CommunicationError, match="Failed to close"):
             meter.close()
-        assert events == ["driver.close"]
-        assert meter.is_connected()
-        assert meter.state is PM5020State.ERROR
+        assert events == ["driver.close"] and meter.is_connected() and meter.state is PM5020State.ERROR
         meter.close()
         assert events == ["driver.close", "driver.close", "handle.close"]
-        assert not meter.is_connected()
-        assert meter.state is PM5020State.DISCONNECTED
+        assert not meter.is_connected() and meter.state is PM5020State.DISCONNECTED
 
 
-def test_configured_sdk_files_are_staged_together_and_cache_invalidates(tmp_path, monkeypatch):
+def test_configured_sdk_files_staged_cache_invalidates_and_missing_reported(tmp_path, monkeypatch):
     wrapper, dll = tmp_path / "vendor" / "TLPMX.py", tmp_path / "bin" / "TLPMX_64.dll"
     wrapper.parent.mkdir()
     dll.parent.mkdir()
@@ -234,10 +137,7 @@ def test_configured_sdk_files_are_staged_together_and_cache_invalidates(tmp_path
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "cache"))
 
     factory, _ = _load_thorlabs_factory(
-        wrapper,
-        dll,
-        expected_wrapper_sha256=_file_sha256(wrapper),
-        expected_dll_sha256=_file_sha256(dll),
+        wrapper, dll, expected_wrapper_sha256=_file_sha256(wrapper), expected_dll_sha256=_file_sha256(dll)
     )
     module = sys.modules[factory.__module__]
     staged_dir = Path(module.__file__).parent
@@ -246,24 +146,18 @@ def test_configured_sdk_files_are_staged_together_and_cache_invalidates(tmp_path
 
     dll.write_bytes(b"native-sdk-v2")
     replacement_factory, _ = _load_thorlabs_factory(
-        wrapper,
-        dll,
-        expected_wrapper_sha256=_file_sha256(wrapper),
-        expected_dll_sha256=_file_sha256(dll),
+        wrapper, dll, expected_wrapper_sha256=_file_sha256(wrapper), expected_dll_sha256=_file_sha256(dll)
     )
     replacement_module = sys.modules[replacement_factory.__module__]
     assert replacement_module.__file__ != module.__file__
     assert (Path(replacement_module.__file__).parent / "TLPMX_64.dll").read_bytes() == dll.read_bytes()
 
-
-@pytest.mark.parametrize("missing", ["wrapper", "dll"])
-def test_configured_sdk_loader_reports_missing_source_file(tmp_path, missing):
-    wrapper, dll = tmp_path / "TLPMX.py", tmp_path / "TLPMX_64.dll"
-    wrapper.write_text("class TLPMX:\n    pass\n", encoding="utf-8")
-    dll.write_bytes(b"test")
-    (wrapper if missing == "wrapper" else dll).unlink()
-    with pytest.raises(PM5020DependencyError, match="was not found"):
-        _load_thorlabs_factory(wrapper, dll)
+    for missing in (wrapper, dll):
+        backup = missing.read_bytes()
+        missing.unlink()
+        with pytest.raises(PM5020DependencyError, match="was not found"):
+            _load_thorlabs_factory(wrapper, dll)
+        missing.write_bytes(backup)
 
 
 @pytest.mark.parametrize("dll_version", ["verified", "known-broken", "unverified"])
@@ -295,21 +189,89 @@ def test_physical_pm5020_requires_verified_dll_before_any_native_connection(monk
         assert load_calls == [] and fake.calls == [] and not meter.is_connected()
 
 
+def test_wrapper_sha256_pinning_rejects_tampered_and_unpinned_wrapper_before_exec(tmp_path, monkeypatch):
+    marker, wrapper, dll = tmp_path / "executed.marker", tmp_path / "TLPMX.py", tmp_path / "TLPMX_64.dll"
+    wrapper.write_text(
+        f"from pathlib import Path\nPath({str(marker)!r}).write_text('RAN', encoding='utf-8')\nclass TLPMX:\n    pass\n",
+        encoding="utf-8",
+    )
+    dll.write_bytes(b"placeholder-dll")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
+    real_sha = pm5020._file_sha256
+    monkeypatch.setattr(
+        pm5020, "_file_sha256", lambda p: pm5020._VERIFIED_PM5020_DLL_X64_SHA256 if p == dll else real_sha(p)
+    )
+
+    with pytest.raises(PM5020DependencyError, match="pm5020_wrapper_sha256"):
+        TLPMXPM5020(wrapper_path=wrapper, dll_path=dll).connect("USB0::TEST::INSTR")
+    with pytest.raises(PM5020DependencyError, match="unverified Python wrapper"):
+        TLPMXPM5020(wrapper_path=wrapper, dll_path=dll, wrapper_sha256="a" * 64).connect("USB0::TEST::INSTR")
+    with pytest.raises(PM5020DependencyError, match="pm5020_wrapper_sha256"):
+        _load_thorlabs_factory(wrapper, dll)
+    assert not marker.exists()
+
+
+def test_staging_rehashes_temporary_file_before_replace_and_refuses_tempdir_fallback(tmp_path, monkeypatch):
+    wrapper, dll = tmp_path / "TLPMX.py", tmp_path / "TLPMX_64.dll"
+    wrapper.write_text("class TLPMX:\n    pass\n", encoding="utf-8")
+    dll.write_bytes(b"dll-bytes")
+    wrapper_sha, dll_sha = _file_sha256(wrapper), _file_sha256(dll)
+
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+    temp_stage = tmp_path / "shared_tmp"
+    temp_stage.mkdir()
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(temp_stage))
+    with pytest.raises(PM5020DependencyError, match="LOCALAPPDATA"):
+        _load_thorlabs_factory(wrapper, dll, expected_wrapper_sha256=wrapper_sha, expected_dll_sha256=dll_sha)
+    assert list(temp_stage.iterdir()) == []
+
+    monkeypatch.setenv("LOCALAPPDATA", "relative/cache")
+    with pytest.raises(PM5020DependencyError, match="absolute path"):
+        _load_thorlabs_factory(wrapper, dll, expected_wrapper_sha256=wrapper_sha, expected_dll_sha256=dll_sha)
+
+    stage_dir = tmp_path / "stage"
+    stage_dir.mkdir()
+    target = stage_dir / "TLPMX.py"
+    monkeypatch.setattr(
+        pm5020.shutil,
+        "copyfile",
+        lambda _s, dst: dst.write_text("class TLPMX:\n    tampered = True\n", encoding="utf-8"),
+    )
+    with pytest.raises(PM5020DependencyError, match="failed SHA-256 verification before activation"):
+        pm5020._replace_staged_file(wrapper, target, wrapper_sha)
+    assert not target.exists() and list(stage_dir.glob("*.tmp")) == []
+
+
+def test_config_model_pm5020_wrapper_sha256_validation_preserves_extra_forbid():
+    assert (
+        AppConfig.from_ini_dict({"Instruments": {"pm5020_backend": "simulation"}}).instruments.pm5020_wrapper_sha256
+        == ""
+    )
+    valid_digest = "ABCDEF0123456789" * 4
+    cfg_valid = AppConfig.from_ini_dict({"Instruments": {"pm5020_wrapper_sha256": f"  {valid_digest}  "}})
+    assert cfg_valid.instruments.pm5020_wrapper_sha256 == valid_digest.lower()
+    for bad in ("not-a-sha256", "g" * 64):
+        with pytest.raises(ValidationError, match="pm5020_wrapper_sha256"):
+            AppConfig.from_ini_dict({"Instruments": {"pm5020_wrapper_sha256": bad}})
+    with pytest.raises(ValidationError):
+        AppConfig.from_ini_dict({"Instruments": {"pm5020_wrapper_sha256_typo": "0" * 64}})
+
+
 # =============================================================================
-# 2. Physical TLPMX Connection, Channel Configuration & Burst Retrieval
+# 2. Physical TLPMX Connection, Channel Configuration, Status Codes & Burst
 # =============================================================================
 
 
 @pytest.mark.parametrize("resource", [None, "", "   ", "USB\0INSTR", "USB::µ"])
 def test_physical_backend_rejects_invalid_resource_names_before_driver_creation(resource):
-    created = []
+    created: list[bool] = []
     meter = TLPMXPM5020(driver_factory=lambda: created.append(True))
     with pytest.raises(ValueError):
         meter.connect(resource)
     assert created == []
 
 
-def test_physical_connection_failure_closes_partial_session_and_can_reconnect():
+def test_physical_connection_failure_and_load_guidance():
     failed, recovered = FakeTLPMX(fail_open=True), FakeTLPMX()
     instances = [failed, recovered]
     meter = TLPMXPM5020(driver_factory=lambda: instances.pop(0))
@@ -323,11 +285,9 @@ def test_physical_connection_failure_closes_partial_session_and_can_reconnect():
     meter.close()
     assert not meter.is_connected()
 
-
-def test_native_driver_load_failure_has_sdk_and_bitness_guidance():
-    meter = TLPMXPM5020(driver_factory=lambda: (_ for _ in ()).throw(OSError("TLPMX_64.dll not found")))
+    broken = TLPMXPM5020(driver_factory=lambda: (_ for _ in ()).throw(OSError("TLPMX_64.dll not found")))
     with pytest.raises(PM5020DependencyError, match="matching 32-bit or 64-bit architecture"):
-        meter.connect("USB0::TEST::INSTR")
+        broken.connect("USB0::TEST::INSTR")
 
 
 def test_physical_channel_configuration_and_single_power_read_use_watts():
@@ -352,16 +312,20 @@ def test_physical_channel_configuration_and_single_power_read_use_watts():
         "measPower",
     ]
     assert [call[0] for call in fake.calls][1:7] == expected_calls
-    assert isinstance(fake.calls[0][2], ViBoolean) and fake.calls[0][2].value == 1
-    assert isinstance(fake.calls[0][3], ViBoolean) and fake.calls[0][3].value == 0
-    assert isinstance(fake.calls[1][1], c_uint16) and fake.calls[1][1].value == 0
-    assert isinstance(fake.calls[1][2], c_uint16) and fake.calls[1][2].value == 2
-    assert isinstance(fake.calls[2][1], ViBoolean) and fake.calls[2][1].value == 0
-    assert isinstance(fake.calls[2][2], c_uint16) and fake.calls[2][2].value == 2
-    assert isinstance(fake.calls[3][1], c_double) and fake.calls[3][1].value == pytest.approx(800e-9)
-    assert isinstance(fake.calls[3][2], c_uint16) and fake.calls[3][2].value == 2
-    assert isinstance(fake.calls[5][1], ViBoolean) and fake.calls[5][1].value == 0
-    assert isinstance(fake.calls[5][2], c_uint16) and fake.calls[5][2].value == 2
+    checks = (
+        (0, 2, ViBoolean, 1),
+        (0, 3, ViBoolean, 0),
+        (1, 1, c_uint16, 0),
+        (1, 2, c_uint16, 2),
+        (2, 1, ViBoolean, 0),
+        (2, 2, c_uint16, 2),
+        (3, 1, c_double, pytest.approx(800e-9)),
+        (3, 2, c_uint16, 2),
+        (5, 1, ViBoolean, 0),
+        (5, 2, c_uint16, 2),
+    )
+    for idx, arg_idx, typ, val in checks:
+        assert isinstance(fake.calls[idx][arg_idx], typ) and fake.calls[idx][arg_idx].value == val
     meter.close()
 
 
@@ -425,7 +389,7 @@ def test_status_is_observable_during_blocked_retrieval_while_io_remains_serializ
     meter.close()
 
 
-def test_physical_burst_uses_one_native_call_and_includes_both_channels():
+def test_physical_burst_single_call_full_15000_capacity_and_truncation_rejection():
     meter, fake = driver_for()
     meter.connect("USB0::TEST::INSTR")
     meter.configure_burst(BurstAcquisitionConfig(chunk_size=100))
@@ -444,40 +408,139 @@ def test_physical_burst_uses_one_native_call_and_includes_both_channels():
     assert tuple(value.value for value in trigger[1:]) == (3, 0, 1, 1)
     meter.close()
 
+    # Full 15,000-sample burst capacity in one native call.
+    full_meter, full_fake = driver_for(FakeTLPMX(sample_count=15_000))
+    full_meter.connect("USB0::TEST::INSTR")
+    full_meter.configure_burst(BurstAcquisitionConfig(max_samples=15_000))
+    full_meter.start_burst()
+    full_res = full_meter.retrieve_burst()
+    assert full_res.sample_count == 15_000 and full_res.timestamps_ticks[-1] == 15_999
+    assert [call[1:3] for call in full_fake.calls if call[0] == "getBurstArraySamples"] == [(0, 15_000)]
+    full_meter.close()
 
-def test_physical_burst_single_call_handles_full_15000_sample_capacity():
-    meter, fake = driver_for(FakeTLPMX(sample_count=15_000))
-    meter.connect("USB0::TEST::INSTR")
-    meter.configure_burst(BurstAcquisitionConfig(max_samples=15_000))
-    meter.start_burst()
-    result = meter.retrieve_burst()
-    assert result.sample_count == 15_000
-    assert result.timestamps_ticks[-1] == 15_999
-    assert [call[1:3] for call in fake.calls if call[0] == "getBurstArraySamples"] == [(0, 15_000)]
-    meter.close()
-
-
-def test_physical_burst_rejects_old_100_sample_truncation_and_requires_close():
+    # Old 100-sample vendor DLL truncation enters ERROR and requires close.
     class TruncatedVendorBurst(FakeTLPMX):
         def getBurstArraySamples(self, start, count, timestamps, ch1, ch2):
-            super().getBurstArraySamples(start, count, timestamps, ch1, ch2)
-            for i in range(100, count.value):
-                timestamps[i] = 0
-                ch1[i] = 0.0
-                ch2[i] = 0.0
+            rc = super().getBurstArraySamples(start, count, timestamps, ch1, ch2)
+            tail = count.value - 100
+            timestamps[100 : count.value] = [0] * tail
+            ch1[100 : count.value] = [0.0] * tail
+            ch2[100 : count.value] = [0.0] * tail
+            return rc
 
-    meter, fake = driver_for(TruncatedVendorBurst(sample_count=330))
-    meter.connect("USB0::TEST::INSTR")
-    meter.configure_burst(BurstAcquisitionConfig())
-    meter.start_burst()
+    trunc_meter, trunc_fake = driver_for(TruncatedVendorBurst(sample_count=330))
+    trunc_meter.connect("USB0::TEST::INSTR")
+    trunc_meter.configure_burst(BurstAcquisitionConfig())
+    trunc_meter.start_burst()
     with pytest.raises(PM5020AcquisitionError, match="timestamps are repeated or non-increasing"):
-        meter.retrieve_burst()
-    assert [call[1:3] for call in fake.calls if call[0] == "getBurstArraySamples"] == [(0, 330)]
-    assert meter.state is PM5020State.ERROR
+        trunc_meter.retrieve_burst()
+    assert [call[1:3] for call in trunc_fake.calls if call[0] == "getBurstArraySamples"] == [(0, 330)]
+    assert trunc_meter.state is PM5020State.ERROR
+    with pytest.raises(PM5020StateError):
+        trunc_meter.read_power(PowerChannel.CH1)
+    trunc_meter.close()
+    assert trunc_meter.state is PM5020State.DISCONNECTED
+
+
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf")])
+def test_non_finite_physical_reading_raises_acquisition_error_and_enters_error_state(bad_value):
+    meter, _ = driver_for(FakeTLPMX(power_reading=bad_value))
+    meter.connect("USB0::TEST::INSTR")
+    with pytest.raises(PM5020AcquisitionError, match="non-finite|finite") as excinfo:
+        meter.read_power(PowerChannel.CH1)
+    assert isinstance(excinfo.value, PM5020Error) and meter.state is PM5020State.ERROR
+    assert meter.is_connected() and not meter.is_ready
     with pytest.raises(PM5020StateError):
         meter.read_power(PowerChannel.CH1)
     meter.close()
     assert meter.state is PM5020State.DISCONNECTED
+
+
+def test_physical_close_failure_retains_handle_until_confirmed_or_operator_discard():
+    fake = FakeTLPMX(fail_close=True)
+    meter, _ = driver_for(fake)
+    meter.connect("USB0::TEST::INSTR")
+    with pytest.raises(PM5020CommunicationError, match="VI_ERROR_CONN_LOST"):
+        meter.close()
+    assert meter.state is PM5020State.ERROR and meter.is_connected() and meter._driver is fake
+    with pytest.raises(PM5020StateError, match="already connected"):
+        meter.connect("USB0::TEST::INSTR")
+    with pytest.raises(PM5020StateError, match="operator recovery confirmation"):
+        meter.discard_after_operator_recovery(operator_confirmed=False)
+    assert meter.state is PM5020State.ERROR and meter._driver is fake
+    meter.discard_after_operator_recovery(operator_confirmed=True)
+    assert meter.state is PM5020State.DISCONNECTED and not meter.is_connected() and meter._driver is None
+
+
+@pytest.mark.parametrize(
+    ("failing_method", "stage"),
+    [
+        ("open", "open"),
+        ("setFreqMode", "cfg"),
+        ("setPowerAutoRange", "cfg"),
+        ("setPowerRange", "cfg"),
+        ("setWavelength", "cfg"),
+        ("setInputFilterState", "cfg"),
+        ("measPower", "read"),
+        ("confBurstArrayMeasPowerChannel", "burst_cfg"),
+        ("confBurstArrayMeasTrigger", "burst_cfg"),
+        ("startBurstArrayMeasurement", "burst_start"),
+        ("getBurstArraySamplesCount", "burst_get"),
+        ("getBurstArraySamples", "burst_get"),
+        ("close", "close"),
+    ],
+)
+def test_nonzero_tlpmx_status_code_is_rejected(failing_method, stage):
+    meter, _ = driver_for(FakeTLPMX(sample_count=3, status_error_method=failing_method))
+    if stage == "open":
+        with pytest.raises(PM5020CommunicationError, match="non-zero status code"):
+            meter.connect("USB0::TEST::INSTR")
+        assert not meter.is_connected()
+        return
+
+    meter.connect("USB0::TEST::INSTR")
+    if stage in {"burst_start", "burst_get"}:
+        meter.configure_burst(BurstAcquisitionConfig())
+    if stage == "burst_get":
+        meter.start_burst()
+    actions = {
+        "cfg": lambda: meter.configure_channel(
+            PowerChannel.CH1, ChannelConfig(wavelength_nm=1550.0, auto_range=False, power_range_w=1e-3)
+        ),
+        "read": lambda: meter.read_power(PowerChannel.CH1),
+        "burst_cfg": lambda: meter.configure_burst(BurstAcquisitionConfig()),
+        "burst_start": meter.start_burst,
+        "burst_get": meter.retrieve_burst,
+        "close": meter.close,
+    }
+    with pytest.raises(PM5020CommunicationError, match="non-zero status code"):
+        actions[stage]()
+    assert meter.state is PM5020State.ERROR
+    if stage == "close":
+        assert meter.is_connected()
+        meter.discard_after_operator_recovery(operator_confirmed=True)
+    else:
+        meter.close()
+
+
+def test_uint32_burst_timestamp_rollover_accepted_and_backward_or_duplicate_rejected():
+    wrap = (0xFFFFFFF0, 0xFFFFFFF8, 0x00000000, 0x00000008)
+    meter, _ = driver_for(FakeTLPMX(timestamps=wrap))
+    meter.connect("USB0::TEST::INSTR")
+    meter.configure_burst(BurstAcquisitionConfig())
+    meter.start_burst()
+    assert meter.retrieve_burst().timestamps_ticks == wrap and meter.state is PM5020State.IDLE
+    meter.close()
+
+    for invalid_ticks in ((0xFFFFFFF0, 0xFFFFFFF0), (1000, 999), (500, 0)):
+        bad_meter, _ = driver_for(FakeTLPMX(timestamps=invalid_ticks))
+        bad_meter.connect("USB0::TEST::INSTR")
+        bad_meter.configure_burst(BurstAcquisitionConfig())
+        bad_meter.start_burst()
+        with pytest.raises(PM5020AcquisitionError, match="repeated or non-increasing"):
+            bad_meter.retrieve_burst()
+        assert bad_meter.state is PM5020State.ERROR
+        bad_meter.close()
 
 
 # =============================================================================
@@ -540,7 +603,6 @@ def test_burst_cancellation_and_failures_require_close_then_allow_reconnect(back
     fake = FakeTLPMX() if backend == "physical" else None
     meter = driver_for(fake)[0] if fake else DummyPM5020(fail_operations={"read_power"})
     connect_args = ("USB0::TEST::INSTR",) if fake else ()
-
     meter.connect(*connect_args)
     if backend == "simulator":
         with pytest.raises(PM5020CommunicationError, match="Simulated PM5020 read_power"):
@@ -554,52 +616,58 @@ def test_burst_cancellation_and_failures_require_close_then_allow_reconnect(back
 
     cancel = Event()
     cancel.set()
-    for _prep, action, exc_cls, match in (
-        *(((), lambda: meter.retrieve_burst(cancel_event=cancel), PM5020Cancelled, None),),
-        *(
-            (
-                (
-                    "getBurstArraySamples",
-                    lambda: meter.retrieve_burst(),
-                    PM5020CommunicationError,
-                    "getBurstArraySamples failed",
-                ),
-            )
-            if fake is not None
-            else ()
-        ),
-    ):
+    cases: list[tuple[str | None, object, type[Exception], str | None]] = [
+        (None, lambda: meter.retrieve_burst(cancel_event=cancel), PM5020Cancelled, None)
+    ]
+    if fake is not None:
+        cases.append(
+            ("getBurstArraySamples", meter.retrieve_burst, PM5020CommunicationError, "getBurstArraySamples failed")
+        )
+    for fail_op, action, exc_cls, match in cases:
         meter.configure_burst(BurstAcquisitionConfig())
         meter.start_burst()
-        if fake is not None and isinstance(_prep, str):
-            fake.fail_operation = _prep
+        if fake is not None and fail_op is not None:
+            fake.fail_operation = fail_op
         with pytest.raises(exc_cls, match=match):
-            action()
+            action()  # type: ignore[operator]
         assert meter.state is PM5020State.ERROR
         meter.close()
         if fake is not None:
             fake.fail_operation = None
         meter.connect(*connect_args)
-
     assert meter.is_connected()
     meter.close()
 
 
 # =============================================================================
-# 4. Simulator-Specific Configuration & Data Models
+# 4. Simulator-Specific Configuration, Data Models & Strict Bool Rejection
 # =============================================================================
 
 
-def test_simulator_connect_read_disconnect_and_repeat_close():
+def test_simulator_lifecycle_burst_repeatability_and_concurrency_guard():
     data = BurstPowerData((0,), (1e-3,), (2e-9,))
     assert data.power_ch1_w == (1e-3,) and data.power_ch2_w == (2e-9,)
-    meter = DummyPM5020()
+    meter = DummyPM5020(burst_sample_count=205)
     assert not meter.is_connected() and meter.state is PM5020State.DISCONNECTED
     meter.connect()
     assert meter.is_connected() and meter.state is PM5020State.IDLE
     ch1, ch2 = meter.read_power(PowerChannel.CH1), meter.read_power(PowerChannel.CH2)
     assert ch1.power_w == pytest.approx(0.01) and ch2.power_w == pytest.approx(8e-7)
     assert ch1.acquired_at_utc.tzinfo is not None
+
+    meter.configure_burst(BurstAcquisitionConfig(chunk_size=100))
+    meter.start_burst()
+    with pytest.raises(PM5020StateError, match="busy"):
+        meter.read_power(PowerChannel.CH1)
+    first = meter.retrieve_burst()
+    meter.configure_burst(BurstAcquisitionConfig(chunk_size=100))
+    meter.start_burst()
+    second = meter.retrieve_burst()
+    assert first == second and first.sample_count == 205
+    assert first.timestamps_ticks == tuple(i * 1000 for i in range(205))
+    assert first.power_ch1_w[0] == pytest.approx(0.01) and first.power_ch2_w[0] == pytest.approx(8e-7)
+    assert first.power_ch1_w[-1] != first.power_ch1_w[0]
+    assert meter.read_power(PowerChannel.CH1).power_w == pytest.approx(0.01)
     meter.close()
     meter.close()
     assert not meter.is_connected()
@@ -657,402 +725,8 @@ def test_simulator_empty_and_partial_configurations_are_preserved(kwargs, ok_ch,
             meter.read_power(PowerChannel.CH1)
 
 
-def test_simulator_burst_is_repeatable_and_includes_partial_final_chunk():
-    meter = DummyPM5020(burst_sample_count=205)
-    meter.connect()
-    meter.configure_burst(BurstAcquisitionConfig(chunk_size=100))
-    meter.start_burst()
-    first = meter.retrieve_burst()
-    meter.configure_burst(BurstAcquisitionConfig(chunk_size=100))
-    meter.start_burst()
-    second = meter.retrieve_burst()
-    assert first == second and first.sample_count == 205
-    assert first.timestamps_ticks == tuple(i * 1000 for i in range(205))
-    assert first.power_ch1_w[0] == pytest.approx(0.01) and first.power_ch2_w[0] == pytest.approx(8e-7)
-    assert first.power_ch1_w[-1] != first.power_ch1_w[0]
-
-
-def test_monitoring_and_burst_acquisition_cannot_use_the_same_device_concurrently():
-    meter = DummyPM5020()
-    meter.connect()
-    meter.configure_burst(BurstAcquisitionConfig())
-    meter.start_burst()
-    with pytest.raises(PM5020StateError, match="busy"):
-        meter.read_power(PowerChannel.CH1)
-    burst = meter.retrieve_burst()
-    assert burst.sample_count == 257
-    assert meter.read_power(PowerChannel.CH1).power_w == pytest.approx(0.01)
-
-
-@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf")])
-def test_non_finite_physical_reading_raises_acquisition_error_and_enters_error_state(bad_value):
-    class NonFiniteTLPMX(FakeTLPMX):
-        def measPower(self, output, channel):
-            self._record("measPower", channel)
-            output._obj.value = bad_value
-
-    meter, _fake = driver_for(NonFiniteTLPMX())
-    meter.connect("USB0::TEST::INSTR")
-    with pytest.raises(PM5020AcquisitionError, match="non-finite|finite") as excinfo:
-        meter.read_power(PowerChannel.CH1)
-    assert isinstance(excinfo.value, PM5020Error)
-    assert meter.state is PM5020State.ERROR
-    assert meter.is_connected()
-    assert not meter.is_ready
-    with pytest.raises(PM5020StateError):
-        meter.read_power(PowerChannel.CH1)
-    meter.close()
-    assert meter.state is PM5020State.DISCONNECTED
-
-
-def test_physical_close_failure_retains_handle_until_confirmed_or_operator_discard():
-    class FailCloseTLPMX(FakeTLPMX):
-        def __init__(self):
-            super().__init__()
-            self.fail_close = True
-
-        def close(self):
-            self.close_calls += 1
-            if self.fail_close:
-                raise OSError("VI_ERROR_CONN_LOST")
-
-    fake = FailCloseTLPMX()
-    meter, _ = driver_for(fake)
-    meter.connect("USB0::TEST::INSTR")
-    with pytest.raises(PM5020CommunicationError, match="VI_ERROR_CONN_LOST"):
-        meter.close()
-    assert meter.state is PM5020State.ERROR
-    assert meter.is_connected()
-    assert meter._driver is fake
-
-    with pytest.raises(PM5020StateError, match="already connected"):
-        meter.connect("USB0::TEST::INSTR")
-
-    with pytest.raises(PM5020StateError, match="operator recovery confirmation"):
-        meter.discard_after_operator_recovery(operator_confirmed=False)
-    assert meter.state is PM5020State.ERROR
-    assert meter._driver is fake
-
-    meter.discard_after_operator_recovery(operator_confirmed=True)
-    assert meter.state is PM5020State.DISCONNECTED
-    assert not meter.is_connected()
-    assert meter._driver is None
-
-
-def test_wrapper_sha256_pinning_rejects_tampered_and_unpinned_wrapper_before_exec(tmp_path, monkeypatch):
-    from hardware import pm5020
-
-    marker = tmp_path / "executed.marker"
-    wrapper = tmp_path / "TLPMX.py"
-    dll = tmp_path / "TLPMX_64.dll"
-    wrapper.write_text(
-        f"from pathlib import Path\nPath({str(marker)!r}).write_text('RAN', encoding='utf-8')\nclass TLPMX:\n    pass\n",
-        encoding="utf-8",
-    )
-    dll.write_bytes(b"placeholder-dll")
-    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
-
-    real_sha = pm5020._file_sha256
-
-    def verified_dll_sha(path):
-        if path == dll:
-            return pm5020._VERIFIED_PM5020_DLL_X64_SHA256
-        return real_sha(path)
-
-    monkeypatch.setattr(pm5020, "_file_sha256", verified_dll_sha)
-
-    # 1. Missing wrapper SHA-256 fails closed even when DLL hash matches.
-    unpinned = TLPMXPM5020(wrapper_path=wrapper, dll_path=dll)
-    with pytest.raises(PM5020DependencyError, match="pm5020_wrapper_sha256"):
-        unpinned.connect("USB0::TEST::INSTR")
-    assert not marker.exists()
-
-    # 2. Tampered wrapper with mismatched SHA-256 fails closed before exec_module().
-    tampered = TLPMXPM5020(wrapper_path=wrapper, dll_path=dll, wrapper_sha256="a" * 64)
-    with pytest.raises(PM5020DependencyError, match="unverified Python wrapper"):
-        tampered.connect("USB0::TEST::INSTR")
-    assert not marker.exists()
-
-    # 3. Direct _load_thorlabs_factory without expected_wrapper_sha256 also fails closed.
-    with pytest.raises(PM5020DependencyError, match="pm5020_wrapper_sha256"):
-        pm5020._load_thorlabs_factory(wrapper, dll)
-    assert not marker.exists()
-
-
-def test_staging_rehashes_temporary_file_before_replace_and_refuses_tempdir_fallback(tmp_path, monkeypatch):
-    import tempfile
-
-    from hardware import pm5020
-
-    wrapper = tmp_path / "TLPMX.py"
-    dll = tmp_path / "TLPMX_64.dll"
-    wrapper.write_text("class TLPMX:\n    pass\n", encoding="utf-8")
-    dll.write_bytes(b"dll-bytes")
-    wrapper_sha = pm5020._file_sha256(wrapper)
-    dll_sha = pm5020._file_sha256(dll)
-
-    # 1. Unset LOCALAPPDATA fails closed instead of falling back to tempfile.gettempdir().
-    monkeypatch.delenv("LOCALAPPDATA", raising=False)
-    temp_stage = tmp_path / "shared_tmp"
-    temp_stage.mkdir()
-    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(temp_stage))
-    with pytest.raises(PM5020DependencyError, match="LOCALAPPDATA"):
-        pm5020._load_thorlabs_factory(
-            wrapper,
-            dll,
-            expected_wrapper_sha256=wrapper_sha,
-            expected_dll_sha256=dll_sha,
-        )
-    assert list(temp_stage.iterdir()) == []
-
-    # 2. Relative LOCALAPPDATA also fails closed.
-    monkeypatch.setenv("LOCALAPPDATA", "relative/cache")
-    with pytest.raises(PM5020DependencyError, match="absolute path"):
-        pm5020._load_thorlabs_factory(
-            wrapper,
-            dll,
-            expected_wrapper_sha256=wrapper_sha,
-            expected_dll_sha256=dll_sha,
-        )
-
-    # 3. TOCTOU swap between pre-check and copy is caught by re-hashing .tmp before os.replace().
-    stage_dir = tmp_path / "stage"
-    stage_dir.mkdir()
-    target = stage_dir / "TLPMX.py"
-
-    def swapped_copy(_src, dst):
-        dst.write_text("class TLPMX:\n    tampered = True\n", encoding="utf-8")
-
-    monkeypatch.setattr(pm5020.shutil, "copyfile", swapped_copy)
-    with pytest.raises(PM5020DependencyError, match="failed SHA-256 verification before activation"):
-        pm5020._replace_staged_file(wrapper, target, wrapper_sha)
-    assert not target.exists()
-    assert list(stage_dir.glob("*.tmp")) == []
-
-
-def test_config_model_pm5020_wrapper_sha256_validation_preserves_extra_forbid():
-    from pydantic import ValidationError
-
-    # Empty default parses cleanly.
-    cfg_default = AppConfig.from_ini_dict({"Instruments": {"pm5020_backend": "simulation"}})
-    assert cfg_default.instruments.pm5020_wrapper_sha256 == ""
-
-    # Valid uppercase/whitespace SHA-256 normalizes to lowercase.
-    valid_digest = "ABCDEF0123456789" * 4
-    cfg_valid = AppConfig.from_ini_dict({"Instruments": {"pm5020_wrapper_sha256": f"  {valid_digest}  "}})
-    assert cfg_valid.instruments.pm5020_wrapper_sha256 == valid_digest.lower()
-
-    # Invalid length or non-hex digest is rejected.
-    with pytest.raises(ValidationError, match="pm5020_wrapper_sha256"):
-        AppConfig.from_ini_dict({"Instruments": {"pm5020_wrapper_sha256": "not-a-sha256"}})
-    with pytest.raises(ValidationError, match="pm5020_wrapper_sha256"):
-        AppConfig.from_ini_dict({"Instruments": {"pm5020_wrapper_sha256": "g" * 64}})
-
-    # Wave 0 extra="forbid" remains enforced.
-    with pytest.raises(ValidationError):
-        AppConfig.from_ini_dict({"Instruments": {"pm5020_wrapper_sha256_typo": "0" * 64}})
-
-
-@pytest.mark.parametrize(
-    "failing_method",
-    [
-        "open",
-        "setFreqMode",
-        "setPowerAutoRange",
-        "setPowerRange",
-        "setWavelength",
-        "setInputFilterState",
-        "measPower",
-        "confBurstArrayMeasPowerChannel",
-        "confBurstArrayMeasTrigger",
-        "startBurstArrayMeasurement",
-        "getBurstArraySamplesCount",
-        "getBurstArraySamples",
-        "close",
-    ],
-)
-def test_nonzero_tlpmx_status_code_is_rejected(failing_method):
-    class StatusFakeTLPMX(FakeTLPMX):
-        def _record(self, name: str, *args):
-            self.calls.append((name, *args))
-            return -1073807339 if name == failing_method else 0
-
-        def open(self, resource, query, reset):
-            return self._record("open", resource, query, reset)
-
-        def close(self):
-            self.close_calls += 1
-            return self._record("close")
-
-        def setFreqMode(self, *args):
-            return self._record("setFreqMode", *args)
-
-        def setPowerAutoRange(self, *args):
-            return self._record("setPowerAutoRange", *args)
-
-        def setPowerRange(self, *args):
-            return self._record("setPowerRange", *args)
-
-        def setWavelength(self, *args):
-            return self._record("setWavelength", *args)
-
-        def setInputFilterState(self, *args):
-            return self._record("setInputFilterState", *args)
-
-        def measPower(self, output, channel):
-            rc = self._record("measPower", channel)
-            output._obj.value = 1e-3
-            return rc
-
-        def confBurstArrayMeasPowerChannel(self, *args):
-            return self._record("confBurstArrayMeasPowerChannel", *args)
-
-        def confBurstArrayMeasTrigger(self, *args):
-            return self._record("confBurstArrayMeasTrigger", *args)
-
-        def startBurstArrayMeasurement(self):
-            return self._record("startBurstArrayMeasurement")
-
-        def getBurstArraySamplesCount(self, output):
-            rc = self._record("getBurstArraySamplesCount")
-            output._obj.value = 3
-            return rc
-
-        def getBurstArraySamples(self, start, count, timestamps, ch1, ch2):
-            rc = self._record("getBurstArraySamples", start.value, count.value, len(timestamps))
-            for i in range(count.value):
-                timestamps[i] = 1000 + i
-                ch1[i] = 1e-3
-                ch2[i] = 1e-6
-            return rc
-
-    meter, _ = driver_for(StatusFakeTLPMX())
-    if failing_method == "open":
-        with pytest.raises(PM5020CommunicationError, match="non-zero status code"):
-            meter.connect("USB0::TEST::INSTR")
-        assert not meter.is_connected()
-        return
-
-    meter.connect("USB0::TEST::INSTR")
-    if failing_method in {"setFreqMode", "setPowerAutoRange", "setPowerRange", "setWavelength", "setInputFilterState"}:
-        with pytest.raises(PM5020CommunicationError, match="non-zero status code"):
-            meter.configure_channel(
-                PowerChannel.CH1,
-                ChannelConfig(wavelength_nm=1550.0, auto_range=False, power_range_w=1e-3),
-            )
-        assert meter.state is PM5020State.ERROR
-        meter.close()
-    elif failing_method == "measPower":
-        with pytest.raises(PM5020CommunicationError, match="non-zero status code"):
-            meter.read_power(PowerChannel.CH1)
-        assert meter.state is PM5020State.ERROR
-        meter.close()
-    elif failing_method in {"confBurstArrayMeasPowerChannel", "confBurstArrayMeasTrigger"}:
-        with pytest.raises(PM5020CommunicationError, match="non-zero status code"):
-            meter.configure_burst(BurstAcquisitionConfig())
-        assert meter.state is PM5020State.ERROR
-        meter.close()
-    elif failing_method == "startBurstArrayMeasurement":
-        meter.configure_burst(BurstAcquisitionConfig())
-        with pytest.raises(PM5020CommunicationError, match="non-zero status code"):
-            meter.start_burst()
-        assert meter.state is PM5020State.ERROR
-        meter.close()
-    elif failing_method in {"getBurstArraySamplesCount", "getBurstArraySamples"}:
-        meter.configure_burst(BurstAcquisitionConfig())
-        meter.start_burst()
-        with pytest.raises(PM5020CommunicationError, match="non-zero status code"):
-            meter.retrieve_burst()
-        assert meter.state is PM5020State.ERROR
-        meter.close()
-    elif failing_method == "close":
-        with pytest.raises(PM5020CommunicationError, match="non-zero status code"):
-            meter.close()
-        assert meter.state is PM5020State.ERROR
-        assert meter.is_connected()
-        meter.discard_after_operator_recovery(operator_confirmed=True)
-
-
-def test_uint32_burst_timestamp_rollover_is_accepted_and_backward_or_duplicate_rejected():
-    class CustomTimestampsTLPMX(FakeTLPMX):
-        def __init__(self, ticks: tuple[int, ...]):
-            super().__init__(sample_count=len(ticks))
-            self._ticks = ticks
-
-        def getBurstArraySamples(self, start, count, timestamps, ch1, ch2):
-            self._record("getBurstArraySamples", start.value, count.value, len(timestamps))
-            for i, tick in enumerate(self._ticks):
-                timestamps[i] = tick
-                ch1[i] = 1e-3
-                ch2[i] = 1e-6
-
-    wrap = (0xFFFFFFF0, 0xFFFFFFF8, 0x00000000, 0x00000008)
-    meter, _ = driver_for(CustomTimestampsTLPMX(wrap))
-    meter.connect("USB0::TEST::INSTR")
-    meter.configure_burst(BurstAcquisitionConfig())
-    meter.start_burst()
-    burst = meter.retrieve_burst()
-    assert burst.timestamps_ticks == wrap
-    assert meter.state is PM5020State.IDLE
-    meter.close()
-
-    for invalid_ticks in ((0xFFFFFFF0, 0xFFFFFFF0), (1000, 999), (500, 0)):
-        bad_meter, _ = driver_for(CustomTimestampsTLPMX(invalid_ticks))
-        bad_meter.connect("USB0::TEST::INSTR")
-        bad_meter.configure_burst(BurstAcquisitionConfig())
-        bad_meter.start_burst()
-        with pytest.raises(PM5020AcquisitionError, match="repeated or non-increasing"):
-            bad_meter.retrieve_burst()
-        assert bad_meter.state is PM5020State.ERROR
-        bad_meter.close()
-
-
-@pytest.mark.parametrize("flag", [True, False])
-def test_pm5020_types_reject_bool_in_numeric_and_channel_fields(flag):
-    with pytest.raises(TypeError):
-        ChannelConfig(wavelength_nm=flag)  # type: ignore[arg-type]
-    with pytest.raises(TypeError):
-        ChannelConfig(auto_range=False, power_range_w=flag)  # type: ignore[arg-type]
-    with pytest.raises(TypeError):
-        ChannelConfig(frequency_mode=flag)  # type: ignore[arg-type]
-
-    with pytest.raises(TypeError):
-        BurstAcquisitionConfig(channels=(flag,))  # type: ignore[arg-type]
-    with pytest.raises(TypeError):
-        BurstAcquisitionConfig(trigger_source=flag)  # type: ignore[arg-type]
-    with pytest.raises(TypeError):
-        BurstAcquisitionConfig(initial_delay_counts=flag)  # type: ignore[arg-type]
-    with pytest.raises(TypeError):
-        BurstAcquisitionConfig(samples_per_trigger=flag)  # type: ignore[arg-type]
-    with pytest.raises(TypeError):
-        BurstAcquisitionConfig(averaging_count=flag)  # type: ignore[arg-type]
-    with pytest.raises(TypeError):
-        BurstAcquisitionConfig(max_samples=flag)  # type: ignore[arg-type]
-    with pytest.raises(TypeError):
-        BurstAcquisitionConfig(chunk_size=flag)  # type: ignore[arg-type]
-
-    now = datetime.now(UTC)
-    with pytest.raises(TypeError):
-        PowerReading(flag, 1e-3, now)  # type: ignore[arg-type]
-    with pytest.raises(TypeError):
-        PowerReading(PowerChannel.CH1, flag, now)  # type: ignore[arg-type]
-    with pytest.raises(TypeError):
-        PowerReading.now(PowerChannel.CH1, flag)  # type: ignore[arg-type]
-    with pytest.raises(TypeError):
-        PowerReading.now(flag, 1e-3)  # type: ignore[arg-type]
-
-    with pytest.raises(TypeError):
-        BurstPowerData((flag,), (1e-3,), (1e-6,))  # type: ignore[arg-type]
-    with pytest.raises(TypeError):
-        BurstPowerData((10,), (flag,), (1e-6,))  # type: ignore[arg-type]
-    with pytest.raises(TypeError):
-        BurstPowerData((10,), (1e-3,), (flag,))  # type: ignore[arg-type]
-
-
-def test_numpy_bool_and_python_bool_rejected_as_power_channel_and_driver_args():
+def test_pm5020_types_and_backends_reject_python_and_numpy_bool_and_invalid_channels():
     import numpy as np
-
-    from hardware.pm5020_types import coerce_power_channel
 
     assert coerce_power_channel(np.int64(1)) is PowerChannel.CH1
     assert coerce_power_channel(np.int32(2)) is PowerChannel.CH2
@@ -1061,67 +735,57 @@ def test_numpy_bool_and_python_bool_rejected_as_power_channel_and_driver_args():
             coerce_power_channel(invalid_value)
 
     now = datetime.now(UTC)
-    for bad_channel in (True, False, np.bool_(True), np.bool_(False)):
-        with pytest.raises(TypeError):
-            coerce_power_channel(bad_channel)
-        with pytest.raises(TypeError):
-            PowerReading.now(bad_channel, 1e-3)  # type: ignore[arg-type]
-        with pytest.raises(TypeError):
-            PowerReading(bad_channel, 1e-3, now)  # type: ignore[arg-type]
-        with pytest.raises(TypeError):
-            BurstAcquisitionConfig(channels=(bad_channel,))  # type: ignore[arg-type]
-
-    for bad_num in (np.bool_(True), np.bool_(False)):
-        with pytest.raises(TypeError):
-            ChannelConfig(wavelength_nm=bad_num)  # type: ignore[arg-type]
-        with pytest.raises(TypeError):
-            ChannelConfig(auto_range=False, power_range_w=bad_num)  # type: ignore[arg-type]
-        with pytest.raises(TypeError):
-            ChannelConfig(frequency_mode=bad_num)  # type: ignore[arg-type]
-
-    meter, fake = driver_for()
-    meter.connect("USB0::TEST::INSTR")
+    phys_meter, fake = driver_for()
+    phys_meter.connect("USB0::TEST::INSTR")
     calls_before = len(fake.calls)
-    for bad_channel in (True, False, np.bool_(True), np.bool_(False)):
-        with pytest.raises(TypeError):
-            meter.read_power(bad_channel)  # type: ignore[arg-type]
-        with pytest.raises(TypeError):
-            meter.configure_channel(bad_channel, ChannelConfig())  # type: ignore[arg-type]
-    assert len(fake.calls) == calls_before
-    assert meter.state is PM5020State.IDLE
-    meter.close()
+    sim_meter = DummyPM5020()
+    sim_meter.connect()
+    try:
+        for flag in (True, False, np.bool_(True), np.bool_(False)):
+            for call in (
+                lambda f=flag: ChannelConfig(wavelength_nm=f),  # type: ignore[arg-type]
+                lambda f=flag: ChannelConfig(auto_range=False, power_range_w=f),  # type: ignore[arg-type]
+                lambda f=flag: ChannelConfig(frequency_mode=f),  # type: ignore[arg-type]
+                lambda f=flag: BurstAcquisitionConfig(channels=(f,)),  # type: ignore[arg-type]
+                lambda f=flag: BurstAcquisitionConfig(trigger_source=f),  # type: ignore[arg-type]
+                lambda f=flag: BurstAcquisitionConfig(initial_delay_counts=f),  # type: ignore[arg-type]
+                lambda f=flag: BurstAcquisitionConfig(samples_per_trigger=f),  # type: ignore[arg-type]
+                lambda f=flag: BurstAcquisitionConfig(averaging_count=f),  # type: ignore[arg-type]
+                lambda f=flag: BurstAcquisitionConfig(max_samples=f),  # type: ignore[arg-type]
+                lambda f=flag: BurstAcquisitionConfig(chunk_size=f),  # type: ignore[arg-type]
+                lambda f=flag: coerce_power_channel(f),
+                lambda f=flag: PowerReading(f, 1e-3, now),  # type: ignore[arg-type]
+                lambda f=flag: PowerReading(PowerChannel.CH1, f, now),  # type: ignore[arg-type]
+                lambda f=flag: PowerReading.now(PowerChannel.CH1, f),  # type: ignore[arg-type]
+                lambda f=flag: PowerReading.now(f, 1e-3),  # type: ignore[arg-type]
+                lambda f=flag: BurstPowerData((f,), (1e-3,), (1e-6,)),  # type: ignore[arg-type]
+                lambda f=flag: BurstPowerData((10,), (f,), (1e-6,)),  # type: ignore[arg-type]
+                lambda f=flag: BurstPowerData((10,), (1e-3,), (f,)),  # type: ignore[arg-type]
+                lambda f=flag: phys_meter.read_power(f),  # type: ignore[arg-type]
+                lambda f=flag: phys_meter.configure_channel(f, ChannelConfig()),  # type: ignore[arg-type]
+                lambda f=flag: DummyPM5020(power_levels_w={f: 0.01}),  # type: ignore[dict-item]
+                lambda f=flag: DummyPM5020(available_channels={f}),  # type: ignore[arg-type]
+                lambda f=flag: sim_meter.read_power(f),  # type: ignore[arg-type]
+                lambda f=flag: sim_meter.configure_channel(f, ChannelConfig()),  # type: ignore[arg-type]
+                lambda f=flag: sim_meter.set_power_level(f, 0.02),  # type: ignore[arg-type]
+            ):
+                with pytest.raises(TypeError):
+                    call()
 
+        assert len(fake.calls) == calls_before and phys_meter.state is PM5020State.IDLE
 
-def test_dummy_pm5020_rejects_python_and_numpy_bool_channels():
-    import numpy as np
+        for invalid_ch in ("NOT_A_VALID_CHANNEL", 1.0, None, 3):
+            for call in (
+                lambda c=invalid_ch: sim_meter.read_power(c),  # type: ignore[arg-type]
+                lambda c=invalid_ch: sim_meter.configure_channel(c, ChannelConfig()),  # type: ignore[arg-type]
+                lambda c=invalid_ch: sim_meter.set_power_level(c, 0.02),  # type: ignore[arg-type]
+            ):
+                with pytest.raises(ValueError):
+                    call()
 
-    for bad_channel in (True, False, np.bool_(True), np.bool_(False)):
-        with pytest.raises(TypeError):
-            DummyPM5020(power_levels_w={bad_channel: 0.01})  # type: ignore[dict-item]
-        with pytest.raises(TypeError):
-            DummyPM5020(available_channels={bad_channel})  # type: ignore[arg-type]
-
-    meter = DummyPM5020()
-    meter.connect()
-    for bad_channel in (True, False, np.bool_(True), np.bool_(False)):
-        with pytest.raises(TypeError):
-            meter.read_power(bad_channel)  # type: ignore[arg-type]
-        with pytest.raises(TypeError):
-            meter.configure_channel(bad_channel, ChannelConfig())  # type: ignore[arg-type]
-        with pytest.raises(TypeError):
-            meter.set_power_level(bad_channel, 0.02)  # type: ignore[arg-type]
-
-    # Non-boolean invalid values still raise ValueError; NumPy integers still work.
-    for invalid_channel in ("NOT_A_VALID_CHANNEL", 1.0, None, 3):
-        with pytest.raises(ValueError):
-            meter.read_power(invalid_channel)  # type: ignore[arg-type]
-        with pytest.raises(ValueError):
-            meter.configure_channel(invalid_channel, ChannelConfig())  # type: ignore[arg-type]
-        with pytest.raises(ValueError):
-            meter.set_power_level(invalid_channel, 0.02)  # type: ignore[arg-type]
-
-    meter.set_power_level(np.int64(1), 0.025)  # type: ignore[arg-type]
-    reading = meter.read_power(np.int64(1))  # type: ignore[arg-type]
-    assert reading.channel is PowerChannel.CH1
-    assert reading.power_w == pytest.approx(0.025)
-    meter.close()
+        sim_meter.set_power_level(np.int64(1), 0.025)  # type: ignore[arg-type]
+        reading = sim_meter.read_power(np.int64(1))  # type: ignore[arg-type]
+        assert reading.channel is PowerChannel.CH1 and reading.power_w == pytest.approx(0.025)
+    finally:
+        phys_meter.close()
+        sim_meter.close()

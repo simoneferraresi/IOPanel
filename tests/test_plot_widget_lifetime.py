@@ -69,10 +69,12 @@ def test_registered_plot_survives_collection_until_native_teardown(
     request.addfinalizer(verify_teardown)
     owner, trace = owner_ref(), trace_ref()
     owner.show()
-    qtbot.waitExposed(owner)
+    qapp.processEvents()
     paint_collections = []
 
     def collect_during_paint():
+        if paint_collections:
+            return
         gc.collect()
         assert all(reference() is not None and shiboken6.isValid(reference()) for reference in graph)
         paint_collections.append(True)

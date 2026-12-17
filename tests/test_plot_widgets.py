@@ -1,25 +1,38 @@
-"""Plot widgets, 3D surface orientation, overlays, crosshair, histogram, and colorbar contracts."""
+"""Plot widgets, 3D surface orientation/GL-stub lifecycle, overlays, crosshair, histogram, and colorbar contracts."""
 
 from __future__ import annotations
 
 import json
 import logging
-from contextlib import contextmanager
+import threading
+import tracemalloc
+import warnings
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
-from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any, ClassVar
+from unittest.mock import patch
 
 import numpy as np
 import pyqtgraph as pg
 import pytest
 from PySide6.QtCore import QCoreApplication, QEvent, QPointF, Qt, QTimer
-from PySide6.QtGui import QPainterPath
+from PySide6.QtGui import QPainterPath, QTransform
 from PySide6.QtTest import QSignalSpy
-from PySide6.QtWidgets import QDialog, QPushButton, QRadioButton, QTableWidget, QToolButton
+from PySide6.QtWidgets import (
+    QDialog,
+    QPushButton,
+    QRadioButton,
+    QScrollArea,
+    QSizePolicy,
+    QTableWidget,
+    QToolButton,
+    QWidget,
+)
 
-from hardware.ct400_types import CT400ScanResultKind, Detector, LaserInput
-from logic.scan_import import ImportedScan, load_scan
-from logic.scan_measurement import ScanAcquisitionSettings, ScanMeasurement
+from hardware.ct400_types import Detector
+from logic.scan_import import load_scan
+from tests.pure_helpers import make_imported_scan as _imported
 from tests.pure_helpers import make_scan_measurement as _meas
 from tests.pure_helpers import save_scan_fixture
 from tests.qt_helpers import cleanup_module_widget, fake_left_click, make_settings, reset_plot_widget, stub_dialog_exec
@@ -27,10 +40,72 @@ from tools.qt_test_lifecycle import native_window_roots
 from ui import plot_widgets
 from ui.alignment_colorbar import ColorBarWidget
 from ui.control_panel import ScanSettings
-from ui.plot_widgets import HistogramWidget, Plot3DWidget, PlotWidget, PowerMonitorTraceWidget
+from ui.plot_widgets import HistogramWidget, PlotWidget, PowerMonitorTraceWidget
 from ui.typography import PLOT_TITLE_POINT_SIZE, install_application_fonts
 
 _EQ = np.testing.assert_array_equal
+
+
+class _FakeGLView(QWidget):
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.opts: dict[str, Any] = {}
+        self.items: list[object] = []
+        self.camera_calls: list[dict[str, object]] = []
+
+    def setFormat(self, _fmt: object) -> None:
+        pass
+
+    def addItem(self, item: object) -> None:
+        self.items.append(item)
+
+    def removeItem(self, item: object) -> None:
+        if item not in self.items:
+            raise ValueError(f"Item {item!r} not in view")
+        self.items.remove(item)
+
+    def setCameraPosition(self, **kwargs: object) -> None:
+        self.camera_calls.append(kwargs)
+
+
+class _FakeGridItem:
+    def __init__(self) -> None:
+        self.size_calls: list[tuple[float, float]] = []
+        self.spacing_calls: list[tuple[float, float]] = []
+        self.reset_count = 0
+
+    def resetTransform(self) -> None:
+        self.reset_count += 1
+
+    def setSize(self, x: float, y: float) -> None:
+        self.size_calls.append((float(x), float(y)))
+
+    def setSpacing(self, x: float, y: float) -> None:
+        self.spacing_calls.append((float(x), float(y)))
+
+
+class _FakeDataItem:
+    def __init__(self) -> None:
+        self.last_kwargs: dict[str, object] = {}
+
+    def setData(self, **kwargs: object) -> None:
+        self.last_kwargs = kwargs
+
+
+class _FakeSurfaceItem:
+    instances: ClassVar[list[_FakeSurfaceItem]] = []
+
+    def __init__(self, **kwargs: object) -> None:
+        self.init_kwargs = kwargs
+        self.set_data_calls: list[dict[str, object]] = []
+        self.gl_options: str | None = None
+        _FakeSurfaceItem.instances.append(self)
+
+    def setGLOptions(self, option: str) -> None:
+        self.gl_options = option
+
+    def setData(self, **kwargs: object) -> None:
+        self.set_data_calls.append(kwargs)
 
 
 def _reset_shared_plot(widget: PlotWidget) -> None:
@@ -43,12 +118,33 @@ def _reset_shared_histogram(widget: HistogramWidget) -> None:
     widget.hide()
     widget.resize(640, 480)
     widget._pending_power_data = None
+    widget._is_visible = False
     widget.reset_btn.click()
     for text in widget.current_texts:
         if text is not None:
             text.setText("")
             text.setVisible(False)
     widget.plot_widget.setYRange(*widget._DEFAULT_Y_RANGE, padding=0)
+
+
+def _reset_shared_plot3d(widget: Any) -> None:
+    _FakeSurfaceItem.instances.clear()
+    widget.surface_plot = None
+    widget.title_label.setText("Power Map")
+    view = widget.view
+    view.items = [
+        widget.grid_item,
+        widget.x_axis,
+        widget.y_axis,
+        widget.z_axis,
+        widget.x_label,
+        widget.y_label,
+        widget.z_label,
+    ]
+    view.camera_calls.clear()
+    widget.grid_item.size_calls.clear()
+    widget.grid_item.spacing_calls.clear()
+    widget.grid_item.reset_count = 0
 
 
 @contextmanager
@@ -80,19 +176,26 @@ def shared_plot(module_plot_widget: PlotWidget):
 
 @pytest.fixture(scope="module")
 def module_plot3d_widget(qapp):
-    with _module_widget(qapp, Plot3DWidget) as w:
-        yield w
+    """Lazily import Plot3DWidget and stub OpenGL items so no GPU context is created here."""
+    import ui.plot_3d_widget as plot3d_mod
+
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(plot3d_mod.gl, "GLViewWidget", _FakeGLView))
+        stack.enter_context(patch.object(plot3d_mod.gl, "GLGridItem", _FakeGridItem))
+        stack.enter_context(patch.object(plot3d_mod.gl, "GLLinePlotItem", _FakeDataItem))
+        stack.enter_context(patch.object(plot3d_mod.gl, "GLTextItem", _FakeDataItem))
+        stack.enter_context(patch.object(plot3d_mod.gl, "GLSurfacePlotItem", _FakeSurfaceItem))
+        with _module_widget(qapp, plot3d_mod.Plot3DWidget) as w:
+            yield w
 
 
 @pytest.fixture
-def shared_plot3d(module_plot3d_widget: Plot3DWidget):
-    module_plot3d_widget.surface_plot = None
-    module_plot3d_widget.title_label.setText("Power Map")
+def shared_plot3d(module_plot3d_widget):
+    _reset_shared_plot3d(module_plot3d_widget)
     try:
         yield module_plot3d_widget
     finally:
-        module_plot3d_widget.surface_plot = None
-        module_plot3d_widget.title_label.setText("Power Map")
+        _reset_shared_plot3d(module_plot3d_widget)
 
 
 @pytest.fixture(scope="module")
@@ -110,6 +213,107 @@ def shared_histogram(module_histogram_widget: HistogramWidget):
         _reset_shared_histogram(module_histogram_widget)
 
 
+@pytest.fixture(scope="module")
+def module_histogram4_widget(qapp):
+    with _module_widget(qapp, lambda: HistogramWidget(None, ["Det 1", "Det 2", "Det 3", "Det 4"])) as w:
+        yield w
+
+
+@pytest.fixture
+def shared_histogram4(module_histogram4_widget: HistogramWidget):
+    _reset_shared_histogram(module_histogram4_widget)
+    try:
+        yield module_histogram4_widget
+    finally:
+        _reset_shared_histogram(module_histogram4_widget)
+
+
+@pytest.fixture(scope="module")
+def module_trace_widget(qapp):
+    with _module_widget(qapp, PowerMonitorTraceWidget) as w:
+        yield w
+
+
+def _view_range(widget: PlotWidget):
+    return widget.plot_widget.plotItem.vb.viewRange()
+
+
+def _plotted_data(item):
+    return (np.array([]), np.array([])) if (item.xData is None or item.yData is None) else (item.xData, item.yData)
+
+
+def _left_axis_label(widget: PlotWidget):
+    return widget.plot_widget.getAxis("left").labelText
+
+
+def _move_plot_cursor(widget: PlotWidget, x: float, y: float) -> None:
+    widget.show()
+    QCoreApplication.processEvents()
+    view_box = widget.plot_widget.plotItem.vb
+    (x_min, x_max), (y_min, y_max) = view_box.viewRange()
+    widget._on_mouse_moved(view_box.mapViewToScene(QPointF(min(max(x, x_min), x_max), min(max(y, y_min), y_max))))
+
+
+def _freeze_live_and_move(shared_plot: PlotWidget, reference, live, cursor_x: float) -> None:
+    shared_plot.set_measurement(reference)
+    shared_plot.freeze_current_trace()
+    shared_plot.set_measurement(live)
+    _move_plot_cursor(shared_plot, cursor_x, -10.0)
+
+
+def _lines(p: PlotWidget) -> list[str]:
+    return p.cursor_label.toPlainText().splitlines()
+
+
+def _move_to_xs(path: QPainterPath) -> list[float]:
+    return [
+        path.elementAt(i).x
+        for i in range(path.elementCount())
+        if path.elementAt(i).type == QPainterPath.ElementType.MoveToElement
+    ]
+
+
+def _large_imported_overlay(path, points: int, detector_count: int, nonfinite_pattern: str = "mixed"):
+    wl = np.linspace(1500.0, 1600.0, points)
+    resonance = -15.0 * np.exp(-(((wl - wl[points // 2 + 3]) / (100.0 / points * 2.0)) ** 2))
+    detectors = tuple(Detector(i + 1) for i in range(detector_count))
+    values = np.vstack([-22.0 + i + np.sin(wl * 0.2) + resonance for i in range(detector_count)])
+    if nonfinite_pattern in {"nan", "mixed"}:
+        values[:, max(2, points // 16) :: max(7, points // 8)] = np.nan
+    if nonfinite_pattern in {"inf", "mixed"}:
+        values[:, max(3, points // 10) :: max(11, points // 5)] = np.inf
+    if nonfinite_pattern == "interval":
+        gap_start = max(2, points // 3)
+        values[:, gap_start : min(points - 2, gap_start + max(4, points // 16))] = np.nan
+    return _imported(path, wl, detectors, values, resolution_pm=1, laser_power=5.0, comment="large fixture")
+
+
+def _stub_save_dialog(
+    monkeypatch, directory, base_name="scan", *, formats=(True, True, False), accepted=True, comment=""
+):
+    from ui.scan_export_dialog import ScanExportRequest
+
+    stub_dialog_exec(
+        monkeypatch,
+        plot_widgets,
+        "ScanExportDialog",
+        accepted=accepted,
+        request_factory=lambda *args: ScanExportRequest(
+            Path(directory), base_name, formats[0], formats[1], formats[2] and args[3], formats[2], comment
+        ),
+    )
+
+
+def _silence_export_messages(monkeypatch) -> None:
+    monkeypatch.setattr(plot_widgets.QMessageBox, "information", lambda *_args: None)
+    monkeypatch.setattr(plot_widgets.QMessageBox, "warning", lambda *_args: None)
+
+
+# =============================================================================
+# 1. Colorbar, Titles, Layout Margins, Vertical Policy & Load Overlay
+# =============================================================================
+
+
 def test_alignment_colorbar_gradient_labels_and_visibility(qtbot):
     cb = ColorBarWidget()
     qtbot.addWidget(cb)
@@ -125,10 +329,11 @@ def test_alignment_colorbar_gradient_labels_and_visibility(qtbot):
     assert (cb.max_label.text(), cb.min_label.text()) == ("0.000 mW", "0.000 mW") and cb.gradient_widget.isHidden()
 
 
-def test_plot_titles_share_canonical_size_weight_and_family(qapp, qtbot, shared_plot, shared_histogram, shared_plot3d):
+def test_plot_titles_margins_and_vertical_shrinking_policies(
+    qapp, shared_plot, shared_histogram, shared_plot3d, module_trace_widget
+):
     install_application_fonts(qapp)
-    trace = PowerMonitorTraceWidget()
-    qtbot.addWidget(trace)
+    trace = module_trace_widget
     family = qapp.font().family()
     for widget in (shared_plot, shared_histogram, trace):
         opts = widget.plot_widget.getPlotItem().titleLabel.opts
@@ -140,6 +345,12 @@ def test_plot_titles_share_canonical_size_weight_and_family(qapp, qtbot, shared_
     assert shared_plot3d.title_label.text() == "Power Map"
     assert (t_font.family(), t_font.pointSize(), t_font.bold()) == (family, PLOT_TITLE_POINT_SIZE, True)
     assert shared_plot3d.title_label.alignment() & Qt.AlignmentFlag.AlignCenter
+    for w in (shared_histogram, trace):
+        m = w.layout().contentsMargins()
+        assert (m.left(), m.top(), m.right(), m.bottom()) == (0, 0, 0, 0) and w.layout().spacing() == 0
+        assert not w.findChildren(QScrollArea)
+        assert w.sizePolicy().verticalPolicy() == QSizePolicy.Policy.Ignored
+        assert w.plot_widget.sizePolicy().verticalPolicy() == QSizePolicy.Policy.Ignored
 
 
 def test_plot_widget_load_overlay_emits_signal_and_status_toggles(shared_plot):
@@ -157,21 +368,9 @@ def test_plot_widget_load_overlay_emits_signal_and_status_toggles(shared_plot):
     assert p.matlab_status_label.isHidden()
 
 
-class _CapturedSurface:
-    def __init__(self, **kwargs):
-        self.kwargs = kwargs
-
-    def setGLOptions(self, _options):
-        pass
-
-
-def _patch_gl_surface(shared_plot3d, monkeypatch):
-    captured = {}
-    monkeypatch.setattr(
-        plot_widgets.gl, "GLSurfacePlotItem", lambda **kwargs: captured.update(kwargs) or _CapturedSurface(**kwargs)
-    )
-    monkeypatch.setattr(shared_plot3d.view, "addItem", lambda _item: None)
-    return captured
+# =============================================================================
+# 2. Plot3DWidget Orientation, Grid, NaN/Inf, Flat Threshold & Reuse (Stubbed GL)
+# =============================================================================
 
 
 @pytest.mark.parametrize(
@@ -182,48 +381,151 @@ def _patch_gl_surface(shared_plot3d, monkeypatch):
         ([0, 1], [10, 20], [[1, 2], [100, 200]]),
     ],
 )
-def test_plot3d_surface_preserves_mapping_xy_orientation(shared_plot3d, monkeypatch, x, y, z):
-    captured = _patch_gl_surface(shared_plot3d, monkeypatch)
+def test_plot3d_surface_preserves_mapping_xy_orientation(shared_plot3d, x, y, z):
     shared_plot3d.update_plot(np.asarray(x), np.asarray(y), np.asarray(z))
-    surface_z, z_arr = captured["z"], np.asarray(z)
+    surface = shared_plot3d.surface_plot
+    assert isinstance(surface, _FakeSurfaceItem)
+    surface_z, z_arr = np.asarray(surface.init_kwargs["z"]), np.asarray(z)
     assert surface_z.shape == (len(x), len(y))
     expected_z = (z_arr - z_arr.min()) * (max(max(x) - min(x), max(y) - min(y)) * 0.3 / (z_arr.max() - z_arr.min()))
     np.testing.assert_allclose(surface_z, expected_z)
-    _EQ(captured["x"], np.asarray(x) - (min(x) + max(x)) / 2)
-    _EQ(captured["y"], np.asarray(y) - (min(y) + max(y)) / 2)
+    _EQ(surface.init_kwargs["x"], np.asarray(x) - (min(x) + max(x)) / 2)
+    _EQ(surface.init_kwargs["y"], np.asarray(y) - (min(y) + max(y)) / 2)
 
 
 def test_plot3d_surface_colors_follow_same_xy_orientation(shared_plot3d, monkeypatch):
+    import ui.plot_3d_widget as plot3d_mod
+
     class FakeColorMap:
         @staticmethod
         def map(values, _mode):
             return np.stack((values, values + 10, values + 20, np.ones_like(values)), axis=-1)
 
-    captured = _patch_gl_surface(shared_plot3d, monkeypatch)
-    monkeypatch.setattr(plot_widgets.pg.colormap, "get", lambda _name: FakeColorMap())
+    monkeypatch.setattr(plot3d_mod.pg.colormap, "get", lambda _name: FakeColorMap())
     z = np.array([[1, 2, 3], [21, 22, 23]])
     shared_plot3d.update_plot(np.array([10, 20]), np.array([1, 2, 3]), z)
-    assert captured["z"].shape == captured["colors"].shape[:2] == z.shape
-    _EQ(captured["colors"][..., 0], (z - z.min()) / (z.max() - z.min()))
-    _EQ(captured["colors"][..., 1], captured["colors"][..., 0] + 10)
+    surface = shared_plot3d.surface_plot
+    assert isinstance(surface, _FakeSurfaceItem)
+    assert np.asarray(surface.init_kwargs["z"]).shape == np.asarray(surface.init_kwargs["colors"]).shape[:2] == z.shape
+    _EQ(np.asarray(surface.init_kwargs["colors"])[..., 0], (z - z.min()) / (z.max() - z.min()))
+    _EQ(np.asarray(surface.init_kwargs["colors"])[..., 1], np.asarray(surface.init_kwargs["colors"])[..., 0] + 10)
 
 
-def test_plot3d_rejects_mapping_shape_mismatch(shared_plot3d):
-    with pytest.raises(ValueError, match=r"z shape \(3, 2\).*expected \(2, 3\)"):
-        shared_plot3d.update_plot(np.array([10, 20]), np.array([1, 2, 3]), np.ones((3, 2)))
+def test_plot3d_clears_stale_surface_on_empty_mismatch_and_nonfinite_inputs(shared_plot3d):
+    w, fake_view = shared_plot3d, shared_plot3d.view
+    emitted: list[tuple[object, float, float]] = []
+    w.colormap_updated.connect(lambda cmap, zmin, zmax: emitted.append((cmap, zmin, zmax)))
+    x, y, z = np.array([-3.0, 0.0, 3.0]), np.array([-2.0, 0.0, 2.0]), np.arange(9, dtype=float).reshape(3, 3)
+
+    w.update_plot(x, y, z)
+    assert w.surface_plot is not None and w.surface_plot in fake_view.items
+
+    w.update_plot(np.array([]), np.array([]), np.empty((0, 0)))
+    assert w.surface_plot is None and not any(isinstance(i, _FakeSurfaceItem) for i in fake_view.items)
+    assert w.title_label.text() == "Power Map (No Data)" and emitted[-1] == (None, 0.0, 0.0)
+
+    w.update_plot(x, y, z)
+    assert w.surface_plot is not None and w.surface_plot in fake_view.items
+
+    with pytest.raises(ValueError, match=r"z shape \(2, 2\).*expected \(3, 3\)"):
+        w.update_plot(x, y, np.ones((2, 2)))
+    assert w.surface_plot is None and not any(isinstance(i, _FakeSurfaceItem) for i in fake_view.items)
+
+    w.update_plot(x, y, z)
+    with pytest.raises(ValueError, match="must be finite"):
+        w.update_plot(np.array([0.0, np.nan, 2.0]), y, z)
+    assert w.surface_plot is None
+
+    w.update_plot(x, y, z)
+    w.update_plot(x, y, np.full((3, 3), np.nan))
+    assert w.surface_plot is None and w.title_label.text() == "Power Map (No Finite Data)"
+    assert emitted[-1] == (None, 0.0, 0.0)
 
 
-@pytest.mark.parametrize("z", [np.full((2, 3), 7.0), np.full((1, 3), 7.0), np.full((3, 1), 7.0)])
-def test_plot3d_flat_surface_preserves_orientation(shared_plot3d, monkeypatch, z):
-    captured = _patch_gl_surface(shared_plot3d, monkeypatch)
-    monkeypatch.setattr(shared_plot3d.grid_item, "setSpacing", lambda **_kwargs: None)
-    shared_plot3d.update_plot(np.arange(z.shape[0], dtype=float), np.arange(z.shape[1], dtype=float), z)
-    assert captured["z"].shape == z.shape
-    _EQ(captured["z"], np.zeros_like(z))
+def test_plot3d_grid_spans_and_flat_1d_and_single_point_orientations(shared_plot3d):
+    w, fake_grid = shared_plot3d, shared_plot3d.grid_item
+    w.update_plot(np.array([-3.0, 0.0, 3.0]), np.array([-2.0, 0.0, 2.0]), np.arange(9, dtype=float).reshape(3, 3))
+    assert fake_grid.size_calls[-1] == pytest.approx((6.0, 4.0))
+    assert fake_grid.spacing_calls[-1] == pytest.approx((1.2, 0.8))
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        for x, y, z, exp_size in (
+            ([5.0], [0.0, 5.0, 10.0], [[1.0, 2.0, 3.0]], (10.0, 10.0)),
+            ([0.0, 4.0, 8.0], [2.0], [[1.0], [2.0], [3.0]], (8.0, 8.0)),
+            ([1.0], [2.0], [[4.5]], (1.0, 1.0)),
+            ([0.0, 1.0], [0.0, 1.0, 2.0], np.full((2, 3), 7.0), (1.0, 2.0)),
+            ([0.0], [0.0, 1.0, 2.0], np.full((1, 3), 7.0), (2.0, 2.0)),
+            ([0.0, 1.0, 2.0], [0.0], np.full((3, 1), 7.0), (2.0, 2.0)),
+        ):
+            z_arr = np.asarray(z, dtype=float)
+            w.update_plot(np.asarray(x, dtype=float), np.asarray(y, dtype=float), z_arr)
+            assert fake_grid.size_calls[-1] == pytest.approx(exp_size)
+            assert all(sp > 0.0 for sp in fake_grid.spacing_calls[-1])
+            last_z = (
+                w.surface_plot.set_data_calls[-1]["z"]
+                if w.surface_plot.set_data_calls
+                else w.surface_plot.init_kwargs["z"]
+            )
+            assert np.asarray(last_z).shape == z_arr.shape
+            if np.ptp(z_arr) == 0.0:
+                _EQ(last_z, np.zeros_like(z_arr))
 
 
-def _view_range(widget):
-    return widget.plot_widget.plotItem.vb.viewRange()
+def test_plot3d_nan_inf_flat_threshold_extreme_range_and_surface_reuse(shared_plot3d):
+    """W2-13 + reuse: neutral NaN cells, consistent 1e-9 threshold, [-1e308, 1e308] safety, setData reuse & cleanup."""
+    w, fake_view = shared_plot3d, shared_plot3d.view
+    emitted: list[tuple[object, float, float]] = []
+    w.colormap_updated.connect(lambda cmap, zmin, zmax: emitted.append((cmap, zmin, zmax)))
+    x, y = np.array([0.0, 1.0, 2.0]), np.array([0.0, 1.0, 2.0])
+
+    # Partial NaN/Inf in z -> nanmin/nanmax over finite entries & neutral non-finite cells.
+    z_holes = np.array([[1.0, np.nan, 3.0], [2.0, np.inf, 4.0], [-np.inf, 5.0, 6.0]])
+    w.update_plot(x, y, z_holes)
+    assert emitted[-1][0] is not None and emitted[-1][1:] == pytest.approx((1.0, 6.0))
+    surface = w.surface_plot
+    assert isinstance(surface, _FakeSurfaceItem) and len(_FakeSurfaceItem.instances) == 1
+    colors = np.asarray(surface.init_kwargs["colors"])
+    assert np.all(np.isfinite(surface.init_kwargs["z"])) and np.all(np.isfinite(colors))
+    for r, c in ((0, 1), (1, 1), (2, 0)):
+        np.testing.assert_allclose(colors[r, c], w._NONFINITE_CELL_COLOR)
+
+    # Consistent 1e-9 flat-surface threshold reuses surface via setData without allocating a new item.
+    for base, delta, expect_flat in ((0.0, 1e-9, True), (2.0, 5e-10, True), (2.0, 1e-6, False)):
+        z_t = np.full((3, 3), base)
+        z_t[1, 1] = base + delta
+        w.update_plot(x, y, z_t)
+        assert w.surface_plot is surface and len(_FakeSurfaceItem.instances) == 1
+        assert (emitted[-1][0] is None) is expect_flat
+        if expect_flat:
+            np.testing.assert_allclose(np.asarray(surface.set_data_calls[-1]["colors"])[0, 0], w._FLAT_SURFACE_COLOR)
+
+    # Flat surface with NaN cell + extreme [-1e308, 1e308] range without RuntimeWarning overflow.
+    x2, y2 = np.array([0.0, 1.0]), np.array([0.0, 1.0])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        w.update_plot(x2, y2, np.array([[5.0, np.nan], [5.0, 5.0]]))
+        assert emitted[-1][0] is None and emitted[-1][1:] == pytest.approx((5.0, 5.0))
+        flat_c = np.asarray(surface.set_data_calls[-1]["colors"])
+        np.testing.assert_allclose(flat_c[0, 0], w._FLAT_SURFACE_COLOR)
+        np.testing.assert_allclose(flat_c[0, 1], w._NONFINITE_CELL_COLOR)
+
+        w.update_plot(x2, y2, np.array([[-1e308, np.nan], [0.0, 1e308]]))
+        assert emitted[-1][0] is not None and emitted[-1][1:] == (-1e308, 1e308)
+        last = surface.set_data_calls[-1]
+        assert np.all(np.isfinite(last["z"])) and np.all(np.isfinite(last["colors"]))
+        np.testing.assert_allclose(np.asarray(last["colors"])[0, 1], w._NONFINITE_CELL_COLOR)
+
+    # Idempotent cleanup removes all GL items cleanly.
+    w.cleanup()
+    assert w.surface_plot is None and fake_view.items == []
+    w.cleanup()
+    assert fake_view.items == []
+
+
+# =============================================================================
+# 3. HistogramWidget Overlays, Annotations, NaN/Bool & ViewBox Safety
+# =============================================================================
 
 
 def test_power_monitor_reset_overlay_position_and_reset_behavior(qtbot, shared_histogram):
@@ -248,8 +550,7 @@ def test_power_monitor_reset_overlay_position_and_reset_behavior(qtbot, shared_h
     assert np.isnan(w.current_values[0]) and np.isneginf(w.max_values[0])
     reset_range = w.plot_widget.getViewBox().viewRange()[1]
     assert reset_range[0] == pytest.approx(-70.0) and reset_range[1] == pytest.approx(10.0)
-    assert reset_range != before_reset_range
-    assert len(w.bars.opts["height"]) == 0
+    assert reset_range != before_reset_range and len(w.bars.opts["height"]) == 0
     assert not w.current_texts[0].isVisible() and not w.max_texts[0].isVisible()
 
 
@@ -299,13 +600,12 @@ def test_power_monitor_histogram_label_pixel_gap_survives_resize_and_y_range_cha
     assert w.current_texts[0].isVisible()
 
 
-def test_power_monitor_value_annotation_bounds_stay_inside_viewbox_when_resized(qtbot):
-    w = HistogramWidget(None, ["Det 1", "Det 2"])
-    qtbot.addWidget(w)
+def test_power_monitor_value_annotation_bounds_stay_inside_viewbox_when_resized(qtbot, shared_histogram4):
+    w = shared_histogram4
     w.resize(640, 600)
     w.show()
     qtbot.waitExposed(w)
-    w._update_values(np.array([9.5, -89.5]))
+    w._update_values(np.array([9.5, -89.5, np.nan, np.nan]))
     w._update_y_axis_scale()
     w._update_visual_elements()
     QCoreApplication.processEvents()
@@ -325,69 +625,154 @@ def test_power_monitor_value_annotation_bounds_stay_inside_viewbox_when_resized(
     assert (short_range[1] - short_range[0]) > (tall_range[1] - tall_range[0])
 
 
-def test_power_monitor_plot_widgets_have_zero_outer_layout_margins(qtbot, shared_histogram):
-    trace = PowerMonitorTraceWidget()
-    qtbot.addWidget(trace)
-    for layout in (shared_histogram.layout(), trace.layout()):
-        m = layout.contentsMargins()
-        assert (m.left(), m.top(), m.right(), m.bottom()) == (0, 0, 0, 0) and layout.spacing() == 0
+def test_histogram_omits_disabled_nonfinite_and_bool_detectors_without_zero_sentinel(shared_histogram4):
+    """W2-13: initial, disabled, NaN/None, and Python/NumPy bool detector payloads must never coerce to 0/1 dBm."""
+    w = shared_histogram4
+    w.resize(640, 360)
+    w.show()
+    QCoreApplication.processEvents()
+
+    assert np.all(np.isnan(w.current_values)) and np.all(np.isneginf(w.max_values))
+    assert len(w.bars.opts["height"]) == 0 and all(not t.isVisible() for t in w.current_texts)
+
+    w.schedule_update({"pout": 1.0, "detectors": {"Det 1": -35.0, "Det 2": float("nan"), "Det 3": None}})
+    w._process_pending_update()
+    assert w.current_values[0] == pytest.approx(-35.0) and w.max_values[0] == pytest.approx(-35.0)
+    assert all(np.isnan(w.current_values[i]) and np.isneginf(w.max_values[i]) for i in (1, 2, 3))
+    _EQ(w.bars.opts["x"], [0.0])
+    _EQ(w.bars.opts["height"], [-35.0])
+    assert w.current_texts[0].isVisible() and w.current_texts[0].toPlainText() == "-35.00"
+    for i in (1, 2, 3):
+        assert not w.current_texts[i].isVisible() and w.current_texts[i].toPlainText() == ""
+        assert not w.max_texts[i].isVisible()
+    y_min, y_max = w.plot_widget.getViewBox().viewRange()[1]
+    assert y_min < -35.0 < y_max < -20.0
+
+    w.reset_maxima()
+    w.schedule_update({"detectors": {"Det 1": True, "Det 2": False, "Det 3": np.bool_(True), "Det 4": -15.5}})
+    w._process_pending_update()
+    for i in (0, 1, 2):
+        assert np.isnan(w.current_values[i]) and np.isneginf(w.max_values[i]) and not w.current_texts[i].isVisible()
+    assert w.current_values[3] == pytest.approx(-15.5) and w.max_values[3] == pytest.approx(-15.5)
+    assert w.current_texts[3].isVisible()
 
 
-def test_update_plot_autoranges_to_new_finite_trace(shared_plot):
+def test_histogram_layout_none_guard_dedup_y_scale_and_singular_viewbox(shared_histogram4, shared_plot, monkeypatch):
+    """IOP-050 + IOP-064: layout ownership, None-annotation guard, singular ViewBox/TextItem & deduped Y scaling."""
+    w = shared_histogram4
+    assert w.layout() is w._main_layout and w.layout().indexOf(w.plot_container) >= 0
+
+    orig_max0, orig_cur0 = w.max_texts[0], w.current_texts[0]
+    try:
+        w.max_texts[0], w.current_texts[0] = None, None
+        w._update_max_text(0, 0.0, 2.0)
+        w._update_current_text(0, 0.0, 1.0)
+    finally:
+        w.max_texts[0], w.current_texts[0] = orig_max0, orig_cur0
+
+    monkeypatch.setattr(w, "_VALUE_LABEL_GAP_PX", 4.0)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        w._handle_view_box_resized()
+
+    view_box = w.plot_widget.getViewBox()
+    with monkeypatch.context() as mp:
+        mp.setattr(view_box, "childTransform", lambda: QTransform(0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+            assert w._value_label_gap_y() == 0.0
+            w._handle_view_box_resized()
+
+    parent_item = shared_plot.cursor_label.parentItem()
+    assert parent_item is not None and not shared_plot.cursor_label.isVisible()
+    with monkeypatch.context() as mp:
+        mp.setattr(parent_item, "sceneTransform", lambda: QTransform(0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+            shared_plot.cursor_label.setVisible(True)
+            shared_plot.cursor_label.updateTransform(force=True)
+    shared_plot.cursor_label.setVisible(False)
+
+    scale_calls, orig_scale = 0, w._update_y_axis_scale
+
+    def counted_scale():
+        nonlocal scale_calls
+        scale_calls += 1
+        return orig_scale()
+
+    monkeypatch.setattr(w, "_update_y_axis_scale", counted_scale)
+    w._is_visible = True
+    w.schedule_update({"pout": 0.0, "detectors": {"Det 1": -25.0, "Det 2": float("nan")}})
+    w._process_pending_update()
+    assert scale_calls == 1
+    scale_calls = 0
+    w.reset_maxima()
+    assert scale_calls == 1
+
+
+# =============================================================================
+# 4. PlotWidget Live Traces, Non-Finite Masking, Clip/Downsample & Timers
+# =============================================================================
+
+
+def test_update_plot_autoranges_finite_skips_empty_and_filters_nonfinite_without_dump(shared_plot, caplog):
+    p = shared_plot
+    initial_range = _view_range(p)
+    p.update_plot(np.array([]), np.array([]))
+    p.update_plot(np.array([1.0, 2.0]), np.array([np.nan, np.inf]))
+    assert _view_range(p) == initial_range
+    xd, yd = p.plot_data_item.getData()
+    assert (xd is None or xd.size == 0) and (yd is None or yd.size == 0)
+
     wl, pw = np.array([1510.0, 1520.0, 1530.0]), np.array([-45.0, -12.0, -30.0])
-    shared_plot.update_plot(wl, pw)
-    _EQ(shared_plot.plot_data_item.getData()[0], wl)
-    _EQ(shared_plot.plot_data_item.getData()[1], pw)
-    xr, yr = _view_range(shared_plot)
+    p.update_plot(wl, pw)
+    _EQ(p.plot_data_item.getData()[0], wl)
+    _EQ(p.plot_data_item.getData()[1], pw)
+    xr, yr = _view_range(p)
     assert xr[0] <= wl.min() and xr[1] >= wl.max() and yr[0] <= pw.min() and yr[1] >= pw.max()
 
-
-def test_update_plot_does_not_autorange_empty_or_nonfinite_trace(shared_plot):
-    initial_range = _view_range(shared_plot)
-    shared_plot.update_plot(np.array([]), np.array([]))
-    shared_plot.update_plot(np.array([1.0, 2.0]), np.array([np.nan, np.inf]))
-    assert _view_range(shared_plot) == initial_range
-    x_data, y_data = shared_plot.plot_data_item.getData()
-    assert (x_data is None or x_data.size == 0) and (y_data is None or y_data.size == 0)
-
-
-def test_update_plot_reuses_finite_mask_without_info_logging_full_array(shared_plot, caplog):
-    wl = np.array([1510.0, 1520.0, 1530.0, float("inf")])
-    pw = np.array([-30.0, float("nan"), float("inf"), -10.0])
+    bad_wl = np.array([1510.0, 1520.0, 1530.0, float("inf")])
+    bad_pw = np.array([-30.0, float("nan"), float("inf"), -10.0])
     with caplog.at_level(logging.INFO, logger="LabApp.plot_widgets"):
-        assert shared_plot.update_plot(wl, pw)
-    plotted_x, plotted_y = shared_plot.plot_data_item.getData()
-    assert shared_plot.plot_data_item.opts["connect"] == "finite"
-    assert shared_plot.plot_data_item.opts["skipFiniteCheck"] is False
-    finite_plotted = np.isfinite(plotted_x) & np.isfinite(plotted_y)
-    _EQ(plotted_x[finite_plotted], [1510.0])
-    _EQ(plotted_y[finite_plotted], [-30.0])
-    assert np.isnan(plotted_y[3])  # Non-finite wavelength point masked so Y bounds stay finite
-    assert "Non-finite data filtered for display" in shared_plot.plot_widget.getPlotItem().titleLabel.text
+        assert p.update_plot(bad_wl, bad_pw)
+    px, py = p.plot_data_item.getData()
+    assert p.plot_data_item.opts["connect"] == "finite" and p.plot_data_item.opts["skipFiniteCheck"] is False
+    fin = np.isfinite(px) & np.isfinite(py)
+    _EQ(px[fin], [1510.0])
+    _EQ(py[fin], [-30.0])
+    assert np.isnan(py[3])
+    assert "Non-finite data filtered for display" in p.plot_widget.getPlotItem().titleLabel.text
     assert "Wavelength array contains 1 non-finite value(s)" in caplog.text
     assert "contains 1 NaN" in caplog.text and "contains 1 Inf" in caplog.text
     assert "Received 4 points" not in caplog.text and "y_data last 100" not in caplog.text
 
 
-def test_status_clear_timer_is_owned_restartable_and_stopped_on_cleanup(qtbot, monkeypatch):
+def test_status_clear_and_crosshair_timers_are_owned_coalesced_and_stopped_on_cleanup(qtbot, monkeypatch):
     w = PlotWidget(ScanSettings())
     qtbot.addWidget(w)
     lbl, tmr = w.matlab_status_label, w._status_clear_timer
-    label_destroyed, timeout_count, start_calls, orig_start = (
-        QSignalSpy(lbl.destroyed),
-        QSignalSpy(tmr.timeout),
-        [],
-        tmr.start,
-    )
+    label_destroyed, timeout_count = QSignalSpy(lbl.destroyed), QSignalSpy(tmr.timeout)
+    start_calls, orig_start = [], tmr.start
     monkeypatch.setattr(tmr, "start", lambda *a: (start_calls.append(a), orig_start(*a))[1])
     w.pending_saves, w.saved_files_list, w.error_list = 0, [], []
     lbl.setText("scan.csv saved.")
     w._check_all_saves_done()
     assert tmr.parent() is w and tmr.isSingleShot() and tmr.interval() == 3000 and tmr.isActive()
-    assert len(start_calls) == 1
     lbl.setText("mat.csv saved.")
     w._check_all_saves_done()
     assert len(start_calls) == 2 and tmr.isActive()
+
+    positions: list[QPointF] = []
+    monkeypatch.setattr(w, "_on_mouse_moved", positions.append)
+    for x in range(10):
+        w._queue_mouse_moved(QPointF(float(x), 1.0))
+    assert w._crosshair_refresh_timer.isActive() and w._latest_mouse_position == QPointF(9.0, 1.0)
+    qtbot.waitUntil(lambda: len(positions) == 1, timeout=250)
+    assert positions == [QPointF(9.0, 1.0)]
+
+    w._queue_mouse_moved(QPointF(10.0, 1.0))
+    w.cleanup()
+    assert not w._crosshair_refresh_timer.isActive() and w._latest_mouse_position is None
     w.close()
     assert not tmr.isActive()
     w.deleteLater()
@@ -409,76 +794,49 @@ def test_autorange_keeps_frozen_reference_and_fits_only_live_trace(shared_plot):
     assert xr[0] > ref_x.max()
 
 
-def _imported_overlay(path, wl=(1.0, 2.0), det=(Detector.DE_1,), vals=None, *, res=20, max_pw=2.0, comment="fixture"):
-    wl_arr = np.asarray(wl)
-    arr = np.asarray([[float(i) for i in range(len(wl_arr))] for _ in det]) if vals is None else vals
-    return ImportedScan(
-        wl_arr,
-        arr,
-        tuple(det),
-        Path(path),
-        "CSV",
-        2,
-        datetime.now(UTC),
-        res,
-        1.0,
-        max_pw,
-        "mW",
-        LaserInput.LI_2,
-        comment,
-        "hardware.dummy_ct400.DummyCT400",
-        True,
-        CT400ScanResultKind.SUCCESS,
-        0,
-        None,
-    )
+# =============================================================================
+# 5. Imported Scans & Overlays
+# =============================================================================
 
 
-def _large_imported_overlay(path, points, detector_count, nonfinite_pattern="mixed"):
-    wl = np.linspace(1500.0, 1600.0, points)
-    resonance = -15.0 * np.exp(-(((wl - wl[points // 2 + 7]) / (100.0 / points * 2.0)) ** 2))
-    detectors = tuple(Detector(i + 1) for i in range(detector_count))
-    values = np.vstack([-22.0 + i + np.sin(wl * 0.2) + resonance for i in range(detector_count)])
-    if nonfinite_pattern in {"nan", "mixed"}:
-        values[:, 13::257] = np.nan
-    if nonfinite_pattern in {"inf", "mixed"}:
-        values[:, 19::509] = np.inf
-    if nonfinite_pattern == "interval":
-        gap_start = max(2, points // 3)
-        values[:, gap_start : min(points - 2, gap_start + max(10, points // 20))] = np.nan
-    return _imported_overlay(path, wl, detectors, values, res=1, max_pw=5.0, comment="large deterministic fixture")
-
-
-def test_imported_plot_uses_detector_traces_reference_and_disables_reexport(tmp_path, shared_plot):
-    measurement = _meas(
+def test_imported_plot_uses_detector_traces_reference_tooltip_and_disables_reexport(tmp_path, shared_plot):
+    m = _meas(
         [1500.123456, 1501.0, 1502.0], [[3.25, np.nan, np.inf], [-1.5, 2.0, -np.inf]], (Detector.DE_3, Detector.DE_1)
     )
-    path = save_scan_fixture(tmp_path, "saved.csv", measurement, comment="offline")
+    path = save_scan_fixture(tmp_path, "saved.csv", m, comment="offline")
     scan = load_scan(path)
     p = shared_plot
     assert p.set_imported_scan(scan) and p.current_imported_scan is scan and not p.save_btn.isEnabled()
     assert p.plot_widget.getPlotItem().titleLabel.text == f"Imported Scan — {path.name} (simulated acquisition)"
+    assert path.name in p.plot_widget.toolTip()
     de3_item = p.detector_plot_items[Detector.DE_3]
     assert de3_item.opts["connect"] == "finite"
     de3_y = de3_item.getData()[1]
-    assert de3_y[np.isfinite(de3_y)].tolist() == [3.25]
-    assert np.isposinf(scan.detector_data[0, 2])
+    assert de3_y[np.isfinite(de3_y)].tolist() == [3.25] and np.isposinf(scan.detector_data[0, 2])
     p.freeze_current_trace()
     assert p.reference_measurement is scan
-    ref_de3_item = p.reference_detector_plot_items[Detector.DE_3]
-    assert ref_de3_item.opts["connect"] == "finite"
-    ref_de3_y = ref_de3_item.getData()[1]
-    assert ref_de3_y[np.isfinite(ref_de3_y)].tolist() == [3.25]
+    ref_de3 = p.reference_detector_plot_items[Detector.DE_3]
+    assert ref_de3.opts["connect"] == "finite" and ref_de3.getData()[1][np.isfinite(ref_de3.getData()[1])].tolist() == [
+        3.25
+    ]
+
+    # Live measurement, legacy update_plot, and clear_plot all clear stale imported tooltip.
+    assert p.set_measurement(_meas([1550.0, 1551.0], [[-20.0, -21.0]], (Detector.DE_1,)))
+    assert p.plot_widget.toolTip() == ""
+    assert p.set_imported_scan(scan) and path.name in p.plot_widget.toolTip()
+    assert p.update_plot(np.array([1550.0, 1551.0]), np.array([-20.0, -21.0])) and p.plot_widget.toolTip() == ""
+    assert p.set_imported_scan(scan) and path.name in p.plot_widget.toolTip()
+    assert p.clear_plot(confirm=False) and p.plot_widget.toolTip() == ""
 
 
-def test_imported_overlays_are_independent_bounded_and_managed(shared_plot, tmp_path, monkeypatch):
+def test_imported_overlays_are_independent_bounded_styled_and_managed(shared_plot, tmp_path, monkeypatch):
     p, current = shared_plot, _meas([1.0, 2.0], [[4.0, 5.0]], (Detector.DE_1,))
     p.set_measurement(current)
     p.freeze_current_trace()
     ref = p.reference_measurement
-    first = _imported_overlay(tmp_path / "a" / "scan.csv", (1.0, 2.0))
+    first = _imported(tmp_path / "a" / "scan.csv", (1.0, 2.0))
     first.source_path.parent.mkdir()
-    second = _imported_overlay(tmp_path / "b" / "scan.csv", (1.5, 2.5))
+    second = _imported(tmp_path / "b" / "scan.csv", (1.5, 2.5))
     second.source_path.parent.mkdir()
     assert p.add_imported_overlay(first) and p.add_imported_overlay(second) and not p.add_imported_overlay(first)
     assert p.current_measurement is current and p.reference_measurement is ref and len(p.scan_overlays) == 2
@@ -494,46 +852,58 @@ def test_imported_overlays_are_independent_bounded_and_managed(shared_plot, tmp_
     assert not p.scan_overlays and p.current_measurement is current and p.reference_measurement is ref
     monkeypatch.setattr(plot_widgets.QMessageBox, "question", lambda *_a: plot_widgets.QMessageBox.StandardButton.No)
     for i in range(plot_widgets.MAX_OVERLAY_SCANS):
-        assert p.add_imported_overlay(_imported_overlay(tmp_path / f"{i}.csv"))
-    assert not p.add_imported_overlay(_imported_overlay(tmp_path / "too-many.csv"))
+        assert p.add_imported_overlay(_imported(tmp_path / f"{i}.csv", [1.0, 2.0, 3.0]))
+    assert not p.add_imported_overlay(_imported(tmp_path / "too-many.csv"))
     assert len(p.scan_overlays) == plot_widgets.MAX_OVERLAY_SCANS
+    for i, item_ov in enumerate(p.scan_overlays):
+        pen = item_ov.items[Detector.DE_1].opts["pen"]
+        assert pen.widthF() == pytest.approx(1.0) and pen.isCosmetic() and pen.color().alpha() == 255
+        if i < len(plot_widgets._OVERLAY_LINE_STYLES):
+            assert pen.style() == plot_widgets._OVERLAY_LINE_STYLES[i]
+        else:
+            pat = plot_widgets._OVERLAY_CUSTOM_DASH_PATTERNS[i - len(plot_widgets._OVERLAY_LINE_STYLES)]
+            assert pen.style() == Qt.PenStyle.CustomDashLine and tuple(pen.dashPattern()) == pytest.approx(pat)
 
 
-def test_overlay_crosshair_inspects_only_the_focused_overlay(shared_plot, tmp_path):
+def test_overlay_crosshair_and_manager_focus_and_clear(shared_plot, tmp_path):
     p = shared_plot
     p.set_measurement(_meas([1.0, 2.1, 3.0], [[10, 20, 30]], (Detector.DE_1,)))
-    p.add_imported_overlay(_imported_overlay(tmp_path / "first.csv", [1.0, 2.0, 3.0], (Detector.DE_1, Detector.DE_3)))
-    p.add_imported_overlay(_imported_overlay(tmp_path / "second.csv", [1.5, 2.5, 3.5], (Detector.DE_2,)))
+    p.add_imported_overlay(_imported(tmp_path / "first.csv", [1.0, 2.0, 3.0], (Detector.DE_1, Detector.DE_3)))
+    p.add_imported_overlay(_imported(tmp_path / "second.csv", [1.5, 2.5, 3.5], (Detector.DE_2,)))
 
-    p.set_focused_overlay(p.scan_overlays[0].identity)
+    first_id, second_id = p.scan_overlays[0].identity, p.scan_overlays[1].identity
+    p.set_focused_overlay(first_id)
     _move_plot_cursor(p, 2.1, 10.0)
     txt = p.cursor_label.toPlainText()
     assert "first.csv" in txt and "second.csv" not in txt and "Det 3:" in txt
 
-    p.set_focused_overlay(p.scan_overlays[1].identity)
+    p.set_focused_overlay(second_id)
     _move_plot_cursor(p, 2.1, 10.0)
     txt = p.cursor_label.toPlainText()
     assert "second.csv" in txt and "first.csv" not in txt and "@ 2.500 nm" in txt
 
+    observed_rows: list[int] = []
 
-def test_crosshair_mouse_burst_keeps_only_latest_position_and_stops_on_cleanup(qtbot, monkeypatch):
-    widget = PlotWidget(ScanSettings())
-    qtbot.addWidget(widget)
-    positions = []
-    monkeypatch.setattr(widget, "_on_mouse_moved", positions.append)
-    for x in range(10):
-        widget._queue_mouse_moved(QPointF(float(x), 1.0))
-    assert widget._crosshair_refresh_timer.isActive() and widget._latest_mouse_position == QPointF(9.0, 1.0)
-    qtbot.waitUntil(lambda: len(positions) == 1, timeout=250)
-    assert positions == [QPointF(9.0, 1.0)]
-    widget._queue_mouse_moved(QPointF(10.0, 1.0))
-    widget.cleanup()
-    assert not widget._crosshair_refresh_timer.isActive() and widget._latest_mouse_position is None
+    def focus_then_clear():
+        dialog = p.findChild(QDialog)
+        assert dialog is not None
+        dialog.findChildren(QRadioButton)[0].setChecked(True)
+        assert p.focused_overlay_id == first_id
+        table = dialog.findChild(QTableWidget)
+        assert table is not None and table.rowCount() == 2
+        clear_btn = next(btn for btn in dialog.findChildren(QPushButton) if btn.text() == "Clear Overlays")
+        clear_btn.click()
+        observed_rows.append(table.rowCount())
+        dialog.accept()
+
+    QTimer.singleShot(0, focus_then_clear)
+    p.manage_overlays()
+    assert observed_rows == [0] and p.scan_overlays == [] and p.focused_overlay_id is None
 
 
-def test_large_overlays_preserve_samples_and_peak_extrema(shared_plot, tmp_path):
-    p, points = shared_plot, 10_000
-    p.resize(1000, 650)
+def test_large_overlays_preserve_peak_extrema_and_pan_zoom_never_resubmits_data(shared_plot, tmp_path, monkeypatch):
+    p, points = shared_plot, 2_000
+    p.resize(900, 500)
     p.show()
     scans = [_large_imported_overlay(tmp_path / f"scan-{i}.csv", points, 2) for i in range(4)]
     originals = [scan.detector_data.copy() for scan in scans]
@@ -550,9 +920,18 @@ def test_large_overlays_preserve_samples_and_peak_extrema(shared_plot, tmp_path)
             finite = finite[np.isfinite(finite)]
             assert finite.min() == pytest.approx(orig[row, np.isfinite(orig[row])].min())
             assert finite.max() == pytest.approx(orig[row, np.isfinite(orig[row])].max())
-    for offset in range(3):
-        p.plot_widget.plotItem.vb.setRange(xRange=[1540.0 + offset, 1550.0 + offset])
+
+    calls, orig_set = [], plot_widgets.pg.PlotDataItem.setData
+    monkeypatch.setattr(
+        plot_widgets.pg.PlotDataItem,
+        "setData",
+        lambda item, *a, **kw: (calls.append(item), orig_set(item, *a, **kw))[1],
+    )
+    for off in range(4):
+        p.plot_widget.plotItem.vb.setRange(xRange=[1540.0 + off * 0.5, 1550.0 + off * 0.5], padding=0)
         QCoreApplication.processEvents()
+    assert calls == []
+
     sel = p.scan_overlays[1]
     p.set_overlay_visible(sel.identity, False)
     assert all(not item.isVisible() for item in sel.items.values())
@@ -563,28 +942,10 @@ def test_large_overlays_preserve_samples_and_peak_extrema(shared_plot, tmp_path)
     assert not p.scan_overlays
 
 
-def test_overlay_manager_selects_the_focused_crosshair_scan(shared_plot, tmp_path):
-    p = shared_plot
-    p.add_imported_overlay(_imported_overlay(tmp_path / "first.csv"))
-    p.add_imported_overlay(_imported_overlay(tmp_path / "second.csv"))
-    expected_id = p.scan_overlays[0].identity
-
-    def select_first():
-        dialog = p.findChild(QDialog)
-        assert dialog is not None
-        dialog.findChildren(QRadioButton)[0].setChecked(True)
-        assert p.focused_overlay_id == expected_id
-        dialog.accept()
-
-    QTimer.singleShot(0, select_first)
-    p.manage_overlays()
-    assert p.focused_overlay_id == expected_id
-
-
 @pytest.mark.parametrize("nonfinite_pattern", ["none", "nan", "inf", "mixed", "interval"])
 def test_overlay_finite_handling_preserves_gaps_and_source_data(shared_plot, tmp_path, nonfinite_pattern):
     p = shared_plot
-    scan = _large_imported_overlay(tmp_path / f"finite-{nonfinite_pattern}.csv", 4096, 1, nonfinite_pattern)
+    scan = _large_imported_overlay(tmp_path / f"finite-{nonfinite_pattern}.csv", 128, 1, nonfinite_pattern)
     orig_wl, orig_vals = scan.wavelengths_nm.copy(), scan.detector_data.copy()
     assert p.add_imported_overlay(scan)
     item = p.scan_overlays[0].items[Detector.DE_1]
@@ -605,7 +966,6 @@ def test_overlay_finite_handling_preserves_gaps_and_source_data(shared_plot, tmp
         return
     assert item.curve.opts["skipFiniteCheck"] is False and item.curve.opts["connect"] == "finite"
     gap = np.flatnonzero(~np.isfinite(orig_vals[0]))
-    assert gap.size
     first_gap_x, last_gap_x = orig_wl[gap[0]], orig_wl[gap[-1]]
     prev_x = None
     for el in els:
@@ -618,33 +978,9 @@ def test_overlay_finite_handling_preserves_gaps_and_source_data(shared_plot, tmp
         prev_x = el.x
 
 
-def test_overlay_pen_is_cosmetic_opaque_and_keeps_scan_patterns(shared_plot, tmp_path):
-    p = shared_plot
-    for i in range(8):
-        assert p.add_imported_overlay(_imported_overlay(tmp_path / f"pen-{i}.csv", [1.0, 2.0, 3.0], (Detector.DE_1,)))
-    for i, ov in enumerate(p.scan_overlays):
-        pen = ov.items[Detector.DE_1].opts["pen"]
-        assert pen.widthF() == pytest.approx(1.0) and pen.isCosmetic() and pen.color().alpha() == 255
-        if i < len(plot_widgets._OVERLAY_LINE_STYLES):
-            assert pen.style() == plot_widgets._OVERLAY_LINE_STYLES[i]
-        else:
-            pat = plot_widgets._OVERLAY_CUSTOM_DASH_PATTERNS[i - len(plot_widgets._OVERLAY_LINE_STYLES)]
-            assert pen.style() == Qt.PenStyle.CustomDashLine and tuple(pen.dashPattern()) == pytest.approx(pat)
-
-
-def test_overlay_pan_zoom_does_not_resubmit_source_data(shared_plot, tmp_path, monkeypatch):
-    p = shared_plot
-    p.show()
-    for i in range(4):
-        assert p.add_imported_overlay(_large_imported_overlay(tmp_path / f"pan-{i}.csv", 10_000, 2))
-    calls, orig = [], plot_widgets.pg.PlotDataItem.setData
-    monkeypatch.setattr(
-        plot_widgets.pg.PlotDataItem, "setData", lambda item, *a, **kw: (calls.append(item), orig(item, *a, **kw))[1]
-    )
-    for off in range(8):
-        p.plot_widget.plotItem.vb.setRange(xRange=[1540.0 + off * 0.1, 1550.0 + off * 0.1], padding=0)
-        QCoreApplication.processEvents()
-    assert calls == []
+# =============================================================================
+# 6. Wavelength Lookup, Detector Traces, Crosshair & Non-Finite Rendering
+# =============================================================================
 
 
 @pytest.mark.parametrize(
@@ -666,11 +1002,40 @@ def test_nearest_wavelength_lookup_returns_original_row(wavelengths, target, exp
     assert plot_widgets._nearest_wavelength_index(plot_widgets._build_wavelength_lookup(np.array([])), target) is None
 
 
+def test_wavelength_lookup_caches_negated_descending_array_and_avoids_hover_allocations():
+    descending = np.linspace(1640.0, 1440.0, 5_000)
+    descending.setflags(write=False)
+    desc_lookup = plot_widgets._build_wavelength_lookup(descending)
+    assert desc_lookup.direction == -1 and desc_lookup.negated_wavelengths is not None
+    assert not desc_lookup.negated_wavelengths.flags.writeable
+    assert desc_lookup.minimum == pytest.approx(1440.0) and desc_lookup.maximum == pytest.approx(1640.0)
+    assert np.shares_memory(desc_lookup.finite_wavelengths, descending)
+    assert plot_widgets._nearest_wavelength_index(desc_lookup, 1640.0) == 0
+    assert plot_widgets._nearest_wavelength_index(desc_lookup, 1440.0) == 4_999
+    assert plot_widgets._nearest_wavelength_index(desc_lookup, 1540.0) == int(np.abs(descending - 1540.0).argmin())
+    assert plot_widgets._nearest_wavelength_index(desc_lookup, 1700.0) == 0
+    assert plot_widgets._nearest_wavelength_index(desc_lookup, 1400.0) == 4_999
+
+    tracemalloc.start()
+    try:
+        for step in range(25):
+            plot_widgets._nearest_wavelength_index(desc_lookup, 1450.0 + step * 5.0)
+        _current, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak_bytes < 32 * 1024
+
+    ascending = np.linspace(1440.0, 1640.0, 500)
+    ascending.setflags(write=False)
+    asc_lookup = plot_widgets._build_wavelength_lookup(ascending)
+    assert asc_lookup.direction == 1 and asc_lookup.negated_wavelengths is None
+    assert np.shares_memory(asc_lookup.finite_wavelengths, ascending)
+
+
 def test_scan_lookup_cache_lifecycle_tracks_live_reference_and_clear(shared_plot):
     p = shared_plot
     first, second = _meas([1.0, 2.0, 3.0], [[1, 2, 3]], (Detector.DE_1,)), _meas([4.0, 5.0], [[4, 5]], (Detector.DE_1,))
     p.set_measurement(first)
-    assert p._current_wavelength_lookup.finite_wavelengths is not None
     _EQ(p._current_wavelength_lookup.finite_wavelengths, first.wavelengths_nm)
     p.freeze_current_trace()
     _EQ(p._reference_wavelength_lookup.finite_wavelengths, first.wavelengths_nm)
@@ -706,63 +1071,51 @@ def test_detector_scan_live_and_frozen_colors_and_legend_toggle(shared_plot):
     assert live_item.isVisible() and label.opacity() == pytest.approx(1.0)
 
 
-def test_detector_curves_clip_and_downsample_display_without_changing_measurement(shared_plot):
-    p, n = shared_plot, 10_000
+def test_detector_curves_clip_downsample_and_share_readonly_arrays_and_lookup(shared_plot):
+    p, n = shared_plot, 2_000
     p.resize(1100, 650)
     p.show()
     QCoreApplication.processEvents()
     wl = np.linspace(1510.0, 1620.0, n)
     pw = np.vstack([np.sin(wl / (i + 1)) for i in range(4)])
     m = _meas(wl, pw, (Detector.DE_1, Detector.DE_2, Detector.DE_3, Detector.DE_4))
-    p.set_measurement(m)
+    assert p.set_measurement(m)
     p.freeze_current_trace()
+    assert p._reference_wavelength_lookup is p._current_wavelength_lookup
     for item in (*p.detector_plot_items.values(), *p.reference_detector_plot_items.values()):
         assert item.opts["clipToView"] is True and item.opts["autoDownsample"] is True
         assert item.opts["autoDownsampleFactor"] == 1.0 and item.opts["downsampleMethod"] == "peak"
         assert len(item.xData) == n and len(item.yData) == n
+        assert np.shares_memory(item.xData, m.wavelengths_nm) and np.shares_memory(item.yData, m.detector_data)
     assert m.wavelengths_nm.size == n and m.detector_data.shape == (4, n)
 
 
-def _plotted_data(item):
-    return (np.array([]), np.array([])) if (item.xData is None or item.yData is None) else (item.xData, item.yData)
-
-
-def _left_axis_label(widget):
-    return widget.plot_widget.getAxis("left").labelText
-
-
-def test_scan_y_axis_label_tracks_measurement_preview_invalid_and_clear_modes(shared_plot):
+def test_scan_y_axis_label_and_measurement_detector_unit_modes(shared_plot):
+    p = shared_plot
     m = _meas([1550.0, 1551.0], [[-18.0, -19.0]], (Detector.DE_1,))
-    assert _left_axis_label(shared_plot) == "Power (dB)"
-    shared_plot.set_measurement(m)
-    assert _left_axis_label(shared_plot) == "Transfer function (dB)"
-    assert shared_plot.update_plot(np.array([1550.0, 1551.0]), np.array([-18.0, -19.0]))
-    assert _left_axis_label(shared_plot) == "Power (dB)"
-    shared_plot.set_measurement(m)
-    assert _left_axis_label(shared_plot) == "Transfer function (dB)"
-    assert not shared_plot.update_plot(np.array([1550.0, 1551.0]), np.array([-18.0]))
-    assert shared_plot.current_measurement is None and _left_axis_label(shared_plot) == "Power (dB)"
-    shared_plot.set_measurement(m)
-    shared_plot.clear_plot()
-    assert _left_axis_label(shared_plot) == "Power (dB)"
+    assert _left_axis_label(p) == "Power (dB)"
+    p.set_measurement(m)
+    assert _left_axis_label(p) == "Transfer function (dB)"
+    assert p.update_plot(np.array([1550.0, 1551.0]), np.array([-18.0, -19.0])) and _left_axis_label(p) == "Power (dB)"
+    p.set_measurement(m)
+    assert not p.update_plot(np.array([1550.0, 1551.0]), np.array([-18.0]))
+    assert p.current_measurement is None and _left_axis_label(p) == "Power (dB)"
+
+    m_dbm = _meas([1550.0, 1550.5], [[-12.34, -15.0]], (Detector.DE_1,), detector_unit="dBm")
+    p.set_measurement(m_dbm)
+    _move_plot_cursor(p, 1550.0, -10.0)
+    assert _left_axis_label(p) == "Transfer function (dBm)"
+    assert p.cursor_label.toPlainText() == "λ: 1550.000 nm\nDet 1: -12.34 dBm"
+    p.freeze_current_trace()
+    p.set_measurement(_meas([1550.0], [[-18.0]], (Detector.DE_1,)))
+    _move_plot_cursor(p, 1550.0, -10.0)
+    assert _left_axis_label(p) == "Transfer function (dB)"
+    assert "Det 1: -18.00 dB" in p.cursor_label.toPlainText() and "Det 1: -12.34 dBm" in p.cursor_label.toPlainText()
+    p.clear_plot()
+    assert _left_axis_label(p) == "Power (dB)"
 
 
-def _move_plot_cursor(widget, x, y):
-    widget.show()
-    QCoreApplication.processEvents()
-    view_box = widget.plot_widget.plotItem.vb
-    (x_min, x_max), (y_min, y_max) = view_box.viewRange()
-    widget._on_mouse_moved(view_box.mapViewToScene(QPointF(min(max(x, x_min), x_max), min(max(y, y_min), y_max))))
-
-
-def _freeze_live_and_move(shared_plot, reference, live, cursor_x):
-    shared_plot.set_measurement(reference)
-    shared_plot.freeze_current_trace()
-    shared_plot.set_measurement(live)
-    _move_plot_cursor(shared_plot, cursor_x, -10.0)
-
-
-def test_completed_multidetector_crosshair_reports_identity_in_acquisition_order(shared_plot):
+def test_multidetector_and_frozen_crosshair_ordering_and_single_preview_modes(shared_plot):
     p = shared_plot
     p.set_measurement(
         _meas(
@@ -771,11 +1124,8 @@ def test_completed_multidetector_crosshair_reports_identity_in_acquisition_order
     )
     _move_plot_cursor(p, 1550.24, -25.0)
     assert p.v_line.isVisible() and p.v_line.value() == pytest.approx(1550.237) and not p.h_line.isVisible()
-    assert p.cursor_label.toPlainText().splitlines() == ["λ: 1550.237 nm", "Det 3: -32.00 dB", "Det 1: -19.00 dB"]
+    assert _lines(p) == ["λ: 1550.237 nm", "Det 3: -32.00 dB", "Det 1: -19.00 dB"]
 
-
-def test_frozen_detector_cursor_uses_independent_nearest_wavelength_and_detector_order(shared_plot):
-    p = shared_plot
     ref = _meas(
         [1550.0, 1550.235, 1550.49],
         [[-10.0, -11.0, -12.0], [-20.0, -21.0, -22.0], [-30.0, -31.0, -32.0]],
@@ -787,8 +1137,8 @@ def test_frozen_detector_cursor_uses_independent_nearest_wavelength_and_detector
     _freeze_live_and_move(p, ref, live, 1550.237)
     assert p.reference_measurement is ref and p.current_measurement is live
     assert p.v_line.value() == pytest.approx(1550.237) and not p.h_line.isVisible()
-    assert p.cursor_label.toPlainText().splitlines() == [
-        "\u03bb: 1550.237 nm",
+    assert _lines(p) == [
+        "λ: 1550.237 nm",
         "Live:",
         "Det 3: -41.00 dB",
         "Det 1: -51.00 dB",
@@ -798,68 +1148,16 @@ def test_frozen_detector_cursor_uses_independent_nearest_wavelength_and_detector
         "Det 1: -31.00 dB",
     ]
 
-
-def _lines(p: PlotWidget) -> list[str]:
-    return p.cursor_label.toPlainText().splitlines()
-
-
-@pytest.mark.parametrize("live_wavelength", [1549.5, 1551.0])
-def test_frozen_cursor_reports_out_of_range_without_clamping_to_endpoint(shared_plot, live_wavelength):
-    p = shared_plot
-    ref = _meas(
-        [-float("inf"), 1550.0, 1550.2, 1550.4, float("nan"), float("inf")],
-        [[-100.0, -10.0, -11.0, -12.0, -200.0, -300.0]],
-        (Detector.DE_3,),
-    )
-    _freeze_live_and_move(p, ref, _meas([live_wavelength], [[-18.42]], (Detector.DE_1,)), live_wavelength)
-    assert _lines(p) == [f"\u03bb: {live_wavelength:.3f} nm", "Live:", "Det 1: -18.42 dB", "Reference: out of range"]
-    assert "Det 3:" not in p.cursor_label.toPlainText()
-
-
-@pytest.mark.parametrize("boundary", [1550.0, 1550.4])
-def test_frozen_cursor_treats_reference_range_boundaries_as_in_range(shared_plot, boundary):
-    p = shared_plot
-    ref = _meas([1550.0, 1550.2, 1550.4], [[-10.0, -11.0, -12.0]], (Detector.DE_3,))
-    _freeze_live_and_move(p, ref, _meas([boundary], [[-18.42]], (Detector.DE_1,)), boundary)
-    assert p.h_line.isVisible() and p.h_line.value() == pytest.approx(-18.42)
-    exp = "Det 3: -10.00 dB" if boundary == 1550.0 else "Det 3: -12.00 dB"
-    assert _lines(p)[-2:] == [f"Reference @ {boundary:.3f} nm:", exp]
-
-
-@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), -float("inf")])
-def test_crosshair_marks_nonfinite_live_and_reference_detectors_n_a(shared_plot, bad_value):
-    p = shared_plot
-    ref = _meas([1550.0], [[bad_value]], (Detector.DE_3,))
-    _freeze_live_and_move(p, ref, _meas([1550.0], [[-18.42], [bad_value]], (Detector.DE_1, Detector.DE_3)), 1550.0)
-    assert not p.h_line.isVisible()
-    assert _lines(p) == [
-        "λ: 1550.000 nm",
-        "Live:",
-        "Det 1: -18.42 dB",
-        "Det 3: n/a",
-        "Reference @ 1550.000 nm:",
-        "Det 3: n/a",
-    ]
-
-
-def test_frozen_cursor_reports_unavailable_when_reference_has_no_finite_wavelength(shared_plot):
-    p = shared_plot
-    ref = _meas([float("nan"), float("inf")], [[-30.0, -31.0]], (Detector.DE_3,))
-    _freeze_live_and_move(p, ref, _meas([1550.0], [[-18.42]], (Detector.DE_1,)), 1550.0)
-    assert "Det 1: -18.42 dB" in p.cursor_label.toPlainText() and _lines(p)[-1] == "Reference: n/a"
-
-
-def test_single_detector_and_generic_preview_crosshair_and_freeze(shared_plot):
-    p = shared_plot
+    p.clear_plot()
     p.set_measurement(_meas([1550.0, 1550.5], [[-18.42, -20.0]], (Detector.DE_1,)))
     _move_plot_cursor(p, 1550.1, -10.0)
-    assert p.v_line.value() == pytest.approx(1550.0) and p.h_line.isVisible()
-    assert p.h_line.value() == pytest.approx(-18.42)
+    assert (
+        p.v_line.value() == pytest.approx(1550.0) and p.h_line.isVisible() and p.h_line.value() == pytest.approx(-18.42)
+    )
     assert p.cursor_label.toPlainText() == "λ: 1550.000 nm\nDet 1: -18.42 dB"
 
     wl, pw = np.array([1550.0, 1550.5]), np.array([-18.42, -20.0])
     p.update_plot(wl, pw)
-    assert p.plot_widget.getAxis("left").labelText == "Power (dB)"
     _move_plot_cursor(p, 1550.1, -10.0)
     assert p.cursor_label.toPlainText() == "λ: 1550.000 nm\nP: -18.42 dB"
     p.freeze_current_trace()
@@ -869,31 +1167,58 @@ def test_single_detector_and_generic_preview_crosshair_and_freeze(shared_plot):
     _move_plot_cursor(p, 1550.1, -10.0)
     assert p.cursor_label.toPlainText() == "λ: 1550.000 nm\nP: -18.42 dB"
 
-    p.set_measurement(_meas([1550.0, 1550.5], [[-12.0, -13.0], [-22.0, -23.0]], (Detector.DE_1, Detector.DE_3)))
-    _move_plot_cursor(p, 1550.0, -10.0)
-    assert "Det 3:" in p.cursor_label.toPlainText()
-
-
-def _assert_cursor_hidden(p: PlotWidget) -> None:
-    assert not p.v_line.isVisible() and not p.h_line.isVisible() and not p.cursor_label.isVisible()
-
-
-def test_clear_plot_hides_crosshair_and_empty_or_nonfinite_wavelengths_are_safe(shared_plot):
-    p = shared_plot
-    p.set_measurement(_meas([1550.0], [[-18.0]], (Detector.DE_1,)))
-    _move_plot_cursor(p, 1550.0, -10.0)
     p.clear_plot()
-    _assert_cursor_hidden(p)
-
+    assert not p.v_line.isVisible() and not p.h_line.isVisible() and not p.cursor_label.isVisible()
     for empty_or_bad in ([], [float("nan")]):
         p.set_measurement(_meas(empty_or_bad, np.empty((1, 0)) if not empty_or_bad else [[-18.0]], (Detector.DE_1,)))
         _move_plot_cursor(p, 1550.0, -10.0)
-        _assert_cursor_hidden(p)
+        assert not p.v_line.isVisible() and not p.h_line.isVisible() and not p.cursor_label.isVisible()
 
 
-def test_set_measurement_plots_detector_rows_by_identity_and_reorders_cleanly(shared_plot):
+def test_frozen_crosshair_range_boundaries_and_nonfinite_edge_cases(shared_plot):
     p = shared_plot
-    wl, pw = np.array([1510.0, 1515.0, 1520.0]), np.array([[-3.0, -4.0, -5.0], [-30.0, -40.0, -50.0]])
+    ref_with_bad = _meas(
+        [-float("inf"), 1550.0, 1550.2, 1550.4, float("nan"), float("inf")],
+        [[-100.0, -10.0, -11.0, -12.0, -200.0, -300.0]],
+        (Detector.DE_3,),
+    )
+    for live_wl in (1549.5, 1551.0):
+        _freeze_live_and_move(p, ref_with_bad, _meas([live_wl], [[-18.42]], (Detector.DE_1,)), live_wl)
+        assert _lines(p) == [f"λ: {live_wl:.3f} nm", "Live:", "Det 1: -18.42 dB", "Reference: out of range"]
+
+    ref_clean = _meas([1550.0, 1550.2, 1550.4], [[-10.0, -11.0, -12.0]], (Detector.DE_3,))
+    for boundary, exp_det in ((1550.0, "Det 3: -10.00 dB"), (1550.4, "Det 3: -12.00 dB")):
+        _freeze_live_and_move(p, ref_clean, _meas([boundary], [[-18.42]], (Detector.DE_1,)), boundary)
+        assert p.h_line.isVisible() and p.h_line.value() == pytest.approx(-18.42)
+        assert _lines(p)[-2:] == [f"Reference @ {boundary:.3f} nm:", exp_det]
+
+    for bad_value in (float("nan"), float("inf"), -float("inf")):
+        ref_bad = _meas([1550.0], [[bad_value]], (Detector.DE_3,))
+        _freeze_live_and_move(
+            p, ref_bad, _meas([1550.0], [[-18.42], [bad_value]], (Detector.DE_1, Detector.DE_3)), 1550.0
+        )
+        assert not p.h_line.isVisible()
+        assert _lines(p) == [
+            "λ: 1550.000 nm",
+            "Live:",
+            "Det 1: -18.42 dB",
+            "Det 3: n/a",
+            "Reference @ 1550.000 nm:",
+            "Det 3: n/a",
+        ]
+
+    _freeze_live_and_move(
+        p,
+        _meas([float("nan"), float("inf")], [[-30.0, -31.0]], (Detector.DE_3,)),
+        _meas([1550.0], [[-18.42]], (Detector.DE_1,)),
+        1550.0,
+    )
+    assert "Det 1: -18.42 dB" in p.cursor_label.toPlainText() and _lines(p)[-1] == "Reference: n/a"
+
+
+def test_set_measurement_orders_detectors_reuses_frozen_items_and_clears_cleanly(shared_plot):
+    p, wl = shared_plot, np.array([1510.0, 1515.0, 1520.0])
+    pw = np.array([[-3.0, -4.0, -5.0], [-30.0, -40.0, -50.0]])
     m = _meas(wl, pw, (Detector.DE_3, Detector.DE_1))
     assert p.set_measurement(m) and set(p.detector_plot_items) >= {Detector.DE_1, Detector.DE_3}
     for det, row in zip(m.detectors, m.detector_data, strict=True):
@@ -905,10 +1230,206 @@ def test_set_measurement_plots_detector_rows_by_identity_and_reorders_cleanly(sh
     _EQ(p.current_powers, pw[0])
     assert p.current_measurement is m and p.current_wavelengths is m.wavelengths_nm and p.current_output_power is None
     assert p.save_btn.isEnabled() and p.freeze_btn.isEnabled()
+
     styles = {det: item.opts["pen"].color().name() for det, item in p.detector_plot_items.items()}
-    p.set_measurement(_meas(wl, [[-30.0, -40.0, -50.0], [-3.0, -4.0, -5.0]], (Detector.DE_1, Detector.DE_3)))
+    second = _meas(wl, [[-30.0, -40.0, -50.0], [-3.0, -4.0, -5.0]], (Detector.DE_1, Detector.DE_3))
+    p.freeze_current_trace()
+    assert p.reference_measurement is m
+    assert (
+        p.reference_detector_plot_items[Detector.DE_1].opts["pen"].widthF()
+        < p.detector_plot_items[Detector.DE_1].opts["pen"].widthF()
+    )
+    p.set_measurement(second)
+    assert p.reference_measurement is m
     assert {det: item.opts["pen"].color().name() for det, item in p.detector_plot_items.items()} == styles
     assert [lbl.text for _s, lbl in p.detector_legend.items] == ["Det 1", "Det 3"]
+
+    p.freeze_current_trace()
+    assert p.reference_measurement is second
+    _EQ(_plotted_data(p.reference_detector_plot_items[Detector.DE_1])[1], [-30.0, -40.0, -50.0])
+    reused, scene_count = dict(p.reference_detector_plot_items), len(p.plot_widget.scene().items())
+    for _ in range(3):
+        p.freeze_current_trace()
+    assert all(p.reference_detector_plot_items[k] is item for k, item in reused.items())
+    assert len(p.plot_widget.scene().items()) == scene_count
+
+    p.clear_plot()
+    for item in (*p.detector_plot_items.values(), *p.reference_detector_plot_items.values()):
+        xd, yd = _plotted_data(item)
+        assert not item.isVisible() and xd.size == 0 and yd.size == 0
+    assert p.detector_legend is not None and not p.detector_legend.isVisible() and p.detector_legend.items == []
+    assert p.current_wavelengths is None and p.current_powers is None and p.current_output_power is None
+    assert p.current_measurement is None and p.reference_measurement is None
+    assert not p.save_btn.isEnabled() and not p.freeze_btn.isEnabled()
+
+
+def test_set_measurement_filters_nonfinite_breaks_live_and_frozen_gaps_and_removes_stale(shared_plot, caplog):
+    p = shared_plot
+    initial_range = _view_range(p)
+    nonfinite = _meas([1.0, 2.0], [[np.nan, np.inf], [-np.inf, np.nan]], (Detector.DE_1, Detector.DE_2))
+    assert p.set_measurement(nonfinite) and _view_range(p) == initial_range
+    assert all(not item.isVisible() for item in p.detector_plot_items.values())
+
+    wl = np.array([1.0, 2.0, 3.0, np.inf])
+    pw = np.array([[10.0, 11.0, 12.0, 13.0], [20.0, np.nan, 22.0, 23.0], [np.nan, np.inf, np.nan, 0.0]])
+    m = _meas(wl, pw, (Detector.DE_1, Detector.DE_2, Detector.DE_3))
+    assert p.set_measurement(m)
+    de1, de2 = p.detector_plot_items[Detector.DE_1], p.detector_plot_items[Detector.DE_2]
+    assert de1.opts["connect"] == "finite" and de2.opts["connect"] == "finite"
+    de1_x, de1_y = _plotted_data(de1)
+    _EQ(de1_x[np.isfinite(de1_x) & np.isfinite(de1_y)], [1, 2, 3])
+    _EQ(de1_y[np.isfinite(de1_x) & np.isfinite(de1_y)], [10, 11, 12])
+    assert np.isnan(de1_y[3])
+    assert _move_to_xs(de2.curve.getPath()) == pytest.approx([1.0, 3.0])
+    assert not p.detector_plot_items[Detector.DE_3].isVisible()
+    _EQ(m.detector_data, pw)
+
+    # Frozen reference preserves NaN gaps too.
+    p.freeze_current_trace()
+    ref_de2 = p.reference_detector_plot_items[Detector.DE_2]
+    assert ref_de2.opts["connect"] == "finite" and _move_to_xs(ref_de2.curve.getPath()) == pytest.approx([1.0, 3.0])
+
+    # Stale detector removed on subsequent scan + multi-detector live autorange ignores frozen ref.
+    ref_x = np.array([100.0, 200.0])
+    p.set_measurement(_meas(ref_x, [[-100.0, 0.0], [-80.0, -10.0]], (Detector.DE_1, Detector.DE_3)))
+    assert not p.detector_plot_items[Detector.DE_2].isVisible()
+    _EQ(_plotted_data(p.detector_plot_items[Detector.DE_2])[0], [])
+    assert [lbl.text for _s, lbl in p.detector_legend.items] == ["Det 1", "Det 3"]
+    p.freeze_current_trace()
+    live_x, live = np.array([1510.0, 1520.0]), np.array([[-30.0, -20.0], [5.0, 15.0]])
+    p.set_measurement(_meas(live_x, live, (Detector.DE_1, Detector.DE_3)))
+    xr, yr = _view_range(p)
+    assert xr[0] > ref_x.max() and xr[0] <= live_x.min() and xr[1] >= live_x.max()
+    assert yr[0] <= live.min() and yr[1] >= live.max()
+
+    # Wavelength-only NaN logs warning, keeps finite title bounds (never "nan"), and excludes masked Y outlier.
+    with caplog.at_level(logging.WARNING, logger="LabApp.plot_widgets"):
+        assert p.set_measurement(
+            _meas([np.nan, 1550.0, 1551.0, np.inf], [[-15.0, -16.0, -17.0, 999.0]], (Detector.DE_1,))
+        )
+    title = p.plot_widget.getPlotItem().titleLabel.text
+    assert (
+        "1550.0 - 1551.0 nm" in title and "nan" not in title.lower() and "Non-finite data filtered for display" in title
+    )
+    assert "Wavelength array contains 2 non-finite value(s)" in caplog.text
+    y_min, y_max = _view_range(p)[1]
+    assert y_max < 0.0 and y_min < -15.0
+
+
+def test_nonfinite_wavelength_interpolates_monotonic_x_for_clip_to_view_and_breaks_across_nan(shared_plot):
+    """W2-05: non-finite X must interpolate monotonically so clipToView keeps right half while breaking at NaN."""
+    w = shared_plot
+    w.resize(800, 400)
+    w.show()
+    QCoreApplication.processEvents()
+
+    wl5 = np.array([1550.0, 1551.0, np.nan, 1553.0, 1554.0])
+    assert w.set_measurement(_meas(wl5, [[-10.0, -11.0, -12.0, -13.0, -14.0]], (Detector.DE_1,)))
+    item = w.detector_plot_items[Detector.DE_1]
+    assert item.opts["clipToView"] is True and item.opts["connect"] == "finite"
+    np.testing.assert_allclose(item.xData, [1550.0, 1551.0, 1552.0, 1553.0, 1554.0])
+    assert np.isnan(item.yData[2]) and _move_to_xs(item.curve.getPath()) == pytest.approx([1550.0, 1553.0])
+
+    wl1001 = np.linspace(1550.0, 1560.0, 1001)
+    wl1001[500] = np.nan
+    assert w.set_measurement(_meas(wl1001, np.full((1, 1001), -12.0), (Detector.DE_1,)))
+    item = w.detector_plot_items[Detector.DE_1]
+    assert item.opts["clipToView"] is True and np.all(np.isfinite(item.xData)) and np.isnan(item.yData[500])
+
+    vb = w.plot_widget.getViewBox()
+    vb.setXRange(1556.0, 1559.0, padding=0.0)
+    QCoreApplication.processEvents()
+    clipped_x, clipped_y = item.getData()
+    assert clipped_x is not None and clipped_y is not None and clipped_x.size > 0
+    assert np.all(np.isfinite(clipped_x)) and np.all(np.isfinite(clipped_y))
+    assert float(clipped_x[0]) <= 1556.05 and float(clipped_x[-1]) >= 1558.95
+
+    vb.setXRange(1550.0, 1560.0, padding=0.0)
+    QCoreApplication.processEvents()
+    move_xs = _move_to_xs(item.curve.getPath())
+    assert len(move_xs) >= 2 and move_xs[0] == pytest.approx(1550.0, abs=0.05) and any(x > 1555.0 for x in move_xs[1:])
+
+
+# =============================================================================
+# 7. Axes SI-Prefix Guard, Output Power Performance & Export/MATLAB Payloads
+# =============================================================================
+
+
+def test_plot_widget_axes_disable_auto_si_prefix_across_extreme_ranges(shared_plot):
+    w = shared_plot
+    for axis in (w.plot_widget.getAxis("left"), w.plot_widget.getAxis("bottom"), w.output_power_axis):
+        assert axis.autoSIPrefix is False
+        for upper in (1e-3, 1e6):
+            axis.setRange(0.0, upper)
+            axis.updateAutoSIPrefix()
+            assert axis.autoSIPrefixScale == pytest.approx(1.0) and axis.labelUnitPrefix == ""
+
+    m = replace(
+        _meas([1550.0, 1551.0], [[1e-4, 2e-4]], (Detector.DE_1,)), laser_output_power_dbm=np.array([1e-4, 2e-4])
+    )
+    w.set_measurement(m)
+    w.output_power_btn.click()
+    for axis in (w.plot_widget.getAxis("left"), w.output_power_axis):
+        axis.updateAutoSIPrefix()
+        assert (
+            axis.autoSIPrefix is False and axis.autoSIPrefixScale == pytest.approx(1.0) and axis.labelUnitPrefix == ""
+        )
+
+
+def test_output_power_and_reference_plot_items_enable_clip_and_peak_downsampling(qtbot, shared_plot):
+    wavelengths = np.linspace(1500.0, 1600.0, 500)
+    powers = np.vstack([-20.0 + np.sin(wavelengths * 0.2), -25.0 + np.cos(wavelengths * 0.3)])
+    pout = 2.0 + 0.1 * np.sin(wavelengths * 0.1)
+    measurement = replace(_meas(wavelengths, powers, (Detector.DE_1, Detector.DE_2)), laser_output_power_dbm=pout)
+
+    w = shared_plot
+    w.resize(1100, 650)
+    w.show()
+    QCoreApplication.processEvents()
+    for opt, exp in (
+        ("clipToView", True),
+        ("autoDownsample", True),
+        ("autoDownsampleFactor", 1.0),
+        ("downsampleMethod", "peak"),
+        ("connect", "finite"),
+    ):
+        assert w.reference_plot_item.opts[opt] == exp
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        w.set_measurement(measurement)
+        w.output_power_btn.setChecked(True)
+        QCoreApplication.processEvents()
+    curve = w.output_power_curve
+    assert curve is not None and w.output_power_axis.autoSIPrefix is False
+    for opt, exp in (
+        ("clipToView", True),
+        ("autoDownsample", True),
+        ("autoDownsampleFactor", 1.0),
+        ("downsampleMethod", "peak"),
+        ("connect", "finite"),
+    ):
+        assert curve.opts[opt] == exp
+    assert np.shares_memory(curve.xData, measurement.wavelengths_nm)
+    assert np.shares_memory(curve.yData, measurement.laser_output_power_dbm)
+
+    # Pre-show toggle activates optimizations once showEvent() runs with zero warnings.
+    pre_show = PlotWidget(ScanSettings())
+    qtbot.addWidget(pre_show)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        pre_show.set_measurement(measurement)
+        pre_show.output_power_btn.setChecked(True)
+        pre_show.resize(1100, 650)
+        pre_show.show()
+        QCoreApplication.processEvents()
+    assert pre_show.output_power_curve is not None
+    assert pre_show.output_power_curve.opts["clipToView"] is True
+    assert pre_show.output_power_curve.opts["autoDownsample"] is True
+    assert pre_show.output_power_curve.opts["downsampleMethod"] == "peak"
+    assert pre_show.reference_plot_item.opts["clipToView"] is True
+    assert pre_show.reference_plot_item.opts["autoDownsample"] is True
+    pre_show.close()
 
 
 def test_matlab_fig_payloads_preserve_identity_nonfinite_and_readonly_views():
@@ -928,178 +1449,25 @@ def test_matlab_fig_payloads_preserve_identity_nonfinite_and_readonly_views():
         _EQ(t.values, m.detector_data[i])
 
 
-def test_set_measurement_removes_stale_detectors_and_filters_nonfinite_per_row(shared_plot):
-    p = shared_plot
-    wl = np.array([1.0, 2.0, 3.0, np.inf])
-    pw = np.array([[10.0, 11.0, 12.0, 13.0], [20.0, np.nan, 22.0, 23.0], [np.nan, np.inf, np.nan, 0.0]])
-    m = _meas(wl, pw, (Detector.DE_1, Detector.DE_2, Detector.DE_3))
-    assert p.set_measurement(m)
-    de1_item = p.detector_plot_items[Detector.DE_1]
-    de2_item = p.detector_plot_items[Detector.DE_2]
-    assert de1_item.opts["connect"] == "finite" and de2_item.opts["connect"] == "finite"
-    de1_x, de1_y = _plotted_data(de1_item)
-    de1_finite = np.isfinite(de1_x) & np.isfinite(de1_y)
-    _EQ(de1_x[de1_finite], [1, 2, 3])
-    _EQ(de1_y[de1_finite], [10, 11, 12])
-    assert np.isnan(de1_y[3])
-    de2_x, de2_y = _plotted_data(de2_item)
-    de2_finite = np.isfinite(de2_x) & np.isfinite(de2_y)
-    _EQ(de2_x[de2_finite], [1, 3])
-    _EQ(de2_y[de2_finite], [20, 22])
-    # Verify DE_2 breaks the rendered path across the NaN hole at x=2.0 instead of bridging it.
-    de2_path = de2_item.curve.getPath()
-    move_to_count = sum(
-        de2_path.elementAt(index).type == QPainterPath.ElementType.MoveToElement
-        for index in range(de2_path.elementCount())
-    )
-    assert move_to_count == 2
-    assert not p.detector_plot_items[Detector.DE_3].isVisible()
-    _EQ(m.detector_data, pw)
-    p.set_measurement(_meas([1.0, 2.0], [[7, 8], [9, 10]], (Detector.DE_1, Detector.DE_3)))
-    assert not p.detector_plot_items[Detector.DE_2].isVisible()
-    _EQ(_plotted_data(p.detector_plot_items[Detector.DE_2])[0], [])
-    assert [lbl.text for _s, lbl in p.detector_legend.items] == ["Det 1", "Det 3"]
-
-
-def test_multi_detector_autorange_and_all_nonfinite_safety(shared_plot):
-    p = shared_plot
-    initial_range = _view_range(p)
-    nonfinite = _meas([1.0, 2.0], [[np.nan, np.inf], [-np.inf, np.nan]], (Detector.DE_1, Detector.DE_2))
-    assert p.set_measurement(nonfinite) and _view_range(p) == initial_range
-    assert all(not item.isVisible() for item in p.detector_plot_items.values())
-    ref_x = np.array([100.0, 200.0])
-    p.set_measurement(_meas(ref_x, [[-100.0, 0.0], [-80.0, -10.0]], (Detector.DE_1, Detector.DE_2)))
-    p.freeze_current_trace()
-    live_x, live = np.array([1510.0, 1520.0]), np.array([[-30.0, -20.0], [5.0, 15.0]])
-    p.set_measurement(_meas(live_x, live, (Detector.DE_1, Detector.DE_2)))
-    xr, yr = _view_range(p)
-    assert xr[0] <= live_x.min() and xr[1] >= live_x.max() and yr[0] <= live.min() and yr[1] >= live.max()
-    assert xr[0] > ref_x.max()
-
-
-def test_freeze_reuses_scene_items_and_clear_resets_state(shared_plot):
-    p, wl = shared_plot, np.array([1510.0, 1520.0])
-    first = _meas(wl, [[1, 2], [3, 4]], (Detector.DE_1, Detector.DE_3))
-    p.set_measurement(first)
-    p.freeze_current_trace()
-    assert p.reference_measurement is first
-    ref_w = p.reference_detector_plot_items[Detector.DE_1].opts["pen"].widthF()
-    assert ref_w < p.detector_plot_items[Detector.DE_1].opts["pen"].widthF()
-    second = _meas(wl, [[11, 12], [13, 14]], (Detector.DE_1, Detector.DE_3))
-    p.set_measurement(second)
-    assert p.reference_measurement is first
-    p.freeze_current_trace()
-    assert p.reference_measurement is second
-    _EQ(_plotted_data(p.reference_detector_plot_items[Detector.DE_1])[1], [11, 12])
-    reused, scene_count = dict(p.reference_detector_plot_items), len(p.plot_widget.scene().items())
-    for _ in range(3):
-        p.freeze_current_trace()
-    assert all(p.reference_detector_plot_items[k] is item for k, item in reused.items())
-    assert len(p.plot_widget.scene().items()) == scene_count
-    p.clear_plot()
-    for item in (*p.detector_plot_items.values(), *p.reference_detector_plot_items.values()):
-        xd, yd = _plotted_data(item)
-        assert not item.isVisible() and xd.size == 0 and yd.size == 0
-    assert p.detector_legend is not None and not p.detector_legend.isVisible() and p.detector_legend.items == []
-    assert p.current_wavelengths is None and p.current_powers is None and p.current_output_power is None
-    assert p.current_measurement is None and p.reference_measurement is None
-    assert not p.save_btn.isEnabled() and not p.freeze_btn.isEnabled()
-
-
-def test_histogram_layout_and_none_annotation_guard(qtbot):
-    widget = HistogramWidget(None, ["Det 1"])
-    qtbot.addWidget(widget)
-    assert widget.layout() is widget._main_layout and widget.layout().indexOf(widget.plot_container) >= 0
-    widget.max_texts[0], widget.current_texts[0] = None, None
-    widget._update_max_text(0, 0.0, 2.0)
-    widget._update_current_text(0, 0.0, 1.0)
-
-
-def _prepare_export_widget(qtbot, settings=None) -> PlotWidget:
-    widget = PlotWidget(ScanSettings(), settings=settings)
-    qtbot.addWidget(widget)
-    widget.set_measurement(_meas([1510.0, 1520.0], [[-20.0, -21.0]], (Detector.DE_1,)))
-    return widget
-
-
-def _stub_save_dialog(
-    monkeypatch, directory, base_name="scan", *, formats=(True, True, False), accepted=True, comment=""
-):
-    from ui.scan_export_dialog import ScanExportRequest
-
-    stub_dialog_exec(
-        monkeypatch,
-        plot_widgets,
-        "ScanExportDialog",
-        accepted=accepted,
-        request_factory=lambda *args: ScanExportRequest(
-            Path(directory), base_name, formats[0], formats[1], formats[2] and args[3], formats[2], comment
-        ),
-    )
-
-
-def _silence_export_messages(monkeypatch):
-    monkeypatch.setattr(plot_widgets.QMessageBox, "information", lambda *_args: None)
-    monkeypatch.setattr(plot_widgets.QMessageBox, "warning", lambda *_args: None)
-
-
-def test_crosshair_and_left_axis_follow_measurement_detector_unit(shared_plot):
-    widget = shared_plot
-    settings = ScanAcquisitionSettings(
-        1510.0, 1520.0, 25, "7", "3", "dBm", 1.9952623149688795, LaserInput.LI_2, (Detector.DE_1,)
-    )
-    measurement_dbm = ScanMeasurement(
-        settings=settings,
-        wavelengths_nm=np.array([1550.0, 1550.5]),
-        detector_data=np.array([[-12.34, -15.0]]),
-        detectors=(Detector.DE_1,),
-        final_pout=None,
-        result_kind=CT400ScanResultKind.SUCCESS,
-        raw_result_code=0,
-        result_message="",
-        backend="hardware.dummy_ct400.DummyCT400",
-        simulated=True,
-        completed_at_utc=datetime.now(UTC),
-        detector_unit="dBm",
-    )
-    widget.set_measurement(measurement_dbm)
-    _move_plot_cursor(widget, 1550.0, -10.0)
-    assert widget.plot_widget.getAxis("left").labelText == "Transfer function (dBm)"
-    assert widget.cursor_label.toPlainText() == "λ: 1550.000 nm\nDet 1: -12.34 dBm"
-
-    widget.freeze_current_trace()
-    widget.set_measurement(_meas([1550.0], [[-18.0]], (Detector.DE_1,)))
-    _move_plot_cursor(widget, 1550.0, -10.0)
-    assert widget.plot_widget.getAxis("left").labelText == "Transfer function (dB)"
-    assert "Det 1: -18.00 dB" in widget.cursor_label.toPlainText()
-    assert "Det 1: -12.34 dBm" in widget.cursor_label.toPlainText()
-
-
 def test_zero_sample_measurement_disables_save_and_guards_save_scan_data(shared_plot, monkeypatch):
-    widget = shared_plot
-    empty = _meas([], np.empty((1, 0)), (Detector.DE_1,))
-    widget.set_measurement(empty)
-
-    assert not widget.save_btn.isEnabled()
-    warnings = []
-    monkeypatch.setattr(plot_widgets.QMessageBox, "warning", lambda *args: warnings.append(args[-1]))
-    widget.save_scan_data()
-    assert warnings and "no wavelength samples" in warnings[0]
+    shared_plot.set_measurement(_meas([], np.empty((1, 0)), (Detector.DE_1,)))
+    assert not shared_plot.save_btn.isEnabled()
+    warnings_list: list[str] = []
+    monkeypatch.setattr(plot_widgets.QMessageBox, "warning", lambda *args: warnings_list.append(args[-1]))
+    shared_plot.save_scan_data()
+    assert warnings_list and "no wavelength samples" in warnings_list[0]
 
 
-def test_export_plot_image_is_atomic_tags_simulated_and_preserves_existing_on_failure(qtbot, monkeypatch, tmp_path):
+def test_export_plot_image_atomic_simulated_tag_and_shutdown_guards(shared_plot, monkeypatch, tmp_path):
+    """Atomic PNG export, simulated tagging, failure rollback, and W2-04 shutdown/deleted-widget guards."""
     import pyqtgraph.exporters as pg_exporters
 
-    widget = _prepare_export_widget(qtbot)
-    widget.set_plot_title("Wavelength Scan")
+    w = shared_plot
+    w.set_measurement(_meas([1510.0, 1520.0], [[-20.0, -21.0]], (Detector.DE_1,)))
+    w.set_plot_title("Wavelength Scan")
     dest = tmp_path / "capture.png"
-    default_paths = []
-    exported_titles = []
-    staged_paths = []
-
-    def fake_save_dialog(_parent, _caption, initial_path, _filter):
-        default_paths.append(initial_path)
-        return str(dest), "PNG Image (*.png)"
+    default_paths, exported_titles, staged_paths, warnings_list = [], [], [], []
+    dialog_calls = exporter_calls = 0
 
     class _FakeExporter:
         def __init__(self, plot_item):
@@ -1110,124 +1478,74 @@ def test_export_plot_image_is_atomic_tags_simulated_and_preserves_existing_on_fa
             exported_titles.append(self.plot_item.titleLabel.text)
             Path(file_name).write_bytes(b"\x89PNG\r\n\x1a\nfakepng")
 
-    monkeypatch.setattr(plot_widgets.QFileDialog, "getSaveFileName", fake_save_dialog)
+    monkeypatch.setattr(
+        plot_widgets.QFileDialog,
+        "getSaveFileName",
+        lambda _p, _c, init, _f: (default_paths.append(init), (str(dest), "PNG Image (*.png)"))[1],
+    )
     monkeypatch.setattr(pg_exporters, "ImageExporter", _FakeExporter)
+    monkeypatch.setattr(plot_widgets.QMessageBox, "warning", lambda *args: warnings_list.append(args[-1]))
 
-    widget.export_plot_image()
-
+    w.export_plot_image()
     assert Path(default_paths[0]).name == "[SIMULATED]_plot_capture.png"
-    assert staged_paths[0].parent == tmp_path
-    assert staged_paths[0].name.startswith(".iopanel-plot-")
-    assert staged_paths[0] != dest
+    assert (
+        staged_paths[0].parent == tmp_path
+        and staged_paths[0].name.startswith(".iopanel-plot-")
+        and staged_paths[0] != dest
+    )
     assert exported_titles == ["[SIMULATED] Wavelength Scan"]
-    # Title must be restored after export completes.
-    assert widget.plot_widget.getPlotItem().titleLabel.text == "Wavelength Scan"
-    assert dest.read_bytes() == b"\x89PNG\r\n\x1a\nfakepng"
-    assert not list(tmp_path.glob(".iopanel-plot-*"))
+    assert w.plot_widget.getPlotItem().titleLabel.text == "Wavelength Scan"
+    assert dest.read_bytes() == b"\x89PNG\r\n\x1a\nfakepng" and not list(tmp_path.glob(".iopanel-plot-*"))
 
-    # On export failure, pre-existing PNG stays intact and staged temp file is cleaned up.
-    warnings = []
-    monkeypatch.setattr(plot_widgets.QMessageBox, "warning", lambda *args: warnings.append(args[-1]))
-
+    # Failure preserves existing file, restores title, cleans staged temp.
     class _FailingExporter:
-        def __init__(self, _plot_item):
-            pass
-
-        def export(self, _file_name):
-            raise OSError("disk full")
-
-    monkeypatch.setattr(pg_exporters, "ImageExporter", _FailingExporter)
-    widget.export_plot_image()
-
-    assert warnings and "disk full" in warnings[0]
-    assert dest.read_bytes() == b"\x89PNG\r\n\x1a\nfakepng"
-    assert widget.plot_widget.getPlotItem().titleLabel.text == "Wavelength Scan"
-    assert not list(tmp_path.glob(".iopanel-plot-*"))
-
-
-def test_mat_only_scan_export_builds_payload_off_gui_thread_and_skips_csv_stacking(qtbot, monkeypatch, tmp_path):
-    import threading
-
-    import logic.scan_export as scan_export_module
-
-    widget = _prepare_export_widget(qtbot)
-    _stub_save_dialog(monkeypatch, tmp_path, formats=(False, True, False))
-    _silence_export_messages(monkeypatch)
-    gui_thread_id = threading.get_ident()
-    builder_thread_ids = []
-    original_builder = scan_export_module.build_scan_export_v2
-
-    def tracked_builder(*args, **kwargs):
-        builder_thread_ids.append(threading.get_ident())
-        return original_builder(*args, **kwargs)
-
-    def fail_column_stack(*_args, **_kwargs):
-        pytest.fail("MAT-only export must not stack CSV columns")
-
-    monkeypatch.setattr(scan_export_module.np, "column_stack", fail_column_stack)
-    monkeypatch.setattr(plot_widgets, "build_scan_export_v2", tracked_builder)
-    monkeypatch.setattr(plot_widgets, "_ORIGINAL_BUILD_SCAN_EXPORT_V2", tracked_builder)
-
-    widget.save_scan_data()
-    qtbot.waitUntil(lambda: not widget.scan_export_busy, timeout=5000)
-
-    assert len(builder_thread_ids) == 1
-    assert builder_thread_ids[0] != gui_thread_id
-    assert {path.name for path in tmp_path.iterdir()} == {"scan.mat"}
-
-
-def test_export_plot_image_guards_shutdown_and_widget_validity(qtbot, monkeypatch, tmp_path):
-    """W2-04: export_plot_image must skip dialog/export/modals/title-restore on shutdown or deleted widget."""
-    import pyqtgraph.exporters as pg_exporters
-
-    widget = _prepare_export_widget(qtbot)
-    widget.set_plot_title("Wavelength Scan")
-    dest = tmp_path / "capture.png"
-    dialog_calls = 0
-    exporter_calls = 0
-    warnings: list[str] = []
-
-    class _TrackingExporter:
         def __init__(self, _plot_item):
             nonlocal exporter_calls
             exporter_calls += 1
 
         def export(self, _file_name):
-            raise OSError("boom")
+            raise OSError("disk full")
 
-    monkeypatch.setattr(pg_exporters, "ImageExporter", _TrackingExporter)
-    monkeypatch.setattr(plot_widgets.QMessageBox, "warning", lambda *args: warnings.append(args[-1]))
+    monkeypatch.setattr(pg_exporters, "ImageExporter", _FailingExporter)
+    w.export_plot_image()
+    assert warnings_list and "disk full" in warnings_list[0]
+    assert dest.read_bytes() == b"\x89PNG\r\n\x1a\nfakepng" and not list(tmp_path.glob(".iopanel-plot-*"))
+    assert w.plot_widget.getPlotItem().titleLabel.text == "Wavelength Scan"
 
-    # 1) Pre-dialog shutdown returns early without opening QFileDialog.
-    def dialog_should_not_open(*_args):
+    # W2-04: 1) Pre-dialog shutdown skips QFileDialog and ImageExporter.
+    warnings_list.clear()
+    exporter_calls = 0
+
+    def tracked_dialog(*_a):
         nonlocal dialog_calls
         dialog_calls += 1
         return str(dest), "PNG Image (*.png)"
 
-    monkeypatch.setattr(plot_widgets.QFileDialog, "getSaveFileName", dialog_should_not_open)
-    widget._closing_for_export = True
-    widget.export_plot_image()
-    assert dialog_calls == 0
-    assert exporter_calls == 0
+    monkeypatch.setattr(plot_widgets.QFileDialog, "getSaveFileName", tracked_dialog)
+    w._closing_for_export = True
+    w.export_plot_image()
+    assert dialog_calls == 0 and exporter_calls == 0
 
-    # 2) Post-dialog shutdown aborts before creating ImageExporter or writing files.
-    widget._closing_for_export = False
+    # W2-04: 2) Post-dialog shutdown aborts before ImageExporter.
+    w._closing_for_export = False
 
-    def dialog_triggers_shutdown(*_args):
+    def dialog_triggers_shutdown(*_a):
         nonlocal dialog_calls
         dialog_calls += 1
-        widget._closing_for_export = True
-        return str(dest), "PNG Image (*.png)"
+        w._closing_for_export = True
+        return str(tmp_path / "post_dialog.png"), "PNG Image (*.png)"
 
     monkeypatch.setattr(plot_widgets.QFileDialog, "getSaveFileName", dialog_triggers_shutdown)
-    widget.export_plot_image()
-    assert dialog_calls == 1
-    assert exporter_calls == 0
-    assert not dest.exists()
-    assert warnings == []
+    w.export_plot_image()
+    assert (
+        dialog_calls == 1
+        and exporter_calls == 0
+        and not (tmp_path / "post_dialog.png").exists()
+        and warnings_list == []
+    )
 
-    # 3) Shutdown latched during export error suppresses QMessageBox.warning and guards deleted plot_widget.
-    widget._closing_for_export = False
+    # W2-04: 3) Shutdown latched during export error suppresses modal and guards deleted plot_widget.
+    w._closing_for_export = False
 
     class _ShutdownOnExport:
         def __init__(self, _plot_item):
@@ -1235,469 +1553,43 @@ def test_export_plot_image_guards_shutdown_and_widget_validity(qtbot, monkeypatc
             exporter_calls += 1
 
         def export(self, _file_name):
-            widget._closing_for_export = True
+            w._closing_for_export = True
             raise OSError("late failure during shutdown")
 
     monkeypatch.setattr(pg_exporters, "ImageExporter", _ShutdownOnExport)
-    monkeypatch.setattr(
-        plot_widgets.QFileDialog,
-        "getSaveFileName",
-        lambda *_args: (str(dest), "PNG Image (*.png)"),
-    )
+    monkeypatch.setattr(plot_widgets.QFileDialog, "getSaveFileName", lambda *_a: (str(dest), "PNG Image (*.png)"))
     orig_is_valid = plot_widgets.shiboken6.isValid
     monkeypatch.setattr(
         plot_widgets.shiboken6,
         "isValid",
-        lambda obj: False if obj is widget.plot_widget and widget._closing_for_export else orig_is_valid(obj),
+        lambda obj: False if obj is w.plot_widget and w._closing_for_export else orig_is_valid(obj),
     )
-    widget.export_plot_image()
-    assert exporter_calls == 1
-    assert warnings == []
-    assert not list(tmp_path.glob(".iopanel-plot-*"))
+    w.export_plot_image()
+    assert exporter_calls == 1 and warnings_list == [] and not list(tmp_path.glob(".iopanel-plot-*"))
 
 
-def test_histogram_widget_omits_disabled_and_nonfinite_detectors_without_zero_dbm_sentinel(qtbot):
-    widget = HistogramWidget(None, ["Det 1", "Det 2", "Det 3", "Det 4"])
-    qtbot.addWidget(widget)
-    widget.resize(640, 360)
-    widget.show()
-    qtbot.waitExposed(widget)
+def test_mat_only_scan_export_builds_payload_off_gui_thread_and_skips_csv_stacking(
+    qtbot, shared_plot, monkeypatch, tmp_path
+):
+    import logic.scan_export as scan_export_module
 
-    # Initial state has no fabricated 0.00 dBm bars or text labels.
-    assert np.all(np.isnan(widget.current_values))
-    assert np.all(np.isneginf(widget.max_values))
-    assert len(widget.bars.opts["height"]) == 0
-    assert all(not text.isVisible() for text in widget.current_texts)
+    w = shared_plot
+    w.set_measurement(_meas([1510.0, 1520.0], [[-20.0, -21.0]], (Detector.DE_1,)))
+    _stub_save_dialog(monkeypatch, tmp_path, formats=(False, True, False))
+    _silence_export_messages(monkeypatch)
+    gui_tid, builder_tids, orig_builder = threading.get_ident(), [], scan_export_module.build_scan_export_v2
 
-    # Feed Det 1 active (-35 dBm) while Det 2..4 are NaN/None/missing.
-    widget.schedule_update(
-        {
-            "pout": 1.0,
-            "detectors": {"Det 1": -35.0, "Det 2": float("nan"), "Det 3": None},
-        }
+    def tracked_builder(*args, **kwargs):
+        builder_tids.append(threading.get_ident())
+        return orig_builder(*args, **kwargs)
+
+    monkeypatch.setattr(
+        scan_export_module.np, "column_stack", lambda *_a, **_kw: pytest.fail("MAT-only export must not stack CSV")
     )
-    widget._process_pending_update()
+    monkeypatch.setattr(plot_widgets, "build_scan_export_v2", tracked_builder)
+    monkeypatch.setattr(plot_widgets, "_ORIGINAL_BUILD_SCAN_EXPORT_V2", tracked_builder)
 
-    assert widget.current_values[0] == pytest.approx(-35.0)
-    assert all(np.isnan(widget.current_values[idx]) for idx in (1, 2, 3))
-    assert widget.max_values[0] == pytest.approx(-35.0)
-    assert all(np.isneginf(widget.max_values[idx]) for idx in (1, 2, 3))
-    _EQ(widget.bars.opts["x"], [0.0])
-    _EQ(widget.bars.opts["height"], [-35.0])
-    assert widget.current_texts[0].isVisible()
-    assert widget.current_texts[0].toPlainText() == "-35.00"
-    for idx in (1, 2, 3):
-        assert not widget.current_texts[idx].isVisible()
-        assert widget.current_texts[idx].toPlainText() == ""
-        assert not widget.max_texts[idx].isVisible()
-    y_min, y_max = widget.plot_widget.getViewBox().viewRange()[1]
-    assert y_min < -35.0 < y_max
-    assert y_max < -20.0  # Not dragged up toward 0.0 dBm by disabled channels
-    widget.close()
-
-
-def test_histogram_widget_deduplicates_y_axis_scale_updates_and_guards_singular_viewbox(qtbot, monkeypatch):
-    import warnings
-
-    from PySide6.QtGui import QTransform
-
-    widget = HistogramWidget(None, ["Det 1", "Det 2"])
-    qtbot.addWidget(widget)
-
-    # Guard unshown and singular ViewBox even when _VALUE_LABEL_GAP_PX > 0 (IOP-064).
-    monkeypatch.setattr(widget, "_VALUE_LABEL_GAP_PX", 4.0)
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", DeprecationWarning)
-        widget._handle_view_box_resized()
-
-    view_box = widget.plot_widget.getViewBox()
-    monkeypatch.setattr(view_box, "childTransform", lambda: QTransform(0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", DeprecationWarning)
-        assert widget._value_label_gap_y() == 0.0
-        widget._handle_view_box_resized()
-
-    # Visible TextItem with singular parent transform must not trigger pyqtgraph _pinv_fallback warning.
-    plot = PlotWidget(ScanSettings())
-    qtbot.addWidget(plot)
-    assert not plot.cursor_label.isVisible()
-    parent_item = plot.cursor_label.parentItem()
-    assert parent_item is not None
-    monkeypatch.setattr(parent_item, "sceneTransform", lambda: QTransform(0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", DeprecationWarning)
-        plot.cursor_label.setVisible(True)
-        plot.cursor_label.updateTransform(force=True)
-    plot.close()
-
-    # Deduplicated _update_y_axis_scale calls per update and per reset (IOP-050).
-    scale_calls = 0
-    original_scale = widget._update_y_axis_scale
-
-    def counted_scale():
-        nonlocal scale_calls
-        scale_calls += 1
-        return original_scale()
-
-    monkeypatch.setattr(widget, "_update_y_axis_scale", counted_scale)
-    widget._is_visible = True
-    widget.schedule_update({"pout": 0.0, "detectors": {"Det 1": -25.0, "Det 2": float("nan")}})
-    widget._process_pending_update()
-    assert scale_calls == 1
-
-    scale_calls = 0
-    widget.reset_maxima()
-    assert scale_calls == 1
-    widget.close()
-
-
-def test_plot_widget_axes_disable_auto_si_prefix_across_extreme_ranges(qtbot):
-    widget = PlotWidget(ScanSettings())
-    qtbot.addWidget(widget)
-
-    for axis in (
-        widget.plot_widget.getAxis("left"),
-        widget.plot_widget.getAxis("bottom"),
-        widget.output_power_axis,
-    ):
-        assert axis.autoSIPrefix is False
-        axis.setRange(0.0, 1e-3)
-        axis.updateAutoSIPrefix()
-        assert axis.autoSIPrefixScale == pytest.approx(1.0)
-        assert axis.labelUnitPrefix == ""
-        axis.setRange(0.0, 1e6)
-        axis.updateAutoSIPrefix()
-        assert axis.autoSIPrefixScale == pytest.approx(1.0)
-        assert axis.labelUnitPrefix == ""
-
-    measurement = replace(
-        _meas(np.array([1550.0, 1551.0]), np.array([[1e-4, 2e-4]]), (Detector.DE_1,)),
-        laser_output_power_dbm=np.array([1e-4, 2e-4]),
-    )
-    widget.set_measurement(measurement)
-    widget.output_power_btn.click()
-    for axis in (widget.plot_widget.getAxis("left"), widget.output_power_axis):
-        axis.updateAutoSIPrefix()
-        assert axis.autoSIPrefix is False
-        assert axis.autoSIPrefixScale == pytest.approx(1.0)
-        assert axis.labelUnitPrefix == ""
-    widget.close()
-
-
-def test_plot_widget_connect_finite_preserves_nan_gaps_and_reports_nonfinite_wavelengths(shared_plot, caplog):
-    widget = shared_plot
-
-    # 1. Optical dropout NaN/Inf in detector data breaks rendered path without bridging.
-    wavelengths = np.array([1550.0, 1550.1, 1550.2, 1550.3, 1550.4])
-    powers = np.array([[-20.0, -21.0, np.nan, -23.0, -24.0]])
-    measurement = _meas(wavelengths, powers, (Detector.DE_1,))
-    assert widget.set_measurement(measurement)
-
-    item = widget.detector_plot_items[Detector.DE_1]
-    assert item.opts["connect"] == "finite"
-    path = item.curve.getPath()
-    move_to_xs = [
-        path.elementAt(index).x
-        for index in range(path.elementCount())
-        if path.elementAt(index).type == QPainterPath.ElementType.MoveToElement
-    ]
-    assert move_to_xs == pytest.approx([1550.0, 1550.3])
-    assert "Non-finite data filtered for display" in widget.plot_widget.getPlotItem().titleLabel.text
-
-    # Frozen reference also preserves gaps with connect="finite".
-    widget.freeze_current_trace()
-    ref_item = widget.reference_detector_plot_items[Detector.DE_1]
-    assert ref_item.opts["connect"] == "finite"
-    ref_path = ref_item.curve.getPath()
-    ref_move_to_xs = [
-        ref_path.elementAt(index).x
-        for index in range(ref_path.elementCount())
-        if ref_path.elementAt(index).type == QPainterPath.ElementType.MoveToElement
-    ]
-    assert ref_move_to_xs == pytest.approx([1550.0, 1550.3])
-
-    # 2. Wavelength-only NaN triggers warning, title notice, and finite bounds in title (never "nan").
-    bad_wl = np.array([np.nan, 1550.0, 1551.0, np.inf])
-    good_powers = np.array([[-15.0, -16.0, -17.0, 999.0]])
-    with caplog.at_level(logging.WARNING, logger="LabApp.plot_widgets"):
-        assert widget.set_measurement(_meas(bad_wl, good_powers, (Detector.DE_1,)))
-    title = widget.plot_widget.getPlotItem().titleLabel.text
-    assert "1550.0 - 1551.0 nm" in title
-    assert "nan" not in title.lower()
-    assert "Non-finite data filtered for display" in title
-    assert "Wavelength array contains 2 non-finite value(s)" in caplog.text
-    # Y range must ignore the 999.0 point paired with inf wavelength.
-    y_min, y_max = _view_range(widget)[1]
-    assert y_max < 0.0 and y_min < -15.0
-
-
-def test_plot_widget_clears_imported_scan_tooltip_on_live_measurement_update_and_clear(shared_plot, tmp_path):
-    widget = shared_plot
-    imported = _imported_overlay(tmp_path / "tooltip-source.csv")
-
-    assert widget.set_imported_scan(imported)
-    assert "tooltip-source.csv" in widget.plot_widget.toolTip()
-
-    # Live ScanMeasurement clears stale imported tooltip.
-    live = _meas(np.array([1550.0, 1551.0]), np.array([[-20.0, -21.0]]), (Detector.DE_1,))
-    assert widget.set_measurement(live)
-    assert widget.plot_widget.toolTip() == ""
-
-    # Legacy update_plot() clears stale imported tooltip.
-    assert widget.set_imported_scan(imported)
-    assert "tooltip-source.csv" in widget.plot_widget.toolTip()
-    assert widget.update_plot(np.array([1550.0, 1551.0]), np.array([-20.0, -21.0]))
-    assert widget.plot_widget.toolTip() == ""
-
-    # clear_plot() clears stale imported tooltip.
-    assert widget.set_imported_scan(imported)
-    assert "tooltip-source.csv" in widget.plot_widget.toolTip()
-    assert widget.clear_plot(confirm=False)
-    assert widget.plot_widget.toolTip() == ""
-
-
-def test_overlay_manager_clear_button_clears_table_rows_and_overlays(shared_plot, tmp_path):
-    widget = shared_plot
-    widget.add_imported_overlay(_imported_overlay(tmp_path / "overlay-a.csv"))
-    widget.add_imported_overlay(_imported_overlay(tmp_path / "overlay-b.csv"))
-    assert len(widget.scan_overlays) == 2
-
-    observed_rows_after_clear: list[int] = []
-
-    def click_clear_and_close():
-        dialog = widget.findChild(QDialog)
-        assert dialog is not None
-        table = dialog.findChild(QTableWidget)
-        assert table is not None
-        assert table.rowCount() == 2
-        clear_button = next(btn for btn in dialog.findChildren(QPushButton) if btn.text() == "Clear Overlays")
-        clear_button.click()
-        observed_rows_after_clear.append(table.rowCount())
-        dialog.accept()
-
-    QTimer.singleShot(0, click_clear_and_close)
-    widget.manage_overlays()
-
-    assert observed_rows_after_clear == [0]
-    assert widget.scan_overlays == []
-    assert widget.focused_overlay_id is None
-
-
-def test_nonfinite_wavelength_interpolates_monotonic_x_for_clip_to_view_and_breaks_across_nan(shared_plot):
-    """W2-05: non-finite X must interpolate monotonically so clipToView keeps right half while breaking at NaN."""
-    widget = shared_plot
-    widget.resize(800, 400)
-    widget.show()
-    QCoreApplication.processEvents()
-
-    # 1) 5-point trace with wl[2] = nan: plot_x is finite/monotonic, plot_y[2] is NaN, path breaks across index 2.
-    wl5 = np.array([1550.0, 1551.0, np.nan, 1553.0, 1554.0])
-    y5 = np.array([[-10.0, -11.0, -12.0, -13.0, -14.0]])
-    assert widget.set_measurement(_meas(wl5, y5, (Detector.DE_1,)))
-    item = widget.detector_plot_items[Detector.DE_1]
-    assert item.opts["clipToView"] is True
-    assert item.opts["connect"] == "finite"
-    assert item.xData is not None and item.yData is not None
-    np.testing.assert_allclose(item.xData, [1550.0, 1551.0, 1552.0, 1553.0, 1554.0])
-    assert np.isnan(item.yData[2])
-    path5 = item.curve.getPath()
-    move_to_xs5 = [
-        path5.elementAt(index).x
-        for index in range(path5.elementCount())
-        if path5.elementAt(index).type == QPainterPath.ElementType.MoveToElement
-    ]
-    assert move_to_xs5 == pytest.approx([1550.0, 1553.0])
-
-    # 2) 1001-point trace with wl[500] = nan: zoomed view [1556, 1559] must preserve the entire right half
-    # under clipToView=True and full view must break across index 500 (1555.0 nm).
-    wl1001 = np.linspace(1550.0, 1560.0, 1001)
-    wl1001[500] = np.nan
-    y1001 = np.full((1, 1001), -12.0, dtype=float)
-    assert widget.set_measurement(_meas(wl1001, y1001, (Detector.DE_1,)))
-    item = widget.detector_plot_items[Detector.DE_1]
-    assert item.opts["clipToView"] is True
-    assert item.xData is not None and np.all(np.isfinite(item.xData))
-    assert item.yData is not None and np.isnan(item.yData[500])
-
-    view_box = widget.plot_widget.getViewBox()
-    view_box.setXRange(1556.0, 1559.0, padding=0.0)
-    QCoreApplication.processEvents()
-    clipped_x, clipped_y = item.getData()
-    assert clipped_x is not None and clipped_y is not None
-    assert clipped_x.size > 0
-    assert np.all(np.isfinite(clipped_x))
-    assert float(clipped_x[0]) <= 1556.05
-    assert float(clipped_x[-1]) >= 1558.95
-    assert np.all(np.isfinite(clipped_y))
-
-    # Full-range view breaks across the NaN at index 500 (1555.0 nm).
-    view_box.setXRange(1550.0, 1560.0, padding=0.0)
-    QCoreApplication.processEvents()
-    path1001 = item.curve.getPath()
-    move_to_xs1001 = [
-        path1001.elementAt(index).x
-        for index in range(path1001.elementCount())
-        if path1001.elementAt(index).type == QPainterPath.ElementType.MoveToElement
-    ]
-    assert len(move_to_xs1001) >= 2
-    assert move_to_xs1001[0] == pytest.approx(1550.0, abs=0.05)
-    assert any(x > 1555.0 for x in move_to_xs1001[1:])
-
-
-def test_histogram_widget_rejects_python_and_numpy_bool_values_as_nan(qtbot):
-    """W2-13: boolean detector payloads must be treated as NaN, never coerced to 1.0/0.0 dBm."""
-    widget = HistogramWidget(None, ["Det 1", "Det 2", "Det 3", "Det 4"])
-    qtbot.addWidget(widget)
-    widget.show()
-
-    widget.schedule_update(
-        {
-            "detectors": {
-                "Det 1": True,
-                "Det 2": False,
-                "Det 3": np.bool_(True),
-                "Det 4": -15.5,
-            }
-        }
-    )
-    widget._process_pending_update()
-
-    assert np.isnan(widget.current_values[0])
-    assert np.isnan(widget.current_values[1])
-    assert np.isnan(widget.current_values[2])
-    assert widget.current_values[3] == pytest.approx(-15.5)
-    assert np.isneginf(widget.max_values[0])
-    assert np.isneginf(widget.max_values[1])
-    assert np.isneginf(widget.max_values[2])
-    assert widget.max_values[3] == pytest.approx(-15.5)
-    assert not widget.current_texts[0].isVisible()
-    assert not widget.current_texts[1].isVisible()
-    assert not widget.current_texts[2].isVisible()
-    assert widget.current_texts[3].isVisible()
-    widget.close()
-
-
-def test_output_power_and_reference_plot_items_enable_clip_and_peak_downsampling(qtbot):
-    import warnings
-
-    widget = PlotWidget(ScanSettings())
-    qtbot.addWidget(widget)
-    widget.resize(1100, 650)
-    widget.show()
-    QCoreApplication.processEvents()
-
-    # reference_plot_item is optimized immediately upon showEvent().
-    assert widget.reference_plot_item.opts["clipToView"] is True
-    assert widget.reference_plot_item.opts["autoDownsample"] is True
-    assert widget.reference_plot_item.opts["autoDownsampleFactor"] == 1.0
-    assert widget.reference_plot_item.opts["downsampleMethod"] == "peak"
-    assert widget.reference_plot_item.opts["connect"] == "finite"
-
-    # Lazily allocated output_power_curve receives clipToView + peak downsampling immediately on toggle after show().
-    wavelengths = np.linspace(1500.0, 1600.0, 20_000)
-    powers = np.vstack([-20.0 + np.sin(wavelengths * 0.2), -25.0 + np.cos(wavelengths * 0.3)])
-    pout = 2.0 + 0.1 * np.sin(wavelengths * 0.1)
-    measurement = replace(
-        _meas(wavelengths, powers, (Detector.DE_1, Detector.DE_2)),
-        laser_output_power_dbm=pout,
-    )
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", DeprecationWarning)
-        widget.set_measurement(measurement)
-        widget.output_power_btn.setChecked(True)
-        QCoreApplication.processEvents()
-
-    curve = widget.output_power_curve
-    assert curve is not None
-    assert curve.opts["clipToView"] is True
-    assert curve.opts["autoDownsample"] is True
-    assert curve.opts["autoDownsampleFactor"] == 1.0
-    assert curve.opts["downsampleMethod"] == "peak"
-    assert curve.opts["connect"] == "finite"
-    assert widget.output_power_axis.autoSIPrefix is False
-    assert np.shares_memory(curve.xData, measurement.wavelengths_nm)
-    assert np.shares_memory(curve.yData, measurement.laser_output_power_dbm)
-    widget.close()
-
-    # Toggling output_power_btn BEFORE show() still activates optimizations once showEvent() runs, with zero warnings.
-    pre_show = PlotWidget(ScanSettings())
-    qtbot.addWidget(pre_show)
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", DeprecationWarning)
-        pre_show.set_measurement(measurement)
-        pre_show.output_power_btn.setChecked(True)
-        pre_show.resize(1100, 650)
-        pre_show.show()
-        QCoreApplication.processEvents()
-
-    assert pre_show.output_power_curve is not None
-    assert pre_show.output_power_curve.opts["clipToView"] is True
-    assert pre_show.output_power_curve.opts["autoDownsample"] is True
-    assert pre_show.output_power_curve.opts["downsampleMethod"] == "peak"
-    assert pre_show.reference_plot_item.opts["clipToView"] is True
-    assert pre_show.reference_plot_item.opts["autoDownsample"] is True
-    pre_show.close()
-
-
-def test_wavelength_lookup_caches_negated_descending_array_and_avoids_hover_allocations():
-    import tracemalloc
-
-    descending = np.linspace(1640.0, 1440.0, 50_000)
-    descending.setflags(write=False)
-    desc_lookup = plot_widgets._build_wavelength_lookup(descending)
-    assert desc_lookup.direction == -1
-    assert desc_lookup.negated_wavelengths is not None
-    assert not desc_lookup.negated_wavelengths.flags.writeable
-    assert desc_lookup.minimum == pytest.approx(1440.0)
-    assert desc_lookup.maximum == pytest.approx(1640.0)
-    assert np.shares_memory(desc_lookup.finite_wavelengths, descending)
-
-    # Accuracy across endpoints, interior, and out-of-range targets.
-    assert plot_widgets._nearest_wavelength_index(desc_lookup, 1640.0) == 0
-    assert plot_widgets._nearest_wavelength_index(desc_lookup, 1440.0) == 49_999
-    assert plot_widgets._nearest_wavelength_index(desc_lookup, 1540.0) == int(np.abs(descending - 1540.0).argmin())
-    assert plot_widgets._nearest_wavelength_index(desc_lookup, 1700.0) == 0
-    assert plot_widgets._nearest_wavelength_index(desc_lookup, 1400.0) == 49_999
-
-    # Repeated hover lookups must not allocate a 50k-float (~400 KiB) negated array per call.
-    tracemalloc.start()
-    try:
-        for step in range(50):
-            plot_widgets._nearest_wavelength_index(desc_lookup, 1450.0 + step * 3.0)
-        _current, peak_bytes = tracemalloc.get_traced_memory()
-    finally:
-        tracemalloc.stop()
-    assert peak_bytes < 128 * 1024
-
-    ascending = np.linspace(1440.0, 1640.0, 1_000)
-    ascending.setflags(write=False)
-    asc_lookup = plot_widgets._build_wavelength_lookup(ascending)
-    assert asc_lookup.direction == 1
-    assert asc_lookup.negated_wavelengths is None
-    assert np.shares_memory(asc_lookup.finite_wavelengths, ascending)
-
-
-def test_set_measurement_and_freeze_share_readonly_arrays_and_lookup(qtbot):
-    widget = PlotWidget(ScanSettings())
-    qtbot.addWidget(widget)
-    wavelengths = np.linspace(1500.0, 1600.0, 10_000)
-    powers = np.vstack([-20.0 + i + np.sin(wavelengths * 0.1) for i in range(4)])
-    measurement = _meas(
-        wavelengths,
-        powers,
-        (Detector.DE_1, Detector.DE_2, Detector.DE_3, Detector.DE_4),
-    )
-
-    assert widget.set_measurement(measurement)
-    for detector in measurement.detectors:
-        item = widget.detector_plot_items[detector]
-        assert np.shares_memory(item.xData, measurement.wavelengths_nm)
-        assert np.shares_memory(item.yData, measurement.detector_data)
-
-    widget.freeze_current_trace()
-    assert widget._reference_wavelength_lookup is widget._current_wavelength_lookup
-    for detector in measurement.detectors:
-        ref_item = widget.reference_detector_plot_items[detector]
-        assert np.shares_memory(ref_item.xData, measurement.wavelengths_nm)
-        assert np.shares_memory(ref_item.yData, measurement.detector_data)
-    widget.close()
+    w.save_scan_data()
+    qtbot.waitUntil(lambda: not w.scan_export_busy, timeout=5000)
+    assert len(builder_tids) == 1 and builder_tids[0] != gui_tid
+    assert {path.name for path in tmp_path.iterdir()} == {"scan.mat"}

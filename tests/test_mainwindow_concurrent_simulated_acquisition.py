@@ -25,8 +25,8 @@ from ui import control_panel as control_panel_module
 from ui import main_window as main_window_module
 
 
-def _start_application(qtbot, monkeypatch, tmp_path, scan_error=None):
-    dialog_messages = []
+def _start_application(qtbot, monkeypatch, tmp_path, *, show: bool = True):
+    dialog_messages: list[str] = []
     for method in ("critical", "warning"):
         monkeypatch.setattr(control_panel_module.QMessageBox, method, lambda *a: dialog_messages.append(a[-1]))
     config = make_sim_camera_config(1, app_name="Concurrent acquisition integration test")
@@ -36,15 +36,12 @@ def _start_application(qtbot, monkeypatch, tmp_path, scan_error=None):
         lambda _w: (_ for _ in ()).throw(AssertionError("physical CT400 discovery attempted for simulation")),
     )
     progression_gate = threading.Event()
-    monkeypatch.setattr(
-        ct400_init_worker, "DummyCT400", lambda: GatedDummyCT400(progression_gate, scan_error=scan_error)
-    )
+    monkeypatch.setattr(ct400_init_worker, "DummyCT400", lambda: GatedDummyCT400(progression_gate))
     monkeypatch.setattr(camera_init_worker, "SimulatedCamera", FastSimulatedCamera)
-    vimba_start_attempts = []
+    vimba_start_attempts: list[bool] = []
     monkeypatch.setattr(
         main_window_module.MainWindow, "_start_vimbasystem", lambda _w: vimba_start_attempts.append(True)
     )
-
     window = build_test_mainwindow(
         qtbot,
         monkeypatch,
@@ -55,7 +52,7 @@ def _start_application(qtbot, monkeypatch, tmp_path, scan_error=None):
         stub_log_console=True,
         stub_monitor_thread=True,
         stub_vimba=False,
-        show=True,
+        show=show,
     )
     qtbot.waitUntil(lambda: isinstance(window.ct400_device, DummyCT400), timeout=4000)
     qtbot.waitUntil(lambda: window.control_panel.scan_btn.isEnabled(), timeout=2000)
@@ -102,7 +99,7 @@ def _start_scan_during_stream(qtbot, window, frame_spy):
     return frame_count
 
 
-def test_mainwindow_scan_updates_real_plot_while_camera_frames_continue(qtbot, monkeypatch, tmp_path):
+def test_mainwindow_scan_success_and_failure_keep_camera_streaming(qtbot, monkeypatch, tmp_path):
     window, progression_gate, frame_spy, dialog_messages = _start_application(qtbot, monkeypatch, tmp_path)
     camera = window.cameras[0]
     camera_thread, camera_panel, control, dummy = (
@@ -111,15 +108,14 @@ def test_mainwindow_scan_updates_real_plot_while_camera_frames_continue(qtbot, m
         window.control_panel,
         window.ct400_device,
     )
-
     try:
+        # 1) Successful scan updates real plot while camera keeps streaming and snapshots frozen inputs.
         assert "SIMULATED" in window.ct400_status_label.text() and "[SIMULATED]" in camera_panel.title_label.text()
         control.motor_speed.setText("7")
         control.power_unit.setCurrentText("dBm")
         control.laser_power.setText("3")
-        set_scan_calls = []
-        original_set_scan = dummy.set_scan
-        dummy.set_scan = lambda *a: (set_scan_calls.append(a), original_set_scan(*a))[1]
+        set_scan_calls, orig_set_scan = [], dummy.set_scan
+        dummy.set_scan = lambda *a: (set_scan_calls.append(a), orig_set_scan(*a))[1]
         _start_scan_during_stream(qtbot, window, frame_spy)
         control.resolution.setText("999")
         control.motor_speed.setText("99")
@@ -141,7 +137,11 @@ def test_mainwindow_scan_updates_real_plot_while_camera_frames_continue(qtbot, m
             m.settings.requested_start_wavelength_nm,
             m.settings.requested_end_wavelength_nm,
             m.settings.requested_resolution_pm,
-        ) == (1550.0, 1550.004, 1)
+        ) == (
+            1550.0,
+            1550.004,
+            1,
+        )
         assert (
             m.settings.requested_speed_nm_s,
             m.settings.entered_laser_power,
@@ -162,31 +162,21 @@ def test_mainwindow_scan_updates_real_plot_while_camera_frames_continue(qtbot, m
         np.testing.assert_allclose(py, window.plot_widget.current_powers)
         qtbot.waitUntil(lambda: frame_spy.count() > frames_during_scan, timeout=1500)
         assert camera.is_streaming and not dummy._is_scanning
-    finally:
-        progression_gate.set()
-        window.close()
 
-    qtbot.waitUntil(lambda: not camera_thread.is_alive(), timeout=1500)
-    qtbot.waitUntil(lambda: window._shutdown_complete, timeout=4000)
-    assert window._camera_cleanup_complete
-    assert not window.cameras
-
-
-def test_scan_failure_is_reported_while_camera_keeps_streaming(qtbot, monkeypatch, tmp_path):
-    window, progression_gate, frame_spy, dialog_messages = _start_application(
-        qtbot, monkeypatch, tmp_path, scan_error="controlled DummyCT400 failure"
-    )
-    camera = window.cameras[0]
-    camera_thread, dummy, control = camera._frame_thread, window.ct400_device, window.control_panel
-
-    try:
+        # 2) Controlled scan failure reports dialog without plotting or interrupting camera stream.
+        window.plot_widget.clear_plot(confirm=False)
+        control.resolution.setText("1")
+        control.motor_speed.setText("7")
+        control.laser_power.setText("1")
+        dummy._scan_error = "controlled DummyCT400 failure"
+        progression_gate.clear()
         _start_scan_during_stream(qtbot, window, frame_spy)
-        scan_thread, frames_during_scan = control.scan_thread, frame_spy.count()
+        err_thread, frames_during_err = control.scan_thread, frame_spy.count()
         progression_gate.set()
         qtbot.waitUntil(lambda: bool(dialog_messages) and not control.scanning, timeout=2500)
-        qtbot.waitUntil(lambda: qt_thread_stopped(scan_thread) and control.scan_thread is None, timeout=1500)
+        qtbot.waitUntil(lambda: qt_thread_stopped(err_thread) and control.scan_thread is None, timeout=1500)
         assert "controlled DummyCT400 failure" in dialog_messages[0]
-        qtbot.waitUntil(lambda: frame_spy.count() > frames_during_scan, timeout=1500)
+        qtbot.waitUntil(lambda: frame_spy.count() > frames_during_err, timeout=1500)
         assert camera.is_streaming and not dummy._is_scanning and window.plot_widget.current_wavelengths is None
     finally:
         progression_gate.set()
@@ -194,10 +184,11 @@ def test_scan_failure_is_reported_while_camera_keeps_streaming(qtbot, monkeypatc
 
     qtbot.waitUntil(lambda: not camera_thread.is_alive(), timeout=1500)
     qtbot.waitUntil(lambda: window._shutdown_complete, timeout=4000)
+    assert window._camera_cleanup_complete and not window.cameras
 
 
 def test_cancel_and_close_stop_scan_without_stopping_camera_early(qtbot, monkeypatch, tmp_path):
-    window, progression_gate, frame_spy, dialog_messages = _start_application(qtbot, monkeypatch, tmp_path)
+    window, progression_gate, frame_spy, dialog_messages = _start_application(qtbot, monkeypatch, tmp_path, show=True)
     camera = window.cameras[0]
     camera_thread, camera_panel, dummy, control = (
         camera._frame_thread,

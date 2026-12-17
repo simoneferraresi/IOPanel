@@ -14,21 +14,25 @@ from hardware.camera_capabilities import ROI
 from hardware.dummy_ct400 import DummyCT400
 from hardware.simulated_camera import SimulatedCamera
 from logic.matlab_engine_manager import MatlabEngineState
-from tests.qt_helpers import (
-    FastSimulatedCamera,
-    build_test_mainwindow,
-    make_sim_camera_config,
-    runner_stopped,
-)
+from tests.qt_helpers import FastSimulatedCamera, build_test_mainwindow, make_sim_camera_config, runner_stopped
 from ui import camera_widgets as camera_widgets_module
 from ui import main_window as main_window_module
 
 
-def _start_main_window(qtbot, monkeypatch, tmp_path, fail_after_frames=None, camera_count=1, *, stub_log_console=True):
+def _start_main_window(
+    qtbot,
+    monkeypatch,
+    tmp_path,
+    fail_after_frames=None,
+    camera_count=1,
+    *,
+    stub_log_console=True,
+    show=True,
+):
     config = make_sim_camera_config(camera_count)
-    vimba_starts = []
+    vimba_starts: list[bool] = []
     monkeypatch.setattr(main_window_module.MainWindow, "_start_vimbasystem", lambda _w: vimba_starts.append(True))
-    observed_errors = []
+    observed_errors: list[QSignalSpy] = []
     connect = main_window_module.MainWindow._connect_camera_signals
     monkeypatch.setattr(
         main_window_module.MainWindow,
@@ -51,9 +55,9 @@ def _start_main_window(qtbot, monkeypatch, tmp_path, fail_after_frames=None, cam
         stub_log_console=stub_log_console,
         stub_monitor_thread=True,
         stub_vimba=False,
-        show=True,
+        show=show,
     )
-    window._integration_observed_errors = observed_errors
+    window._integration_observed_errors = observed_errors  # type: ignore[attr-defined]
     qtbot.waitUntil(lambda: window._lazy_init_started and len(window.cameras) == camera_count, timeout=4000)
     qtbot.waitUntil(lambda: isinstance(window.ct400_device, DummyCT400), timeout=4000)
     if camera_count == 0:
@@ -67,21 +71,19 @@ def _close_window_and_check_cleanup(window, qtbot):
     cameras, panels = list(window.cameras), list(window.camera_panels.values())
     frame_threads = [c._frame_thread for c in cameras]
     ct400_task = window.ct400_task
-
     window.close()
     qtbot.waitUntil(lambda: window._shutdown_complete)
     assert all(t is not None for t in frame_threads)
     qtbot.waitUntil(lambda: all(not t.is_alive() for t in frame_threads), timeout=1500)
     assert all(not c.is_streaming for c in cameras) and not window.cameras
-    assert runner_stopped(ct400_task)
-    assert all(runner_stopped(task) for task in window._init_tasks)
+    assert runner_stopped(ct400_task) and all(runner_stopped(task) for task in window._init_tasks)
     assert all(not shiboken6.isValid(p.conversion_thread) or not p.conversion_thread.isRunning() for p in panels)
     window.close()
     assert not window.cameras and all(not t.is_alive() for t in frame_threads)
 
 
-def test_mainwindow_loads_simulation_config_and_displays_camera_frames(qtbot, monkeypatch, tmp_path):
-    window = _start_main_window(qtbot, monkeypatch, tmp_path)
+def test_mainwindow_loads_simulation_frames_and_tracks_global_status_lifecycle(qtbot, monkeypatch, tmp_path):
+    window = _start_main_window(qtbot, monkeypatch, tmp_path, camera_count=2, stub_log_console=False)
     camera_instance = window.cameras[0]
     panel = window.camera_panels[camera_instance.identifier]
     raw_frames = QSignalSpy(camera_instance.new_frame)
@@ -89,8 +91,9 @@ def test_mainwindow_loads_simulation_config_and_displays_camera_frames(qtbot, mo
     assert isinstance(camera_instance, SimulatedCamera) and "[SIMULATED]" in panel.title_label.text()
     cameras_menu = next(a.menu() for a in window.menuBar().actions() if a.text().replace("&", "") == "Cameras")
     camera_actions = [a.text() for a in cameras_menu.actions() if a.isVisible()]
-    assert any("Discover Cameras" in label for label in camera_actions)
-    assert not any("Controls" in label for label in camera_actions)
+    assert any("Discover Cameras" in label for label in camera_actions) and not any(
+        "Controls" in label for label in camera_actions
+    )
 
     qtbot.waitUntil(lambda: raw_frames.count() >= 2, timeout=2000)
     first, second = raw_frames.at(0)[0], raw_frames.at(1)[0]
@@ -98,30 +101,27 @@ def test_mainwindow_loads_simulation_config_and_displays_camera_frames(qtbot, mo
     assert np.array_equal(second, (first.astype(np.uint16) + 4).astype(np.uint8))
 
     qtbot.waitUntil(lambda: panel._latest_pixmap is not None, timeout=2000)
-    assert not panel._latest_pixmap.isNull()
-    assert (panel._latest_pixmap.width(), panel._latest_pixmap.height()) == (16, 12)
+    assert not panel._latest_pixmap.isNull() and (panel._latest_pixmap.width(), panel._latest_pixmap.height()) == (
+        16,
+        12,
+    )
     displayed = panel._latest_pixmap.toImage()
     assert displayed.pixelColor(15, 0).red() - displayed.pixelColor(0, 0).red() == 64
     assert panel.video_label.pixmap() is not None and not panel.video_label.pixmap().isNull()
-    _close_window_and_check_cleanup(window, qtbot)
 
-
-def test_global_status_tracks_lifecycle_without_startup_or_hardware_commands(qtbot, monkeypatch, tmp_path):
-    window = _start_main_window(qtbot, monkeypatch, tmp_path, camera_count=2, stub_log_console=False)
+    # Global status lifecycle without triggering MATLAB startup or hardware commands.
     manager = window.plot_widget.matlab_engine_manager
     monkeypatch.setattr(manager, "request_engine", lambda: (_ for _ in ()).throw(AssertionError("no MATLAB startup")))
     window._refresh_global_status()
     assert window.ct400_status_label.text() == "CT400: SIMULATED"
     assert window.cameras_status_label.text() == "Cameras: Simulated"
     assert window.activity_status_label.text() == "Activity: Idle"
-
     for state, label in (
         (MatlabEngineState.STARTING, "MATLAB: Starting"),
         (MatlabEngineState.FAILED, "MATLAB: Failed"),
     ):
         manager._set_state(state)
         assert window.matlab_status_label.text() == label
-
     op_state = main_window_module.CT400OperationState
     for op, expected in (
         (op_state.SCANNING, "Activity: Scanning"),
@@ -134,10 +134,11 @@ def test_global_status_tracks_lifecycle_without_startup_or_hardware_commands(qtb
         window._set_ct400_operation_state(op)
         assert window.activity_status_label.text() == expected
 
-    panel = next(iter(window.camera_panels.values()))
     panel.recovery_started()
-    assert window.cameras_status_label.text() == "Cameras: Recovering"
-    assert window.cameras_status_label.property("status") == "busy"
+    assert (
+        window.cameras_status_label.text() == "Cameras: Recovering"
+        and window.cameras_status_label.property("status") == "busy"
+    )
     panel.recovery_failed("test failure")
     assert window.cameras_status_label.text() == "Cameras: Mixed"
     panel.recovery_succeeded()
@@ -148,30 +149,10 @@ def test_global_status_tracks_lifecycle_without_startup_or_hardware_commands(qtb
     assert not window.log_console._timer.isActive() and not window.log_console_dock.isVisible()
 
 
-def test_camera_gear_controls_are_independent_and_do_not_stop_frames(qtbot, monkeypatch, tmp_path):
-    window = _start_main_window(qtbot, monkeypatch, tmp_path, camera_count=2)
-    top, bottom = window.camera_panels["simulated-top"], window.camera_panels["simulated-bottom"]
-    first_camera, second_camera = window.cameras
-    assert top.settings_button.isVisible() and bottom.settings_button.isVisible()
-    assert top.screenshot_btn.isVisible() and bottom.screenshot_btn.isVisible()
-    assert len(top.view_mode_buttons) == len(bottom.view_mode_buttons) == 5
-    first_count = first_camera._frame_count
-    top.settings_button.click()
-    assert top.controls_visible and not bottom.controls_visible and top.view_mode_selector.isVisible()
-    qtbot.waitUntil(lambda: first_camera._frame_count > first_count, timeout=1500)
-    bottom.settings_button.click()
-    assert bottom.controls_visible and top.controls_visible
-    second_count = second_camera._frame_count
-    top.settings_button.click()
-    assert not top.controls_visible and bottom.controls_visible
-    qtbot.waitUntil(lambda: second_camera._frame_count > second_count, timeout=1500)
-    _close_window_and_check_cleanup(window, qtbot)
-
-
 def test_mainwindow_closes_each_panel_once_after_stopping_its_camera(qtbot, monkeypatch, tmp_path):
-    window = _start_main_window(qtbot, monkeypatch, tmp_path, camera_count=2)
+    window = _start_main_window(qtbot, monkeypatch, tmp_path, camera_count=2, show=False)
     cameras = {c.identifier: c for c in window.cameras}
-    observed = []
+    observed: list[tuple[str, bool, bool, bool]] = []
     original_close_event = main_window_module.CameraPanel.closeEvent
 
     def record_close_event(panel, event):
@@ -192,7 +173,6 @@ def test_mainwindow_closes_each_panel_once_after_stopping_its_camera(qtbot, monk
     window.close()
     window.close()
     qtbot.waitUntil(lambda: window._shutdown_complete)
-
     assert observed == [(top.camera_identifier, True, True, True), (side.camera_identifier, True, True, True)]
     assert not any(c.is_streaming for c in cameras.values())
     assert top._conversion_shutdown_complete and side._conversion_shutdown_complete
@@ -201,10 +181,10 @@ def test_mainwindow_closes_each_panel_once_after_stopping_its_camera(qtbot, monk
 
 
 def test_camera_cleanup_attempts_peer_after_one_close_failure(qtbot, monkeypatch, tmp_path):
-    window = _start_main_window(qtbot, monkeypatch, tmp_path, camera_count=2)
+    window = _start_main_window(qtbot, monkeypatch, tmp_path, camera_count=2, show=False)
     first, second = window.cameras
     orig_first, orig_second = first.close, second.close
-    attempts = []
+    attempts: list[str] = []
 
     def failing_close():
         attempts.append(first.identifier)
@@ -214,11 +194,9 @@ def test_camera_cleanup_attempts_peer_after_one_close_failure(qtbot, monkeypatch
     monkeypatch.setattr(first, "close", failing_close)
     monkeypatch.setattr(second, "close", lambda: (attempts.append(second.identifier), orig_second())[1])
     panels = list(window.camera_panels.values())
-
     window._cleanup_cameras()
     qtbot.waitUntil(lambda: window._camera_cleanup_complete)
-    assert attempts == [first.identifier, second.identifier]
-    assert all(not c._frame_thread for c in (first, second))
+    assert attempts == [first.identifier, second.identifier] and all(not c._frame_thread for c in (first, second))
     assert all(
         p.conversion_thread is not None
         and (not shiboken6.isValid(p.conversion_thread) or not p.conversion_thread.isRunning())
@@ -228,10 +206,10 @@ def test_camera_cleanup_attempts_peer_after_one_close_failure(qtbot, monkeypatch
 
 
 def test_mainwindow_displays_camera_error_recovers_and_shuts_down(qtbot, monkeypatch, tmp_path):
-    window = _start_main_window(qtbot, monkeypatch, tmp_path, fail_after_frames=3)
+    window = _start_main_window(qtbot, monkeypatch, tmp_path, fail_after_frames=1, show=True)
     camera_instance = window.cameras[0]
     panel = window.camera_panels[camera_instance.identifier]
-    assert camera_instance.fail_after_frames == 3
+    assert camera_instance.fail_after_frames == 1
 
     error_spy = window._integration_observed_errors[0]
     qtbot.waitUntil(lambda: error_spy.count() >= 1, timeout=2500)
@@ -248,11 +226,13 @@ def test_mainwindow_displays_camera_error_recovers_and_shuts_down(qtbot, monkeyp
 
 
 def test_simulated_acquisition_failure_recovers_once_through_watchdog(qtbot, monkeypatch, tmp_path):
-    monkeypatch.setattr(camera_widgets_module, "CAMERA_WATCHDOG_INTERVAL_MS", 150)
-    window = _start_main_window(qtbot, monkeypatch, tmp_path)
+    window = _start_main_window(qtbot, monkeypatch, tmp_path, show=True)
     camera_instance = window.cameras[0]
     panel = window.camera_panels[camera_instance.identifier]
     recovery_requests = QSignalSpy(panel.recovery_requested)
+    panel.recovery_requested.connect(
+        lambda _cid: panel.watchdog_timer.setInterval(camera_widgets_module.CAMERA_WATCHDOG_INTERVAL_MS)
+    )
     recovered, orig_open = threading.Event(), camera_instance.open
     monkeypatch.setattr(
         camera_instance,
@@ -260,22 +240,43 @@ def test_simulated_acquisition_failure_recovers_once_through_watchdog(qtbot, mon
         lambda: (setattr(camera_instance, "fail_after_frames", None), recovered.set(), orig_open())[2],
     )
     camera_instance.fail_after_frames = 1
+    qtbot.waitUntil(lambda: panel._camera_error_active and not camera_instance.is_streaming, timeout=2500)
+    assert recovery_requests.count() == 0 and panel.watchdog_timer.isActive()
+    panel.watchdog_timer.start(20)
 
     qtbot.waitUntil(recovered.is_set, timeout=3000)
     resumed_frames = QSignalSpy(camera_instance.new_frame)
     qtbot.waitUntil(lambda: resumed_frames.count() >= 1, timeout=3000)
     qtbot.waitUntil(lambda: camera_instance.identifier not in window._camera_recovery_tasks, timeout=2000)
-    assert not panel._recovery_active, (panel._recovery_active, panel._recovery_failed, panel.video_label.text())
-    assert recovery_requests.count() == 1
+    assert not panel._recovery_active and recovery_requests.count() == 1
     qtbot.waitUntil(lambda: not panel._camera_error_active, timeout=1000)
     assert camera_instance.is_streaming and not panel._recovery_active and not panel._automatic_recovery_used
     assert camera_instance.identifier not in window._camera_recovery_tasks
     _close_window_and_check_cleanup(window, qtbot)
 
 
-def test_two_simulated_cameras_survive_resize_cinema_and_control_visibility(qtbot, monkeypatch, tmp_path):
+def test_two_simulated_cameras_independent_gear_controls_resize_cinema_and_maximize(qtbot, monkeypatch, tmp_path):
     window = _start_main_window(qtbot, monkeypatch, tmp_path, camera_count=2)
-    panels = list(window.camera_panels.values())
+    top, bottom = window.camera_panels["simulated-top"], window.camera_panels["simulated-bottom"]
+    first_camera, second_camera = window.cameras
+    panels = [top, bottom]
+
+    # Independent gear controls never interrupt live camera frame production.
+    assert top.settings_button.isVisible() and bottom.settings_button.isVisible()
+    assert top.screenshot_btn.isVisible() and bottom.screenshot_btn.isVisible()
+    assert len(top.view_mode_buttons) == len(bottom.view_mode_buttons) == 5
+    first_count = first_camera._frame_count
+    top.settings_button.click()
+    assert top.controls_visible and not bottom.controls_visible and top.view_mode_selector.isVisible()
+    qtbot.waitUntil(lambda: first_camera._frame_count > first_count, timeout=1500)
+    bottom.settings_button.click()
+    assert bottom.controls_visible and top.controls_visible
+    second_count = second_camera._frame_count
+    top.settings_button.click()
+    assert not top.controls_visible and bottom.controls_visible
+    qtbot.waitUntil(lambda: second_camera._frame_count > second_count, timeout=1500)
+    bottom.settings_button.click()
+
     features = {"width_max": {"value": 1292}, "height_max": {"value": 964}}
     features.update({k: {"minimum": 0, "increment": 1} for k in ("offset_x", "offset_y")})
     caps = {"features": features}
@@ -303,11 +304,16 @@ def test_two_simulated_cameras_survive_resize_cinema_and_control_visibility(qtbo
         ]
         assert all(b.isVisible() for b in panel.view_mode_buttons.values())
         assert panel.view_mode_button_group.checkedId() == (964 if panel is panels[0] else 480)
-        assert panel.screenshot_btn.isVisible() and panel.settings_button.isVisible()
-        assert panel.controls_container.isVisible()
+        assert (
+            panel.screenshot_btn.isVisible()
+            and panel.settings_button.isVisible()
+            and panel.controls_container.isVisible()
+        )
         panel.set_controls_visibility(False)
-        assert not panel.controls_container.isVisible()
-        assert (panel._latest_pixmap.width(), panel._latest_pixmap.height()) == (16, 12)
+        assert not panel.controls_container.isVisible() and (
+            panel._latest_pixmap.width(),
+            panel._latest_pixmap.height(),
+        ) == (16, 12)
 
     was_visible = window.control_container.isVisible()
     window.toggle_cinema_mode()

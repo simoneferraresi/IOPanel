@@ -21,6 +21,7 @@ jobs:
       - uses: astral-sh/setup-uv@v10.3.2
         with:
           version: "0.13.4"
+          enable-cache: true
       - run: uv sync --locked --no-default-groups --extra test --extra typecheck --extra lint
       - run: uv run --no-sync ruff check .
       - run: uv run --no-sync ruff format --check .
@@ -60,6 +61,7 @@ jobs:
       - uses: astral-sh/setup-uv@v10.3.2
         with:
           version: "0.13.4"
+          enable-cache: true
       - run: uv sync --locked --no-default-groups --extra test
       # Each matrix cell has a separate Windows runner and pytest/Qt process.
       # Native Qt freezes remain bounded; no group may fail silently or skip CI.

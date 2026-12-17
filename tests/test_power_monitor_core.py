@@ -1,4 +1,4 @@
-"""Zero-Qt Power Monitor recording model, bounded display downsampling, and CSV/MAT v1 export tests."""
+"""Zero-Qt Power Monitor recording, display downsampling, CSV/MAT v1 export, and PM5020 trace export tests."""
 
 from __future__ import annotations
 
@@ -7,9 +7,19 @@ from datetime import UTC, datetime, timedelta
 
 import numpy as np
 import pytest
-from scipy.io import loadmat, savemat
 
 from hardware.ct400_types import Detector, LaserInput
+from hardware.pm5020_types import ChannelConfig, PowerChannel, PowerReading
+from logic.pm5020_trace_export import (
+    MAX_PM5020_TRACE_SAMPLES,
+    PM5020TraceColumns,
+    PM5020TraceRecording,
+    PM5020TraceSampleBuffer,
+    build_pm5020_trace_export_from_columns,
+    build_pm5020_trace_export_v1,
+    default_pm5020_trace_export_name,
+    derive_pm5020_trace_export_targets,
+)
 from logic.power_monitor_display import DEFAULT_DISPLAY_POINT_LIMIT, PowerMonitorDisplayHistory
 from logic.power_monitor_export import (
     POWER_MONITOR_CSV_COLUMNS,
@@ -32,13 +42,13 @@ def test_recording_copies_arrays_preserves_detector_order_enforces_dbm_and_is_re
     elapsed[0] = pout[0] = detector_data[0, 0] = 99
     assert recording.detectors == (Detector.DE_1, Detector.DE_3) and recording.detector_data.shape == (2, 2)
     assert recording.detector_unit == "dBm" and recording.pout_unit == "dBm"
+    assert recording.wall_clock_step_detected is False and recording.wall_clock_step_warning is None
     np.testing.assert_array_equal(recording.elapsed_s, [0.25, 0.63])
     np.testing.assert_array_equal(recording.pout_data, [1.0, 2.0])
     for array in (recording.elapsed_s, recording.pout_data, recording.detector_data):
         assert not array.flags.writeable
         with pytest.raises(ValueError):
             array.flat[0] = 0
-
     with pytest.raises(ValueError, match="must use dBm"):
         make_pm_recording(detector_unit=None)
 
@@ -56,14 +66,11 @@ def test_empty_recording_and_empty_detector_selection_are_valid():
 
 
 @pytest.mark.parametrize("detectors", [(Detector.DE_1, Detector.DE_1), (Detector.POUT,), (Detector.DE_5,), ("DE1",)])
-def test_settings_reject_invalid_detector_rows(detectors):
+def test_settings_and_sample_reject_invalid_detector_rows(detectors):
     with pytest.raises((TypeError, ValueError)):
         make_pm_acquisition_settings(detectors)
-
-
-def test_settings_reject_nonpositive_poll_interval():
-    with pytest.raises(ValueError, match="greater than zero"):
-        make_pm_acquisition_settings((), requested_poll_interval_ms=0)
+    with pytest.raises((TypeError, ValueError)):
+        PowerMonitorRecordingSample(0.25, 1.0, detectors, (1.0,) * len(detectors))
 
 
 @pytest.mark.parametrize(
@@ -88,71 +95,42 @@ def test_recording_rejects_invalid_shape_and_time_contracts(updates):
         make_pm_recording(settings=make_pm_acquisition_settings(), **updates)
 
 
-def test_recording_rejects_naive_utc_timestamps():
-    started = datetime.now(UTC)
-    with pytest.raises(ValueError, match="timezone-aware"):
-        make_pm_recording(started_at_utc=started.replace(tzinfo=None))
-    with pytest.raises(ValueError, match="timezone-aware"):
-        make_pm_recording(completed_at_utc=started.replace(tzinfo=None))
-
-
-@pytest.mark.parametrize("backward_step", [timedelta(milliseconds=50), timedelta(seconds=2)])
-def test_recording_survives_backward_ntp_wall_clock_step(backward_step):
+def test_recording_validation_poll_interval_naive_timestamps_and_backward_ntp():
+    with pytest.raises(ValueError, match="greater than zero"):
+        make_pm_acquisition_settings((), requested_poll_interval_ms=0)
     started = datetime(2026, 12, 5, 12, 0, 10, 500000, tzinfo=UTC)
-    completed = started - backward_step
-    recording = make_pm_recording(started_at_utc=started, completed_at_utc=completed, duration_s=1.25)
-
-    assert recording.started_at_utc == started
-    assert recording.completed_at_utc == completed
-    assert recording.duration_s == 1.25
-    assert recording.wall_clock_step_detected is True
-    assert recording.wall_clock_step_warning is not None
-    assert "backward" in recording.wall_clock_step_warning.lower()
-    for array in (recording.elapsed_s, recording.pout_data, recording.detector_data):
-        assert not array.flags.writeable
-
-
-def test_recording_normal_wall_clock_has_no_step_warning():
-    recording = make_pm_recording()
-    assert recording.wall_clock_step_detected is False
-    assert recording.wall_clock_step_warning is None
+    for kw in ({"started_at_utc": started.replace(tzinfo=None)}, {"completed_at_utc": started.replace(tzinfo=None)}):
+        with pytest.raises(ValueError, match="timezone-aware"):
+            make_pm_recording(**kw)
+    for backward_step in (timedelta(milliseconds=50), timedelta(seconds=2)):
+        completed = started - backward_step
+        rec = make_pm_recording(started_at_utc=started, completed_at_utc=completed, duration_s=1.25)
+        assert rec.started_at_utc == started and rec.completed_at_utc == completed and rec.duration_s == 1.25
+        assert rec.wall_clock_step_detected is True and rec.wall_clock_step_warning is not None
+        assert "backward" in rec.wall_clock_step_warning.lower()
+        assert all(not arr.flags.writeable for arr in (rec.elapsed_s, rec.pout_data, rec.detector_data))
 
 
-def test_recording_sample_preserves_irregular_time_detector_order_and_nonfinite_values():
+def test_recording_sample_nonfinite_and_invalid_inputs():
     sample = PowerMonitorRecordingSample(
         0.63, float("inf"), (Detector.DE_3, Detector.DE_1), (float("nan"), float("-inf"))
     )
     assert sample.elapsed_s == 0.63 and sample.detectors == (Detector.DE_3, Detector.DE_1)
-    assert (
-        np.isnan(sample.detector_values[0])
-        and sample.detector_values[1] == float("-inf")
-        and sample.pout == float("inf")
-    )
-
-
-@pytest.mark.parametrize(
-    ("args", "match"),
-    [
+    assert np.isnan(sample.detector_values[0]) and sample.detector_values[1] == float("-inf")
+    assert sample.pout == float("inf")
+    for args, match in (
         ((0.25, 1.0, (Detector.DE_1, Detector.DE_2), (2.0,)), "length must match"),
         ((-0.1, 1.0, (), ()), "elapsed_s"),
         ((np.nan, 1.0, (), ()), "elapsed_s"),
         ((np.inf, 1.0, (), ()), "elapsed_s"),
         ((-np.inf, 1.0, (), ()), "elapsed_s"),
-    ],
-)
-def test_recording_sample_rejects_invalid_inputs(args, match):
-    with pytest.raises(ValueError, match=match):
-        PowerMonitorRecordingSample(*args)
-
-
-@pytest.mark.parametrize("detectors", [(Detector.POUT,), (Detector.DE_5,), (Detector.DE_1, Detector.DE_1), ("DE1",)])
-def test_recording_sample_rejects_invalid_detector_rows(detectors):
-    with pytest.raises((TypeError, ValueError)):
-        PowerMonitorRecordingSample(0.25, 1.0, detectors, (1.0,) * len(detectors))
+    ):
+        with pytest.raises(ValueError, match=match):
+            PowerMonitorRecordingSample(*args)
 
 
 # =============================================================================
-# 2. Bounded Display History Downsampling (Extrema + NaN Gaps, ~3.2k Samples)
+# 2. Bounded Display History Downsampling (Extrema + NaN Gaps)
 # =============================================================================
 
 _TEST_POINT_LIMIT = 500
@@ -328,15 +306,19 @@ def test_export_maps_detector_rows_and_preserves_nonfinite_and_zero_detector_rec
 
 
 def test_export_metadata_comment_normalization_mat_round_trip_and_immutability(tmp_path):
+    from scipy.io import loadmat, savemat
+
     recording = _export_recording()
-    elapsed_before = recording.elapsed_s.copy()
-    pout_before = recording.pout_data.copy()
-    detector_before = recording.detector_data.copy()
+    before_arrays = {
+        "elapsed_s": recording.elapsed_s.copy(),
+        "pout_data": recording.pout_data.copy(),
+        "detector_data": recording.detector_data.copy(),
+    }
     comment = 'line one\r\nline two\rquoted "text" # µ'
     normalized = 'line one\nline two\nquoted "text" # µ'
 
     payload = build_power_monitor_export_v1(recording, comment=comment)
-    keys = (
+    for key in (
         "MeasurementType",
         "SchemaVersion",
         "StartedAtUTC",
@@ -358,8 +340,7 @@ def test_export_metadata_comment_normalization_mat_round_trip_and_immutability(t
         "DetectorUnit",
         "PoutUnit",
         "Comment",
-    )
-    for key in keys:
+    ):
         assert f"# {key}:" in payload.csv_header
     assert "# StartedAtUTC: 2026-10-05T13:20:15.123456Z" in payload.csv_header
     assert "# RequestedPollInterval_ms: 237" in payload.csv_header
@@ -387,7 +368,7 @@ def test_export_metadata_comment_normalization_mat_round_trip_and_immutability(t
     savemat(mat_path, payload.mat_data, do_compression=True)
     round_trip = loadmat(mat_path, simplify_cells=True)
     assert round_trip["comment"] == normalized and round_trip["detector_unit"] == "dBm"
-    for attr, before in (("elapsed_s", elapsed_before), ("pout_data", pout_before), ("detector_data", detector_before)):
+    for attr, before in before_arrays.items():
         np.testing.assert_array_equal(getattr(recording, attr), before)
     assert recording.settings.detectors == (Detector.DE_3, Detector.DE_1)
 
@@ -399,39 +380,240 @@ def test_export_rejects_zero_samples_and_formats_targets():
         )
     recording = _export_recording(started_at_utc=datetime(2026, 10, 5, 13, 20, 15, tzinfo=UTC))
     assert default_power_monitor_export_name(recording) == "power_monitor_20261005T132015Z"
-
-
-@pytest.mark.parametrize(
-    ("selected", "include_csv", "include_mat", "expected"),
-    [
+    for selected, include_csv, include_mat, expected in (
         ("recording", True, False, {"CSV": "recording.csv"}),
         ("recording.csv", True, True, {"CSV": "recording.csv", "MAT": "recording.mat"}),
         ("recording.mat", False, True, {"MAT": "recording.mat"}),
         ("recording.CSV", True, True, {"CSV": "recording.csv", "MAT": "recording.mat"}),
         ("recording.MAT", True, True, {"CSV": "recording.csv", "MAT": "recording.mat"}),
-    ],
-)
-def test_export_target_derivation_is_format_specific(selected, include_csv, include_mat, expected):
-    targets = derive_power_monitor_export_targets(selected, include_csv=include_csv, include_mat=include_mat)
-    assert {key: value.name for key, value in targets.items()} == expected
-    assert all(path.suffix.lower() in {".csv", ".mat"} for path in targets.values())
+    ):
+        targets = derive_power_monitor_export_targets(selected, include_csv=include_csv, include_mat=include_mat)
+        assert {key: value.name for key, value in targets.items()} == expected
+        assert all(path.suffix.lower() in {".csv", ".mat"} for path in targets.values())
 
 
-@pytest.mark.parametrize("backward_step", [timedelta(milliseconds=50), timedelta(seconds=2)])
-def test_export_preserves_backward_ntp_recording_with_warning_metadata(tmp_path, backward_step):
+def test_export_preserves_backward_ntp_recording_with_warning_metadata(tmp_path):
+    from scipy.io import loadmat, savemat
+
     started = datetime(2026, 12, 5, 12, 0, 10, 500000, tzinfo=UTC)
-    recording = _export_recording(started_at_utc=started, completed_at_utc=started - backward_step, duration_s=2.0)
-
-    payload = build_power_monitor_export_v1(recording)
-
-    assert payload.csv_header.endswith("# " + ", ".join(POWER_MONITOR_CSV_COLUMNS))
-    assert "# WallClockStepDetected: True" in payload.csv_header
-    assert "# WallClockStepWarning: " in payload.csv_header
-    assert payload.mat_data["wall_clock_step_detected"] is True
-    assert "wall_clock_step_warning" in payload.mat_data
-    assert all(len(key) <= 31 for key in payload.mat_data)
+    payload = None
+    for backward_step in (timedelta(milliseconds=50), timedelta(seconds=2)):
+        recording = _export_recording(started_at_utc=started, completed_at_utc=started - backward_step, duration_s=2.0)
+        payload = build_power_monitor_export_v1(recording)
+        assert payload.csv_header.endswith("# " + ", ".join(POWER_MONITOR_CSV_COLUMNS))
+        assert "# WallClockStepDetected: True" in payload.csv_header
+        assert "# WallClockStepWarning: " in payload.csv_header
+        assert payload.mat_data["wall_clock_step_detected"] is True and "wall_clock_step_warning" in payload.mat_data
+        assert all(len(key) <= 31 for key in payload.mat_data)
+    assert payload is not None
     mat_path = tmp_path / "ntp-backward.mat"
     savemat(mat_path, payload.mat_data, do_compression=True)
     round_trip = loadmat(mat_path, simplify_cells=True)
     assert bool(round_trip["wall_clock_step_detected"]) is True
     assert "backward" in str(round_trip["wall_clock_step_warning"]).lower()
+
+
+# =============================================================================
+# 4. PM5020 Full-Session Trace Export & Bounded Column Buffer
+# =============================================================================
+
+
+def _pm5020_trace_recording(**overrides):
+    start = datetime(2026, 10, 29, 10, 0, tzinfo=UTC)
+    defaults = {
+        "samples": (
+            (PowerReading(PowerChannel.CH1, 1e-3, start + timedelta(milliseconds=10)), 0.01),
+            (PowerReading(PowerChannel.CH2, 2e-9, start + timedelta(milliseconds=23)), 0.023),
+            (PowerReading(PowerChannel.CH1, 0.0, start + timedelta(milliseconds=260)), 0.26),
+        ),
+        "channel_configs": (
+            (PowerChannel.CH1, ChannelConfig(wavelength_nm=1550.0, input_filter_enabled=True)),
+            (PowerChannel.CH2, ChannelConfig(wavelength_nm=775.0)),
+        ),
+        "started_at_utc": start,
+        "completed_at_utc": start + timedelta(seconds=1),
+        "backend": "simulation",
+        "initial_poll_interval_ms": 250,
+        "final_poll_interval_ms": 500,
+    }
+    return PM5020TraceRecording(**{**defaults, **overrides})
+
+
+def test_pm5020_trace_export_units_async_times_snapshot_and_targets(tmp_path):
+    recording = _pm5020_trace_recording()
+    payload = build_pm5020_trace_export_v1(recording, comment="SHG test\r\nSecond line")
+    data = payload.csv_data
+    assert data.shape == (3, 4) and not data.flags.writeable
+    np.testing.assert_allclose(data[:, 0], (0.01, 0.023, 0.26))
+    np.testing.assert_allclose(data[:, 1], [s.acquired_at_utc.timestamp() for s, _e in recording.samples])
+    np.testing.assert_allclose(data[[0, 2], 2], (1e-3, 0.0))
+    assert np.isnan(data[1, 2]) and np.isnan(data[0, 3]) and np.isnan(data[2, 3]) and data[1, 3] == 2e-9
+    assert "# SampleCount: 3" in payload.csv_header
+    assert '# ChannelSampleCounts: {"CH1": 2, "CH2": 1}' in payload.csv_header
+    assert '"wavelength_nm": 1550.0' in payload.csv_header and '"input_filter_enabled": true' in payload.csv_header
+    assert "SHG test\\nSecond line" in payload.csv_header and "sequential per-channel" in payload.csv_header
+    np.testing.assert_array_equal(payload.mat_data["sample_channel_id"], [1, 2, 1])
+    assert (payload.mat_data["initial_poll_interval_ms"], payload.mat_data["final_poll_interval_ms"]) == (250, 500)
+
+    # Snapshot is independent of live list mutation; target/name helpers format cleanly.
+    live = list(recording.samples)
+    frozen = _pm5020_trace_recording(samples=tuple(live), initial_poll_interval_ms=250, final_poll_interval_ms=250)
+    live.clear()
+    assert len(frozen.samples) == 3 and len(build_pm5020_trace_export_v1(frozen).csv_data) == 3
+    assert default_pm5020_trace_export_name(recording) == "pm5020_traces_20261029T100000Z"
+    assert derive_pm5020_trace_export_targets(tmp_path / "trace.CSV", include_csv=True, include_mat=True) == {
+        "CSV": tmp_path / "trace.csv",
+        "MAT": tmp_path / "trace.mat",
+    }
+
+
+def test_pm5020_trace_model_rejects_empty_unconfigured_nonmonotonic_and_naive():
+    source = _pm5020_trace_recording()
+    with pytest.raises(ValueError, match="no PM5020 samples"):
+        build_pm5020_trace_export_v1(_pm5020_trace_recording(samples=(), backend="physical"))
+    with pytest.raises(ValueError, match="not part of this session"):
+        _pm5020_trace_recording(channel_configs=source.channel_configs[:1])
+    with pytest.raises(ValueError, match="monotonic"):
+        _pm5020_trace_recording(samples=tuple(reversed(source.samples)))
+    with pytest.raises(ValueError, match="timezone-aware"):
+        _pm5020_trace_recording(started_at_utc=source.started_at_utc.replace(tzinfo=None))
+
+
+def test_pm5020_trace_recording_and_export_survive_backward_ntp_step(tmp_path):
+    from scipy.io import loadmat, savemat
+
+    source = _pm5020_trace_recording()
+    payload = None
+    for backward_step in (timedelta(milliseconds=50), timedelta(seconds=2)):
+        rec = _pm5020_trace_recording(completed_at_utc=source.started_at_utc - backward_step)
+        assert rec.wall_clock_step_detected is True and rec.wall_clock_step_warning is not None
+        assert "backward" in rec.wall_clock_step_warning.lower()
+        payload = build_pm5020_trace_export_v1(rec)
+        assert (
+            "# WallClockStepDetected: True" in payload.csv_header and "# WallClockStepWarning: " in payload.csv_header
+        )
+        assert payload.mat_data["wall_clock_step_detected"] is True and "wall_clock_step_warning" in payload.mat_data
+        assert all(len(key) <= 31 for key in payload.mat_data)
+        np.testing.assert_allclose(payload.csv_data[:, 0], (0.01, 0.023, 0.26))
+    assert payload is not None
+    mat_path = tmp_path / "pm5020-ntp-backward.mat"
+    savemat(mat_path, payload.mat_data, do_compression=True)
+    round_trip = loadmat(mat_path, simplify_cells=True)
+    assert bool(round_trip["wall_clock_step_detected"]) is True
+    assert "backward" in str(round_trip["wall_clock_step_warning"]).lower()
+
+
+def test_trace_sample_buffer_bounds_capacity_preserves_order_and_channel_removal():
+    assert MAX_PM5020_TRACE_SAMPLES >= 10_000
+    buf = PM5020TraceSampleBuffer(maxlen=5)
+    t0 = datetime(2026, 10, 29, 10, 0, 0, 123456, tzinfo=UTC)
+    evicted = [
+        buf.append(
+            (
+                PowerReading(
+                    PowerChannel.CH1 if i % 2 == 0 else PowerChannel.CH2,
+                    (i + 1) * 1e-3,
+                    t0 + timedelta(milliseconds=10 * i),
+                ),
+                i * 0.01,
+            )
+        )
+        for i in range(8)
+    ]
+    assert evicted == [False, False, False, False, False, True, True, True]
+    assert len(buf) == 5 and buf.dropped_count == 3
+    materialized = tuple(buf)
+    assert [e for _r, e in materialized] == pytest.approx([0.03, 0.04, 0.05, 0.06, 0.07])
+    assert materialized[0][0].acquired_at_utc == t0 + timedelta(milliseconds=30)
+    assert [r.channel for r, _e in materialized] == [
+        PowerChannel.CH2,
+        PowerChannel.CH1,
+        PowerChannel.CH2,
+        PowerChannel.CH1,
+        PowerChannel.CH2,
+    ]
+
+    snap = buf.snapshot_columns()
+    assert len(snap) == 5 and snap.dropped_count == 3
+    assert all(not a.flags.writeable for a in (snap.elapsed_s, snap.acquired_at_us, snap.power_w, snap.channel_ids))
+
+    assert buf.has_channel(PowerChannel.CH1) and buf.remove_channel(PowerChannel.CH1) == 2
+    assert not buf.has_channel(PowerChannel.CH1) and len(buf) == 3
+    assert [e for _r, e in buf] == pytest.approx([0.03, 0.05, 0.07])
+    assert buf.remove_channel(PowerChannel.CH2) == 3 and len(buf) == 0 and not buf and len(snap) == 5
+
+
+def test_trace_export_zero_copy_mat_views_column_parity_dropped_samples_and_invalid_columns(tmp_path):
+    from scipy.io import loadmat, savemat
+
+    recording = _pm5020_trace_recording()
+    buf = PM5020TraceSampleBuffer(maxlen=16)
+    for item in recording.samples:
+        buf.append(item)
+
+    payload_from_rec = build_pm5020_trace_export_v1(recording, comment="parity\r\ncheck")
+    payload_from_cols = build_pm5020_trace_export_from_columns(
+        buf.snapshot_columns(),
+        channel_configs=recording.channel_configs,
+        started_at_utc=recording.started_at_utc,
+        completed_at_utc=recording.completed_at_utc,
+        backend=recording.backend,
+        initial_poll_interval_ms=recording.initial_poll_interval_ms,
+        final_poll_interval_ms=recording.final_poll_interval_ms,
+        comment="parity\r\ncheck",
+    )
+    assert payload_from_cols.csv_header == payload_from_rec.csv_header
+    np.testing.assert_allclose(payload_from_cols.csv_data, payload_from_rec.csv_data, equal_nan=True)
+    for payload in (payload_from_rec, payload_from_cols):
+        for key in ("elapsed_s", "acquired_at_unix_s", "power_ch1_w", "power_ch2_w"):
+            col = payload.mat_data[key]
+            assert isinstance(col, np.ndarray) and np.shares_memory(col, payload.csv_data)
+            assert col.flags.c_contiguous and not col.flags.writeable
+        ch_ids = payload.mat_data["sample_channel_id"]
+        assert isinstance(ch_ids, np.ndarray) and not ch_ids.flags.writeable
+    mat_path = tmp_path / "zero_copy.mat"
+    savemat(mat_path, payload_from_cols.mat_data, do_compression=True)
+    loaded = loadmat(mat_path, simplify_cells=True)
+    np.testing.assert_allclose(loaded["elapsed_s"], (0.01, 0.023, 0.26))
+    np.testing.assert_array_equal(loaded["sample_channel_id"], [1, 2, 1])
+
+    # Bounded buffer drop count + backward NTP step + non-monotonic column rejection.
+    small = PM5020TraceSampleBuffer(maxlen=2)
+    for item in recording.samples:
+        small.append(item)
+    cols = small.snapshot_columns()
+    assert cols.dropped_count == 1
+    drop_payload = build_pm5020_trace_export_from_columns(
+        cols,
+        channel_configs=recording.channel_configs,
+        started_at_utc=recording.started_at_utc,
+        completed_at_utc=recording.started_at_utc - timedelta(seconds=1),
+        backend="simulation",
+        initial_poll_interval_ms=250,
+        final_poll_interval_ms=500,
+    )
+    assert (
+        "# DroppedSampleCount: 1" in drop_payload.csv_header
+        and "# WallClockStepDetected: True" in drop_payload.csv_header
+    )
+    assert (
+        drop_payload.mat_data["dropped_sample_count"] == 1 and drop_payload.mat_data["wall_clock_step_detected"] is True
+    )
+    assert all(len(key) <= 31 for key in drop_payload.mat_data)
+
+    bad_cols = PM5020TraceColumns(
+        elapsed_s=np.array([0.5, 0.1], dtype=np.float64),
+        acquired_at_us=np.array([1_000_000, 2_000_000], dtype=np.int64),
+        power_w=np.array([1e-3, 1e-3], dtype=np.float64),
+        channel_ids=np.array([1, 1], dtype=np.int8),
+    )
+    with pytest.raises(ValueError, match="monotonic"):
+        build_pm5020_trace_export_from_columns(
+            bad_cols,
+            channel_configs=recording.channel_configs,
+            started_at_utc=recording.started_at_utc,
+            completed_at_utc=recording.completed_at_utc,
+            backend="simulation",
+            initial_poll_interval_ms=250,
+            final_poll_interval_ms=250,
+        )

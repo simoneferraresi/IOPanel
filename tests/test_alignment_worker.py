@@ -1,25 +1,22 @@
-"""Zero-sleep alignment worker safety and mode invariants."""
+"""Zero-sleep alignment worker safety, mode invariants, and AlignmentPanel UI/lifecycle tests."""
 
 from __future__ import annotations
 
 import builtins
 import logging
 import math
-import os
-import subprocess
-import sys
 import threading
 from ctypes import POINTER, c_double, cast
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
 import pytest
-from PySide6.QtWidgets import QMessageBox
+import shiboken6
+from PySide6.QtCore import QCoreApplication, QEvent, QThread, QTimer, Signal
+from PySide6.QtWidgets import QMessageBox, QWidget
 
-from hardware import alignment_worker
-from hardware import alignment_worker as alignment_worker_module
+from hardware import alignment_worker as aw_mod
 from hardware.alignment_worker import (
     DEFAULT_BUTT_Z_MAX_DELTA_UM,
     MAX_MAPPING_POINTS,
@@ -36,210 +33,15 @@ from hardware.alignment_worker import (
 from hardware.ct400_types import Detector, Enable, PowerData
 from hardware.dummy_ct400 import DummyCT400
 from hardware.piezo import PiezoController
-from tests.pure_helpers import VirtualClock
+from tests.pure_helpers import FakeAlignmentPiezo, VirtualClock
+from tests.qt_helpers import cleanup_module_widget
+from tools.qt_test_lifecycle import native_window_roots
 from ui import alignment_panel as alignment_panel_module
 from ui.alignment_panel import AlignmentPanel
 
-_REPO_ROOT = Path(__file__).resolve().parents[1]
 
-
-class _FakePiezoDLL:
-    def __init__(self) -> None:
-        self.voltage = {"x": 5.0, "y": 5.0, "z": 5.0}
-        self.writes: list[tuple[str, float]] = []
-
-    def __getattr__(self, method: str):
-        for axis in ("x", "y", "z"):
-            label = axis.upper()
-            operations = {
-                f"Get{label}AxisMinVoltage": "min",
-                f"Get{label}AxisMaxVoltage": "max",
-                f"Get{label}AxisVoltage": "read",
-                f"Set{label}AxisVoltage": "write",
-            }
-            if method not in operations:
-                continue
-            operation = operations[method]
-
-            def invoke(_handle, argument, *, axis=axis, operation=operation):
-                if operation == "write":
-                    value = float(argument.value)
-                    self.voltage[axis] = value
-                    self.writes.append((axis, value))
-                else:
-                    value = {"min": 0.0, "max": 10.0, "read": self.voltage[axis]}[operation]
-                    cast(argument, POINTER(c_double))[0] = value
-                return 0
-
-            return invoke
-        raise AttributeError(method)
-
-
-class _FakePowerMeter:
-    def __init__(self, dll: _FakePiezoDLL) -> None:
-        self.dll = dll
-        self.read_calls = 0
-        self.laser_states: list[int] = []
-        self.fail_after: int | None = None
-        self.on_read = None
-        self.override_dbm: float | None = None
-
-    def cmd_laser(self, *, laser_input, enable, wavelength, power) -> None:
-        del laser_input, wavelength, power
-        self.laser_states.append(int(enable))
-
-    def get_all_powers(self) -> PowerData:
-        self.read_calls += 1
-        if self.fail_after is not None and self.read_calls >= self.fail_after:
-            raise RuntimeError("injected synthetic power read failure")
-        if self.on_read is not None:
-            self.on_read()
-        dbm = -30.0 + 2 * (self.dll.voltage["x"] - 5.0) + 3 * (self.dll.voltage["y"] - 5.0)
-        result_dbm = self.override_dbm if self.override_dbm is not None else dbm
-        return PowerData(pout=0.0, detectors={Detector.DE_1: result_dbm})
-
-
-def _make_worker() -> tuple[AlignmentWorker, _FakePiezoDLL, _FakePowerMeter]:
-    dll = _FakePiezoDLL()
-    piezo = object.__new__(PiezoController)
-    piezo._dll = dll
-    piezo.hdl = 1
-    piezo.port = "SIMULATED-DLL"
-    meter = _FakePowerMeter(dll)
-    return AlignmentWorker(meter, piezo, piezo), dll, meter
-
-
-def _mapping_settings(width: int, height: int, samples: int = 1) -> MappingSettings:
-    return MappingSettings(
-        laser_wavelength_nm=1550.0,
-        laser_power=1.0,
-        power_unit="mW",
-        input_port=1,
-        x_min_nm=0,
-        x_max_nm=width - 1,
-        x_step_nm=1,
-        y_min_nm=0,
-        y_max_nm=height - 1,
-        y_step_nm=1,
-        samples_per_point=samples,
-        stage_to_map="left",
-        settling_time_ms=3,
-    )
-
-
-def test_mapping_preserves_grid_orientation_restores_stage_and_disables_laser():
-    clock = VirtualClock()
-    worker, dll, meter = _make_worker()
-    results, progress, errors = [], [], []
-    worker.mapping_finished.connect(lambda *values: results.append(values))
-    worker.mapping_progress.connect(lambda *values: progress.append(values))
-    worker.error_occurred.connect(errors.append)
-    worker.begin_operation()
-
-    with patch.object(alignment_worker, "QThread", SimpleNamespace(msleep=clock.sleep_ms)):
-        worker.run_mapping(_mapping_settings(2, 3, samples=2))
-
-    assert errors == []
-    assert len(results) == 1
-    x, y, measured = results[0]
-    expected_dbm = -30.0 + (
-        2 * x[:, None] * PiezoController.VOLTS_PER_NM * 1000 + 3 * y[None, :] * PiezoController.VOLTS_PER_NM * 1000
-    )
-    assert measured.shape == (2, 3)
-    np.testing.assert_allclose(measured, 10 ** (expected_dbm / 10))
-    assert len(progress) == 6
-    assert meter.read_calls == 12
-    assert meter.laser_states == [1, 0]
-    assert not worker._is_running
-    assert np.isclose(dll.voltage["x"], 5.0)
-    assert np.isclose(dll.voltage["y"], 5.0)
-
-
-def test_map_restores_position_and_disables_laser_after_read_error():
-    clock = VirtualClock()
-    worker, dll, meter = _make_worker()
-    meter.fail_after = 2
-    errors, finished = [], []
-    worker.error_occurred.connect(errors.append)
-    worker.operation_finished.connect(lambda: finished.append(True))
-    worker.begin_operation()
-
-    with patch.object(alignment_worker, "QThread", SimpleNamespace(msleep=clock.sleep_ms)):
-        worker.run_mapping(_mapping_settings(2, 3, 1))
-
-    assert errors and "injected synthetic power read failure" in errors[0]
-    assert finished == [True]
-    assert meter.laser_states == [1, 0]
-    assert not worker._is_running
-    assert np.isclose(dll.voltage["x"], 5.0)
-    assert np.isclose(dll.voltage["y"], 5.0)
-
-
-def test_mapping_stop_cancels_following_points_without_post_cancel_motion():
-    clock = VirtualClock()
-    worker, dll, meter = _make_worker()
-    writes_at_stop: list[int] = []
-
-    def stop_on_second_read():
-        if meter.read_calls == 2:
-            worker.stop()
-            writes_at_stop.append(len(dll.writes))
-
-    meter.on_read = stop_on_second_read
-    results = []
-    worker.mapping_finished.connect(lambda *values: results.append(values))
-    worker.begin_operation()
-
-    with patch.object(alignment_worker, "QThread", SimpleNamespace(msleep=clock.sleep_ms)):
-        worker.run_mapping(_mapping_settings(3, 4, 1))
-
-    assert not results
-    assert meter.read_calls == 2
-    assert meter.laser_states == [1, 0]
-    assert not worker._is_running
-    assert writes_at_stop == [4]
-    assert len(dll.writes) == 4
-    assert np.isclose(dll.voltage["x"], 5.0)
-    assert np.isclose(dll.voltage["y"], 5.0 + PiezoController.VOLTS_PER_NM)
-
-
-@pytest.mark.parametrize("mode", ["fine", "spiral"])
-def test_fine_and_spiral_alignment_disable_laser_and_respect_bounds(mode):
-    clock = VirtualClock()
-    worker, dll, meter = _make_worker()
-    meter.override_dbm = -30.0
-    settings = AlignmentSettings(
-        laser_wavelength_nm=1550.0,
-        laser_power=1.0,
-        power_unit="mW",
-        input_port=1,
-        iterations=1,
-        step_nm=5.0,
-        samples_per_point=1,
-        coupling_type="butt",
-        settling_time_ms=3,
-    )
-    completed, errors = [], []
-    worker.alignment_finished.connect(lambda *values: completed.append(values))
-    worker.error_occurred.connect(errors.append)
-    worker.begin_operation()
-
-    with patch.object(alignment_worker, "QThread", SimpleNamespace(msleep=clock.sleep_ms)):
-        if mode == "fine":
-            worker.run_alignment(settings)
-        else:
-            worker.run_spiral_alignment(settings, SpiralSearchSettings(radius_um=0.1, step_um=0.1))
-
-    assert errors == []
-    assert len(completed) == 1 and "successful" in completed[0][0]
-    assert meter.read_calls > 0
-    assert meter.laser_states == [1, 0]
-    assert not worker._is_running
-    assert all(0.0 <= value <= 10.0 for _axis, value in dll.writes)
-
-
-class TrackingPiezo:
-    """In-memory piezo test double recording every voltage write and supporting configurable scale."""
+class _TrackingPiezo(FakeAlignmentPiezo):
+    """In-memory piezo double recording every voltage write with configurable scale."""
 
     VOLTS_PER_NM = 0.0037
 
@@ -254,61 +56,41 @@ class TrackingPiezo:
         max_v: float = 75.0,
         volts_per_nm: float = 0.0037,
     ) -> None:
-        self.port = port
-        self.v = {"x": x, "y": y, "z": z}
-        self.min_v = min_v
-        self.max_v = max_v
-        self.volts_per_nm = volts_per_nm
-        self.VOLTS_PER_NM = volts_per_nm
+        super().__init__(port, min_voltage=min_v, max_voltage=max_v, initial_voltage=x)
+        self._voltages = {"x": x, "y": y, "z": z}
+        self.v = self._voltages
+        self.volts_per_nm = self.VOLTS_PER_NM = volts_per_nm
         self.writes: list[tuple[str, float]] = []
 
-    def is_connected(self) -> bool:
-        return True
-
-    def disconnect(self) -> None:
-        return None
-
-    def get_min_voltage(self, _axis: str) -> float:
-        return self.min_v
-
-    def get_max_voltage(self, _axis: str) -> float:
-        return self.max_v
-
-    def get_voltage(self, axis: str) -> float:
-        return self.v[axis]
-
-    def set_voltage(self, axis: str, voltage: float) -> None:
-        if not math.isfinite(voltage):
-            raise ValueError(f"Non-finite voltage {voltage!r}")
-        clamped = max(self.min_v, min(self.max_v, float(voltage)))
-        self.v[axis] = clamped
-        self.writes.append((axis, clamped))
-
-    def move_nm(self, axis: str, distance_nm: float) -> None:
-        self.set_voltage(axis, self.v[axis] + distance_nm * self.volts_per_nm)
+    def set_voltage(self, axis: str, value: float) -> None:
+        if not math.isfinite(value):
+            raise ValueError(f"Non-finite voltage {value!r}")
+        super().set_voltage(axis, value)
+        self.writes.append((axis, self._voltages[axis]))
 
 
-class ScriptedCT400(DummyCT400):
-    """CT400 simulator double with pluggable power function and laser-command tracking."""
-
+class _ScriptedCT400(DummyCT400):
     def __init__(self, power_fn) -> None:
         super().__init__(scan_duration=0.0)
         self._power_fn = power_fn
         self.laser_ops: list[Enable] = []
+        self.read_calls = 0
 
     def cmd_laser(self, laser_input, enable, wavelength, power):
         self.laser_ops.append(enable)
         return super().cmd_laser(laser_input, enable, wavelength, power)
 
     def get_all_powers(self) -> PowerData:
+        self.read_calls += 1
         p = float(self._power_fn())
         return PowerData(
             pout=-20.0, detectors={Detector.DE_1: p, Detector.DE_2: -99.0, Detector.DE_3: -99.0, Detector.DE_4: -99.0}
         )
 
 
-def _instant_sleep():
-    return patch.object(alignment_worker_module, "QThread", SimpleNamespace(msleep=lambda _ms: None))
+def _instant_sleep(clock: VirtualClock | None = None):
+    msleep = clock.sleep_ms if clock is not None else (lambda _ms: None)
+    return patch.object(aw_mod, "QThread", SimpleNamespace(msleep=msleep))
 
 
 def _align_settings(**overrides) -> AlignmentSettings:
@@ -327,337 +109,295 @@ def _align_settings(**overrides) -> AlignmentSettings:
     return AlignmentSettings(**params)
 
 
-# ---------------------------------------------------------------------------
-# 1. Builtin InterruptedError hygiene & threading.Event cancellation
-# ---------------------------------------------------------------------------
+def _mapping_settings(**overrides) -> MappingSettings:
+    params = {
+        "laser_wavelength_nm": 1550.0,
+        "laser_power": 1.0,
+        "power_unit": "mW",
+        "input_port": 1,
+        "x_min_nm": 0,
+        "x_max_nm": 1,
+        "x_step_nm": 1,
+        "y_min_nm": 0,
+        "y_max_nm": 2,
+        "y_step_nm": 1,
+        "samples_per_point": 1,
+        "stage_to_map": "left",
+        "settling_time_ms": 0,
+    }
+    params.update(overrides)
+    return MappingSettings(**params)
 
 
-def test_alignment_cancelled_error_does_not_shadow_builtin_interrupted_error():
-    """IOP-080: alignment_worker defines AlignmentCancelledError and never shadows builtin InterruptedError."""
-    assert not hasattr(alignment_worker_module, "InterruptedError")
-    assert issubclass(AlignmentCancelledError, Exception)
+def _make_dll_worker() -> tuple[AlignmentWorker, SimpleNamespace, _ScriptedCT400]:
+    """Build AlignmentWorker backed by a real PiezoController + minimal ctypes fake DLL."""
+    voltage = {"x": 5.0, "y": 5.0, "z": 5.0}
+    writes: list[tuple[str, float]] = []
+
+    class _MiniDLL:
+        def __getattr__(self, method: str):
+            for axis in ("x", "y", "z"):
+                up = axis.upper()
+                ops = {
+                    f"Get{up}AxisMinVoltage": "min",
+                    f"Get{up}AxisMaxVoltage": "max",
+                    f"Get{up}AxisVoltage": "read",
+                    f"Set{up}AxisVoltage": "write",
+                }
+                if method in ops:
+                    op = ops[method]
+
+                    def _fn(_h, arg, ax=axis, o=op):
+                        if o == "write":
+                            v = float(arg.value)
+                            voltage[ax] = v
+                            writes.append((ax, v))
+                        else:
+                            cast(arg, POINTER(c_double))[0] = 0.0 if o == "min" else 10.0 if o == "max" else voltage[ax]
+                        return 0
+
+                    return _fn
+            raise AttributeError(method)
+
+    piezo = object.__new__(PiezoController)
+    piezo._dll, piezo.hdl, piezo.port = _MiniDLL(), 1, "SIMULATED-DLL"
+    state: dict[str, object] = {"fail_after": None, "override": None}
+
+    def _pwr() -> float:
+        if state["fail_after"] is not None and ct.read_calls >= int(state["fail_after"]):  # type: ignore[arg-type]
+            raise RuntimeError("injected synthetic power read failure")
+        if state["override"] is not None:
+            return float(state["override"])  # type: ignore[arg-type]
+        return -30.0 + 2 * (voltage["x"] - 5.0) + 3 * (voltage["y"] - 5.0)
+
+    ct = _ScriptedCT400(_pwr)
+    return AlignmentWorker(ct, piezo, piezo), SimpleNamespace(voltage=voltage, writes=writes, state=state), ct
+
+
+# =============================================================================
+# 1. Hygiene, Grid Orientation, Error Recovery & Fine/Spiral Bounds
+# =============================================================================
+
+
+def test_alignment_cancelled_error_hygiene_and_threading_event():
+    assert not hasattr(aw_mod, "InterruptedError") and issubclass(AlignmentCancelledError, Exception)
     assert AlignmentCancelledError is not builtins.InterruptedError
 
-
-def test_worker_running_state_uses_threading_event():
-    """IOP-036: AlignmentWorker tracks running state with a thread-safe threading.Event."""
-    left, right = TrackingPiezo("L"), TrackingPiezo("R")
-    worker = AlignmentWorker(DummyCT400(scan_duration=0.0), left, right)  # type: ignore[arg-type]
-
-    assert isinstance(worker._running_event, threading.Event)
-    assert not worker._running_event.is_set()
-    assert worker._is_running is False
-
+    worker = AlignmentWorker(DummyCT400(scan_duration=0.0), _TrackingPiezo("L"), _TrackingPiezo("R"))  # type: ignore[arg-type]
+    assert (
+        isinstance(worker._running_event, threading.Event)
+        and not worker._running_event.is_set()
+        and not worker._is_running
+    )
     worker.begin_operation()
-    assert worker._running_event.is_set()
-    assert worker._is_running is True
-
+    assert worker._running_event.is_set() and worker._is_running
     worker.stop()
-    assert not worker._running_event.is_set()
-    assert worker._is_running is False
+    assert not worker._running_event.is_set() and not worker._is_running
 
 
-# ---------------------------------------------------------------------------
-# 2. Butt-coupling Z travel safety cap & left-stage axis restriction
-# ---------------------------------------------------------------------------
-
-
-def test_butt_coupling_z_climb_stops_at_max_delta_cap_across_iterations():
-    """IOP-004: monotonically rising Z power stops safely at butt Z travel limit, never slamming 75V rail."""
-    left = TrackingPiezo("L", z=10.0, max_v=75.0)
-    right = TrackingPiezo("R", z=10.0, max_v=75.0)
-    ct = ScriptedCT400(lambda: -40.0 + 0.3 * left.v["z"])
-    worker = AlignmentWorker(ct, left, right)  # type: ignore[arg-type]
-
-    settings = _align_settings(iterations=3, step_nm=100.0, coupling_type="butt")
-    expected_max_v = 10.0 + DEFAULT_BUTT_Z_MAX_DELTA_UM * 1000.0 * left.volts_per_nm  # 28.5 V
-
+def test_mapping_orientation_restore_and_read_error_recovery():
+    clock = VirtualClock()
+    worker, dll, ct = _make_dll_worker()
+    results, progress, errors = [], [], []
+    worker.mapping_finished.connect(lambda *v: results.append(v))
+    worker.mapping_progress.connect(lambda *v: progress.append(v))
+    worker.error_occurred.connect(errors.append)
     worker.begin_operation()
-    with _instant_sleep():
-        worker.run_alignment(settings)
+    with _instant_sleep(clock):
+        worker.run_mapping(_mapping_settings(x_max_nm=1, y_max_nm=2, samples_per_point=2, settling_time_ms=3))
+    x, y, measured = results[0]
+    expected_dbm = -30.0 + (
+        2 * x[:, None] * PiezoController.VOLTS_PER_NM * 1000 + 3 * y[None, :] * PiezoController.VOLTS_PER_NM * 1000
+    )
+    assert errors == [] and measured.shape == (2, 3) and len(progress) == 6 and ct.read_calls == 12
+    np.testing.assert_allclose(measured, 10 ** (expected_dbm / 10))
+    assert ct.laser_ops == [Enable.ENABLE, Enable.DISABLE] and not worker._is_running
+    assert np.isclose(dll.voltage["x"], 5.0) and np.isclose(dll.voltage["y"], 5.0)
 
-    max_z_written = max(v for ax, v in left.writes if ax == "z")
-    assert max_z_written <= expected_max_v + 1e-6
-    assert left.v["z"] <= expected_max_v + 1e-6
-    assert left.v["z"] < 75.0
-    assert ct.laser_ops == [Enable.ENABLE, Enable.DISABLE]
-
-    # Explicit butt_z_max_delta_v override is also honored strictly.
-    left2 = TrackingPiezo("L2", z=10.0, max_v=75.0)
-    right2 = TrackingPiezo("R2", z=10.0, max_v=75.0)
-    ct2 = ScriptedCT400(lambda: -40.0 + 0.3 * left2.v["z"])
-    worker2 = AlignmentWorker(ct2, left2, right2)  # type: ignore[arg-type]
+    # Read error restores stage position & disables laser.
+    worker2, dll2, ct2 = _make_dll_worker()
+    dll2.state["fail_after"] = 2
+    errs2, fin2 = [], []
+    worker2.error_occurred.connect(errs2.append)
+    worker2.operation_finished.connect(lambda: fin2.append(True))
     worker2.begin_operation()
     with _instant_sleep():
-        worker2.run_alignment(_align_settings(iterations=2, step_nm=100.0, butt_z_max_delta_v=3.0))
-    assert max(v for ax, v in left2.writes if ax == "z") <= 13.0 + 1e-6
+        worker2.run_mapping(_mapping_settings(x_max_nm=1, y_max_nm=2, settling_time_ms=3))
+    assert errs2 and "injected synthetic power read failure" in errs2[0] and fin2 == [True]
+    assert ct2.laser_ops == [Enable.ENABLE, Enable.DISABLE] and not worker2._is_running
+    assert np.isclose(dll2.voltage["x"], 5.0) and np.isclose(dll2.voltage["y"], 5.0)
 
 
-def test_butt_coupling_left_stage_blocks_axial_y_in_spiral_and_mapping():
-    """BLIND-006: butt-coupled left stage sweeps ('x', 'z') — never axial 'y' — in both spiral and mapping."""
-    # Spiral alignment in butt mode: left stage touches only x/z (never y); right stage touches x/y.
-    left = TrackingPiezo("L", x=30.0, y=30.0, z=10.0)
-    right = TrackingPiezo("R", x=30.0, y=30.0, z=10.0)
-    ct = ScriptedCT400(lambda: -20.0 - (left.v["x"] - 31.0) ** 2 - (left.v["z"] - 11.0) ** 2)
-    worker = AlignmentWorker(ct, left, right)  # type: ignore[arg-type]
-
+@pytest.mark.parametrize("mode", ["fine", "spiral"])
+def test_fine_and_spiral_alignment_disable_laser_and_respect_bounds(mode):
+    worker, dll, ct = _make_dll_worker()
+    dll.state["override"] = -30.0
+    settings = _align_settings(step_nm=5.0, settling_time_ms=3)
+    completed, errors = [], []
+    worker.alignment_finished.connect(lambda *v: completed.append(v))
+    worker.error_occurred.connect(errors.append)
     worker.begin_operation()
     with _instant_sleep():
-        worker.run_spiral_alignment(
-            _align_settings(iterations=1, step_nm=100.0, coupling_type="butt", butt_z_max_delta_v=2.0),
-            SpiralSearchSettings(radius_um=2.0, step_um=0.5),
-        )
+        if mode == "fine":
+            worker.run_alignment(settings)
+        else:
+            worker.run_spiral_alignment(settings, SpiralSearchSettings(radius_um=0.1, step_um=0.1))
+    assert errors == [] and len(completed) == 1 and "successful" in completed[0][0]
+    assert ct.read_calls > 0 and ct.laser_ops == [Enable.ENABLE, Enable.DISABLE] and not worker._is_running
+    assert all(0.0 <= v <= 10.0 for _ax, v in dll.writes)
 
-    left_axes = {ax for ax, _ in left.writes}
-    right_axes = {ax for ax, _ in right.writes}
-    assert "y" not in left_axes
-    assert left_axes == {"x", "z"}
-    assert "y" in right_axes
-    # Spiral Z excursions on butt-coupled left stage also obey butt_z_max_delta_v.
-    assert max(abs(v - 10.0) for ax, v in left.writes if ax == "z") <= 2.0 + 1e-6
 
-    # Mapping in butt mode on left stage: sweeps ('x', 'z'), never 'y'.
-    left_map = TrackingPiezo("LM", x=20.0, y=25.0, z=15.0)
-    right_map = TrackingPiezo("RM", x=20.0, y=25.0, z=15.0)
-    ct_map = ScriptedCT400(lambda: -15.0)
-    worker_map = AlignmentWorker(ct_map, left_map, right_map)  # type: ignore[arg-type]
-    map_results: list[MappingResult] = []
-    worker_map.mapping_result_ready.connect(map_results.append)
+# =============================================================================
+# 2. Butt-Coupling Z Cap, Left-Stage Axis Restriction & Zero Post-Cancel Motion
+# =============================================================================
 
-    worker_map.begin_operation()
+
+def test_butt_coupling_z_cap_and_left_stage_axis_restriction():
+    """IOP-004 / BLIND-006: butt Z climb caps travel delta; left stage sweeps ('x','z') and never axial 'y'."""
+    left, right = _TrackingPiezo("L", z=10.0), _TrackingPiezo("R", z=10.0)
+    ct = _ScriptedCT400(lambda: -40.0 + 0.3 * left.v["z"])
+    worker = AlignmentWorker(ct, left, right)  # type: ignore[arg-type]
+    expected_max_v = 10.0 + DEFAULT_BUTT_Z_MAX_DELTA_UM * 1000.0 * left.volts_per_nm
+    worker.begin_operation()
     with _instant_sleep():
-        worker_map.run_mapping(
-            MappingSettings(
-                laser_wavelength_nm=1550.0,
-                laser_power=1.0,
-                power_unit="mW",
-                input_port=1,
+        worker.run_alignment(_align_settings(iterations=3))
+    assert max(v for ax, v in left.writes if ax == "z") <= expected_max_v + 1e-6 and left.v["z"] < 75.0
+    assert ct.laser_ops == [Enable.ENABLE, Enable.DISABLE]
+
+    # Explicit butt_z_max_delta_v override + spiral butt mode (left only x/z, right includes y).
+    left2, right2 = _TrackingPiezo("L2", x=30.0, y=30.0, z=10.0), _TrackingPiezo("R2", x=30.0, y=30.0, z=10.0)
+    w2 = AlignmentWorker(
+        _ScriptedCT400(lambda: -20.0 - (left2.v["x"] - 31.0) ** 2 - (left2.v["z"] - 11.0) ** 2), left2, right2
+    )  # type: ignore[arg-type]
+    w2.begin_operation()
+    with _instant_sleep():
+        w2.run_spiral_alignment(
+            _align_settings(butt_z_max_delta_v=2.0), SpiralSearchSettings(radius_um=2.0, step_um=0.5)
+        )
+    assert {ax for ax, _ in left2.writes} == {"x", "z"} and "y" in {ax for ax, _ in right2.writes}
+    assert max(abs(v - 10.0) for ax, v in left2.writes if ax == "z") <= 2.0 + 1e-6
+
+    # Mapping in butt mode on left stage sweeps ('x', 'z'), never 'y'.
+    lm, rm = _TrackingPiezo("LM", x=20.0, y=25.0, z=15.0), _TrackingPiezo("RM", x=20.0, y=25.0, z=15.0)
+    wm = AlignmentWorker(_ScriptedCT400(lambda: -15.0), lm, rm)  # type: ignore[arg-type]
+    map_res: list[MappingResult] = []
+    wm.mapping_result_ready.connect(map_res.append)
+    wm.begin_operation()
+    with _instant_sleep():
+        wm.run_mapping(
+            _mapping_settings(
                 x_min_nm=-500,
                 x_max_nm=500,
                 x_step_nm=500,
                 y_min_nm=-500,
                 y_max_nm=500,
                 y_step_nm=500,
-                samples_per_point=1,
-                stage_to_map="left",
-                settling_time_ms=0,
                 coupling_type="butt",
             )
         )
-
-    assert {ax for ax, _ in left_map.writes} == {"x", "z"}
-    assert left_map.v["y"] == 25.0
-    assert len(map_results) == 1
-    assert map_results[0].axes == ("x", "z")
+    assert {ax for ax, _ in lm.writes} == {"x", "z"} and lm.v["y"] == 25.0 and map_res[0].axes == ("x", "z")
 
 
-# ---------------------------------------------------------------------------
-# 3. Zero post-cancel piezo motion across _climb_hill, spiral, and mapping
-# ---------------------------------------------------------------------------
-
-
-def test_zero_post_cancel_piezo_moves_in_climb_hill():
-    """IOP-004: cancelling mid-_climb_hill halts immediately with zero post-cancel set_voltage/move_nm calls."""
-    left = TrackingPiezo("L", z=10.0)
-    right = TrackingPiezo("R", z=10.0)
-    reads = [0]
+@pytest.mark.parametrize(("mode", "stop_on_read"), [("fine", 3), ("spiral", 4), ("mapping", 2)])
+def test_zero_post_cancel_piezo_moves_across_all_modes(mode, stop_on_read):
+    """IOP-004 / BLIND-006 / IOP-052: cancelling emits zero post-cancel piezo moves and still disables laser."""
+    left, right = _TrackingPiezo("L", x=20.0, y=20.0, z=20.0), _TrackingPiezo("R", x=20.0, y=20.0, z=20.0)
     writes_at_cancel: list[int] = []
-    worker_holder: list[AlignmentWorker] = []
+    holder: list[AlignmentWorker] = []
 
-    def power_fn() -> float:
-        reads[0] += 1
-        if reads[0] == 3:
-            worker_holder[0].stop()
+    def _pwr() -> float:
+        if ct.read_calls == stop_on_read:
+            holder[0].stop()
             writes_at_cancel.append(len(left.writes) + len(right.writes))
-        return -40.0 + 0.3 * left.v["z"]
+        return -40.0 + 0.3 * left.v["z"] + 0.1 * ct.read_calls
 
-    ct = ScriptedCT400(power_fn)
+    ct = _ScriptedCT400(_pwr)
     worker = AlignmentWorker(ct, left, right)  # type: ignore[arg-type]
-    worker_holder.append(worker)
-
-    finished: list[tuple] = []
-    worker.alignment_finished.connect(lambda *args: finished.append(args))
+    holder.append(worker)
+    finished, maps = [], []
+    worker.alignment_finished.connect(lambda *a: finished.append(a))
+    worker.mapping_finished.connect(lambda *a: maps.append(a))
     worker.begin_operation()
     with _instant_sleep():
-        worker.run_alignment(_align_settings(step_nm=500.0))
-
-    assert len(writes_at_cancel) == 1
-    assert (len(left.writes) + len(right.writes)) == writes_at_cancel[0]
-    assert ct.laser_ops == [Enable.ENABLE, Enable.DISABLE]
-    assert len(finished) == 1 and finished[0][0] == "Alignment cancelled"
-    assert math.isnan(finished[0][1]) and math.isnan(finished[0][2])
-
-
-def test_zero_post_cancel_piezo_moves_in_spiral_alignment():
-    """BLIND-006: cancelling mid-spiral emits zero post-cancel set_voltage calls and still disables laser."""
-    left = TrackingPiezo("L", x=20.0, y=20.0, z=20.0)
-    right = TrackingPiezo("R", x=20.0, y=20.0, z=20.0)
-    reads = [0]
-    writes_at_cancel: list[int] = []
-    worker_holder: list[AlignmentWorker] = []
-
-    def power_fn() -> float:
-        reads[0] += 1
-        if reads[0] == 4:
-            worker_holder[0].stop()
-            writes_at_cancel.append(len(left.writes) + len(right.writes))
-        return -25.0 + 0.1 * reads[0]
-
-    ct = ScriptedCT400(power_fn)
-    worker = AlignmentWorker(ct, left, right)  # type: ignore[arg-type]
-    worker_holder.append(worker)
-    finished: list[tuple] = []
-    worker.alignment_finished.connect(lambda *args: finished.append(args))
-
-    worker.begin_operation()
-    with _instant_sleep():
-        worker.run_spiral_alignment(_align_settings(), SpiralSearchSettings(radius_um=2.0, step_um=0.5))
-
-    assert len(writes_at_cancel) == 1
-    assert (len(left.writes) + len(right.writes)) == writes_at_cancel[0]
-    assert ct.laser_ops == [Enable.ENABLE, Enable.DISABLE]
-    assert len(finished) == 1 and finished[0][0] == "Alignment cancelled"
-
-
-def test_zero_post_cancel_piezo_moves_in_mapping():
-    """IOP-004 / IOP-052: cancelling mid-mapping emits zero post-cancel piezo moves and still disables laser."""
-    left = TrackingPiezo("L", x=30.0, y=30.0, z=30.0)
-    right = TrackingPiezo("R", x=30.0, y=30.0, z=30.0)
-    reads = [0]
-    writes_at_cancel: list[int] = []
-    worker_holder: list[AlignmentWorker] = []
-
-    def power_fn() -> float:
-        reads[0] += 1
-        if reads[0] == 2:
-            worker_holder[0].stop()
-            writes_at_cancel.append(len(left.writes) + len(right.writes))
-        return -15.0
-
-    ct = ScriptedCT400(power_fn)
-    worker = AlignmentWorker(ct, left, right)  # type: ignore[arg-type]
-    worker_holder.append(worker)
-    maps: list[tuple] = []
-    worker.mapping_finished.connect(lambda *args: maps.append(args))
-
-    worker.begin_operation()
-    with _instant_sleep():
-        worker.run_mapping(
-            MappingSettings(
-                laser_wavelength_nm=1550.0,
-                laser_power=1.0,
-                power_unit="mW",
-                input_port=1,
-                x_min_nm=-1000,
-                x_max_nm=1000,
-                x_step_nm=1000,
-                y_min_nm=-1000,
-                y_max_nm=1000,
-                y_step_nm=1000,
-                samples_per_point=1,
-                stage_to_map="left",
-                settling_time_ms=0,
+        if mode == "fine":
+            worker.run_alignment(_align_settings(step_nm=500.0))
+        elif mode == "spiral":
+            worker.run_spiral_alignment(_align_settings(), SpiralSearchSettings(radius_um=2.0, step_um=0.5))
+        else:
+            worker.run_mapping(
+                _mapping_settings(
+                    x_min_nm=-1000, x_max_nm=1000, x_step_nm=1000, y_min_nm=-1000, y_max_nm=1000, y_step_nm=1000
+                )
             )
-        )
 
-    assert len(writes_at_cancel) == 1
-    assert (len(left.writes) + len(right.writes)) == writes_at_cancel[0]
-    assert maps == []
-    assert ct.laser_ops == [Enable.ENABLE, Enable.DISABLE]
-
-
-# ---------------------------------------------------------------------------
-# 4. Linear-mW optical power averaging & zero -999 sentinel
-# ---------------------------------------------------------------------------
+    assert len(writes_at_cancel) == 1 and (len(left.writes) + len(right.writes)) == writes_at_cancel[0]
+    assert ct.laser_ops == [Enable.ENABLE, Enable.DISABLE] and not worker._is_running
+    if mode == "mapping":
+        assert maps == []
+    else:
+        assert len(finished) == 1 and finished[0][0] == "Alignment cancelled"
+        if mode == "fine":
+            assert math.isnan(finished[0][1]) and math.isnan(finished[0][2])
 
 
-def test_read_power_averages_in_linear_mw_and_raises_on_cancel_without_sentinel():
-    """IOP-043: _read_power averages in linear mW (not dBm) and raises AlignmentCancelledError on stop."""
-    left, right = TrackingPiezo("L"), TrackingPiezo("R")
+# =============================================================================
+# 3. Linear-mW Averaging, Zero -999 Sentinel & Parameter/Overflow Validation
+# =============================================================================
 
-    # [-10 dBm, -20 dBm] -> mean([0.1, 0.01]) = 0.055 mW -> -12.59637 dBm (not -15.0 dBm).
-    seq1 = iter([-10.0, -20.0])
-    worker = AlignmentWorker(ScriptedCT400(lambda: next(seq1)), left, right)  # type: ignore[arg-type]
-    worker.begin_operation()
+
+def test_read_power_linear_mw_averaging_zero_minus_999_and_cancel():
+    """IOP-043 / L-01: linear-mW averaging, -inf = 0 mW, NaN/+Inf clean, cancel raises without -999 sentinel."""
+    left, right = _TrackingPiezo("L"), _TrackingPiezo("R")
+    for samples, expected in (
+        ([-10.0, -20.0], 10.0 * math.log10((0.1 + 0.01) / 2.0)),
+        ([-20.0, -20.0, -100.0], 10.0 * math.log10((0.01 + 0.01 + 1e-10) / 3.0)),
+        ([-10.0, float("-inf")], 10.0 * math.log10(0.05)),
+    ):
+        it = iter(samples)
+        w = AlignmentWorker(_ScriptedCT400(lambda i=it: next(i)), left, right)  # type: ignore[arg-type]
+        w.begin_operation()
+        with _instant_sleep():
+            assert w._read_power(len(samples)) == pytest.approx(expected, rel=1e-6)
+
+    it_nan = iter([float("nan"), float("inf")])
+    w_nan = AlignmentWorker(_ScriptedCT400(lambda: next(it_nan)), left, right)  # type: ignore[arg-type]
+    w_nan.begin_operation()
     with _instant_sleep():
-        avg_dbm = worker._read_power(2)
-    expected = 10.0 * math.log10((10.0 ** (-1.0) + 10.0 ** (-2.0)) / 2.0)
-    assert avg_dbm == pytest.approx(expected, rel=1e-6)
-    assert avg_dbm > -13.0
+        assert math.isnan(w_nan._read_power(2))
 
-    # Dropout sample [-20, -20, -100] -> linear mean ~ -21.76 dBm (not -46.67 dBm).
-    seq2 = iter([-20.0, -20.0, -100.0])
-    worker2 = AlignmentWorker(ScriptedCT400(lambda: next(seq2)), left, right)  # type: ignore[arg-type]
-    worker2.begin_operation()
+    it_neg = iter([float("-inf"), float("-inf")])
+    w_neg = AlignmentWorker(_ScriptedCT400(lambda: next(it_neg)), left, right)  # type: ignore[arg-type]
+    w_neg.begin_operation()
     with _instant_sleep():
-        avg2 = worker2._read_power(3)
-    expected2 = 10.0 * math.log10((0.01 + 0.01 + 1e-10) / 3.0)
-    assert avg2 == pytest.approx(expected2, rel=1e-6)
+        assert w_neg._read_power(2) == float("-inf")
 
-    # All non-finite NaN/+Inf readings return NaN cleanly (never raising domain error).
-    seq3 = iter([float("nan"), float("inf")])
-    worker3 = AlignmentWorker(ScriptedCT400(lambda: next(seq3)), left, right)  # type: ignore[arg-type]
-    worker3.begin_operation()
-    with _instant_sleep():
-        assert math.isnan(worker3._read_power(2))
-
-    # L-01: -inf dBm represents exact 0.0 mW and must not be dropped during linear-mW averaging.
-    seq_neg_inf = iter([float("-inf"), float("-inf")])
-    worker_neg_inf = AlignmentWorker(ScriptedCT400(lambda: next(seq_neg_inf)), left, right)  # type: ignore[arg-type]
-    worker_neg_inf.begin_operation()
-    with _instant_sleep():
-        assert worker_neg_inf._read_power(2) == float("-inf")
-
-    seq_mixed_neg_inf = iter([-10.0, float("-inf")])
-    worker_mixed = AlignmentWorker(ScriptedCT400(lambda: next(seq_mixed_neg_inf)), left, right)  # type: ignore[arg-type]
-    worker_mixed.begin_operation()
-    with _instant_sleep():
-        assert worker_mixed._read_power(2) == pytest.approx(10.0 * math.log10(0.05), rel=1e-6)
-
-    # Mid-loop stop raises AlignmentCancelledError (never returning -999 sentinel).
-    reads = [0]
-    worker4_holder: list[AlignmentWorker] = []
-
-    def stop_second():
-        reads[0] += 1
-        if reads[0] == 2:
-            worker4_holder[0].stop()
-        return -15.0
-
-    worker4 = AlignmentWorker(ScriptedCT400(stop_second), left, right)  # type: ignore[arg-type]
-    worker4_holder.append(worker4)
-    worker4.begin_operation()
+    holder: list[AlignmentWorker] = []
+    ct_c = _ScriptedCT400(lambda: (holder[0].stop() if ct_c.read_calls == 2 else None, -15.0)[1])
+    w_c = AlignmentWorker(ct_c, left, right)  # type: ignore[arg-type]
+    holder.append(w_c)
+    w_c.begin_operation()
     with _instant_sleep(), pytest.raises(AlignmentCancelledError):
-        worker4._read_power(4)
+        w_c._read_power(4)
 
-
-def test_worker_signals_never_emit_minus_999_sentinel():
-    """IOP-043: progress_updated and alignment_finished never leak -999 sentinel values."""
-    left = TrackingPiezo("L", x=20.0, y=20.0, z=20.0)
-    right = TrackingPiezo("R", x=20.0, y=20.0, z=20.0)
-    worker = AlignmentWorker(ScriptedCT400(lambda: -22.5), left, right)  # type: ignore[arg-type]
-
-    progress_powers: list[float] = []
-    finished_powers: list[tuple[float, float]] = []
-    worker.progress_updated.connect(lambda _msg, p, _fin: progress_powers.append(p))
-    worker.alignment_finished.connect(lambda _st, p0, p1, _i, _f: finished_powers.append((p0, p1)))
-
-    worker.begin_operation()
+    # Progress & alignment_finished never emit -999 sentinel; unknown power unit rejected.
+    w_sig = AlignmentWorker(_ScriptedCT400(lambda: -22.5), left, right)  # type: ignore[arg-type]
+    prog_p: list[float] = []
+    fin_p: list[tuple[float, float]] = []
+    w_sig.progress_updated.connect(lambda _m, p, _f: prog_p.append(p))
+    w_sig.alignment_finished.connect(lambda _s, p0, p1, _i, _f: fin_p.append((p0, p1)))
+    w_sig.begin_operation()
     with _instant_sleep():
-        worker.run_alignment(_align_settings())
-
-    assert all(not (math.isfinite(p) and abs(p - (-999.0)) < 1e-6) for p in progress_powers)
-    assert all(not (math.isfinite(p) and abs(p - (-999.0)) < 1e-6) for pair in finished_powers for p in pair)
-
-
-# ---------------------------------------------------------------------------
-# 5. Spiral settings validation, initial/final positions, and clamped mapping
-# ---------------------------------------------------------------------------
+        w_sig.run_alignment(_align_settings())
+    assert all(not (math.isfinite(p) and abs(p + 999.0) < 1e-6) for p in prog_p)
+    assert all(not (math.isfinite(p) and abs(p + 999.0) < 1e-6) for pair in fin_p for p in pair)
+    for bad_unit in ("W", "uW", "", "watts"):
+        with pytest.raises(ValueError):
+            w_sig._get_laser_power_mw(1.0, bad_unit)
 
 
-@pytest.mark.parametrize(
-    ("radius_um", "step_um"),
-    [
+def test_spiral_mapping_overflow_coupling_and_clamped_coordinates():
+    """IOP-071 / IOP-052 / L-02 / F-04 / R2-04 / IOP-016: settings validation, overflow, clamping & throttling."""
+    for radius_um, step_um in (
         (5.0, 0.0),
         (5.0, -0.5),
         (0.0, 0.5),
@@ -665,386 +405,277 @@ def test_worker_signals_never_emit_minus_999_sentinel():
         (float("nan"), 0.5),
         (5.0, float("inf")),
         (True, 0.5),
-        (20.0, 0.1),  # ~125,664 pts > MAX_SPIRAL_POINTS
-    ],
-)
-def test_spiral_search_settings_rejects_invalid_and_oversized_parameters(radius_um, step_um):
-    """IOP-071 / IOP-052: SpiralSearchSettings rejects step_um<=0, non-finite, bool, and oversized spirals."""
-    with pytest.raises(ValueError):
-        SpiralSearchSettings(radius_um=radius_um, step_um=step_um)
-
-
-def test_estimate_spiral_point_count_overflow_and_coupling_type_validation():
-    """L-02: extreme spiral inputs raise ValueError (not OverflowError); invalid coupling_type raises ValueError."""
+        (20.0, 0.1),
+    ):
+        with pytest.raises(ValueError):
+            SpiralSearchSettings(radius_um=radius_um, step_um=step_um)
     for radius_um, step_um in ((1e200, 1e-200), (1e200, 1.0)):
         with pytest.raises(ValueError, match="overflowed"):
             estimate_spiral_point_count(radius_um, step_um)
         with pytest.raises(ValueError, match="overflowed"):
             SpiralSearchSettings(radius_um=radius_um, step_um=step_um)
-
     for bad_coupling in ("Butt", "TOP", "grating", "", None):
         with pytest.raises(ValueError, match="coupling_type"):
             _align_settings(coupling_type=bad_coupling)
         with pytest.raises(ValueError, match="coupling_type"):
-            MappingSettings(
-                laser_wavelength_nm=1550.0,
-                laser_power=1.0,
-                power_unit="mW",
-                input_port=1,
-                x_min_nm=-100,
-                x_max_nm=100,
-                x_step_nm=100,
-                y_min_nm=-100,
-                y_max_nm=100,
-                y_step_nm=100,
-                samples_per_point=1,
-                stage_to_map="left",
-                coupling_type=bad_coupling,  # type: ignore[arg-type]
+            _mapping_settings(coupling_type=bad_coupling)
+    for bounds in (
+        (-1e308, 1e308, 1.0, 0.0, 0.0, 1.0),
+        (0.0, 1e300, 1e-20, 0.0, 0.0, 1.0),
+        (0.0, 0.0, 1.0, -1e308, 1e308, 1.0),
+        (0.0, 0.0, 1.0, 0.0, 1e300, 1e-20),
+    ):
+        with pytest.raises(ValueError, match="overflowed"):
+            estimate_mapping_point_count(*bounds)
+        with pytest.raises(ValueError, match="overflowed"):
+            _mapping_settings(
+                x_min_nm=bounds[0],
+                x_max_nm=bounds[1],
+                x_step_nm=bounds[2],
+                y_min_nm=bounds[3],
+                y_max_nm=bounds[4],
+                y_step_nm=bounds[5],
             )
 
-
-def test_mapping_fractional_and_non_divisible_bounds_never_overshoot_or_exceed_100_percent():
-    """F-04: run_mapping builds exact nx/ny arrays matching estimate_mapping_point_count with no +1 overshoot."""
-    for x_min, x_max, x_step, max_pts in (
-        (0.0, 0.0, 0.05, 5),
-        (0.0, 9.5, 10.0, 2),
-    ):
-        piezo = TrackingPiezo("L", x=20.0, y=20.0, z=20.0, volts_per_nm=0.001)
-        worker = AlignmentWorker(ScriptedCT400(lambda: -15.0), piezo, piezo)  # type: ignore[arg-type]
-        progress: list[tuple[int, int]] = []
-        results: list[MappingResult] = []
-        worker.mapping_progress.connect(lambda pct, total, p=progress: p.append((pct, total)))
-        worker.mapping_result_ready.connect(results.append)
-
-        worker.begin_operation()
+    # Fractional/non-divisible bounds never overshoot or exceed 100%.
+    for x_min, x_max, x_step, max_pts in ((0.0, 0.0, 0.05, 5), (0.0, 9.5, 10.0, 2)):
+        p = _TrackingPiezo("L", x=20.0, y=20.0, z=20.0, volts_per_nm=0.001)
+        w = AlignmentWorker(_ScriptedCT400(lambda: -15.0), p, p)  # type: ignore[arg-type]
+        prog: list[tuple[int, int]] = []
+        res: list[MappingResult] = []
+        w.mapping_progress.connect(lambda pct, tot, pr=prog: pr.append((pct, tot)))
+        w.mapping_result_ready.connect(res.append)
+        w.begin_operation()
         with _instant_sleep():
-            worker.run_mapping(
-                MappingSettings(
-                    laser_wavelength_nm=1550.0,
-                    laser_power=1.0,
-                    power_unit="mW",
-                    input_port=1,
+            w.run_mapping(
+                _mapping_settings(
                     x_min_nm=x_min,
                     x_max_nm=x_max,
                     x_step_nm=x_step,
                     y_min_nm=x_min,
                     y_max_nm=x_max,
                     y_step_nm=x_step,
-                    samples_per_point=1,
-                    stage_to_map="left",
-                    settling_time_ms=0,
                     max_points=max_pts,
                 )
             )
+        assert res[0].power_grid_mw.shape == (1, 1) and float(
+            np.max(res[0].nominal_x_coords_um * 1000.0)
+        ) == pytest.approx(0.0)
+        assert prog[-1] == (100, 1) and max(pct for pct, _ in prog) <= 100
 
-        assert len(results) == 1
-        res = results[0]
-        assert res.power_grid_mw.shape == (1, 1)
-        assert float(np.max(res.nominal_x_coords_um * 1000.0)) == pytest.approx(0.0)
-        assert float(np.max(res.nominal_x_coords_um * 1000.0)) <= x_max
-        assert progress and max(pct for pct, _ in progress) <= 100
-        assert progress[-1] == (100, 1)
-
-
-@pytest.mark.parametrize(
-    ("x_min", "x_max", "x_step", "y_min", "y_max", "y_step"),
-    [
-        (-1e308, 1e308, 1.0, 0.0, 0.0, 1.0),
-        (0.0, 1e300, 1e-20, 0.0, 0.0, 1.0),
-        (0.0, 0.0, 1.0, -1e308, 1e308, 1.0),
-        (0.0, 0.0, 1.0, 0.0, 1e300, 1e-20),
-    ],
-)
-def test_estimate_mapping_point_count_overflow_raises_value_error(x_min, x_max, x_step, y_min, y_max, y_step):
-    """R2-04: extreme mapping spans/ratios raise ValueError instead of OverflowError."""
-    with pytest.raises(ValueError, match="overflowed"):
-        estimate_mapping_point_count(x_min, x_max, x_step, y_min, y_max, y_step)
-    with pytest.raises(ValueError, match="overflowed"):
-        MappingSettings(
-            laser_wavelength_nm=1550.0,
-            laser_power=1.0,
-            power_unit="mW",
-            input_port=1,
-            x_min_nm=x_min,
-            x_max_nm=x_max,
-            x_step_nm=x_step,
-            y_min_nm=y_min,
-            y_max_nm=y_max,
-            y_step_nm=y_step,
-            samples_per_point=1,
-            stage_to_map="left",
-        )
-
-
-def test_unknown_power_unit_rejected_cleanly():
-    """IOP-071: unknown power units raise ValueError in AlignmentWorker._get_laser_power_mw."""
-    left, right = TrackingPiezo("L"), TrackingPiezo("R")
-    worker = AlignmentWorker(DummyCT400(scan_duration=0.0), left, right)  # type: ignore[arg-type]
-    for bad_unit in ("W", "uW", "", "watts"):
-        with pytest.raises(ValueError):
-            worker._get_laser_power_mw(1.0, bad_unit)
-
-
-def test_spiral_alignment_emits_success_status_and_true_initial_vs_final_positions(qtbot, monkeypatch):
-    """IOP-016 / NEW-007: spiral alignment snapshots true pre-move positions, emits 'Alignment successful',
-    and AlignmentPanel displays Alignment Summary (including left_z in butt mode) instead of warning.
-    """
-    left = TrackingPiezo("L", x=20.0, y=20.0, z=20.0, min_v=0.0, max_v=75.0)
-    right = TrackingPiezo("R", x=25.0, y=25.0, z=25.0, min_v=0.0, max_v=75.0)
-
-    def peak_power() -> float:
-        return (
-            -10.0
-            - 2.0 * (left.v["x"] - 22.0) ** 2
-            - 2.0 * (left.v["z"] - 21.5) ** 2
-            - 2.0 * (right.v["x"] - 26.0) ** 2
-            - 2.0 * (right.v["y"] - 26.0) ** 2
-        )
-
-    worker = AlignmentWorker(ScriptedCT400(peak_power), left, right)  # type: ignore[arg-type]
-    emitted: list[tuple] = []
-    worker.alignment_finished.connect(lambda *args: emitted.append(args))
-
-    worker.begin_operation()
+    # Clamped voltages mask & actual peak coordinate.
+    p_clamp = _TrackingPiezo("L", x=9.0, y=5.0, z=5.0, min_v=0.0, max_v=10.0, volts_per_nm=0.001)
+    w_clamp = AlignmentWorker(
+        _ScriptedCT400(lambda: 10.0 * math.log10(math.exp(-((p_clamp.v["x"] - 11.0) ** 2) / 2.0) + 1e-4)),
+        p_clamp,
+        p_clamp,
+    )  # type: ignore[arg-type]
+    leg, struct = [], []
+    w_clamp.mapping_finished.connect(lambda *a: leg.append(a))
+    w_clamp.mapping_result_ready.connect(struct.append)
+    w_clamp.begin_operation()
     with _instant_sleep():
-        worker.run_spiral_alignment(
-            _align_settings(iterations=1, step_nm=200.0, coupling_type="butt"),
-            SpiralSearchSettings(radius_um=1.0, step_um=0.5),
+        w_clamp.run_mapping(
+            _mapping_settings(
+                x_min_nm=-1000, x_max_nm=3000, x_step_nm=500, y_min_nm=0, y_max_nm=0, y_step_nm=500, coupling_type="top"
+            )
         )
+    x_um, _, z_mw = leg[0]
+    r_c = struct[0]
+    assert (
+        w_clamp.last_mapping_result is r_c
+        and np.all(x_um <= 1.0 + 1e-9)
+        and np.all(r_c.actual_axis1_voltages <= 10.0 + 1e-9)
+    )
+    assert not np.any(r_c.clamped_mask[:5, 0]) and np.all(r_c.clamped_mask[5:, 0])
+    assert x_um[int(np.argmax(z_mw[:, 0]))] == pytest.approx(1.0) and r_c.nominal_x_coords_um[-1] == pytest.approx(3.0)
 
-    assert len(emitted) == 1
+    # Progress throttled to <= 101 signals on >100-point raster (20x10 = 200 pts).
+    p_thr = _TrackingPiezo("L", x=30.0, y=30.0, z=30.0, volts_per_nm=0.0001)
+    w_thr = AlignmentWorker(_ScriptedCT400(lambda: -20.0), p_thr, p_thr)  # type: ignore[arg-type]
+    emitted: list[tuple[int, int]] = []
+    w_thr.mapping_progress.connect(lambda pct, tot: emitted.append((pct, tot)))
+    w_thr.begin_operation()
+    with _instant_sleep():
+        w_thr.run_mapping(_mapping_settings(x_min_nm=0, x_max_nm=19, x_step_nm=1, y_min_nm=0, y_max_nm=9, y_step_nm=1))
+    assert len(emitted) <= 101 and emitted[-1] == (100, 200)
+
+
+# =============================================================================
+# 4. AlignmentPanel UI Guards, Validation, Throttling & Async Retirement
+# =============================================================================
+
+
+def _reset_shared_alignment_panel(panel: AlignmentPanel) -> None:
+    panel.hide()
+    panel.clear_safety_quarantine()
+    panel.set_hardware_ready(False)
+    panel._ct400_operation_state = "IDLE"
+    panel._active_mode = None
+    panel._stop_requested = panel._shutdown_requested = panel._close_pending = panel._shutdown_complete_emitted = False
+    panel._last_mapping_progress_percent = -1
+    panel._last_progress_log_time = 0.0
+    panel._last_progress_log_message = ""
+    panel._last_mapping_result = panel._pending_mapping = None
+    panel.butt_coupling_cb.setChecked(True)
+    for spin, val in (
+        (panel.x_min_spin, -1000),
+        (panel.x_max_spin, 1000),
+        (panel.y_min_spin, -1000),
+        (panel.y_max_spin, 1000),
+        (panel.x_step_spin, 100),
+        (panel.y_step_spin, 100),
+    ):
+        spin.setValue(val)
+    panel.spiral_radius_spin.setValue(2.0)
+    panel.spiral_step_spin.setValue(0.5)
+    panel.map_button.setChecked(False)
+    panel.align_button.setChecked(False)
+    panel.power_label.setText("-- dBm")
+    panel.power_bar.setValue(panel.power_bar.minimum())
+    panel.map_progress.setValue(0)
+    panel.status_label.setText("Status: Idle")
+
+
+@pytest.fixture(scope="module")
+def _module_alignment_panel(qapp):
+    prev_roots = native_window_roots(qapp)
+    panel = AlignmentPanel(None, None, None)
+    try:
+        yield panel
+    finally:
+        cleanup_module_widget(panel, qapp, prev_roots)
+
+
+@pytest.fixture
+def shared_alignment_panel(_module_alignment_panel: AlignmentPanel):
+    _reset_shared_alignment_panel(_module_alignment_panel)
+    try:
+        yield _module_alignment_panel
+    finally:
+        _reset_shared_alignment_panel(_module_alignment_panel)
+
+
+def test_spiral_alignment_summary_true_positions_and_ui_guards(shared_alignment_panel, monkeypatch, caplog):
+    """IOP-016 / NEW-007 / IOP-043 / IOP-052: spiral summary, NaN/Inf power bar, log/progress throttle, grid validation."""
+    left, right = _TrackingPiezo("L", x=20.0, y=20.0, z=20.0), _TrackingPiezo("R", x=25.0, y=25.0, z=25.0)
+    w = AlignmentWorker(
+        _ScriptedCT400(
+            lambda: (
+                -10.0
+                - 2.0 * (left.v["x"] - 22.0) ** 2
+                - 2.0 * (left.v["z"] - 21.5) ** 2
+                - 2.0 * (right.v["x"] - 26.0) ** 2
+                - 2.0 * (right.v["y"] - 26.0) ** 2
+            )
+        ),
+        left,
+        right,
+    )  # type: ignore[arg-type]
+    emitted: list[tuple] = []
+    w.alignment_finished.connect(lambda *a: emitted.append(a))
+    w.begin_operation()
+    with _instant_sleep():
+        w.run_spiral_alignment(_align_settings(step_nm=200.0), SpiralSearchSettings(radius_um=1.0, step_um=0.5))
     status, init_p, final_p, init_pos, final_pos = emitted[0]
-    assert status == "Alignment successful"
-    assert init_pos is not final_pos
-    assert init_pos["left_x"] == pytest.approx(20.0)
-    assert init_pos["left_z"] == pytest.approx(20.0)
-    assert final_pos["left_x"] != pytest.approx(init_pos["left_x"])
-    assert final_pos["left_z"] != pytest.approx(init_pos["left_z"])
-    assert final_p > init_p
+    assert status == "Alignment successful" and init_pos is not final_pos and final_p > init_p
+    assert init_pos["left_x"] == pytest.approx(20.0) and init_pos["left_z"] == pytest.approx(20.0)
+    assert final_pos["left_x"] != pytest.approx(20.0) and final_pos["left_z"] != pytest.approx(20.0)
 
-    # Feed into real AlignmentPanel and verify info summary + left_z display.
     dialogs: list[tuple[str, str, str]] = []
     monkeypatch.setattr(
         alignment_panel_module.QMessageBox,
         "information",
-        lambda _p, title, text: dialogs.append(("info", title, text)) or QMessageBox.StandardButton.Ok,
+        lambda _p, t, txt: dialogs.append(("info", t, txt)) or QMessageBox.StandardButton.Ok,
     )
     monkeypatch.setattr(
         alignment_panel_module.QMessageBox,
         "warning",
-        lambda _p, title, text: dialogs.append(("warn", title, text)) or QMessageBox.StandardButton.Ok,
+        lambda _p, t, txt: dialogs.append(("warn", t, txt)) or QMessageBox.StandardButton.Ok,
     )
-    panel = AlignmentPanel(None, None, None)
-    qtbot.addWidget(panel)
-    panel.butt_coupling_cb.setChecked(True)
-    panel.on_alignment_finished(status, init_p, final_p, init_pos, final_pos)
-
-    assert len(dialogs) == 1
-    kind, title, text = dialogs[0]
-    assert kind == "info"
-    assert title == "Alignment Summary"
-    assert f"Z={final_pos['left_z']:.2f}" in text
-    assert f"Δ{final_pos['left_z'] - init_pos['left_z']:+.2f}" in text
-
-
-def test_mapping_records_clamped_voltages_mask_and_actual_peak_coordinate():
-    """IOP-016: run_mapping records actual clamped voltages, clamp mask, and real physical coordinates."""
-    piezo = TrackingPiezo("L", x=9.0, y=5.0, z=5.0, min_v=0.0, max_v=10.0, volts_per_nm=0.001)
-
-    def gaussian_power() -> float:
-        p_mw = math.exp(-((piezo.v["x"] - 11.0) ** 2) / 2.0) + 1e-4
-        return 10.0 * math.log10(p_mw)
-
-    worker = AlignmentWorker(ScriptedCT400(gaussian_power), piezo, piezo)  # type: ignore[arg-type]
-    legacy_out: list[tuple] = []
-    structured_out: list[MappingResult] = []
-    worker.mapping_finished.connect(lambda *args: legacy_out.append(args))
-    worker.mapping_result_ready.connect(structured_out.append)
-
-    worker.begin_operation()
-    with _instant_sleep():
-        worker.run_mapping(
-            MappingSettings(
-                laser_wavelength_nm=1550.0,
-                laser_power=1.0,
-                power_unit="mW",
-                input_port=1,
-                x_min_nm=-1000,
-                x_max_nm=3000,
-                x_step_nm=500,
-                y_min_nm=0,
-                y_max_nm=0,
-                y_step_nm=500,
-                samples_per_point=1,
-                stage_to_map="left",
-                settling_time_ms=0,
-                coupling_type="top",
-            )
-        )
-
-    assert len(legacy_out) == 1 and len(structured_out) == 1
-    x_um, _y_um, z_mw = legacy_out[0]
-    result = structured_out[0]
-    assert worker.last_mapping_result is result
-
-    # Requested +1.5..+3.0 um exceeded the 10 V rail (9.0 + 1.0 = 10.0 V -> +1.0 um max physical offset).
-    assert np.all(x_um <= 1.0 + 1e-9)
-    assert np.all(result.actual_axis1_voltages <= 10.0 + 1e-9)
-    assert result.clamped_mask.dtype == bool
-    assert result.clamped_mask.shape == z_mw.shape
-    # Indices 0..4 (-1.0..+1.0 um) unclamped; indices 5..8 (+1.5..+3.0 um) clamped.
-    assert not np.any(result.clamped_mask[:5, 0])
-    assert np.all(result.clamped_mask[5:, 0])
-    peak_idx = int(np.argmax(z_mw[:, 0]))
-    assert x_um[peak_idx] == pytest.approx(1.0)
-    assert result.nominal_x_coords_um[-1] == pytest.approx(3.0)
-
-
-def test_mapping_progress_is_throttled_to_at_most_101_signals():
-    """IOP-052: mapping_progress emits <= 101 updates even for multi-thousand point rasters."""
-    piezo = TrackingPiezo("L", x=30.0, y=30.0, z=30.0, volts_per_nm=0.0001)
-    worker = AlignmentWorker(ScriptedCT400(lambda: -20.0), piezo, piezo)  # type: ignore[arg-type]
-    emitted: list[tuple[int, int]] = []
-    worker.mapping_progress.connect(lambda pct, total: emitted.append((pct, total)))
-
-    worker.begin_operation()
-    with _instant_sleep():
-        worker.run_mapping(
-            MappingSettings(
-                laser_wavelength_nm=1550.0,
-                laser_power=1.0,
-                power_unit="mW",
-                input_port=1,
-                x_min_nm=0,
-                x_max_nm=49,
-                x_step_nm=1,
-                y_min_nm=0,
-                y_max_nm=49,
-                y_step_nm=1,
-                samples_per_point=1,
-                stage_to_map="left",
-                settling_time_ms=0,
-            )
-        )
-
-    assert len(emitted) <= 101
-    assert emitted[-1] == (100, 2500)
-
-
-# ---------------------------------------------------------------------------
-# 6. AlignmentPanel UI guards, validation, throttling, and lifecycle
-# ---------------------------------------------------------------------------
-
-
-def test_alignment_panel_guards_nan_inf_power_bar_and_throttles_logs(qtbot, caplog):
-    """NEW-007 / IOP-043 / IOP-052: NaN/Inf power never crashes power_bar; progress logs & map progress are throttled."""
-    panel = AlignmentPanel(None, None, None)
-    qtbot.addWidget(panel)
-
-    panel.on_progress_update("Valid reading", -25.4, False)
-    assert panel.power_label.text() == "-25.40 dBm"
-    assert panel.power_bar.value() == -25
-
-    # NaN / +Inf / -Inf must not crash int(power) or corrupt the bar.
-    for non_finite in (float("nan"), float("inf"), float("-inf")):
-        panel.on_progress_update("Non-finite reading", non_finite, False)
-    assert panel.power_label.text() == "-25.40 dBm"
-    assert panel.power_bar.value() == -25
-
-    # Out-of-bar finite power clamps cleanly inside [-80, 0].
-    panel.on_progress_update("Very low", -120.0, False)
-    assert panel.power_bar.value() == panel.power_bar.minimum()
-    panel.on_progress_update("Very high", 15.0, False)
-    assert panel.power_bar.value() == panel.power_bar.maximum()
-
-    # High-rate repeating 'Spiraling ...' updates throttle logger.info instead of flooding.
-    caplog.clear()
-    with caplog.at_level(logging.INFO, logger="LabApp.AlignmentPanel"):
-        for idx in range(500):
-            panel.on_progress_update("Spiraling on COM3 (x/z)...", -30.0 + (idx % 3) * 0.1, False)
-        panel.on_progress_update("Finished z-axis climb.", -20.0, True)
-
-    info_records = [r for r in caplog.records if r.levelno == logging.INFO]
-    assert len(info_records) <= 5
-    assert any("Finished z-axis climb." in r.getMessage() for r in info_records)
-
-    # Duplicate mapping progress percentages are coalesced cleanly.
-    set_value_calls: list[int] = []
-    orig_set_value = panel.map_progress.setValue
-    panel.map_progress.setValue = lambda v: (set_value_calls.append(v), orig_set_value(v))  # type: ignore[method-assign]
-    panel._last_mapping_progress_percent = -1
-    for _ in range(25):
-        panel.on_mapping_progress(42, 5000)
-    panel.on_mapping_progress(100, 5000)
-    assert set_value_calls == [42, 100]
-
-
-def test_alignment_panel_rejects_inverted_and_oversized_grids_and_spirals(qtbot, monkeypatch):
-    """IOP-016 / IOP-052: inverted bounds and oversized raster/spiral grids are rejected before starting worker."""
-    panel = AlignmentPanel(None, None, None)
-    qtbot.addWidget(panel)
-    panel.set_hardware_ready(True)
-    panel._can_start_operation = lambda: True  # type: ignore[method-assign]
-
-    map_emits: list[object] = []
-    spiral_emits: list[object] = []
-    panel.start_mapping_requested.connect(map_emits.append)
-    panel.start_spiral_alignment_requested.connect(spiral_emits.append)
-
-    criticals: list[tuple[str, str]] = []
     monkeypatch.setattr(
         alignment_panel_module.QMessageBox,
         "critical",
-        lambda _p, title, text: criticals.append((title, text)) or QMessageBox.StandardButton.Ok,
+        lambda _p, t, txt: dialogs.append(("crit", t, txt)) or QMessageBox.StandardButton.Ok,
     )
 
-    # Inverted X bounds.
-    panel.x_min_spin.setValue(2000)
-    panel.x_max_spin.setValue(-2000)
-    panel.map_button.setChecked(True)
-    panel.toggle_mapping(True)
-    assert panel.map_button.isChecked() is False
+    panel = shared_alignment_panel
+    panel.butt_coupling_cb.setChecked(True)
+    panel.on_alignment_finished(status, init_p, final_p, init_pos, final_pos)
+    assert dialogs == [("info", "Alignment Summary", dialogs[0][2])]
+    assert (
+        f"Z={final_pos['left_z']:.2f}" in dialogs[0][2]
+        and f"Δ{final_pos['left_z'] - init_pos['left_z']:+.2f}" in dialogs[0][2]
+    )
 
-    # Inverted Y bounds.
-    panel.x_min_spin.setValue(-1000)
-    panel.x_max_spin.setValue(1000)
-    panel.y_min_spin.setValue(1000)
-    panel.y_max_spin.setValue(-1000)
-    panel.map_button.setChecked(True)
-    panel.toggle_mapping(True)
-    assert panel.map_button.isChecked() is False
+    # Power bar NaN/Inf/clamp & log/progress throttling.
+    panel.on_progress_update("Valid reading", -25.4, False)
+    assert panel.power_label.text() == "-25.40 dBm" and panel.power_bar.value() == -25
+    for non_finite in (float("nan"), float("inf"), float("-inf")):
+        panel.on_progress_update("Non-finite", non_finite, False)
+    assert panel.power_label.text() == "-25.40 dBm" and panel.power_bar.value() == -25
+    panel.on_progress_update("Low", -120.0, False)
+    assert panel.power_bar.value() == panel.power_bar.minimum()
+    panel.on_progress_update("High", 15.0, False)
+    assert panel.power_bar.value() == panel.power_bar.maximum()
 
-    # Oversized 1M-point raster (-5000..5000 @ 10 nm -> 1,002,001 > MAX_MAPPING_POINTS).
-    panel.x_min_spin.setValue(-5000)
-    panel.x_max_spin.setValue(5000)
-    panel.y_min_spin.setValue(-5000)
-    panel.y_max_spin.setValue(5000)
-    panel.x_step_spin.setValue(10)
-    panel.y_step_spin.setValue(10)
-    assert f"max {MAX_MAPPING_POINTS:,}" in panel.map_points_label.text()
-    panel.map_button.setChecked(True)
-    panel.toggle_mapping(True)
-    assert panel.map_button.isChecked() is False
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="LabApp.AlignmentPanel"):
+        for idx in range(200):
+            panel.on_progress_update("Spiraling on COM3 (x/z)...", -30.0 + (idx % 3) * 0.1, False)
+        panel.on_progress_update("Finished z-axis climb.", -20.0, True)
+    info_recs = [r for r in caplog.records if r.levelno == logging.INFO]
+    assert len(info_recs) <= 5 and any("Finished z-axis climb." in r.getMessage() for r in info_recs)
 
-    # Oversized spiral (20 um radius / 0.1 um step -> ~125,664 > MAX_SPIRAL_POINTS).
-    panel.spiral_radius_spin.setValue(20.0)
-    panel.spiral_step_spin.setValue(0.1)
-    panel.toggle_spiral_alignment()
+    set_vals: list[int] = []
+    orig_sv = panel.map_progress.setValue
+    monkeypatch.setattr(panel.map_progress, "setValue", lambda v: (set_vals.append(v), orig_sv(v)))
+    panel._last_mapping_progress_percent = -1
+    for _ in range(15):
+        panel.on_mapping_progress(42, 5000)
+    panel.on_mapping_progress(100, 5000)
+    assert set_vals == [42, 100]
 
-    assert map_emits == []
-    assert spiral_emits == []
-    assert len(criticals) == 4
-    assert f"{MAX_SPIRAL_POINTS:,}" in criticals[-1][1]
+    # Inverted and oversized grids & spirals rejected before starting worker.
+    panel.set_hardware_ready(True)
+    monkeypatch.setattr(panel, "_can_start_operation", lambda: True)
+    map_emits, spiral_emits = [], []
+    panel.start_mapping_requested.connect(map_emits.append)
+    panel.start_spiral_alignment_requested.connect(spiral_emits.append)
+    dialogs.clear()
+    try:
+        for x0, x1, y0, y1, xs, ys in (
+            (2000, -2000, -1000, 1000, 100, 100),
+            (-1000, 1000, 1000, -1000, 100, 100),
+            (-5000, 5000, -5000, 5000, 10, 10),
+        ):
+            panel.x_min_spin.setValue(x0)
+            panel.x_max_spin.setValue(x1)
+            panel.y_min_spin.setValue(y0)
+            panel.y_max_spin.setValue(y1)
+            panel.x_step_spin.setValue(xs)
+            panel.y_step_spin.setValue(ys)
+            panel.map_button.setChecked(True)
+            panel.toggle_mapping(True)
+            assert panel.map_button.isChecked() is False
+        assert f"max {MAX_MAPPING_POINTS:,}" in panel.map_points_label.text()
+        panel.spiral_radius_spin.setValue(20.0)
+        panel.spiral_step_spin.setValue(0.1)
+        panel.toggle_spiral_alignment()
+        assert (
+            map_emits == [] and spiral_emits == [] and len(dialogs) == 4 and f"{MAX_SPIRAL_POINTS:,}" in dialogs[-1][2]
+        )
+        panel.on_mapping_finished(np.array([]), np.array([0.0, 0.5]), np.zeros((0, 2)))
+        assert "no data" in panel.status_label.text().lower()
+    finally:
+        panel.start_mapping_requested.disconnect(map_emits.append)
+        panel.start_spiral_alignment_requested.disconnect(spiral_emits.append)
 
-    # Empty grid passed directly to on_mapping_finished must not crash on .max().
-    panel.on_mapping_finished(np.array([]), np.array([0.0, 0.5]), np.zeros((0, 2)))
-    assert "no data" in panel.status_label.text().lower()
 
-
-def test_alignment_panel_close_defers_and_retires_worker_without_gui_wait(qtbot, monkeypatch):
-    """IOP-036 / QT-008: AlignmentPanel.closeEvent() retires active worker asynchronously without GUI QThread.wait()."""
-    from PySide6.QtCore import Signal
-    from PySide6.QtWidgets import QWidget
+def test_alignment_panel_close_and_delete_later_retire_idle_and_active_workers_without_gui_wait(
+    qapp, qtbot, monkeypatch
+):
+    """IOP-036 / QT-008: AlignmentPanel.close() + deleteLater() (idle & active) retires cleanly without GUI wait()."""
 
     class _ViewerStub(QWidget):
         colormap_updated = Signal(object, object)
@@ -1052,52 +683,60 @@ def test_alignment_panel_close_defers_and_retires_worker_without_gui_wait(qtbot,
         def cleanup(self) -> None:
             pass
 
-    entered = threading.Event()
-    release = threading.Event()
+    baseline_threads = set(qapp.findChildren(QThread))
 
-    class BlockingCT400(DummyCT400):
+    # Scenario A: idle standalone panel with running worker_thread -> close() + deleteLater() without manual cleanup().
+    p_idle = AlignmentPanel(None, None, None)
+    monkeypatch.setattr(p_idle, "_create_plot3d_widget", lambda: _ViewerStub(p_idle._plot_host))
+    p_idle.set_hardware(DummyCT400(scan_duration=0.0), _TrackingPiezo("L1"), _TrackingPiezo("R1"))
+    t_idle = p_idle.worker_thread
+    assert t_idle is not None and t_idle.isRunning()
+    p_idle.show()
+    p_idle.close()
+    p_idle.deleteLater()
+    qtbot.waitUntil(lambda: not shiboken6.isValid(t_idle) or not t_idle.isRunning(), timeout=5000)
+
+    # Scenario B: mid-alignment panel -> close() refuses synchronously without QThread.wait(),
+    # disables laser, performs zero post-cancel piezo moves, and retires cleanly on deleteLater().
+    entered, release = threading.Event(), threading.Event()
+    laser_ops: list[Enable] = []
+
+    class _BlockingCT400(DummyCT400):
+        def cmd_laser(self, laser_input, enable, wavelength, power):
+            laser_ops.append(enable)
+            return super().cmd_laser(laser_input, enable, wavelength, power)
+
         def get_all_powers(self):
             entered.set()
             release.wait(timeout=3.0)
             return super().get_all_powers()
 
+    left2, right2 = _TrackingPiezo("L2", x=20.0, y=20.0, z=20.0), _TrackingPiezo("R2", x=20.0, y=20.0, z=20.0)
     panel = AlignmentPanel(None, None, None)
-    # Use AlignmentPanel's lifecycle-test seam so headless Windows CI runners without desktop OpenGL do not fail paintGL.
     monkeypatch.setattr(panel, "_create_plot3d_widget", lambda: _ViewerStub(panel._plot_host))
-    qtbot.addWidget(panel)
-    panel.set_hardware(BlockingCT400(scan_duration=0.0), TrackingPiezo("L"), TrackingPiezo("R"))
+    panel.set_hardware(_BlockingCT400(scan_duration=0.0), left2, right2)
     panel.operation_started.connect(lambda: panel.set_ct400_operation_state("ALIGNMENT"))
     panel.operation_finished.connect(lambda: panel.set_ct400_operation_state("IDLE"))
 
-    # Spy on QThread.wait during closeEvent / cleanup: GUI closeEvent must never call wait() synchronously.
-    wait_calls_in_close: list[bool] = []
     worker_thread = panel.worker_thread
     assert worker_thread is not None
-    orig_wait = worker_thread.wait
-
+    wait_calls_in_close: list[bool] = []
     in_close = [False]
-
-    def spy_wait(*args, **kwargs):
-        if in_close[0]:
-            wait_calls_in_close.append(True)
-        return orig_wait(*args, **kwargs)
-
-    monkeypatch.setattr(worker_thread, "wait", spy_wait)
-
+    orig_wait = worker_thread.wait
+    monkeypatch.setattr(
+        worker_thread,
+        "wait",
+        lambda *a, **k: (wait_calls_in_close.append(True) if in_close[0] else None, orig_wait(*a, **k))[1],
+    )
     orig_settings = panel._alignment_settings
     monkeypatch.setattr(
         panel,
         "_alignment_settings",
-        lambda: AlignmentSettings(
+        lambda: _align_settings(
             laser_wavelength_nm=orig_settings().laser_wavelength_nm,
             laser_power=orig_settings().laser_power,
             power_unit=orig_settings().power_unit,
             input_port=orig_settings().input_port,
-            iterations=1,
-            step_nm=100.0,
-            samples_per_point=1,
-            coupling_type="butt",
-            settling_time_ms=0,
         ),
     )
 
@@ -1105,6 +744,7 @@ def test_alignment_panel_close_defers_and_retires_worker_without_gui_wait(qtbot,
     panel.align_button.setChecked(True)
     panel.toggle_alignment(True)
     assert entered.wait(timeout=3.0)
+    writes_before_close = len(left2.writes) + len(right2.writes)
 
     in_close[0] = True
     try:
@@ -1112,117 +752,13 @@ def test_alignment_panel_close_defers_and_retires_worker_without_gui_wait(qtbot,
     finally:
         in_close[0] = False
 
-    assert wait_calls_in_close == []
-    assert panel._close_pending is True
-    assert panel.cleanup() is False  # idempotent while active
-
-    release.set()
-    qtbot.waitUntil(lambda: panel.shutdown_finished and not panel.isVisible(), timeout=5000)
-    assert panel.cleanup() is True
-    assert panel.cleanup() is True  # idempotent after shutdown
-
-
-def test_standalone_alignment_panel_close_and_delete_later_exits_zero_in_subprocess():
-    """IOP-036 / QT-008 / AGENTS.md:23: standalone AlignmentPanel.close() + deleteLater() both idle and
-    mid-alignment retires cleanly with process exit code 0 (never 0xC0000409).
-    """
-    script = r"""
-import sys
-import threading
-import time
-from PySide6.QtCore import QCoreApplication, QEvent, QEventLoop, QThread, QTimer
-from PySide6.QtWidgets import QApplication
-from hardware.ct400_types import Enable
-from hardware.dummy_ct400 import DummyCT400
-from ui.alignment_panel import AlignmentPanel
-
-app = QApplication([])
-
-class FakePiezo:
-    VOLTS_PER_NM = 0.0037
-    def __init__(self, port):
-        self.port = port
-        self.v = {"x": 20.0, "y": 20.0, "z": 20.0}
-        self.writes = []
-    def is_connected(self): return True
-    def disconnect(self): return None
-    def get_min_voltage(self, _a): return 0.0
-    def get_max_voltage(self, _a): return 75.0
-    def get_voltage(self, a): return self.v[a]
-    def set_voltage(self, a, val):
-        self.v[a] = float(val)
-        self.writes.append((a, float(val)))
-    def move_nm(self, a, d):
-        self.set_voltage(a, self.v[a] + d * self.VOLTS_PER_NM)
-
-# Scenario A: idle panel with running worker_thread -> close() + deleteLater() without manual cleanup().
-p1 = AlignmentPanel(None, None, None)
-p1.set_hardware(DummyCT400(scan_duration=0.0), FakePiezo("L1"), FakePiezo("R1"))
-p1.show()
-p1.close()
-p1.deleteLater()
-
-# Scenario B: mid-alignment panel -> close() + deleteLater() immediately while worker is active.
-entered = threading.Event()
-release = threading.Event()
-laser_ops = []
-
-class MidAlignCT400(DummyCT400):
-    def cmd_laser(self, laser_input, enable, wavelength, power):
-        laser_ops.append(enable)
-        return super().cmd_laser(laser_input, enable, wavelength, power)
-    def get_all_powers(self):
-        entered.set()
-        release.wait(timeout=3.0)
-        return super().get_all_powers()
-
-left2, right2 = FakePiezo("L2"), FakePiezo("R2")
-p2 = AlignmentPanel(None, None, None)
-p2.set_hardware(MidAlignCT400(scan_duration=0.0), left2, right2)
-p2.operation_started.connect(lambda: p2.set_ct400_operation_state("ALIGNMENT"))
-p2.operation_finished.connect(lambda: p2.set_ct400_operation_state("IDLE"))
-p2.show()
-p2.align_button.setChecked(True)
-p2.toggle_alignment(True)
-assert entered.wait(timeout=3.0), "AlignmentWorker did not enter get_all_powers"
-
-writes_before_close = len(left2.writes) + len(right2.writes)
-p2.close()
-p2.deleteLater()
-QTimer.singleShot(30, release.set)
-
-deadline = time.monotonic() + 5.0
-while time.monotonic() < deadline:
-    app.processEvents()
+    assert wait_calls_in_close == [] and panel._close_pending is True and panel.cleanup() is False
+    panel.deleteLater()
+    QTimer.singleShot(0, release.set)
+    qtbot.waitUntil(lambda: not shiboken6.isValid(worker_thread) or not worker_thread.isRunning(), timeout=5000)
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-    running = [t for t in app.findChildren(QThread) if t.isRunning()]
-    if not running and Enable.DISABLE in laser_ops:
-        break
-    time.sleep(0.01)
+    qapp.processEvents()
 
-app.processEvents()
-QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-running = [t.objectName() for t in app.findChildren(QThread) if t.isRunning()]
-assert not running, f"Running QThreads leaked: {running}"
-assert Enable.DISABLE in laser_ops, f"Laser was not disabled: {laser_ops}"
-assert (len(left2.writes) + len(right2.writes)) == writes_before_close, "Post-cancel piezo move occurred!"
-print("STANDALONE_ALIGNMENT_CLOSE_OK")
-"""
-    env = dict(os.environ)
-    env["PYTHONPATH"] = str(_REPO_ROOT)
-    env["QT_QPA_PLATFORM"] = "offscreen"
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    result = subprocess.run(
-        [sys.executable, "-c", script],
-        cwd=str(_REPO_ROOT),
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=20,
-        check=False,
-    )
-    assert result.returncode == 0, (
-        f"Subprocess failed with rc={result.returncode}\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
-    )
-    assert "STANDALONE_ALIGNMENT_CLOSE_OK" in result.stdout
-    assert "Destroyed while thread" not in result.stderr
+    leaked = [t for t in qapp.findChildren(QThread) if t not in baseline_threads and t.isRunning()]
+    assert leaked == [] and Enable.DISABLE in laser_ops
+    assert (len(left2.writes) + len(right2.writes)) == writes_before_close

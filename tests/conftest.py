@@ -84,7 +84,8 @@ def _classify_module_tier(path: Path) -> int:
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     """Run all zero-Qt pure-Python tests before initializing QApplication, preserving intra-file order."""
-    del config
+    if config.option.collectonly:
+        return
 
     def sort_key(item: pytest.Item) -> int:
         path = Path(str(item.path))
@@ -220,8 +221,11 @@ def _finalize_qt_session(app: Any) -> None:
 
 
 @pytest.fixture(scope="session", autouse=True)
-def qt_settings_session_isolation(tmp_path_factory: pytest.TempPathFactory):
+def qt_settings_session_isolation(tmp_path_factory: pytest.TempPathFactory, request: pytest.FixtureRequest):
     """Redirect default QSettings to a session INI directory before test #1 without booting QApplication."""
+    if not request.config.pluginmanager.hasplugin("qt"):
+        yield None
+        return
     from PySide6.QtCore import QCoreApplication, QSettings
 
     settings_dir = tmp_path_factory.mktemp("qt-settings")
@@ -275,8 +279,8 @@ def qtbot(qapp: Any, request: pytest.FixtureRequest):
     bot.owned_widgets.clear()
 
 
-def _clear_dirty_session_qsettings(settings_dir: Path) -> None:
-    if next(settings_dir.iterdir(), None) is None:
+def _clear_dirty_session_qsettings(settings_dir: Path | None) -> None:
+    if settings_dir is None or next(settings_dir.iterdir(), None) is None:
         return
     from PySide6.QtCore import QSettings
 
@@ -315,7 +319,7 @@ def _make_qtbot(request: pytest.FixtureRequest):
 
 @pytest.fixture(autouse=True)
 def qt_test_scope(
-    qt_settings_session_isolation: Path,
+    qt_settings_session_isolation: Path | None,
     monkeypatch: pytest.MonkeyPatch,
     request: pytest.FixtureRequest,
 ):
@@ -391,5 +395,5 @@ def pytest_runtest_teardown(item: pytest.Item):
                     close_native_widget(widget, bot)
                 if shiboken6.isValid(widget):
                     widget.deleteLater()
-        _drain_qt(app)
+            _drain_qt(app)
     yield
