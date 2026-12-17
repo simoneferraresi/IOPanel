@@ -274,7 +274,7 @@ def test_shutdown_waits_for_completed_future_native_release_and_runs_quit_off_gu
     assert ready_mgr.engine is None and ready_mgr.state is MatlabEngineState.SHUT_DOWN
 
 
-@pytest.mark.parametrize("cancelled,error", [(True, False), (False, False), (False, True)])
+@pytest.mark.parametrize(("cancelled", "error"), [(True, False), (False, False), (False, True)])
 def test_pending_startup_has_owned_late_result_and_explicit_completion(qtbot, caplog, cancelled, error):
     caplog.set_level(logging.INFO, logger="LabApp.matlab_engine")
     entered, release = make_gate()

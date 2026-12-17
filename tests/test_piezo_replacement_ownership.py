@@ -779,8 +779,5 @@ def test_stable_binding_worker_usb_recheck_and_passive_config_dialog(qtbot, monk
     dialog.verified.setChecked(True)
     assert dialog.copy_button.isEnabled()
     dialog.copy_button.click()
-    assert (
-        "piezo_left_usb_serial = ONE" in QApplication.clipboard().text()
-        and "piezo_right_usb_serial = " in QApplication.clipboard().text()
-    )
+    assert "piezo_left_usb_serial = ONE" in clip_state["text"] and "piezo_right_usb_serial = " in clip_state["text"]
     dialog.close()

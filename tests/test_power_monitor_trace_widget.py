@@ -10,7 +10,6 @@ import numpy as np
 import pytest
 from PySide6.QtCore import QCoreApplication, QTimer
 from PySide6.QtWidgets import QDialog, QMessageBox, QToolButton
-from scipy.io import loadmat
 
 import logic.power_monitor_export_worker as export_worker_module
 from hardware.ct400_types import Detector
@@ -379,6 +378,8 @@ def test_save_writes_only_selected_csv_or_mat(qtbot, shared_trace, tmp_path, mon
         assert "# DetectorUnit: dBm" in csv_text and "# RequestedPollInterval_ms:" in csv_text
         assert "Elapsed_time_[s], Pout_[dBm]" in csv_text
     if mat:
+        from scipy.io import loadmat
+
         mat_data = loadmat(tmp_path / "saved.mat", simplify_cells=True)
         assert mat_data["comment"] == "note" and mat_data["pout_unit"] == "dBm"
 
@@ -441,6 +442,8 @@ def test_power_monitor_staged_export_preserves_format_and_cleans_files(tmp_path)
     assert samples.shape == (3, 6) and np.isnan(samples[1, 4])
     _EQ(samples[:, 0], [0.1, 0.23, 0.44])
     _EQ(samples[:, 2], [1.0, 2.0, 4.0])
+    from scipy.io import loadmat
+
     mat_data = loadmat(tmp_path / "saved.mat", simplify_cells=True)
     assert mat_data["comment"] == "line one\nline two" and mat_data["active_detector_count"] == 2
     _EQ(mat_data["active_detector_ids"], [3, 1])

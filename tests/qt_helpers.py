@@ -1,4 +1,14 @@
-"""Shared Qt test fixtures, MainWindow builders, lightweight stubs, and hardware/future doubles."""
+"""Shared Qt test fixtures, MainWindow builders, lightweight stubs, and hardware/future doubles.
+
+Reusable catalog (import from ``tests.qt_helpers`` instead of re-implementing per test file):
+- Window & settings: ``make_settings``, ``build_test_mainwindow`` (stubs histogram/log/monitor thread by default),
+  ``StubHistogramWidget``, ``StubLogConsole``, ``FastSimulatedCamera`` (lazy PEP 562 export).
+- Lifecycle & reuse: ``reset_mainwindow_for_reuse``, ``reset_plot_widget``, ``reset_ct400_panel``,
+  ``close_and_delete_widget``, ``cleanup_module_widget``, ``ensure_histogram_worker_stopped``,
+  ``qt_thread_stopped``, ``runner_stopped``.
+- Doubles & UI hooks: ``GatedDummyCT400``, ``NonSubclassProtocolCT400``, ``fake_physical_ct400``,
+  ``FakeFuture``, ``ControlledFuture``, ``FakeEngine``, ``stub_dialog_exec``, ``fake_left_click``.
+"""
 
 from __future__ import annotations
 
@@ -154,9 +164,9 @@ def build_test_mainwindow(
     settings: AppSettings | None = None,
     settings_path: Path | None = None,
     disable_lazy_init: bool = True,
-    stub_histogram: bool = False,
-    stub_log_console: bool = False,
-    stub_monitor_thread: bool = False,
+    stub_histogram: bool = True,
+    stub_log_console: bool = True,
+    stub_monitor_thread: bool = True,
     stub_vimba: bool = True,
     show: bool = False,
     register_qtbot: bool = True,

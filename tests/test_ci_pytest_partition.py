@@ -184,6 +184,43 @@ def test_parallel_shards_focus_isolation_lpt_packing_and_nodeid_parser(tmp_path:
     ) == ["tests/test_a.py::test_one[param with spaces]", "tests/test_b.py::TestClass::test_two[1]"]
 
 
+def test_hygiene_guardrails_pass_repository_and_flag_test_slop(tmp_path: Path) -> None:
+    assert partitions.check_test_hygiene() == []
+
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+    (tests_dir / "pure_helpers.py").write_text("from scipy.io import savemat\n", encoding="utf-8")
+    (tests_dir / "test_pr99_sprawl.py").write_text(
+        (
+            "import os\n"
+            "import subprocess\n"
+            "import pyqtgraph.opengl as gl\n"
+            "import pytest\n"
+            "@pytest.mark.slow\n"
+            "@pytest.mark.skipif(not os.environ.get('RUN_OPT'), reason='opt-in')\n"
+            "def test_bad():\n"
+            "    MainWindow()\n"
+            "    QApplication.clipboard()\n"
+            "    subprocess.run(['echo'])\n"
+            "    pytest.skip('nope')\n"
+        ),
+        encoding="utf-8",
+    )
+    violations = "\n".join(partitions.check_test_hygiene(tmp_path))
+    for needle in (
+        "tests/pure_helpers.py:1: top-level import from 'scipy.io'",
+        "PR-numbered test module name is disallowed",
+        "top-level import 'pyqtgraph.opengl'",
+        "pytest.mark.slow is disallowed",
+        "pytest.mark.skipif(",
+        "direct MainWindow(...) construction is disallowed",
+        "direct QApplication.clipboard() call is disallowed",
+        "unallowlisted subprocess spawn",
+        "pytest.skip(...) is disallowed",
+    ):
+        assert needle in violations
+
+
 # --- 2. Supervisor command contracts, PID-reuse guards, and taskkill fallback ---
 
 

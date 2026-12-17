@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import ast
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -102,6 +103,27 @@ NATIVE_WINDOWS_FOCUS_FILES = frozenset(
 _OFFSCREEN_SHARD_COUNT = 6
 _PURE_SHARD_COUNT = 2
 _DEFAULT_MODULE_WEIGHT = 0.10
+
+# Intentional process-boundary tests that spawn bounded child Python interpreters.
+# New subprocess tests should batch into an existing boundary module or add a justified entry here.
+ALLOWED_SUBPROCESS_TEST_FILES = frozenset(
+    {
+        "test_app_exception_handling.py",
+        "test_camera_analysis.py",
+        "test_ci_pytest_partition.py",
+        "test_matlab_engine_manager.py",
+        "test_plot_widget_lifetime.py",
+        "test_startup_import_boundaries.py",
+        "test_windows_packaging.py",
+    }
+)
+# Only desktop-OpenGL offscreen fallback may skip; all other tests must run by default.
+ALLOWED_SKIP_TEST_FILES = frozenset({"test_lazy_alignment_viewer.py"})
+# Extend existing domain modules instead of creating new PR-numbered test files.
+ALLOWED_PR_NUMBERED_TEST_FILES = frozenset({"test_pr09_unsaved_and_leases.py"})
+_DISALLOWED_TOP_LEVEL_TEST_IMPORTS = frozenset({"scipy", "OpenGL", "pyqtgraph.opengl"})
+_PR_NUMBERED_TEST_RE = re.compile(r"^test_pr\d+_.*\.py$")
+_SUBPROCESS_SPAWN_ATTRS = frozenset({"run", "Popen", "call", "check_call", "check_output"})
 _MODULE_RUNTIME_WEIGHTS: dict[str, float] = {
     "test_startup_import_boundaries.py": 2.40,
     "test_app_exception_handling.py": 2.05,
@@ -459,8 +481,145 @@ def collect_nodeids(paths: list[str], root: Path = REPOSITORY_ROOT) -> list[str]
     return nodes
 
 
+def _matches_import_prefix(name: str, prefixes: frozenset[str]) -> str | None:
+    for prefix in prefixes:
+        if name == prefix or name.startswith(f"{prefix}."):
+            return prefix
+    return None
+
+
+def _top_level_import_violations(rel_path: str, tree: ast.Module) -> list[str]:
+    violations: list[str] = []
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                matched = _matches_import_prefix(alias.name, _DISALLOWED_TOP_LEVEL_TEST_IMPORTS)
+                if matched:
+                    violations.append(
+                        f"{rel_path}:{stmt.lineno}: top-level import '{alias.name}' "
+                        f"(lazy-import '{matched}' inside test/helper functions to keep collection fast)"
+                    )
+        elif isinstance(stmt, ast.ImportFrom) and stmt.module:
+            matched = _matches_import_prefix(stmt.module, _DISALLOWED_TOP_LEVEL_TEST_IMPORTS)
+            if matched:
+                violations.append(
+                    f"{rel_path}:{stmt.lineno}: top-level import from '{stmt.module}' "
+                    f"(lazy-import '{matched}' inside test/helper functions to keep collection fast)"
+                )
+    return violations
+
+
+def check_test_hygiene(root: Path = REPOSITORY_ROOT) -> list[str]:
+    """Enforce lightweight AST hygiene guardrails across tests/ to prevent test slop."""
+    violations: list[str] = []
+    modules = discover_modules(root)
+
+    pure_helpers = root / "tests" / "pure_helpers.py"
+    if pure_helpers.is_file():
+        try:
+            tree = ast.parse(pure_helpers.read_text(encoding="utf-8"), filename=str(pure_helpers))
+        except (OSError, SyntaxError) as exc:
+            violations.append(f"tests/pure_helpers.py: failed to parse ({exc})")
+        else:
+            violations.extend(_top_level_import_violations("tests/pure_helpers.py", tree))
+
+    for rel_path in modules:
+        file_path = root / rel_path
+        filename = file_path.name
+        if _PR_NUMBERED_TEST_RE.match(filename) and filename not in ALLOWED_PR_NUMBERED_TEST_FILES:
+            violations.append(
+                f"{rel_path}: PR-numbered test module name is disallowed; extend an existing domain test module instead"
+            )
+        try:
+            tree = ast.parse(file_path.read_text(encoding="utf-8"), filename=str(file_path))
+        except (OSError, SyntaxError) as exc:
+            violations.append(f"{rel_path}: failed to parse ({exc})")
+            continue
+
+        violations.extend(_top_level_import_violations(rel_path, tree))
+
+        imported_subprocess_callables: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module == "subprocess":
+                for alias in node.names:
+                    if alias.name in _SUBPROCESS_SPAWN_ATTRS:
+                        imported_subprocess_callables.add(alias.asname or alias.name)
+            elif isinstance(node, ast.Attribute) and node.attr in {"slow", "skip"}:
+                if (
+                    filename not in ALLOWED_SKIP_TEST_FILES
+                    and isinstance(node.value, ast.Attribute)
+                    and node.value.attr == "mark"
+                    and isinstance(node.value.value, ast.Name)
+                    and node.value.value.id == "pytest"
+                ):
+                    violations.append(
+                        f"{rel_path}:{node.lineno}: pytest.mark.{node.attr} is disallowed "
+                        "(all tests must run by default; no hidden slow/skip markers)"
+                    )
+            elif isinstance(node, ast.Call):
+                fn = node.func
+                if (
+                    filename not in ALLOWED_SKIP_TEST_FILES
+                    and isinstance(fn, ast.Attribute)
+                    and fn.attr == "skipif"
+                    and isinstance(fn.value, ast.Attribute)
+                    and fn.value.attr == "mark"
+                    and isinstance(fn.value.value, ast.Name)
+                    and fn.value.value.id == "pytest"
+                ):
+                    cond_src = ast.unparse(node.args[0]).replace("'", '"') if node.args else ""
+                    if cond_src not in {'os.name != "nt"', 'sys.platform != "win32"'}:
+                        violations.append(
+                            f"{rel_path}:{node.lineno}: pytest.mark.skipif({cond_src}) is disallowed "
+                            '(only Windows platform guards `os.name != "nt"` / `sys.platform != "win32"` are allowed)'
+                        )
+                elif (isinstance(fn, ast.Name) and fn.id == "MainWindow") or (
+                    isinstance(fn, ast.Attribute) and fn.attr == "MainWindow"
+                ):
+                    violations.append(
+                        f"{rel_path}:{node.lineno}: direct MainWindow(...) construction is disallowed; "
+                        "use tests.qt_helpers.build_test_mainwindow(...)"
+                    )
+                elif (
+                    isinstance(fn, ast.Attribute)
+                    and fn.attr == "clipboard"
+                    and (
+                        (isinstance(fn.value, ast.Name) and fn.value.id == "QApplication")
+                        or (isinstance(fn.value, ast.Attribute) and fn.value.attr == "QApplication")
+                    )
+                ):
+                    violations.append(
+                        f"{rel_path}:{node.lineno}: direct QApplication.clipboard() call is disallowed; "
+                        "monkeypatch an in-memory clipboard double and inspect it directly"
+                    )
+                elif (
+                    filename not in ALLOWED_SKIP_TEST_FILES
+                    and isinstance(fn, ast.Attribute)
+                    and fn.attr == "skip"
+                    and isinstance(fn.value, ast.Name)
+                    and fn.value.id == "pytest"
+                ):
+                    violations.append(
+                        f"{rel_path}:{node.lineno}: pytest.skip(...) is disallowed outside ALLOWED_SKIP_TEST_FILES"
+                    )
+                elif filename not in ALLOWED_SUBPROCESS_TEST_FILES and (
+                    (
+                        isinstance(fn, ast.Attribute)
+                        and fn.attr in _SUBPROCESS_SPAWN_ATTRS
+                        and isinstance(fn.value, ast.Name)
+                        and fn.value.id == "subprocess"
+                    )
+                    or (isinstance(fn, ast.Name) and fn.id in imported_subprocess_callables)
+                ):
+                    violations.append(
+                        f"{rel_path}:{node.lineno}: unallowlisted subprocess spawn in tests "
+                        "(batch into an existing boundary module or add a justified entry to ALLOWED_SUBPROCESS_TEST_FILES)"
+                    )
+    return violations
+
+
 def verify_partition_coverage(root: Path = REPOSITORY_ROOT) -> dict[str, int]:
-    """Single-pass collection verification ensuring exact bijection and >=1 node per module (TEST-007)."""
+    """Single-pass collection and test-hygiene verification ensuring exact bijection and >=1 node per module (TEST-007)."""
     modules = discover_modules(root)
     with ThreadPoolExecutor(max_workers=1) as pool:
         collect_future = pool.submit(collect_nodeids, ["tests"], root=root)
@@ -472,6 +631,10 @@ def verify_partition_coverage(root: Path = REPOSITORY_ROOT) -> dict[str, int]:
             assigned = [name for group in GROUPS for name in grouped[group]]
             if len(assigned) != len(set(assigned)) or set(assigned) != set(modules):
                 raise AssertionError("CI module partitions contain duplicates or do not cover the tests directory")
+            hygiene_violations = check_test_hygiene(root)
+            if hygiene_violations:
+                details = "\n  - ".join(hygiene_violations)
+                raise AssertionError(f"Test hygiene guardrail violations ({len(hygiene_violations)}):\n  - {details}")
             all_nodes = collect_future.result()
         except Exception:
             collect_future.cancel()
@@ -712,13 +875,35 @@ def main() -> int:
     )
     parser.add_argument("--max-workers", type=int, default=None, help="Cap concurrent parallel shard subprocesses")
     parser.add_argument("--timeout-seconds", type=int, default=300, help="Per-shard wall-clock timeout in seconds")
+    parser.add_argument(
+        "--reverse-order",
+        action="store_true",
+        help="Forward --reverse-order to each parallel shard to check shared-fixture isolation",
+    )
+    parser.add_argument(
+        "--shuffle-seed",
+        type=int,
+        default=None,
+        help="Forward --shuffle-seed=N to each parallel shard to check order independence",
+    )
     args = parser.parse_args()
     if args.verify == args.run_parallel:
         parser.error("Specify exactly one of --verify or --run-parallel")
+    if args.reverse_order and args.shuffle_seed is not None:
+        parser.error("Specify at most one of --reverse-order or --shuffle-seed")
     if args.verify:
         verify_partition_coverage()
         return 0
-    return run_parallel_shards(max_workers=args.max_workers, timeout_s=args.timeout_seconds)
+    extra_args: list[str] = []
+    if args.reverse_order:
+        extra_args.append("--reverse-order")
+    if args.shuffle_seed is not None:
+        extra_args.append(f"--shuffle-seed={args.shuffle_seed}")
+    return run_parallel_shards(
+        max_workers=args.max_workers,
+        timeout_s=args.timeout_seconds,
+        pytest_args=tuple(extra_args),
+    )
 
 
 if __name__ == "__main__":

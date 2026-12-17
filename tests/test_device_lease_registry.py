@@ -102,7 +102,7 @@ def test_recovery_confirmation_cannot_bypass_normal_completed_reservation():
 
 
 @pytest.mark.parametrize(
-    "owner,resources,error",
+    ("owner", "resources", "error"),
     [
         ("", (DeviceResource.CT400,), ValueError),
         ("   ", (DeviceResource.CT400,), ValueError),
@@ -342,7 +342,7 @@ def test_timeout_quarantines_both_until_explicit_operator_recovery():
     assert protocol.active_request is None and all(snapshot.owner is None for snapshot in registry.snapshot())
 
 
-@pytest.mark.parametrize("ct,pm", [(-1, 0), (0, -1), (True, 0), (0, "1")])
+@pytest.mark.parametrize(("ct", "pm"), [(-1, 0), (0, -1), (True, 0), (0, "1")])
 def test_generation_input_validation(ct, pm):
     with pytest.raises(ValueError):
         SynchronizedOwnerLeases(DeviceLeaseRegistry()).reserve(ct400_generation=ct, pm5020_generation=pm)
