@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 import weakref
+from dataclasses import dataclass
 from enum import Enum, auto
 from typing import TYPE_CHECKING, cast, override
 
@@ -53,7 +54,6 @@ from app_settings import AppSettings
 from config_model import AppConfig, CameraConfig
 from hardware.ct400_init_worker import CT400InitOutcome, CT400InitWorker
 from hardware.edfa_types import EDFAState
-from hardware.piezo import PiezoController
 from hardware.piezo_init_worker import PiezoInitWorker
 from hardware.pm5020_types import PM5020State
 from logic.device_lease_registry import (
@@ -68,6 +68,14 @@ from logic.matlab_engine_manager import MatlabEngineManager, MatlabEngineState
 from logic.scan_import import load_scan
 from logic.scan_import_worker import ScanImportOutcome, ScanImportWorker
 from logic.scan_settings import ScanSettings
+from logic.shutdown_coordinator import (
+    ActiveWorkReason,
+    ActiveWorkSnapshot,
+    PendingCloseFlag,
+    ShutdownCoordinator,
+    ShutdownStageAction,
+    ShutdownStageSnapshot,
+)
 from logic.synchronized_owner_leases import SynchronizedOwnerLeases
 from logic.task_runner import TaskRunner
 from ui.application_icons import application_icon
@@ -97,6 +105,7 @@ from hardware.ct400 import CT400  # noqa: F401  # Compatibility export for tests
 from hardware.ct400_types import Enable, LaserInput
 from hardware.interfaces import (
     AbstractCT400,
+    AbstractPiezo,
     CT400SafetyIssue,
     is_non_simulated_ct400,
     is_simulated_ct400,
@@ -205,7 +214,7 @@ class PiezoConnectionSignals(QObject):
 class PiezoConnectionWorker(QRunnable):
     """A QRunnable to handle connecting/disconnecting a Piezo in the thread pool."""
 
-    def __init__(self, piezo: PiezoController, side: str, port: str, connect: bool, usb_serial: str = ""):
+    def __init__(self, piezo: AbstractPiezo, side: str, port: str, connect: bool, usb_serial: str = ""):
         super().__init__()
         self.piezo = piezo
         self.side = side
@@ -264,6 +273,41 @@ class CT400OperationState(Enum):
     ALIGNMENT = auto()
 
 
+@dataclass(frozen=True)
+class CT400ConnectionSnapshot:
+    """Read-only facade snapshot of MainWindow's CT400 connection and ownership state."""
+
+    device: AbstractCT400 | None
+    operation_state_name: str
+    connection_configured: bool
+    scan_state_uncertain: bool
+    recovery_disconnect_completed: bool
+    connected_laser_input: LaserInput | None
+    cleanup_laser_input: LaserInput | None
+    connected_speed_nm_s: int | None
+    next_connect_speed_nm_s: int
+
+
+_LEGACY_SHUTDOWN_FLAG_NAMES: tuple[str, ...] = (
+    "_shutdown_requested",
+    "_shutdown_complete",
+    "_hardware_cleanup_complete",
+    "_pending_scan_close",
+    "_pending_scan_import_close",
+    "_pending_scan_export_close",
+    "_pending_power_monitor_export_close",
+    "_pending_init_close",
+    "_pending_camera_lifecycle_close",
+    "_pending_camera_discovery_close",
+    "_pending_ct400_operation_close",
+    "_pending_piezo_operation_close",
+    "_pending_pm5020_close",
+    "_pending_edfa_close",
+    "_camera_cleanup_requested",
+    "_camera_cleanup_complete",
+)
+
+
 class MainWindow(QMainWindow):
     """The main application window.
 
@@ -307,17 +351,14 @@ class MainWindow(QMainWindow):
         super().__init__(parent)
         self.config = config
         self.settings = settings if settings is not None else AppSettings()
+        self.shutdown_coordinator = ShutdownCoordinator()
         self._suppress_unsaved_prompts = bool(suppress_unsaved_prompts)
-        self._prompting_unsaved_on_close = False
-        self._unsaved_close_confirmed = False
         self._application_icon_id = self.settings.application_icon()
         self._set_application_icon(self._application_icon_id)
         logger.info("Initializing MainWindow...")
         # --- Member variable initialization ---
         self.cameras: list[VimbaCam] = []
         self.camera_panels: dict[str, CameraPanel] = {}
-        self._camera_cleanup_complete = False
-        self._camera_cleanup_requested = False
         self._camera_shutdown_panels: list[CameraPanel] = []
         self._init_tasks: set[TaskRunner] = set()
         self._vimba_init_task: TaskRunner | None = None
@@ -334,9 +375,6 @@ class MainWindow(QMainWindow):
         self._scan_import_context: tuple[bool, str, str, object, int] | None = None
         self._scan_import_outcome: ScanImportOutcome | None = None
         self._scan_import_thread_stopped = False
-        self._pending_scan_import_close = False
-        self._pending_scan_export_close = False
-        self._pending_power_monitor_export_close = False
         self._scan_import_generation = 0
 
         # M4-E2B: one logical registry per application window. The synchronized
@@ -347,8 +385,8 @@ class MainWindow(QMainWindow):
 
         # --- CT400 and Piezo hardware will be None until workers finish ---
         self.ct400_device: AbstractCT400 | None = None
-        self.piezo_left: PiezoController | None = None
-        self.piezo_right: PiezoController | None = None
+        self.piezo_left: AbstractPiezo | None = None
+        self.piezo_right: AbstractPiezo | None = None
 
         # --- CT400 Worker ---
         self.ct400_task: TaskRunner | None = None
@@ -378,23 +416,10 @@ class MainWindow(QMainWindow):
         self._ct400_recovery_input_matches = True
         self._ct400_recovery_disconnect_completed = False
         self._ct400_operation_state = CT400OperationState.IDLE
-        self._pending_ct400_operation_close: bool = False
-        self._pending_scan_close: bool = False
-        self._pending_init_close: bool = False
-        self._pending_camera_lifecycle_close: bool = False
-        self._pending_camera_discovery_close: bool = False
-        self._pending_piezo_operation_close: bool = False
-        self._pending_edfa_close: bool = False
-        self._pending_pm5020_close: bool = False
         self._active_camera_discovery_dialogs: set[CameraDiscoveryDialog] = set()
         self._retired_camera_discovery_dialogs: set[CameraDiscoveryDialog] = set()
         self._piezo_operations_in_flight: set[str] = set()
         self._lazy_init_started = False
-        self._shutdown_requested = False
-        self._hardware_cleanup_complete = False
-        self._in_close_event = False
-        self._deferred_close_needed = False
-        self._shutdown_complete = False
         self.power_monitor_trace_widget: PowerMonitorTraceWidget | None = None
         self._control_panel: CT400ControlPanel | None = None
         self._plot_widget: PlotWidget | None = None
@@ -412,14 +437,12 @@ class MainWindow(QMainWindow):
         self.matlab_engine_manager.state_changed.connect(self._refresh_global_status)
         self.matlab_engine_manager.shutdown_failed.connect(self._report_matlab_shutdown_failure)
         self._pm5020_panel: PM5020Panel | None = None
-        self._pending_pm5020_close = False
         self._edfa_panel: EDFAReadOnlyPanel | None = None
         self._alignment_tab: AlignmentPanel | None = None
         self._alignment_shutdown_signal_connected = False
         self._shg_tab: SimulatedSHGPanel | None = None
         self._lazy_tab_placeholders: dict[int, QWidget] = {}
         self._constructing_lazy_tab = False
-        self._pending_edfa_close = False
         self._ct400_error_reset_timer = QTimer(self)
         self._ct400_error_reset_timer.setSingleShot(True)
         self._ct400_error_reset_timer.timeout.connect(self._reset_ct400_error_visuals)
@@ -450,6 +473,266 @@ class MainWindow(QMainWindow):
         self._lazy_init_timer.timeout.connect(self._begin_lazy_init)
         self._lazy_init_timer.start(100)
         logger.info("MainWindow __init__ complete. Hardware initialization deferred.")
+
+    # ------------------------------------------------------------------
+    # ShutdownCoordinator compatibility shims (single source of truth)
+    # ------------------------------------------------------------------
+
+    @property
+    def _shutdown_requested(self) -> bool:
+        return self.shutdown_coordinator.shutdown_requested
+
+    @_shutdown_requested.setter
+    def _shutdown_requested(self, value: bool) -> None:
+        self.shutdown_coordinator.shutdown_requested = bool(value)
+
+    @property
+    def _shutdown_complete(self) -> bool:
+        return self.shutdown_coordinator.shutdown_complete
+
+    @_shutdown_complete.setter
+    def _shutdown_complete(self, value: bool) -> None:
+        self.shutdown_coordinator.shutdown_complete = bool(value)
+
+    @property
+    def _hardware_cleanup_complete(self) -> bool:
+        return self.shutdown_coordinator.hardware_cleanup_complete
+
+    @_hardware_cleanup_complete.setter
+    def _hardware_cleanup_complete(self, value: bool) -> None:
+        self.shutdown_coordinator.hardware_cleanup_complete = bool(value)
+
+    @property
+    def _in_close_event(self) -> bool:
+        return self.shutdown_coordinator.in_close_event
+
+    @_in_close_event.setter
+    def _in_close_event(self, value: bool) -> None:
+        self.shutdown_coordinator.in_close_event = bool(value)
+
+    @property
+    def _deferred_close_needed(self) -> bool:
+        return self.shutdown_coordinator.deferred_close_needed
+
+    @_deferred_close_needed.setter
+    def _deferred_close_needed(self, value: bool) -> None:
+        self.shutdown_coordinator.deferred_close_needed = bool(value)
+
+    @property
+    def _prompting_unsaved_on_close(self) -> bool:
+        return self.shutdown_coordinator.prompting_unsaved_on_close
+
+    @_prompting_unsaved_on_close.setter
+    def _prompting_unsaved_on_close(self, value: bool) -> None:
+        self.shutdown_coordinator.prompting_unsaved_on_close = bool(value)
+
+    @property
+    def _unsaved_close_confirmed(self) -> bool:
+        return self.shutdown_coordinator.unsaved_close_confirmed
+
+    @_unsaved_close_confirmed.setter
+    def _unsaved_close_confirmed(self, value: bool) -> None:
+        self.shutdown_coordinator.unsaved_close_confirmed = bool(value)
+
+    @property
+    def _shutdown_panels_requested(self) -> bool:
+        return self.shutdown_coordinator.shutdown_panels_requested
+
+    @_shutdown_panels_requested.setter
+    def _shutdown_panels_requested(self, value: bool) -> None:
+        self.shutdown_coordinator.shutdown_panels_requested = bool(value)
+
+    @property
+    def _close_resume_connected(self) -> bool:
+        return self.shutdown_coordinator.close_resume_connected
+
+    @_close_resume_connected.setter
+    def _close_resume_connected(self, value: bool) -> None:
+        self.shutdown_coordinator.close_resume_connected = bool(value)
+
+    @property
+    def _camera_cleanup_requested(self) -> bool:
+        return self.shutdown_coordinator.camera_cleanup_requested
+
+    @_camera_cleanup_requested.setter
+    def _camera_cleanup_requested(self, value: bool) -> None:
+        self.shutdown_coordinator.camera_cleanup_requested = bool(value)
+
+    @property
+    def _camera_cleanup_complete(self) -> bool:
+        return self.shutdown_coordinator.camera_cleanup_complete
+
+    @_camera_cleanup_complete.setter
+    def _camera_cleanup_complete(self, value: bool) -> None:
+        self.shutdown_coordinator.camera_cleanup_complete = bool(value)
+
+    @property
+    def _pending_ct400_operation_close(self) -> bool:
+        return self.shutdown_coordinator.is_pending(PendingCloseFlag.CT400_OPERATION)
+
+    @_pending_ct400_operation_close.setter
+    def _pending_ct400_operation_close(self, value: bool) -> None:
+        self.shutdown_coordinator.set_pending(PendingCloseFlag.CT400_OPERATION, bool(value))
+
+    @property
+    def _pending_scan_close(self) -> bool:
+        return self.shutdown_coordinator.is_pending(PendingCloseFlag.SCAN)
+
+    @_pending_scan_close.setter
+    def _pending_scan_close(self, value: bool) -> None:
+        self.shutdown_coordinator.set_pending(PendingCloseFlag.SCAN, bool(value))
+
+    @property
+    def _pending_init_close(self) -> bool:
+        return self.shutdown_coordinator.is_pending(PendingCloseFlag.INIT)
+
+    @_pending_init_close.setter
+    def _pending_init_close(self, value: bool) -> None:
+        self.shutdown_coordinator.set_pending(PendingCloseFlag.INIT, bool(value))
+
+    @property
+    def _pending_camera_lifecycle_close(self) -> bool:
+        return self.shutdown_coordinator.is_pending(PendingCloseFlag.CAMERA_LIFECYCLE)
+
+    @_pending_camera_lifecycle_close.setter
+    def _pending_camera_lifecycle_close(self, value: bool) -> None:
+        self.shutdown_coordinator.set_pending(PendingCloseFlag.CAMERA_LIFECYCLE, bool(value))
+
+    @property
+    def _pending_camera_discovery_close(self) -> bool:
+        return self.shutdown_coordinator.is_pending(PendingCloseFlag.CAMERA_DISCOVERY)
+
+    @_pending_camera_discovery_close.setter
+    def _pending_camera_discovery_close(self, value: bool) -> None:
+        self.shutdown_coordinator.set_pending(PendingCloseFlag.CAMERA_DISCOVERY, bool(value))
+
+    @property
+    def _pending_piezo_operation_close(self) -> bool:
+        return self.shutdown_coordinator.is_pending(PendingCloseFlag.PIEZO_OPERATION)
+
+    @_pending_piezo_operation_close.setter
+    def _pending_piezo_operation_close(self, value: bool) -> None:
+        self.shutdown_coordinator.set_pending(PendingCloseFlag.PIEZO_OPERATION, bool(value))
+
+    @property
+    def _pending_edfa_close(self) -> bool:
+        return self.shutdown_coordinator.is_pending(PendingCloseFlag.EDFA)
+
+    @_pending_edfa_close.setter
+    def _pending_edfa_close(self, value: bool) -> None:
+        self.shutdown_coordinator.set_pending(PendingCloseFlag.EDFA, bool(value))
+
+    @property
+    def _pending_pm5020_close(self) -> bool:
+        return self.shutdown_coordinator.is_pending(PendingCloseFlag.PM5020)
+
+    @_pending_pm5020_close.setter
+    def _pending_pm5020_close(self, value: bool) -> None:
+        self.shutdown_coordinator.set_pending(PendingCloseFlag.PM5020, bool(value))
+
+    @property
+    def _pending_scan_import_close(self) -> bool:
+        return self.shutdown_coordinator.is_pending(PendingCloseFlag.SCAN_IMPORT)
+
+    @_pending_scan_import_close.setter
+    def _pending_scan_import_close(self, value: bool) -> None:
+        self.shutdown_coordinator.set_pending(PendingCloseFlag.SCAN_IMPORT, bool(value))
+
+    @property
+    def _pending_scan_export_close(self) -> bool:
+        return self.shutdown_coordinator.is_pending(PendingCloseFlag.SCAN_EXPORT)
+
+    @_pending_scan_export_close.setter
+    def _pending_scan_export_close(self, value: bool) -> None:
+        self.shutdown_coordinator.set_pending(PendingCloseFlag.SCAN_EXPORT, bool(value))
+
+    @property
+    def _pending_power_monitor_export_close(self) -> bool:
+        return self.shutdown_coordinator.is_pending(PendingCloseFlag.POWER_MONITOR_EXPORT)
+
+    @_pending_power_monitor_export_close.setter
+    def _pending_power_monitor_export_close(self, value: bool) -> None:
+        self.shutdown_coordinator.set_pending(PendingCloseFlag.POWER_MONITOR_EXPORT, bool(value))
+
+    # ------------------------------------------------------------------
+    # Narrow public host facades for peer panels/dialogs (IOP-056)
+    # ------------------------------------------------------------------
+
+    def is_shutdown_requested(self) -> bool:
+        """Whether window shutdown has been requested."""
+        return self.shutdown_coordinator.shutdown_requested
+
+    def is_shutdown_complete(self) -> bool:
+        """Whether window shutdown has finished."""
+        return self.shutdown_coordinator.shutdown_complete
+
+    def is_shutdown_in_progress(self) -> bool:
+        """Whether any shutdown phase or pending-close deferral gate is active."""
+        return self.shutdown_coordinator.is_shutdown_in_progress
+
+    def request_deferred_close(self) -> None:
+        """Schedule a close retry after an asynchronous panel/dialog releases ownership."""
+        self._schedule_deferred_close()
+
+    def ct400_connection_snapshot(self) -> CT400ConnectionSnapshot:
+        """Return an immutable snapshot of CT400 connection and operation ownership state."""
+        return CT400ConnectionSnapshot(
+            device=self.ct400_device,
+            operation_state_name=self._ct400_operation_state.name,
+            connection_configured=self._ct400_connection_configured,
+            scan_state_uncertain=self._ct400_scan_state_uncertain,
+            recovery_disconnect_completed=self._ct400_recovery_disconnect_completed,
+            connected_laser_input=self._ct400_connected_laser_input,
+            cleanup_laser_input=self._ct400_cleanup_laser_input,
+            connected_speed_nm_s=self._ct400_connected_speed_nm_s,
+            next_connect_speed_nm_s=self.effective_ct400_next_connect_speed_nm_s(),
+        )
+
+    def is_ct400_available_for_new_operation(self) -> bool:
+        """Whether the shared CT400 lease is idle and available for a new owner."""
+        return self._ct400_lease_available_for_new_operation()
+
+    def is_ct400_campaign_active(self) -> bool:
+        """Whether the operator-supervised CT400 calibration campaign currently owns CT400."""
+        campaign = self._ct400_campaign_dialog
+        return bool(campaign is not None and campaign.active)
+
+    def initialized_pm5020_panel(self) -> PM5020Panel | None:
+        """Return the PM5020 panel if already constructed, without triggering lazy tab creation."""
+        return self._pm5020_panel
+
+    def is_edfa_disconnected(self) -> bool:
+        """Return True when EDFA is uninitialized or disconnected, without constructing the EDFA tab."""
+        edfa_panel = self._edfa_panel
+        return edfa_panel is None or edfa_panel.backend_state is EDFAState.DISCONNECTED
+
+    def begin_synchronized_acquisition_ui(self) -> None:
+        """Project an active synchronized reservation into already-constructed CT400 views."""
+        if self._control_panel is not None:
+            self._control_panel.set_ct400_operation_state("SYNCHRONIZED")
+        self.histogram_control.set_ct400_operation_state("SYNCHRONIZED")
+        if self._alignment_tab is not None:
+            self._alignment_tab.set_ct400_operation_state("SYNCHRONIZED")
+        self.ct400_connect_action.setEnabled(False)
+
+    def restore_synchronized_ct400_ui(self) -> None:
+        """Restore already-constructed CT400 views after synchronized acquisition finishes or recovers."""
+        state_name = self._ct400_operation_state.name
+        if self._control_panel is not None:
+            self._control_panel.set_ct400_operation_state(state_name)
+        self.histogram_control.set_ct400_operation_state(state_name)
+        if self._alignment_tab is not None:
+            self._alignment_tab.set_ct400_operation_state(state_name)
+        self._update_ct400_retry_action()
+
+    def refresh_synchronized_status_ui(self, *, refresh_ct400_visuals: bool = False) -> None:
+        """Refresh menu actions and status bar after synchronized acquisition state changes."""
+        if refresh_ct400_visuals:
+            visual_state = getattr(self, "_ct400_visual_state", None)
+            if visual_state is not None:
+                self._update_ct400_visuals(visual_state)
+        self._update_pm5020_action()
+        self._refresh_global_status()
 
     def _restore_ui_preferences(self) -> None:
         """Apply stored presentation preferences after all UI widgets exist."""
@@ -527,7 +810,7 @@ class MainWindow(QMainWindow):
     @Slot(str)
     def connect_piezo(self, side: str):
         """Connects or disconnects a piezo controller on a worker thread."""
-        if self._shutdown_requested or self._pending_piezo_operation_close:
+        if not self.shutdown_coordinator.can_admit_piezo_operation:
             logger.info("Ignoring %s piezo operation while application close is pending.", side)
             return
         if side not in {"left", "right"} or side in self._piezo_operations_in_flight:
@@ -874,8 +1157,11 @@ class MainWindow(QMainWindow):
 
     def _resume_close_after_piezo_operation(self):
         """Schedule close only after all piezo workers release their controllers."""
-        if self._pending_piezo_operation_close and not self._piezo_operations_in_flight:
-            self._schedule_deferred_close()
+        if self.shutdown_coordinator.notify_work_finished(
+            PendingCloseFlag.PIEZO_OPERATION,
+            still_busy=bool(self._piezo_operations_in_flight),
+        ):
+            QTimer.singleShot(0, self, self.close)
 
     @Slot(str, str)
     def _on_ct400_status_updated(self, state_name: str, message: str):
@@ -1080,7 +1366,7 @@ class MainWindow(QMainWindow):
 
     def _init_ct400_lazy(self):
         """Start one owned CT400 initialization attempt on a background thread."""
-        if self._shutdown_requested or self._pending_init_close:
+        if not self.shutdown_coordinator.can_admit_init:
             logger.info("Skipping CT400 initialization while application close is pending.")
             return
         if self._active_ct400_init_attempt_id is not None:
@@ -1213,7 +1499,7 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _retry_ct400_initialization(self) -> None:
-        if self._shutdown_requested or self._pending_init_close:
+        if not self.shutdown_coordinator.can_admit_init:
             logger.info("Ignoring CT400 retry while application close is pending.")
             return
         if not (self.ct400_device is None or is_simulated_ct400(self.ct400_device)):
@@ -1234,13 +1520,9 @@ class MainWindow(QMainWindow):
 
     def _init_piezos_lazy(self):
         """Initializes the Piezo controllers on a background thread."""
-        if self._shutdown_requested:
-            return
-        if self._pending_piezo_operation_close:
-            logger.info("Skipping piezo initialization while application close is pending.")
-            return
-        if self._pending_init_close:
-            logger.info("Skipping piezo initialization while application close is pending.")
+        if not self.shutdown_coordinator.can_admit_piezo_init:
+            if not self._shutdown_requested:
+                logger.info("Skipping piezo initialization while application close is pending.")
             return
         if self._piezo_operations_in_flight:
             logger.info("Skipping piezo discovery while a piezo connection operation is active.")
@@ -1296,9 +1578,12 @@ class MainWindow(QMainWindow):
         if task not in self._init_tasks:
             return
         self._init_tasks.remove(task)
-        if self._pending_init_close and not self._init_tasks:
+        if self.shutdown_coordinator.notify_work_finished(
+            PendingCloseFlag.INIT,
+            still_busy=bool(self._init_tasks),
+        ):
             logger.info("All initialization tasks finished; resuming deferred application close.")
-            self._schedule_deferred_close()
+            QTimer.singleShot(0, self, self.close)
 
     @Slot(object)
     def _on_piezo_init_task_finished(self, task):
@@ -1368,8 +1653,11 @@ class MainWindow(QMainWindow):
         # Do not remove this ownership guard earlier: a close requested during
         # the native SDK call must still defer camera and VmbSystem teardown.
         self._init_tasks.discard(task)
-        if self._shutdown_requested or self._pending_init_close:
-            if self._pending_init_close and not self._init_tasks:
+        if not self.shutdown_coordinator.can_admit_init:
+            if self.shutdown_coordinator.notify_work_finished(
+                PendingCloseFlag.INIT,
+                still_busy=bool(self._init_tasks),
+            ):
                 QTimer.singleShot(0, self, self.close)
             return
         self._init_cameras_lazy()
@@ -1429,7 +1717,7 @@ class MainWindow(QMainWindow):
     def _current_ct400_display_operation(self) -> str:
         """Reflect an active synchronized reservation in views opened later."""
         shg = self._shg_tab
-        if shg is not None and shg._request is not None:
+        if shg is not None and shg.has_lease_request:
             return "SYNCHRONIZED"
         return self._ct400_operation_state.name
 
@@ -1720,7 +2008,7 @@ class MainWindow(QMainWindow):
                 )
                 panel.connection_status_changed.connect(self._on_pm5020_connection_status_changed)
                 panel.shutdown_complete.connect(self._resume_close_after_pm5020)
-                panel.shutdown_timeout.connect(lambda message: self.statusBar().showMessage(message, 0))
+                panel.shutdown_timeout.connect(self._on_pm5020_shutdown_timeout)
             elif index == 4:
                 from ui.edfa_panel import EDFAReadOnlyPanel
 
@@ -1734,7 +2022,7 @@ class MainWindow(QMainWindow):
                     read_termination=edfa_options.edfa_gpib_read_termination,
                 )
                 panel.shutdown_complete.connect(self._resume_close_after_edfa)
-                panel.shutdown_timeout.connect(lambda message: self.statusBar().showMessage(message, 0))
+                panel.shutdown_timeout.connect(self._on_edfa_shutdown_timeout)
                 panel.connection_status_changed.connect(self._on_edfa_connection_status_changed)
                 panel.observations_changed.connect(self._on_edfa_observations_changed)
             elif index == 5:
@@ -1843,7 +2131,7 @@ class MainWindow(QMainWindow):
             dialog.deleteLater()
 
     @Slot(object, object)
-    def _on_piezos_initialized(self, piezo_left: PiezoController | None, piezo_right: PiezoController | None):
+    def _on_piezos_initialized(self, piezo_left: AbstractPiezo | None, piezo_right: AbstractPiezo | None):
         self._piezo_discovery_pending = False
         logger.info("MainWindow: passive Piezo serial discovery finished.")
         if self._shutdown_requested or self._pending_init_close:
@@ -2200,9 +2488,17 @@ class MainWindow(QMainWindow):
         self._update_edfa_action()
 
         help_menu = self.help_menu = menu_bar.addMenu("&Help")
+        third_party_notices_action = QAction("&Third-Party Notices…", self)
+        third_party_notices_action.setObjectName("thirdPartyNoticesAction")
+        third_party_notices_action.setStatusTip("View third-party open-source licenses and font notices")
+        third_party_notices_action.triggered.connect(self._show_third_party_notices_dialog)
+        self.third_party_notices_action = third_party_notices_action
+        help_menu.addAction(third_party_notices_action)
+        help_menu.addSeparator()
         about_action = QAction("&About", self)
         about_action.setStatusTip("Show application information")
         about_action.triggered.connect(self._show_about_dialog)
+        self.about_action = about_action
         help_menu.addAction(about_action)
         logger.debug("Menus created.")
 
@@ -2374,9 +2670,9 @@ class MainWindow(QMainWindow):
         self._scan_import_outcome = None
         self._scan_import_thread_stopped = False
         self._update_scan_import_actions()
-        if self._pending_scan_import_close:
-            self._pending_scan_import_close = False
-            self._schedule_deferred_close()
+        if self.shutdown_coordinator.is_pending(PendingCloseFlag.SCAN_IMPORT):
+            if self.shutdown_coordinator.notify_work_finished(PendingCloseFlag.SCAN_IMPORT):
+                QTimer.singleShot(0, self, self.close)
             return
         if context is None or self._scan_import_shutdown_in_progress():
             return
@@ -2469,27 +2765,10 @@ class MainWindow(QMainWindow):
             plot_widget.load_btn.setEnabled(enabled)
 
     def _scan_import_shutdown_in_progress(self) -> bool:
-        return any(
-            bool(getattr(self, name, False))
-            for name in (
-                "_shutdown_requested",
-                "_shutdown_complete",
-                "_hardware_cleanup_complete",
-                "_pending_scan_close",
-                "_pending_scan_import_close",
-                "_pending_scan_export_close",
-                "_pending_power_monitor_export_close",
-                "_pending_init_close",
-                "_pending_camera_lifecycle_close",
-                "_pending_camera_discovery_close",
-                "_pending_ct400_operation_close",
-                "_pending_piezo_operation_close",
-                "_pending_pm5020_close",
-                "_pending_edfa_close",
-                "_camera_cleanup_requested",
-                "_camera_cleanup_complete",
-            )
-        )
+        coordinator = getattr(self, "shutdown_coordinator", None)
+        if coordinator is not None:
+            return coordinator.is_shutdown_in_progress
+        return any(bool(getattr(self, name, False)) for name in _LEGACY_SHUTDOWN_FLAG_NAMES)
 
     @Slot()
     def _on_refresh_instruments_triggered(self):
@@ -2573,9 +2852,11 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _resume_close_after_camera_discovery(self) -> None:
-        if self._pending_camera_discovery_close and not self._active_camera_discovery_dialogs_running():
-            self._pending_camera_discovery_close = False
-            self._schedule_deferred_close()
+        if self.shutdown_coordinator.notify_work_finished(
+            PendingCloseFlag.CAMERA_DISCOVERY,
+            still_busy=bool(self._active_camera_discovery_dialogs_running()),
+        ):
+            QTimer.singleShot(0, self, self.close)
 
     @Slot()
     def _show_camera_discovery_dialog(self):
@@ -2943,9 +3224,11 @@ class MainWindow(QMainWindow):
         self._resume_close_after_ct400_operation()
 
     def _resume_close_after_ct400_operation(self):
-        if self._pending_ct400_operation_close and self._ct400_operation_state is CT400OperationState.IDLE:
-            self._pending_ct400_operation_close = False
-            self._schedule_deferred_close()
+        if self.shutdown_coordinator.notify_work_finished(
+            PendingCloseFlag.CT400_OPERATION,
+            still_busy=self._ct400_operation_state is not CT400OperationState.IDLE,
+        ):
+            QTimer.singleShot(0, self, self.close)
 
     def _is_current_ct400_connection_callback(self, token: int | None, device: AbstractCT400 | None) -> bool:
         return (token is None or token == self._ct400_connection_operation_token) and (
@@ -3117,6 +3400,145 @@ class MainWindow(QMainWindow):
             "A successful CmdLaser return does not independently confirm physical safe-state.",
         )
 
+    @staticmethod
+    def _notice_search_roots() -> tuple[object, ...]:
+        from pathlib import Path
+
+        roots: list[Path] = []
+        if getattr(sys, "frozen", False):
+            roots.append(Path(sys.executable).resolve().parent)
+            meipass = getattr(sys, "_MEIPASS", None)
+            if meipass:
+                roots.append(Path(meipass))
+        roots.append(Path(__file__).resolve().parents[1])
+        deduped: list[Path] = []
+        for root in roots:
+            if root not in deduped:
+                deduped.append(root)
+        return tuple(deduped)
+
+    @classmethod
+    def _read_notice_text(
+        cls,
+        relative_candidates: tuple[str, ...],
+        *,
+        qt_resource: str | None = None,
+        fallback: str,
+    ) -> str:
+        from pathlib import Path
+
+        from PySide6.QtCore import QFile, QIODevice
+
+        if qt_resource:
+            resource_file = QFile(qt_resource)
+            if resource_file.open(QIODevice.OpenModeFlag.ReadOnly):
+                try:
+                    raw = bytes(resource_file.readAll().data())
+                    text = raw.decode("utf-8", errors="replace").strip()
+                    if text:
+                        return text
+                finally:
+                    resource_file.close()
+        for root_obj in cls._notice_search_roots():
+            root = Path(str(root_obj))
+            for relative in relative_candidates:
+                candidate = root / relative
+                try:
+                    if candidate.is_file():
+                        text = candidate.read_text(encoding="utf-8", errors="replace").strip()
+                        if text:
+                            return text
+                except OSError:
+                    continue
+        return fallback
+
+    def _build_third_party_notices_dialog(self) -> QDialog:
+        from PySide6.QtWidgets import QDialogButtonBox, QPlainTextEdit, QTabWidget
+
+        from ui.typography import make_font
+
+        dialog = QDialog(self)
+        dialog.setObjectName("ThirdPartyNoticesDialog")
+        dialog.setWindowTitle("Third-Party Notices")
+        dialog.resize(760, 540)
+
+        layout = QVBoxLayout(dialog)
+        tabs = QTabWidget(dialog)
+        tabs.setObjectName("ThirdPartyNoticesTabs")
+
+        notices_fallback = (
+            "IOPanel uses open-source third-party components including PySide6 / Qt 6 (LGPL-3.0), "
+            "OpenCV (Apache-2.0), NumPy/SciPy/OpenBLAS/PySerial/PyOpenGL (BSD-3-Clause), "
+            "PyQtGraph/Pydantic/PyVISA (MIT), and Geist fonts (SIL OFL 1.1).\n"
+            "See THIRD_PARTY_NOTICES.md and licenses/LGPL-3.0.txt in the installation directory."
+        )
+        ofl_fallback = (
+            "Geist Sans and Geist Mono fonts are licensed under the SIL Open Font License 1.1 "
+            "(Copyright 2024 The Geist Project Authors, https://github.com/vercel/geist-font)."
+        )
+        lgpl_fallback = (
+            "PySide6 / shiboken6 / Qt 6 are licensed under the GNU Lesser General Public License "
+            "version 3.0 (LGPL-3.0), incorporating GNU GPL v3.0. Full text: "
+            "https://www.gnu.org/licenses/lgpl-3.0.txt"
+        )
+        mit_fallback = "IOPanel is distributed under the MIT License (Copyright (c) 2025-2026 Simone Ferraresi)."
+
+        entries = (
+            (
+                "Notices",
+                "thirdPartyNoticesText",
+                self._read_notice_text(("THIRD_PARTY_NOTICES.md",), fallback=notices_fallback),
+            ),
+            (
+                "Geist Font (OFL 1.1)",
+                "geistOflLicenseText",
+                self._read_notice_text(
+                    ("licenses/OFL.txt", "resources/fonts/OFL.txt"),
+                    qt_resource=":/fonts/OFL.txt",
+                    fallback=ofl_fallback,
+                ),
+            ),
+            (
+                "Qt / PySide6 (LGPL-3.0)",
+                "lgplLicenseText",
+                self._read_notice_text(
+                    ("licenses/LGPL-3.0.txt", "packaging/licenses/LGPL-3.0.txt"),
+                    fallback=lgpl_fallback,
+                ),
+            ),
+            (
+                "IOPanel (MIT)",
+                "iopanelLicenseText",
+                self._read_notice_text(("LICENSE",), fallback=mit_fallback),
+            ),
+        )
+
+        mono_font = make_font("mono", 9)
+        for tab_title, object_name, content in entries:
+            editor = QPlainTextEdit(tabs)
+            editor.setObjectName(object_name)
+            editor.setReadOnly(True)
+            editor.setFont(mono_font)
+            editor.setPlainText(content)
+            tabs.addTab(editor, tab_title)
+
+        layout.addWidget(tabs, 1)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, dialog)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        return dialog
+
+    @Slot()
+    def _show_third_party_notices_dialog(self) -> None:
+        """Display bundled third-party open-source and font license notices."""
+        if self._shutdown_requested:
+            return
+        dialog = self._build_third_party_notices_dialog()
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
+
     def _show_about_dialog(self):
         """Displays the 'About' message box with application info."""
         app_name = self.config.app_name
@@ -3127,7 +3549,9 @@ class MainWindow(QMainWindow):
             f"<b>{app_name}</b><br>"
             f"Version: {app_version}<br><br>"
             "IOPanel App.<br>"
-            "(c) 2025 Simone Ferraresi/IOP Lab @ UniFe",
+            "(c) 2025-2026 Simone Ferraresi / IOP Lab @ UniFe<br><br>"
+            "Uses Qt 6 / PySide6 (LGPL-3.0) and other open-source components.<br>"
+            "See <b>Help → Third-Party Notices…</b> for full license details.",
         )
 
     def _init_cameras_lazy(self):
@@ -3309,11 +3733,7 @@ class MainWindow(QMainWindow):
     @Slot(str)
     def _request_camera_recovery(self, identifier: str):
         """Own at most one recovery TaskRunner per camera identifier."""
-        if (
-            self._shutdown_requested
-            or identifier in self._camera_recovery_tasks
-            or self._pending_camera_lifecycle_close
-        ):
+        if not self.shutdown_coordinator.can_admit_camera_recovery or identifier in self._camera_recovery_tasks:
             return
         camera = next((candidate for candidate in self.cameras if candidate.identifier == identifier), None)
         panel = self.camera_panels.get(identifier)
@@ -3391,8 +3811,11 @@ class MainWindow(QMainWindow):
         )
 
     def _resume_close_after_camera_lifecycle_if_ready(self):
-        if self._pending_camera_lifecycle_close and not self._camera_lifecycle_busy():
-            self._schedule_deferred_close()
+        if self.shutdown_coordinator.notify_work_finished(
+            PendingCloseFlag.CAMERA_LIFECYCLE,
+            still_busy=self._camera_lifecycle_busy(),
+        ):
+            QTimer.singleShot(0, self, self.close)
 
     def _create_camera_error_placeholder(self, message: str) -> QWidget:
         """Helper to create a consistent placeholder for camera errors."""
@@ -3556,10 +3979,9 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(message, 0)
 
     def _cleanup_cameras(self):
-        if self._camera_cleanup_complete:
+        if self.shutdown_coordinator.camera_cleanup_complete:
             return
-        if not self._camera_cleanup_requested:
-            self._camera_cleanup_requested = True
+        if self.shutdown_coordinator.mark_camera_cleanup_requested():
             logger.info("Closing %d camera(s)...", len(self.cameras))
             panels = list(
                 dict.fromkeys([*self.camera_panels.values(), *self.camera_container.findChildren(CameraPanel)])
@@ -3597,7 +4019,7 @@ class MainWindow(QMainWindow):
         self._camera_shutdown_panels.clear()
         self.cameras.clear()
         self.camera_panels.clear()
-        self._camera_cleanup_complete = True
+        self.shutdown_coordinator.mark_camera_cleanup_complete()
         logger.info("Camera cleanup finished.")
 
     @Slot()
@@ -3618,13 +4040,13 @@ class MainWindow(QMainWindow):
         ``aboutToQuit``): never touches Qt widgets and never blocks on an
         already-held lock.
         """
-        if self._shutdown_complete or self._hardware_cleanup_complete:
+        if not self.shutdown_coordinator.can_run_emergency_safe_state:
             return False
         if not self._emergency_safe_state_lock.acquire(blocking=False):
             logger.warning("Emergency hardware safe-state cleanup already in progress; skipping duplicate call.")
             return False
         try:
-            if self._shutdown_complete or self._hardware_cleanup_complete:
+            if not self.shutdown_coordinator.can_run_emergency_safe_state:
                 return False
             device = self.ct400_device
             if device is None or not is_non_simulated_ct400(device):
@@ -3707,12 +4129,8 @@ class MainWindow(QMainWindow):
         in_close guard is active. Deferring QTimer.singleShot until closeEvent()
         returns prevents synchronous signal callbacks from losing close resumption.
         """
-        if self._shutdown_complete:
-            return
-        if self._in_close_event:
-            self._deferred_close_needed = True
-            return
-        QTimer.singleShot(0, self, self.close)
+        if self.shutdown_coordinator.request_deferred_close():
+            QTimer.singleShot(0, self, self.close)
 
     def _broadcast_shutdown_guards(self) -> None:
         """Latch shutdown admission and modal-suppression guards across all constructed panels."""
@@ -3760,13 +4178,15 @@ class MainWindow(QMainWindow):
         Handles the user closing the window. Ensures all hardware and threads
         are shut down gracefully. This is the single source of truth for cleanup.
         """
-        if self._prompting_unsaved_on_close:
+        coordinator = self.shutdown_coordinator
+        if coordinator.prompting_unsaved_on_close:
             event.ignore()
             return
-        if not self._shutdown_requested and not self._shutdown_complete and not self._unsaved_close_confirmed:
+        if coordinator.should_prompt_unsaved(has_unsaved=True):
             unsaved = self.unsaved_acquisition_descriptions()
             if unsaved:
-                self._prompting_unsaved_on_close = True
+                coordinator.begin_unsaved_prompt()
+                confirmed = False
                 try:
                     bullet_list = "\n".join(f"• {label}" for label in unsaved)
                     confirmed = confirm_discard_unsaved_acquisition(
@@ -3781,29 +4201,59 @@ class MainWindow(QMainWindow):
                         message_box_cls=QMessageBox,
                     )
                 finally:
-                    self._prompting_unsaved_on_close = False
-                if self._shutdown_complete:
+                    proceed = coordinator.finish_unsaved_prompt(confirmed=confirmed)
+                if coordinator.shutdown_complete:
                     event.accept()
                     return
-                if not confirmed:
+                if not proceed:
                     event.ignore()
                     return
-                self._unsaved_close_confirmed = True
 
-        self._in_close_event = True
-        self._deferred_close_needed = False
+        coordinator.enter_close_event()
         try:
             self._handle_close_event(event)
         finally:
-            self._in_close_event = False
-            if self._deferred_close_needed and not self._shutdown_complete and not event.isAccepted():
-                self._deferred_close_needed = False
+            if coordinator.exit_close_event(event_accepted=event.isAccepted()):
                 QTimer.singleShot(0, self, self.close)
 
+    def _collect_shutdown_stage_snapshot(self, plot: PlotWidget | None) -> ShutdownStageSnapshot:
+        """Build a pure-Python snapshot of panel, camera, and MATLAB retirement progress."""
+        alignment_done = (
+            bool(getattr(self._alignment_tab, "shutdown_finished", True)) if self._alignment_tab is not None else True
+        )
+        matlab_done = plot.shutdown_finished if plot is not None else self.matlab_engine_manager.shutdown_finished
+        return ShutdownStageSnapshot(
+            power_monitor_shutdown_finished=bool(self.histogram_control.shutdown_finished),
+            alignment_shutdown_finished=alignment_done,
+            camera_cleanup_complete=self.shutdown_coordinator.camera_cleanup_complete,
+            matlab_shutdown_finished=bool(matlab_done),
+            matlab_shutdown_failed=self.matlab_engine_manager.state is MatlabEngineState.SHUTDOWN_FAILED,
+        )
+
+    def _initiate_panel_retirement(self, plot: PlotWidget | None) -> None:
+        """Save UI preferences, wire retirement signals, and stop panel workers once."""
+        if not self.shutdown_coordinator.mark_panel_retirement_requested():
+            return
+        self._save_ui_preferences()
+        self.histogram_control.shutdown_complete.connect(self._resume_close_after_monitor_retirement)
+        if self._alignment_tab is not None and not getattr(self, "_alignment_shutdown_signal_connected", False):
+            alignment_shutdown_signal = getattr(self._alignment_tab, "shutdown_complete", None)
+            if alignment_shutdown_signal is not None:
+                alignment_shutdown_signal.connect(self._resume_close_after_monitor_retirement)
+                self._alignment_shutdown_signal_connected = True
+        if plot is not None:
+            plot.shutdown_complete.connect(self._resume_close_after_monitor_retirement)
+        else:
+            # Install only after deferrals (camera recovery, active hardware,
+            # etc.) have completed. An early synchronous MATLAB completion
+            # must not queue a redundant close during another owner.
+            self.matlab_engine_manager.shutdown_complete.connect(self._resume_close_after_monitor_retirement)
+        self._cleanup_shutdown_panel_workers()
+
     def _handle_close_event(self, event: QtGui.QCloseEvent) -> None:
-        self._shutdown_requested = True
+        coordinator = self.shutdown_coordinator
         self._lazy_init_timer.stop()
-        if self._shutdown_complete:
+        if not coordinator.request_shutdown():
             event.accept()
             return
         self._broadcast_shutdown_guards()
@@ -3819,8 +4269,9 @@ class MainWindow(QMainWindow):
         campaign_dialog = getattr(self, "_ct400_campaign_dialog", None)
         if campaign_dialog is not None:
             if campaign_dialog.active:
+                decision = coordinator.evaluate_active_work(ActiveWorkSnapshot(campaign_active=True))
                 event.ignore()
-                self.statusBar().showMessage("Stopping CT400 ETA campaign and saving its final record…", 0)
+                self.statusBar().showMessage(decision.status_message, 0)
                 campaign_dialog.request_shutdown()
                 return
             campaign_dialog.request_shutdown()
@@ -3832,108 +4283,59 @@ class MainWindow(QMainWindow):
 
         self.statusBar().showMessage("Shutting down...", 0)
 
-        # UI preferences must be saved before camera panels are removed.
-        if not getattr(self, "_shutdown_panels_requested", False):
-            self._shutdown_panels_requested = True
-            self._save_ui_preferences()
-            self.histogram_control.shutdown_complete.connect(self._resume_close_after_monitor_retirement)
-            if self._alignment_tab is not None and not getattr(self, "_alignment_shutdown_signal_connected", False):
-                alignment_shutdown_signal = getattr(self._alignment_tab, "shutdown_complete", None)
-                if alignment_shutdown_signal is not None:
-                    alignment_shutdown_signal.connect(self._resume_close_after_monitor_retirement)
-                    self._alignment_shutdown_signal_connected = True
-            if plot is not None:
-                plot.shutdown_complete.connect(self._resume_close_after_monitor_retirement)
-            else:
-                # Install only after deferrals (camera recovery, active hardware,
-                # etc.) have completed. An early synchronous MATLAB completion
-                # must not queue a redundant close during another owner.
-                self.matlab_engine_manager.shutdown_complete.connect(self._resume_close_after_monitor_retirement)
-            self._cleanup_shutdown_panel_workers()
-        if not self.histogram_control.shutdown_finished:
-            event.ignore()
-            self.statusBar().showMessage("Waiting for power monitor worker retirement…", 0)
-            return
-        if self._alignment_tab is not None and not getattr(self._alignment_tab, "shutdown_finished", True):
-            event.ignore()
-            self.statusBar().showMessage("Waiting for alignment worker retirement…", 0)
-            return
-
-        # Hardware-first shutdown: ALWAYS clean up cameras, piezos, CT400 (laser
-        # disable + native resource close), and VimbaSystem before gating on
-        # MATLAB retirement so a hung or SHUTDOWN_FAILED MATLAB Engine never
-        # leaves physical instruments active or lasers enabled.
-        if not self._hardware_cleanup_complete:
-            if not self._camera_cleanup_complete:
-                self._cleanup_cameras()
-            if not self._camera_cleanup_complete:
-                event.ignore()
-                self.statusBar().showMessage("Waiting for camera conversion to finish…", 0)
+        # Post-active-work stage loop (at most 4 transitions per closeEvent):
+        # panel retirement -> camera conversion -> hardware-first cleanup
+        # (piezos, CT400 safe-state/close, VimbaSystem) -> MATLAB -> UI finalize.
+        while True:
+            stage = self._collect_shutdown_stage_snapshot(plot)
+            stage_decision = coordinator.evaluate_post_active_work(stage)
+            action = stage_decision.action
+            if action is ShutdownStageAction.ACCEPT_ALREADY_COMPLETE:
+                event.accept()
                 return
-            self._disconnect_piezos_for_shutdown()
-            self._release_ct400_for_shutdown()
-            self._cleanup_vimbasystem()
-            self._hardware_cleanup_complete = True
-
-        scan_retired = plot.shutdown_finished if plot is not None else self.matlab_engine_manager.shutdown_finished
-        if not scan_retired:
-            event.ignore()
-            if self.matlab_engine_manager.state is MatlabEngineState.SHUTDOWN_FAILED:
-                self.statusBar().showMessage("MATLAB shutdown failed; native ownership is retained.", 0)
-            else:
-                self.statusBar().showMessage("Waiting for MATLAB export/startup and Engine cleanup…", 0)
-            return
-
-        logger.info("Shutdown complete.")
-        self._finish_shutdown_ui()
-        self._shutdown_complete = True
-        event.accept()
-        self.shutdown_complete.emit()
-        logger.info("MainWindow.closeEvent cleanup returned after %.2f s.", time.perf_counter() - close_started_at)
+            if action is ShutdownStageAction.INITIATE_PANEL_RETIREMENT:
+                self._initiate_panel_retirement(plot)
+                continue
+            if action in {
+                ShutdownStageAction.WAIT_POWER_MONITOR,
+                ShutdownStageAction.WAIT_ALIGNMENT,
+                ShutdownStageAction.WAIT_CAMERA_CLEANUP,
+                ShutdownStageAction.WAIT_MATLAB,
+            }:
+                event.ignore()
+                self.statusBar().showMessage(stage_decision.status_message, 0)
+                return
+            if action is ShutdownStageAction.RUN_CAMERA_CLEANUP:
+                self._cleanup_cameras()
+                if not coordinator.camera_cleanup_complete:
+                    event.ignore()
+                    self.statusBar().showMessage(stage_decision.status_message, 0)
+                    return
+                continue
+            if action is ShutdownStageAction.RUN_HARDWARE_CLEANUP:
+                self._disconnect_piezos_for_shutdown()
+                self._release_ct400_for_shutdown()
+                self._cleanup_vimbasystem()
+                coordinator.mark_hardware_cleanup_complete()
+                continue
+            if action is ShutdownStageAction.COMPLETE_SHUTDOWN:
+                logger.info("Shutdown complete.")
+                self._finish_shutdown_ui()
+                coordinator.mark_shutdown_complete()
+                event.accept()
+                self.shutdown_complete.emit()
+                logger.info(
+                    "MainWindow.closeEvent cleanup returned after %.2f s.",
+                    time.perf_counter() - close_started_at,
+                )
+                return
 
     def _defer_close_for_active_work(self, event: QtGui.QCloseEvent) -> bool:
         """Defer native cleanup until owners and active tasks finish, in original priority."""
         shg = getattr(self, "_shg_tab", None)
-        if shg is not None and shg.active:
-            event.ignore()
-            self.statusBar().showMessage("Cancelling synchronized simulation; waiting for both owner cleanups…", 0)
-            shg.request_shutdown()
-            return True
         edfa_panel = getattr(self, "_edfa_panel", None)
-        if edfa_panel is not None:
-            if not edfa_panel.shutdown_finished:
-                event.ignore()
-                self._pending_edfa_close = True
-                self.statusBar().showMessage("Releasing EDFA session before application shutdown…", 0)
-                edfa_panel.request_shutdown()
-                return True
-            edfa_panel.request_shutdown()
         pm5020_panel = getattr(self, "_pm5020_panel", None)
-        if pm5020_panel is not None:
-            if not pm5020_panel.shutdown_finished:
-                event.ignore()
-                self._pending_pm5020_close = True
-                self.statusBar().showMessage("Closing PM5020 safely before application shutdown…", 0)
-                pm5020_panel.request_shutdown()
-                return True
-            pm5020_panel.request_shutdown()
         active_discovery = self._active_camera_discovery_dialogs_running()
-        if active_discovery:
-            event.ignore()
-            self._pending_camera_discovery_close = True
-            for dialog in active_discovery:
-                try:
-                    dialog.discovery_finished.connect(
-                        self._resume_close_after_camera_discovery, Qt.ConnectionType.UniqueConnection
-                    )
-                except (RuntimeError, TypeError):
-                    pass
-                dialog.request_shutdown()
-            self.statusBar().showMessage("Cancelling camera discovery before Vimba shutdown…", 0)
-            logger.info(
-                "Deferring application close until %d camera discovery dialog(s) finish.", len(active_discovery)
-            )
-            return True
         scan_panel = self._control_panel
         scan_thread = getattr(scan_panel, "scan_thread", None)
         try:
@@ -3946,99 +4348,112 @@ class MainWindow(QMainWindow):
             or scan_thread is not None
             or scan_thread_running
         )
-        if scan_in_progress:
-            event.ignore()
-            self.statusBar().showMessage("Stopping/waiting for CT400 scan to finish…", 0)
-            logger.info("Deferring application close until the active CT400 scan worker finishes.")
-            self._pending_ct400_operation_close = True
-            if scan_thread_running and scan_thread is not None and scan_panel is not None:
-                self._pending_scan_close = True
-                if not getattr(self, "_close_resume_connected", False):
-                    self._close_resume_connected = True
-                    scan_thread.finished.connect(self._resume_close_after_scan)
-                scan_panel._stop_scan(cancelled=True)
-            return True
-
-        if self._scan_import_task is not None:
-            event.ignore()
-            self._pending_scan_import_close = True
-            self._update_scan_import_actions()
-            self.statusBar().showMessage("Waiting for the scan file reader to finish before closing…", 0)
-            return True
-
-        if self._plot_widget is not None and self._plot_widget.scan_export_busy:
-            event.ignore()
-            self._pending_scan_export_close = True
-            self._plot_widget.request_scan_export_close()
-            self.statusBar().showMessage("Waiting for scan data file writing to complete before closing…", 0)
-            return True
-
         trace = self.power_monitor_trace_widget
-        if trace is not None and trace.power_monitor_export_busy:
-            event.ignore()
-            self._pending_power_monitor_export_close = True
+        snapshot = ActiveWorkSnapshot(
+            shg_active=bool(shg is not None and shg.active),
+            edfa_present=edfa_panel is not None,
+            edfa_shutdown_finished=bool(edfa_panel.shutdown_finished) if edfa_panel is not None else True,
+            pm5020_present=pm5020_panel is not None,
+            pm5020_shutdown_finished=bool(pm5020_panel.shutdown_finished) if pm5020_panel is not None else True,
+            camera_discovery_running=bool(active_discovery),
+            scan_in_progress=scan_in_progress,
+            scan_thread_running=scan_thread_running,
+            scan_import_active=self._scan_import_task is not None,
+            scan_export_busy=bool(self._plot_widget is not None and self._plot_widget.scan_export_busy),
+            power_monitor_export_busy=bool(trace is not None and trace.power_monitor_export_busy),
+            camera_lifecycle_busy=self._camera_lifecycle_busy(),
+            ct400_operation_state_name=self._ct400_operation_state.name,
+            init_tasks_active=bool(self._init_tasks),
+            piezo_operations_active=bool(self._piezo_operations_in_flight),
+        )
+        decision = self.shutdown_coordinator.evaluate_active_work(snapshot)
+        reason = decision.reason
+
+        # Ensure already-idle EDFA / PM5020 panels still record shutdown once
+        # higher-priority owners (SHG) have drained.
+        if reason not in {ActiveWorkReason.SHG, ActiveWorkReason.EDFA} and edfa_panel is not None:
+            edfa_panel.request_shutdown()
+        if (
+            reason not in {ActiveWorkReason.SHG, ActiveWorkReason.EDFA, ActiveWorkReason.PM5020}
+            and pm5020_panel is not None
+        ):
+            pm5020_panel.request_shutdown()
+
+        if not decision.should_defer:
+            return False
+
+        event.ignore()
+        self.statusBar().showMessage(decision.status_message, 0)
+        if reason is ActiveWorkReason.SHG and shg is not None:
+            shg.request_shutdown()
+        elif reason is ActiveWorkReason.EDFA and edfa_panel is not None:
+            edfa_panel.request_shutdown()
+        elif reason is ActiveWorkReason.PM5020 and pm5020_panel is not None:
+            pm5020_panel.request_shutdown()
+        elif reason is ActiveWorkReason.CAMERA_DISCOVERY:
+            for dialog in active_discovery:
+                try:
+                    dialog.discovery_finished.connect(
+                        self._resume_close_after_camera_discovery, Qt.ConnectionType.UniqueConnection
+                    )
+                except (RuntimeError, TypeError):
+                    pass
+                dialog.request_shutdown()
+            logger.info(
+                "Deferring application close until %d camera discovery dialog(s) finish.", len(active_discovery)
+            )
+        elif reason is ActiveWorkReason.SCAN:
+            logger.info("Deferring application close until the active CT400 scan worker finishes.")
+            if scan_thread_running and scan_thread is not None and scan_panel is not None:
+                if not self.shutdown_coordinator.close_resume_connected:
+                    self.shutdown_coordinator.close_resume_connected = True
+                    scan_thread.finished.connect(self._resume_close_after_scan)
+                scan_panel.request_cancel_scan()
+        elif reason is ActiveWorkReason.SCAN_IMPORT:
+            self._update_scan_import_actions()
+        elif reason is ActiveWorkReason.SCAN_EXPORT and self._plot_widget is not None:
+            self._plot_widget.request_scan_export_close()
+        elif reason is ActiveWorkReason.POWER_MONITOR_EXPORT and trace is not None:
             trace.request_power_monitor_export_close()
-            self.statusBar().showMessage("Waiting for Power Monitor file writing to finish…", 0)
-            return True
-
-        if self._camera_lifecycle_busy():
-            event.ignore()
-            self._pending_camera_lifecycle_close = True
+        elif reason is ActiveWorkReason.CAMERA_LIFECYCLE:
             self._cancel_active_camera_recoveries()
-            self.statusBar().showMessage("Waiting for camera operation to finish…", 0)
             logger.info("Deferring application close until camera recovery/auto operations finish.")
-            return True
-
-        if self._ct400_operation_state in (CT400OperationState.CONNECTING, CT400OperationState.DISCONNECTING):
-            event.ignore()
-            self._pending_ct400_operation_close = True
-            self.statusBar().showMessage("Waiting for CT400 connection operation to finish…", 0)
+        elif reason is ActiveWorkReason.CT400_CONNECTION:
             logger.info("Deferring application close until the CT400 Connect/Disconnect operation finishes.")
-            return True
-
-        if self._ct400_operation_state is CT400OperationState.MONITORING:
-            event.ignore()
-            self._pending_ct400_operation_close = True
-            self.statusBar().showMessage("Stopping power monitoring before CT400 shutdown…", 0)
+        elif reason is ActiveWorkReason.CT400_MONITORING:
             self.histogram_control._stop_monitoring()
-            return True
-
-        if self._ct400_operation_state is CT400OperationState.ALIGNMENT:
-            event.ignore()
-            self._pending_ct400_operation_close = True
-            self.statusBar().showMessage("Stopping/waiting for alignment CT400 cleanup…", 0)
+        elif reason is ActiveWorkReason.CT400_ALIGNMENT:
             logger.info("Deferring application close until alignment laser cleanup completes.")
             self.alignment_tab.request_stop()
-            return True
-
-        if self._init_tasks:
-            event.ignore()
-            self._pending_init_close = True
-            self.statusBar().showMessage("Waiting for hardware initialization to finish…", 0)
+        elif reason is ActiveWorkReason.INIT_TASKS:
             logger.info("Deferring application close with %d initialization task(s) active.", len(self._init_tasks))
             for task in tuple(self._init_tasks):
                 cancel = getattr(task.worker, "cancel", None) or getattr(task.worker, "stop", None)
                 if callable(cancel):
                     cancel()
-            return True
-
-        if self._piezo_operations_in_flight:
-            event.ignore()
-            self._pending_piezo_operation_close = True
+        elif reason is ActiveWorkReason.PIEZO_OPERATIONS:
             active_sides = ", ".join(sorted(self._piezo_operations_in_flight))
-            self.statusBar().showMessage("Waiting for piezo operation to finish…", 0)
             logger.info("Deferring application close while piezo operation(s) remain active: %s", active_sides)
-            return True
-
-        return False
+        return True
 
     @Slot()
     def _resume_close_after_monitor_retirement(self):
-        if self._shutdown_requested and not self._shutdown_complete:
-            self._schedule_deferred_close()
+        if self.shutdown_coordinator.notify_retirement_progress():
+            QTimer.singleShot(0, self, self.close)
+
+    @Slot(str)
+    def _on_pm5020_shutdown_timeout(self, message: str) -> None:
+        self.shutdown_coordinator.record_deferral_timeout(ActiveWorkReason.PM5020, message)
+        self.statusBar().showMessage(message, 0)
+
+    @Slot(str)
+    def _on_edfa_shutdown_timeout(self, message: str) -> None:
+        self.shutdown_coordinator.record_deferral_timeout(ActiveWorkReason.EDFA, message)
+        self.statusBar().showMessage(message, 0)
 
     @Slot(str)
     def _report_matlab_shutdown_failure(self, error: str):
+        self.shutdown_coordinator.record_matlab_shutdown_failure(error)
         self.statusBar().showMessage(f"MATLAB shutdown failed: {error}. Native ownership is retained.", 0)
 
     def _cleanup_shutdown_panel_workers(self) -> None:
@@ -4095,17 +4510,7 @@ class MainWindow(QMainWindow):
 
     def _finish_shutdown_ui(self) -> None:
         """Finalize UI resources only after hardware cleanup."""
-        self._pending_init_close = False
-        self._pending_camera_lifecycle_close = False
-        self._pending_camera_discovery_close = False
-        self._pending_piezo_operation_close = False
-        self._pending_ct400_operation_close = False
-        self._pending_scan_close = False
-        self._pending_scan_import_close = False
-        self._pending_scan_export_close = False
-        self._pending_power_monitor_export_close = False
-        self._pending_edfa_close = False
-        self._pending_pm5020_close = False
+        self.shutdown_coordinator.clear_pending_flags()
         self._active_camera_discovery_dialogs.clear()
         self._retired_camera_discovery_dialogs.clear()
         self._ct400_init_worker_attempts.clear()
@@ -4135,9 +4540,12 @@ class MainWindow(QMainWindow):
             self.settings.set_log_console_geometry(self.log_console_dock.saveGeometry())
         self.settings.set_log_console_level(self.log_console.level_filter.currentText())
         if self._control_panel is not None:
-            self.settings.set_scan_detectors(
-                [detector.value for detector in self._control_panel._selected_scan_detectors()]
+            detector_getter = getattr(
+                self._control_panel,
+                "selected_scan_detectors",
+                self._control_panel._selected_scan_detectors,
             )
+            self.settings.set_scan_detectors([detector.value for detector in detector_getter()])
         pm5020_panel = getattr(self, "_pm5020_panel", None)
         if pm5020_panel is not None:
             pm5020_panel.save_preferences(self.settings)
@@ -4147,35 +4555,30 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _resume_close_after_scan_export(self) -> None:
-        if self._pending_scan_export_close:
-            self._pending_scan_export_close = False
-            self._schedule_deferred_close()
+        if self.shutdown_coordinator.notify_work_finished(PendingCloseFlag.SCAN_EXPORT):
+            QTimer.singleShot(0, self, self.close)
 
     @Slot()
     def _resume_close_after_power_monitor_export(self) -> None:
-        if self._pending_power_monitor_export_close:
-            self._pending_power_monitor_export_close = False
-            self._schedule_deferred_close()
+        if self.shutdown_coordinator.notify_work_finished(PendingCloseFlag.POWER_MONITOR_EXPORT):
+            QTimer.singleShot(0, self, self.close)
 
     @Slot()
     def _resume_close_after_edfa(self) -> None:
-        if self._pending_edfa_close:
-            self._pending_edfa_close = False
-            self._schedule_deferred_close()
+        if self.shutdown_coordinator.notify_work_finished(PendingCloseFlag.EDFA):
+            QTimer.singleShot(0, self, self.close)
 
     @Slot()
     def _resume_close_after_pm5020(self) -> None:
-        if self._pending_pm5020_close:
-            self._pending_pm5020_close = False
-            self._schedule_deferred_close()
+        if self.shutdown_coordinator.notify_work_finished(PendingCloseFlag.PM5020):
+            QTimer.singleShot(0, self, self.close)
 
     @Slot()
     def _resume_close_after_scan(self):
         """Resume a deferred close on the GUI thread after scan cleanup."""
-        self._close_resume_connected = False
-        if getattr(self, "_pending_scan_close", False):
-            self._pending_scan_close = False
-            self._schedule_deferred_close()
+        self.shutdown_coordinator.close_resume_connected = False
+        if self.shutdown_coordinator.notify_work_finished(PendingCloseFlag.SCAN):
+            QTimer.singleShot(0, self, self.close)
 
     def _connect_signals(self):
         """Connects signals between different components of the application."""

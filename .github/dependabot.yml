@@ -49,11 +49,17 @@ updates:
         update-types: ["minor", "patch"]
 
   # Separate pip requirements for offline, developer-only Windows icon builds.
+  # Align cadence with the Monday uv schedule so shared packages (numpy/scipy/opencv)
+  # do not drift ahead of uv.lock mid-week.
   - package-ecosystem: "pip"
     directory: "/tools/icons"
     schedule:
       interval: "weekly"
-      day: "wednesday"
+      day: "monday"
       time: "07:00"
       timezone: "Europe/Rome"
     open-pull-requests-limit: 5
+    groups:
+      icon-tools-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]

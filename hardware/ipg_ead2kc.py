@@ -83,14 +83,18 @@ def _default_manager_factory() -> VisaResourceManager:
     try:
         pyvisa = importlib.import_module("pyvisa")
     except ImportError as exc:
+        logger.warning("Failed to import PyVISA for EDFA GPIB connection: %s: %s", type(exc).__name__, exc)
         raise EDFACommunicationError(
-            "PyVISA is not installed. M2 does not modify the locked lab dependencies; "
-            "qualify and install PyVISA and the compatible VISA runtime before physical use."
+            f"PyVISA could not be imported ({type(exc).__name__}: {exc}). "
+            "Verify PyVISA is installed (or bundled in frozen builds) along with a compatible VISA runtime."
         ) from exc
     try:
         return pyvisa.ResourceManager()
     except Exception as exc:
-        raise EDFACommunicationError("Unable to initialize the installed VISA resource manager") from exc
+        logger.warning("Failed to initialize VISA resource manager: %s: %s", type(exc).__name__, exc)
+        raise EDFACommunicationError(
+            f"Unable to initialize the installed VISA resource manager ({type(exc).__name__}: {exc})"
+        ) from exc
 
 
 class IPGEAD2KCGPIB(AbstractEDFA):

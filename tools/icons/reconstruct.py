@@ -58,7 +58,7 @@ def color(v):
 
 
 def gradient(id, colors, xs, y=None):
-    stops = "".join(f'<stop offset="{x / N:.6f}" stop-color="{color(c)}"/>' for x, c in zip(xs, colors))
+    stops = "".join(f'<stop offset="{x / N:.6f}" stop-color="{color(c)}"/>' for x, c in zip(xs, colors, strict=True))
     return f'<linearGradient id="{id}" gradientUnits="userSpaceOnUse" x1="0" x2="1254" y1="0" y2="0">{stops}</linearGradient>'
 
 

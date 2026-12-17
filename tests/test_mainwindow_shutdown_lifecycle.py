@@ -31,6 +31,7 @@ from logic.device_lease_registry import DeviceLeaseRegistry, DeviceResource, Lea
 from logic.edfa_monitor import EDFAMonitorWorker
 from logic.matlab_engine_manager import MatlabEngineManager, MatlabEngineState
 from logic.pm5020_monitor import PM5020MonitorWorker
+from logic.shutdown_coordinator import ActiveWorkReason, PendingCloseFlag, ShutdownPhase
 from logic.task_runner import TaskRunner
 from tests.pure_helpers import make_pm_recording, make_scan_measurement
 from tests.qt_helpers import FakeEngine, FakeFuture, build_test_mainwindow, stub_dialog_exec
@@ -969,3 +970,68 @@ def test_shg_pre_quiesce_timeout_rejected_connect_and_delayed_quiesce_close_fail
     assert err_spy.count() == 1 and "Synchronized PM handoff failed: close failed while idle" in err_spy.at(0)[0]
     assert q_spy.count() == 1 and q_spy.at(0) == [1, 1, False, "close failed while idle"]
     worker.shutdown()
+
+
+def test_mainwindow_shutdown_coordinator_delegation_and_public_host_facades(qtbot, monkeypatch, tmp_path):
+    """IOP-013 / IOP-056: MainWindow delegates shutdown state to ShutdownCoordinator and exposes lazy-safe public facades."""
+    window = _make_window(
+        qtbot,
+        monkeypatch,
+        tmp_path,
+        extra_instruments={"pm5020_backend": "simulation", "edfa_backend": "simulation"},
+    )
+    coord = window.shutdown_coordinator
+    assert coord.phase is ShutdownPhase.OPEN
+    assert not window.is_shutdown_requested()
+    assert not window.is_shutdown_in_progress()
+    assert not window.is_shutdown_complete()
+
+    # Compatibility property shims read and mutate the single ShutdownCoordinator source of truth.
+    window._pending_edfa_close = True
+    assert coord.is_pending(PendingCloseFlag.EDFA) is True
+    assert window.is_shutdown_in_progress() is True
+    assert window._scan_import_shutdown_in_progress() is True
+    window._pending_edfa_close = False
+    assert coord.is_pending(PendingCloseFlag.EDFA) is False
+    assert window.is_shutdown_in_progress() is False
+
+    # Public host facades must never trigger lazy tab construction.
+    assert window.initialized_pm5020_panel() is None
+    assert window.is_edfa_disconnected() is True
+    assert window._edfa_panel is None and window._pm5020_panel is None
+    assert window._control_panel is None and window._alignment_tab is None
+    assert window.is_ct400_campaign_active() is False
+
+    window._on_ct400_initialized(DummyCT400(scan_duration=0))
+    snap = window.ct400_connection_snapshot()
+    assert snap.device is window.ct400_device
+    assert snap.operation_state_name == "IDLE"
+    assert snap.next_connect_speed_nm_s == 10
+    assert window.is_ct400_available_for_new_operation() is True
+
+    # Synchronized UI projection facades stay lazy-safe when scan/alignment tabs are unopened.
+    window.begin_synchronized_acquisition_ui()
+    assert window._control_panel is None and window._alignment_tab is None
+    assert window.histogram_control.ct400_operation_state == "SYNCHRONIZED"
+    assert not window.ct400_connect_action.isEnabled()
+
+    window.restore_synchronized_ct400_ui()
+    window.refresh_synchronized_status_ui(refresh_ct400_visuals=True)
+    assert window._control_panel is None and window._alignment_tab is None
+    assert window.histogram_control.ct400_operation_state == "IDLE"
+
+    # Timeout and MATLAB failure hooks record diagnostics on ShutdownCoordinator.
+    window._on_pm5020_shutdown_timeout("pm timeout")
+    window._on_edfa_shutdown_timeout("edfa timeout")
+    window._report_matlab_shutdown_failure("matlab error")
+    assert coord.deferral_timeouts == {
+        ActiveWorkReason.PM5020: "pm timeout",
+        ActiveWorkReason.EDFA: "edfa timeout",
+    }
+    assert coord.matlab_shutdown_failed is True and coord.matlab_shutdown_error == "matlab error"
+
+    # Normal close transitions coordinator cleanly to COMPLETE.
+    coord.reset()
+    window.close()
+    qtbot.waitUntil(lambda: window.is_shutdown_complete(), timeout=3000)
+    assert coord.phase is ShutdownPhase.COMPLETE and window._shutdown_complete is True

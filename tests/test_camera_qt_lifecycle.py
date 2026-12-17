@@ -163,7 +163,8 @@ def test_vimba_startup_failure_is_nonmodal_and_still_initializes_failure_placeho
 
 def _block_cvt_color(monkeypatch, *, events=None):
     entered, release = make_gate()
-    native_convert = camera_widgets.cv2.cvtColor
+    cv2_module = camera_widgets._get_cv2()
+    native_convert = cv2_module.cvtColor
 
     def blocked(*args):
         entered.set()
@@ -172,7 +173,7 @@ def _block_cvt_color(monkeypatch, *, events=None):
             events.append("conversion-returned")
         return native_convert(*args)
 
-    monkeypatch.setattr(camera_widgets.cv2, "cvtColor", blocked)
+    monkeypatch.setattr(cv2_module, "cvtColor", blocked)
     return entered, release
 
 

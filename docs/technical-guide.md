@@ -15,13 +15,13 @@ This project is designed to be run from a local Python environment and uses [`uv
 ### 1. Prerequisites
 
 -   **Python 3.12 x64 for the default laboratory setup** (the MATLAB R2024b Engine is not compatible with Python 3.13+; driver-free setups may use newer supported Python versions).
--   **`uv`**: Install `uv` on your system.
+-   **`uv`**: Install a compatible `uv` release (`>=0.13.4,<0.14` locally per `pyproject.toml`; CI pins exact `0.13.4` via `astral-sh/setup-uv`).
     -   On macOS / Linux: `curl -LsSf https://astral.sh/uv/install.sh | sh`
     -   On Windows: `powershell -c "irm https://astral.sh/uv/install.ps1 | iex"`
     -   See the [official `uv` installation guide](https://github.com/astral-sh/uv#installation) for more options.
 -   **Git**
 -   **Required Hardware Drivers:**
-    -   **Allied Vision Vimba X:** For physical camera support. The preferred laboratory profile is Vimba X 2026-2 with VmbPy 1.2.2, VmbC 1.3.1 and VmbImageTransform 2.3 on Windows x64 / Python 3.12.8. See the [VmbPy compatibility profiles](vmbpy-compatibility.md).
+    -   **Allied Vision Vimba X:** For physical camera support. The preferred laboratory profile is Vimba X 2026-2 with VmbPy 1.2.2, VmbC 1.3.1 and VmbImageTransform 2.3 on Windows x64 / Python 3.12 (validated on 3.12.8). See the [VmbPy compatibility profiles](vmbpy-compatibility.md).
     -   Camera capability, exposure/gain, ROI, frame-pacing, and GigE validation guidance is in [Camera performance and image quality](camera-performance.md).
     -   **Yenista CT400 Drivers:** The `CT400_lib.dll` file is required. This is provided with the instrument. Ensure you have the correct 32-bit or 64-bit version that matches your Python interpreter.
 -   **MATLAB R2024b installed and licensed on the Windows lab PC:** The default `uv sync` installs the matching MATLAB Engine Python binding. MATLAB remains necessary for actual `.fig` export. Driver-free setups can skip the lab group.
@@ -171,18 +171,23 @@ does not itself package or install IOPanel.
 
 ## Configuration
 
-Before running the application for the first time, you must configure your hardware connections in the `config.ini` file.
+Before running with physical hardware, configure your site-specific connections in a local INI file (keep machine-specific paths and serial numbers out of git).
 
-1.  **Copy the Template:** In the project root, find `config.ini`. If it does not exist, copy `config.template.ini` (if available) or create it from scratch.
-2.  **Edit `config.ini`:**
+1.  **Start from the Sanitized Template:** The checked-in `config.ini` in the project root is a sanitized template that defaults to simulation backends with physical cameras disabled. For a laboratory PC, copy it to a git-ignored `config.local.ini` or `config.lab.ini` and pass `--config config.local.ini`. For driver-free exploration or smoke tests with a simulated camera, use `packaging/config.simulation.ini`.
+2.  **Edit Configuration Sections** (schema enforced strictly by `config_model.py` with `extra="forbid"`):
+    -   **`[App]` and `[Logging]` Sections:** Application display `name`, log `level`, rotating log `file`, `max_bytes`, and `backup_count`.
     -   **`[Instruments]` Section:**
-        -   Set `ct400_dll_path` to the **absolute path** of your `CT400_lib.dll` file. Use forward slashes (`/`) for compatibility.
-        -   Update `tunics_gpib_address` to match your hardware setup.
+        -   **CT400 / TUNICS:** `ct400_backend` (`simulation` or `physical`), `ct400_dll_path` (absolute path to `CT400_lib.dll`, using forward slashes `/`), `tunics_gpib_address`, and `tunics_laser_type`.
+        -   **Thorlabs PM5020:** `pm5020_backend` (`simulation` or `physical`), `pm5020_resource_name`, `pm5020_wrapper_path`, `pm5020_wrapper_sha256`, and `pm5020_dll_path` (see [PM5020 power-meter backend](pm5020-backend.md)).
+        -   **IPG EDFA (read-only GPIB):** `edfa_backend` (`simulation` or `physical`), `edfa_gpib_resource_name`, `edfa_gpib_timeout_ms`, `edfa_gpib_write_termination`, and `edfa_gpib_read_termination`.
+        -   **Thorlabs Piezo Controllers:** `piezo_dll_path`, legacy `piezo_left_serial` / `piezo_right_serial`, and optional stable `piezo_left_usb_serial` / `piezo_right_usb_serial`.
     -   **`[Camera:*]` Sections:**
         -   For each camera you want to use, create a section like `[Camera:Top]`.
-        -   Set `enabled = true`.
-        -   Set the `name` to a user-friendly description.
-        -   Find the camera's unique `identifier` (e.g., `DEV_...` or a serial number). You can find this using the **`Instruments > Discover Cameras...`** menu item within the application. Copy the ID from the discovery dialog and paste it here.
+        -   Set `enabled = true` and `backend = vimba` (or `simulation` with optional `simulation_width` / `simulation_height`).
+        -   Set `name` to a user-friendly description and `flip_horizontal` as needed.
+        -   Find a physical camera's unique `identifier` (e.g., `DEV_...` or a serial number) using the **`Cameras > Discover Cameras...`** menu item within the application, then copy the ID into your local config.
+    -   **`[ScanDefaults]` and `[HistogramDefaults]` Sections:** Default wavelength bounds, scan start/end/resolution/speed, default laser power and unit (`mW` or `dBm`), input port (`1`–`4`), `safe_parking_wavelength`, and default Power Monitor detector selections.
+    -   **`[UI]` Section:** `initial_width_ratio` and `initial_height_ratio` (`0.1`–`1.0`).
 
 ---
 
@@ -230,7 +235,7 @@ Development and CI should not require proprietary hardware drivers. `hardware/du
 Camera support has driver-free development, the preferred physical-camera profile, and a historical rollback profile:
 
 - **Driver-free development:** Exclude the default `lab` group with `uv sync --locked --no-default-groups`. Use the simulated camera backend; camera UI work remains available without VmbPy or its runtime.
-- **Preferred laboratory camera profile:** Windows x64, Python 3.12.8, Allied Vision Vimba X 2026-2, VmbPy 1.2.2, VmbC 1.3.1, and VmbImageTransform 2.3, using the Vimba/Vimba X physical backend. This isolated project/candidate environment has been physically validated with two Allied Vision Mako G-125B cameras. See the [qualification record](laboratory-validation-report.md).
+- **Preferred laboratory camera profile:** Windows x64, Python 3.12 (validated on 3.12.8), Allied Vision Vimba X 2026-2, VmbPy 1.2.2, VmbC 1.3.1, and VmbImageTransform 2.3, using the Vimba/Vimba X physical backend. This isolated project/candidate environment has been physically validated with two Allied Vision Mako G-125B cameras. See the [qualification record](laboratory-validation-report.md).
 - **Historical rollback profile:** Windows x64, Python 3.12.8, Vimba X 2024.1.0.3916, VmbC 1.0.6, and VmbPy 1.0.5 was previously validated and is retained for rollback/reference.
 
 The completed camera qualification includes both standalone streams; normal IOPanel startup with both cameras and DummyCT400; converted-frame display; clean shutdown and VmbSystem release; manual Exposure and Gamma on both cameras; one-shot Auto Exposure on both; and one-shot Auto Gain on both after the Vimba X update. Continuous dual-camera use succeeded during normal operation, but no timed endurance gate was run. CT400 was intentionally simulated, so physical CT400 operation remains unvalidated and requires separate validation. The VmbPy runtime is still not required for CT400-only and simulated-camera work, although its Python binding is installed in the default lab profile.
@@ -267,10 +272,13 @@ of `config.ini`.
 
 Qt updates the running app and window icon, which Windows uses for the running
 window, taskbar, and Alt+Tab where supported. This does not change an executable's
-embedded icon or existing pinned shortcuts. A separately configured executable
-or installer must use a build-time icon; Optical Burst is the proposed default,
-with Prism Spectrum available as an alternative. This repository does not
-currently define an executable packaging configuration.
+embedded icon or existing pinned shortcuts. Executable builds configure their
+build-time icon separately (Optical Burst is the default icon asset under
+`assets/icons/windows/optical_burst.ico`, with Prism Spectrum available as an
+alternative). Reproducible Windows one-folder packaging is defined in
+`packaging/IOPanel.spec` and `.github/workflows/windows-package.yml`; see
+[Windows one-folder packaging](windows-packaging.md) and
+[Windows package optimization](windows-package-optimization.md).
 
 Runtime icons are pre-rendered transparent PNGs embedded in the Qt resource
 bundle, so launching or switching icons needs no external image packages or
@@ -312,7 +320,13 @@ deliberately avoids an out-of-date file-by-file snapshot.
 
 ## Per-user UI preferences
 
-IOPanel stores harmless interface preferences and recent output folders through Qt `QSettings`. This includes the main
-window layout, selected scan detectors, camera control visibility, and the last-used scan, plot-image, and per-camera
-screenshot folders. `config.ini` remains the source for hardware configuration and startup defaults. IOPanel never
-restores hardware state from saved preferences or sends hardware commands while loading them.
+IOPanel stores harmless interface preferences and recent output folders through Qt `QSettings` (managed via `app_settings.py`). This includes:
+
+- Main window geometry, splitter sizes, and active tab (`MainWindow/*`)
+- Selected application icon (`Appearance/application_icon`)
+- Log Console visibility, docked/floating layout state, geometry, and minimum severity level
+- Selected scan detectors (`Scan/detectors`) and per-camera control panel visibility
+- PM5020 monitor cadence/history and per-channel display/presentation preferences (enabled state, wavelength, auto-range/manual range, input filter, display/range units)
+- Last-used output folders and export format selections for wavelength scans (CSV/MAT/FIG), Power Monitor recordings (CSV/MAT), PM5020 traces (CSV/MAT), plot images, and per-camera screenshots
+
+`config.ini` remains the source for hardware configuration and startup defaults. IOPanel never restores hardware state from saved preferences or sends hardware commands while loading them.

@@ -150,6 +150,38 @@ def test_view_menu_dialog_applies_only_after_accept_and_persists(qapp, qtbot, mo
         assert w.windowIcon().cacheKey() == prism_key and qapp.windowIcon().cacheKey() == prism_key
         settings.sync()
         assert AppSettings(QSettings(str(path), QSettings.Format.IniFormat)).application_icon() == "prism_spectrum"
+
+        # Help -> Third-Party Notices dialog embeds OFL 1.1, LGPL-3.0, THIRD_PARTY_NOTICES.md, and MIT LICENSE.
+        help_menu = next(a.menu() for a in w.menuBar().actions() if a.text().replace("&", "") == "Help")
+        assert isinstance(help_menu, QtWidgets.QMenu)
+        help_labels = [a.text() for a in help_menu.actions() if not a.isSeparator()]
+        assert help_labels == ["&Third-Party Notices…", "&About"]
+
+        notices_dialog = w._build_third_party_notices_dialog()
+        qtbot.addWidget(notices_dialog)
+        try:
+            tabs = notices_dialog.findChild(QtWidgets.QTabWidget, "ThirdPartyNoticesTabs")
+            assert isinstance(tabs, QtWidgets.QTabWidget) and tabs.count() == 4
+            texts = {
+                tabs.tabText(i): tabs.widget(i).toPlainText()  # type: ignore[union-attr]
+                for i in range(tabs.count())
+            }
+            assert "PySide6" in texts["Notices"] and "LGPL-3.0" in texts["Notices"] and "OpenCV" in texts["Notices"]
+            assert "SIL OPEN FONT LICENSE Version 1.1" in texts["Geist Font (OFL 1.1)"]
+            assert "GNU LESSER GENERAL PUBLIC LICENSE" in texts["Qt / PySide6 (LGPL-3.0)"]
+            assert "MIT License" in texts["IOPanel (MIT)"] and "[2025]" not in texts["IOPanel (MIT)"]
+        finally:
+            notices_dialog.close()
+
+        # Triggering the action opens/closes cleanly and is suppressed during shutdown.
+        notice_execs: list[str] = []
+        monkeypatch.setattr(QDialog, "exec", lambda dlg: (notice_execs.append(dlg.objectName()), 0)[1])
+        w.third_party_notices_action.trigger()
+        assert notice_execs == ["ThirdPartyNoticesDialog"]
+        w._shutdown_requested = True
+        w.third_party_notices_action.trigger()
+        assert notice_execs == ["ThirdPartyNoticesDialog"]
+        w._shutdown_requested = False
     finally:
         w.close()
         qapp.setWindowIcon(original_icon)

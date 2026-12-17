@@ -80,7 +80,9 @@ exclude = [
 ]
 
 [tool.ruff.lint]
-extend-select = ["PT", "TID251"]
+# Retain Ruff 0.17+ defaults alongside test-hygiene bans (PT, TID251) and
+# explicit import-sorting, zip-strict, unused-noqa, and security checks.
+extend-select = ["I", "B905", "RUF100", "S102", "S301", "S307", "S602", "S605", "PT", "TID251"]
 ignore = ["PT011", "PT018", "PT019"]
 
 [tool.ruff.lint.per-file-ignores]
@@ -94,7 +96,7 @@ ignore = ["PT011", "PT018", "PT019"]
 "PySide6.QtTest.QTest.qWait".msg = "Avoid blind qWait sleeps in tests; synchronize via signals or qtbot.waitUntil."
 
 [tool.uv]
-required-version = "==0.13.4"
+required-version = ">=0.13.4,<0.14"
 # Security floors for transitive developer-tool dependencies.
 # Keep these constraints until the dependency graph no longer includes them.
 constraint-dependencies = [
@@ -108,50 +110,36 @@ default-groups = ["lab"]
 
 [tool.pyright]
 include = [
-    "hardware/interfaces.py",
-    "hardware/edfa_types.py",
-    "hardware/edfa_gpib.py",
-    "hardware/ipg_ead2kc.py",
-    "logic/edfa_monitor.py",
-    "logic/laser_power.py",
-    "logic/trigger_sync_alignment.py",
-    "logic/device_lease_registry.py",
-    "logic/simulated_synchronized_acquisition.py",
-    "logic/simulated_synchronized_archive.py",
-    "logic/pm5020_capture_audit.py",
+    # 100% of root production entrypoints
+    "app.py",
+    "app_settings.py",
+    "application_icon_registry.py",
+    "cameras_info.py",
+    "config_model.py",
+    "find_piezos.py",
+    # 100% of production packages (directory-level so new modules cannot escape)
+    "hardware",
+    "logic",
+    "ui",
+    # CI, diagnostics, benchmark, and packaging tools
     "tools/audit_pm5020_sync_run.py",
-    "ui/edfa_panel.py",
-    "tools/edfa_readonly_probe.py",
-    "hardware/dummy_edfa.py",
-    "hardware/pm5020.py",
-    "hardware/pm5020_types.py",
-    "hardware/dummy_pm5020.py",
-    "hardware/ct400.py",
-    "hardware/dummy_ct400.py",
-    "hardware/camera_init_worker.py",
-    "hardware/ct400_init_worker.py",
-    "hardware/camera_recovery_worker.py",
-    "hardware/piezo_init_worker.py",
-    "logic/task_runner.py",
-    "logic/matlab_engine_manager.py",
-    "logic/pm5020_monitor.py",
-    "logic/scan_import.py",
-    "logic/scan_measurement.py",
-    "logic/scan_settings.py",
-    "ui/control_panel.py",
-    "ui/camera_widgets.py",
-    "ui/plot_widgets.py",
-    "ui/main_window.py",
-    "ui/pm5020_panel.py",
-    "ui/log_console.py",
-    "tools/check_environment.py",
     "tools/benchmark_startup.py",
+    "tools/check_environment.py",
+    "tools/ci_pytest_partition.py",
+    "tools/edfa_readonly_probe.py",
+    "tools/frozen_opengl_viewer.py",
+    "tools/inventory_frozen.py",
+    "tools/measure_frozen_startup.py",
     "tools/performance_baseline.py",
+    "tools/qt_reliability_campaign.py",
+    "tools/qt_stall_stress_child.py",
+    "tools/qt_stall_stress_supervisor.py",
+    "tools/qt_test_lifecycle.py",
+    "tools/smoke_frozen.py",
+    "tools/smoke_frozen_opengl.py",
 ]
 pythonVersion = "3.12"
 pythonPlatform = "Windows"
 typeCheckingMode = "basic"
-venvPath = "."
-venv = ".venv"
 reportIncompatibleMethodOverride = "error"
 reportImplicitOverride = "error"

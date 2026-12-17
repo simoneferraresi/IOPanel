@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
 
 from hardware.ct400_types import CT400ScanResultKind, Enable
 from hardware.dummy_ct400 import DummyCT400
-from hardware.pm5020_types import BurstAcquisitionConfig
+from hardware.pm5020_types import BurstAcquisitionConfig, BurstPowerData
 from logic.qt_worker_lifecycle import retire_worker_on_thread_finish
 from logic.simulated_synchronized_acquisition import (
     SimulatedSynchronizedCapture,
@@ -58,7 +58,7 @@ class SimulatedCT400SyncWorker(QObject):
     def cancel(self) -> None:
         self.cancel_event.set()
         # The sole documented concurrent stop/wait pattern, simulation ONLY.
-        if self.device._is_scanning:
+        if self.device.is_scanning:
             self.device.stop_scan()
 
     @Slot()
@@ -145,7 +145,7 @@ class SimulatedSHGPanel(QWidget):
         self._pm_ack = False
         self._pm_quiesced = False
         self._pm_cleanup_requested = False
-        self._pm_data = None
+        self._pm_data: BurstPowerData | None = None
         self._failure = ""
         self._cancelled = False
         self._timed_out = False
@@ -207,9 +207,14 @@ class SimulatedSHGPanel(QWidget):
     def quarantined_request(self) -> OwnerRequest | None:
         return self._request if self.quarantined else None
 
+    @property
+    def has_lease_request(self) -> bool:
+        """Whether this panel currently holds or quarantines a synchronized lease request."""
+        return self._request is not None
+
     def _update_recovery_controls(self) -> None:
         is_quarantined = self.quarantined
-        can_interact = not self._closing and not self.host._shutdown_requested
+        can_interact = not self._closing and not self.host.is_shutdown_requested()
         self.start_button.setEnabled(can_interact and not self.active and not is_quarantined)
         self.stop_button.setEnabled(self.active)
         self.recover_button.setVisible(is_quarantined)
@@ -217,7 +222,7 @@ class SimulatedSHGPanel(QWidget):
 
     @Slot()
     def _on_recover_clicked(self) -> None:
-        if not self.quarantined or self._closing or self.host._shutdown_requested:
+        if not self.quarantined or self._closing or self.host.is_shutdown_requested():
             return
         reply = QMessageBox.question(
             self,
@@ -229,7 +234,7 @@ class SimulatedSHGPanel(QWidget):
         )
         if reply != QMessageBox.StandardButton.Yes:
             return
-        if self._closing or self.host._shutdown_requested:
+        if self._closing or self.host.is_shutdown_requested():
             return
         try:
             self.confirm_operator_recovery(operator_confirmed=True)
@@ -239,7 +244,7 @@ class SimulatedSHGPanel(QWidget):
 
     def confirm_operator_recovery(self, *, operator_confirmed: bool = False) -> bool:
         """Explicit operator recovery hook for a quarantined synchronized lease."""
-        if self.active or self._closing or self.host._shutdown_requested:
+        if self.active or self._closing or self.host.is_shutdown_requested():
             return False
         request = self._request
         if request is None:
@@ -249,30 +254,21 @@ class SimulatedSHGPanel(QWidget):
             operator_confirmed=operator_confirmed,
         )
         self._request = None
-        pm_panel = getattr(self.host, "_pm5020_panel", None)
+        pm_panel = self.host.initialized_pm5020_panel()
         if pm_panel is not None:
             pm_panel.request_synchronized_recovery(operator_confirmed=operator_confirmed)
             pm_panel.refresh_after_external_recovery()
         self._update_recovery_controls()
-        if self.host._control_panel is not None:
-            self.host._control_panel.set_ct400_operation_state(self.host._ct400_operation_state.name)
-        self.host.histogram_control.set_ct400_operation_state(self.host._ct400_operation_state.name)
-        if self.host._alignment_tab is not None:
-            self.host._alignment_tab.set_ct400_operation_state(self.host._ct400_operation_state.name)
-        self.host._update_ct400_retry_action()
-        visual_state = getattr(self.host, "_ct400_visual_state", None)
-        if visual_state is not None:
-            self.host._update_ct400_visuals(visual_state)
-        self.host._update_pm5020_action()
-        self.host._refresh_global_status()
+        self.host.restore_synchronized_ct400_ui()
+        self.host.refresh_synchronized_status_ui(refresh_ct400_visuals=True)
         self.status_label.setText("Operator recovery confirmed — synchronized resources released.")
         return True
 
     def _browse(self) -> None:
-        if self._closing or self.host._shutdown_requested:
+        if self._closing or self.host.is_shutdown_requested():
             return
         directory = QFileDialog.getExistingDirectory(self, "Choose simulated SHG archive directory")
-        if self._closing or self.host._shutdown_requested:
+        if self._closing or self.host.is_shutdown_requested():
             return
         if directory:
             self.output_path.setText(directory)
@@ -281,7 +277,7 @@ class SimulatedSHGPanel(QWidget):
     def start_capture(
         self, *, settings: SimulatedSyncSettings | None = None, destination_root: str | Path | None = None
     ) -> None:
-        if self.active or self._closing or self.host._shutdown_requested:
+        if self.active or self._closing or self.host.is_shutdown_requested():
             return
         if self._request is not None:
             self.status_label.setText(
@@ -293,17 +289,13 @@ class SimulatedSHGPanel(QWidget):
         if not isinstance(device, DummyCT400) or panel.backend_mode != "simulation":
             self.status_label.setText("Refused: both instrument backends must be simulated.")
             return
-        if not self.host._ct400_lease_available_for_new_operation():
+        if not self.host.is_ct400_available_for_new_operation():
             self.status_label.setText("Refused: CT400 is busy, recovering, or not authorized.")
             return
-        campaign = self.host._ct400_campaign_dialog
-        if campaign is not None and campaign.active:
+        if self.host.is_ct400_campaign_active():
             self.status_label.setText("Refused: supervised calibration owns CT400.")
             return
-        from hardware.edfa_types import EDFAState
-
-        edfa_panel = getattr(self.host, "_edfa_panel", None)
-        if edfa_panel is not None and edfa_panel._backend_state is not EDFAState.DISCONNECTED:
+        if not self.host.is_edfa_disconnected():
             self.status_label.setText("Refused: disconnect EDFA before simulated synchronized acquisition.")
             return
         destination = Path(destination_root) if destination_root is not None else Path(self.output_path.text())
@@ -328,7 +320,7 @@ class SimulatedSHGPanel(QWidget):
         self._pm_ack = False
         self._pm_quiesced = False
         self._pm_cleanup_requested = False
-        self._pm_data = None
+        self._pm_data: BurstPowerData | None = None
         self._failure = ""
         self._cancelled = False
         self._timed_out = False
@@ -345,7 +337,7 @@ class SimulatedSHGPanel(QWidget):
     def _on_pm_quiesced(self, token: int, generation: int, ok: bool, reason: str) -> None:
         if not self._matches(token, generation):
             if ok:
-                pm_panel = getattr(self.host, "_pm5020_panel", None)
+                pm_panel = self.host.initialized_pm5020_panel()
                 if pm_panel is not None:
                     pm_panel.sync_cleanup_requested.emit(token, generation)
             return
@@ -358,19 +350,14 @@ class SimulatedSHGPanel(QWidget):
             self._fail("Cancelled during PM handoff")
             return
         try:
-            if not self.host._ct400_lease_available_for_new_operation():
+            if not self.host.is_ct400_available_for_new_operation():
                 raise RuntimeError("CT400 was claimed while PM handoff was pending")
             protocol = self.host.synchronized_owner_leases
             req = protocol.reserve(ct400_generation=token, pm5020_generation=generation)
             self._request = req
             # Project the combined lease into existing CT controls without
             # forging a second CT400OperationState/lease.
-            if self.host._control_panel is not None:
-                self.host._control_panel.set_ct400_operation_state("SYNCHRONIZED")
-            self.host.histogram_control.set_ct400_operation_state("SYNCHRONIZED")
-            if self.host._alignment_tab is not None:
-                self.host._alignment_tab.set_ct400_operation_state("SYNCHRONIZED")
-            self.host.ct400_connect_action.setEnabled(False)
+            self.host.begin_synchronized_acquisition_ui()
             protocol.acknowledge_pm_quiesced(req, generation=generation)
             protocol.acknowledge_ct400_ready(req, generation=token)
             self.host.pm5020_panel.sync_arm_requested.emit(token, generation, req.lease, BurstAcquisitionConfig())
@@ -464,7 +451,7 @@ class SimulatedSHGPanel(QWidget):
     def _on_pm_data(self, token: int, generation: int, data: object, reason: str) -> None:
         if not self._matches(token, generation):
             return
-        if reason or data is None or self._cancelled:
+        if reason or not isinstance(data, BurstPowerData) or self._cancelled:
             self._fail(reason or "PM retrieval cancelled or empty")
             return
         self._pm_data = data
@@ -540,7 +527,12 @@ class SimulatedSHGPanel(QWidget):
                 message = f"Recovery required: {exc}"
         if success:
             try:
-                if self._settings is None or self._ct_result is None or self._destination is None:
+                if (
+                    self._settings is None
+                    or self._ct_result is None
+                    or self._destination is None
+                    or self._pm_data is None
+                ):
                     raise RuntimeError("Missing synchronized capture state")
                 status, wavelengths, detector_data, sync_text = self._ct_result
                 pulses = parse_ct400_sync_text(sync_text)
@@ -564,31 +556,21 @@ class SimulatedSHGPanel(QWidget):
                 success = False
                 message = f"Archive failed: {exc}"
         self._timer.stop()
-        pm_panel = getattr(self.host, "_pm5020_panel", None)
+        pm_panel = self.host.initialized_pm5020_panel()
         if pm_panel is not None:
             pm_panel.finish_synchronized_handoff()
-        if self.host._control_panel is not None:
-            self.host._control_panel.set_ct400_operation_state(self.host._ct400_operation_state.name)
-        self.host.histogram_control.set_ct400_operation_state(self.host._ct400_operation_state.name)
-        if self.host._alignment_tab is not None:
-            self.host._alignment_tab.set_ct400_operation_state(self.host._ct400_operation_state.name)
-        self.host._update_ct400_retry_action()
+        self.host.restore_synchronized_ct400_ui()
         self._token = None
         self._pm_generation = None
         self._request = quarantined_request
         self._ct_result = None
-        self._pm_data = None
+        self._pm_data: BurstPowerData | None = None
         self._update_recovery_controls()
-        self.host._update_pm5020_action()
-        self.host._refresh_global_status()
+        self.host.refresh_synchronized_status_ui()
         self.status_label.setText(message)
         self.finished.emit(success, message)
-        if self._closing and not self.host._shutdown_complete:
-            schedule_close = getattr(self.host, "_schedule_deferred_close", None)
-            if callable(schedule_close):
-                schedule_close()
-            else:
-                QTimer.singleShot(0, self.host, self.host.close)
+        if self._closing and not self.host.is_shutdown_complete():
+            self.host.request_deferred_close()
 
     @Slot()
     def cancel(self) -> None:
@@ -625,7 +607,7 @@ class SimulatedSHGPanel(QWidget):
         if self._pm_quiesced and not self._pm_cleanup_requested:
             self._request_pm_cleanup()
         elif not self._pm_quiesced and self._token is not None and self._pm_generation is not None:
-            pm_panel = getattr(self.host, "_pm5020_panel", None)
+            pm_panel = self.host.initialized_pm5020_panel()
             if pm_panel is not None:
                 pm_panel.sync_cleanup_requested.emit(self._token, self._pm_generation)
         self._finalize()

@@ -52,6 +52,11 @@ class DummyCT400(AbstractCT400):
     def is_simulated(self) -> bool:
         return True
 
+    @property
+    def is_scanning(self) -> bool:
+        """Whether a simulated scan is currently in progress."""
+        return self._is_scanning
+
     @override
     def is_connected(self) -> bool:
         logger.debug(f"Dummy is_connected called. Returning: {self._is_connected}")

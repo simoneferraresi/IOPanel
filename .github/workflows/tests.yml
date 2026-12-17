@@ -14,11 +14,11 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: actions/setup-python@v7.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - uses: astral-sh/setup-uv@v10.3.2
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
         with:
           version: "0.13.4"
           enable-cache: true
@@ -37,7 +37,7 @@ jobs:
         run: uv run --no-sync python -m tools.audit_reference_inventory --output-dir reference-inventory --show 80
       - name: Upload reference inventory
         if: github.event_name == 'pull_request' && github.head_ref == 'audit/python-reference-inventory'
-        uses: actions/upload-artifact@v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: python-reference-inventory
           path: reference-inventory/
@@ -54,11 +54,11 @@ jobs:
         group: [pure, core, instruments, camera, plot]
     name: pytest / ${{ matrix.group }}
     steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: actions/setup-python@v7.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - uses: astral-sh/setup-uv@v10.3.2
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
         with:
           version: "0.13.4"
           enable-cache: true
@@ -68,13 +68,25 @@ jobs:
       - name: Install signed Microsoft ProcDump
         shell: pwsh
         run: |
+          # Pinned Sysinternals ProcDump v12.02 SHA-256 digests (archive + x64 binary).
+          # Update both digests together when upgrading ProcDump.
+          $expectedArchiveSha256 = '5FE68E81632F13188930AFFFF20A9A9910170BAE654360850D3108CEAD708A2D'
+          $expectedBinarySha256 = '22C2A2B09ADE73A342A18DAB838354385F73FC98E324B9903FD61FFF949C5124'
           $archive = Join-Path $env:RUNNER_TEMP 'procdump.zip'
           $destination = Join-Path $env:RUNNER_TEMP 'procdump'
           Invoke-WebRequest -Uri 'https://download.sysinternals.com/files/Procdump.zip' -OutFile $archive
+          $archiveHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+          if ($archiveHash -ne $expectedArchiveSha256) {
+            throw "ProcDump archive SHA-256 mismatch: expected $expectedArchiveSha256, got $archiveHash"
+          }
           Expand-Archive -LiteralPath $archive -DestinationPath $destination -Force
           $tool = Join-Path $destination 'procdump64.exe'
+          $toolHash = (Get-FileHash -LiteralPath $tool -Algorithm SHA256).Hash
+          if ($toolHash -ne $expectedBinarySha256) {
+            throw "procdump64.exe SHA-256 mismatch: expected $expectedBinarySha256, got $toolHash"
+          }
           $signature = Get-AuthenticodeSignature -LiteralPath $tool
-          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'Microsoft Corporation') {
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch '(?:^|,\s*)CN="?Microsoft Corporation"?(?:,|$)') {
             throw "ProcDump signature verification failed: $($signature.Status); $($signature.SignerCertificate.Subject)"
           }
           "PROCDUMP_PATH=$tool" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
@@ -86,7 +98,7 @@ jobs:
           --timeout-seconds 300 --output pytest-ci-diagnostics
       - name: Upload pytest diagnostics
         if: always()
-        uses: actions/upload-artifact@v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pytest-${{ matrix.group }}-${{ github.run_id }}-${{ github.run_attempt }}
           # Process memory dumps contain in-memory data and are NOT uploaded.

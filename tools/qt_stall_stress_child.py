@@ -8,7 +8,7 @@ import sys
 import time
 import traceback
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import shiboken6
 from PySide6.QtCore import QCoreApplication, QEvent, QSettings
@@ -70,8 +70,8 @@ def main() -> int:
 
     # The synthetic config is written by the supervisor. Never read the lab config.
     app_instance = QApplication.instance() or QApplication(sys.argv[:1])
-    ct400_init_worker.CT400InitWorker._find_dll = lambda _worker: None
-    main_window_module.MainWindow._start_vimbasystem = lambda _window: None
+    cast(Any, ct400_init_worker.CT400InitWorker)._find_dll = lambda _worker: None
+    cast(Any, main_window_module.MainWindow)._start_vimbasystem = lambda _window: None
     plot_widgets.MATLAB_ENGINE_AVAILABLE = False
 
     for cycle in range(1, cycles + 1):

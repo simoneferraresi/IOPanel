@@ -10,6 +10,7 @@ import os
 import re
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -590,3 +591,164 @@ def test_github_workflows_block_raw_dump_uploads_and_keep_diagnostic_allowlist()
         )
         _, viols = _scan_workflow_uploads(syn, "synthetic.yml")
         assert any(expected in v for v in viols), (bad_path, viols)
+
+
+def test_ci_supply_chain_uv_policy_ruff_dependabot_and_docs_sync() -> None:
+    repo = partitions.REPOSITORY_ROOT
+    workflow_files = sorted([*WORKFLOWS_DIR.glob("*.yml"), *WORKFLOWS_DIR.glob("*.yaml")])
+    assert {"tests.yml", "qt-stall-diagnostic.yml", "windows-package.yml", "performance-baseline.yml"}.issubset(
+        {p.name for p in workflow_files}
+    )
+
+    pinned_uses_re = re.compile(
+        r"^(?:-\s*)?uses:\s*([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)@([0-9a-f]{40})\s+#\s+v\d+\.\d+\.\d+$"
+    )
+    setup_uv_count = 0
+    procdump_workflows: list[str] = []
+    for wf in workflow_files:
+        text = wf.read_text(encoding="utf-8")
+        assert re.search(r"(?m)^permissions:\s*\r?\n\s+contents:\s*read\b", text), (
+            f"{wf.name} must declare explicit top-level 'permissions: contents: read'"
+        )
+        lines = text.splitlines()
+        for idx, raw in enumerate(lines):
+            stripped = raw.strip()
+            if re.match(r"^(?:-\s*)?uses:", stripped):
+                match = pinned_uses_re.fullmatch(stripped)
+                assert match is not None, (
+                    f"{wf.name}:{idx + 1} is not pinned to a 40-char SHA with # vX.Y.Z: {stripped}"
+                )
+                if match.group(1) == "astral-sh/setup-uv":
+                    setup_uv_count += 1
+                    block = "\n".join(lines[idx : idx + 5])
+                    assert re.search(r'version:\s*"0\.13\.4"', block), (
+                        f"{wf.name}:{idx + 1} must pin astral-sh/setup-uv version to 0.13.4"
+                    )
+        if "Procdump.zip" in text:
+            procdump_workflows.append(wf.name)
+            zip_idx = text.index("Procdump.zip")
+            expand_idx = text.index("Expand-Archive")
+            assert re.search(r"\$expectedArchiveSha256\s*=\s*'[0-9A-Fa-f]{64}'", text)
+            assert re.search(r"\$expectedBinarySha256\s*=\s*'[0-9A-Fa-f]{64}'", text)
+            assert "Get-FileHash" in text[zip_idx:expand_idx], (
+                f"{wf.name} must verify Procdump.zip SHA-256 before Expand-Archive"
+            )
+            assert "Get-FileHash" in text[expand_idx:], f"{wf.name} must verify extracted procdump64.exe SHA-256"
+            assert "Get-AuthenticodeSignature" in text and "CN=" in text
+
+    assert setup_uv_count >= 7 and set(procdump_workflows) == {"qt-stall-diagnostic.yml", "tests.yml"}
+
+    pyproject = tomllib.loads((repo / "pyproject.toml").read_text(encoding="utf-8"))
+    assert pyproject["tool"]["uv"]["required-version"] == ">=0.13.4,<0.14"
+    extend_select = set(pyproject["tool"]["ruff"]["lint"]["extend-select"])
+    assert {"I", "B905", "RUF100", "S102", "S301", "S307", "S602", "S605", "PT", "TID251"}.issubset(extend_select)
+
+    uv_lock = tomllib.loads((repo / "uv.lock").read_text(encoding="utf-8"))
+    locked_versions = {pkg["name"].lower(): pkg["version"] for pkg in uv_lock["package"]}
+    icon_reqs = {}
+    for line in (repo / "tools" / "icons" / "requirements-icon-tools.txt").read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "==" in stripped:
+            name, version = stripped.split("==", 1)
+            icon_reqs[name.strip().lower()] = version.strip()
+    for shared_pkg in ("numpy", "scipy", "opencv-python-headless"):
+        assert icon_reqs[shared_pkg] == locked_versions[shared_pkg], (
+            f"tools/icons/requirements-icon-tools.txt {shared_pkg} drifted from uv.lock"
+        )
+
+    dependabot = (repo / ".github" / "dependabot.yml").read_text(encoding="utf-8")
+    icons_block = dependabot.split('directory: "/tools/icons"', 1)[1]
+    assert 'day: "monday"' in icons_block
+
+    link_re = re.compile(r"\[[^\]]+\]\(([^)#]+)(?:#[^)]*)?\)")
+    for doc_rel in (
+        "docs/windows-package-optimization.md",
+        "docs/technical-guide.md",
+        "docs/performance-baselines.md",
+        "docs/typecheck-phase-d-baseline.md",
+    ):
+        doc_path = repo / doc_rel
+        doc_text = doc_path.read_text(encoding="utf-8")
+        for target in link_re.findall(doc_text):
+            if target.startswith(("http://", "https://", "mailto:")):
+                continue
+            resolved = (doc_path.parent / target).resolve()
+            assert resolved.exists(), f"Broken local link {target!r} in {doc_rel}"
+
+    tech_guide = (repo / "docs" / "technical-guide.md").read_text(encoding="utf-8")
+    assert "config.template.ini" not in tech_guide
+    assert "Instruments > Discover Cameras" not in tech_guide
+    assert "does not currently define an executable packaging configuration" not in tech_guide
+    assert "Cameras > Discover Cameras..." in tech_guide
+
+    perf_doc = (repo / "docs" / "performance-baselines.md").read_text(encoding="utf-8")
+    assert 'fmt="%.6f"' not in perf_doc and 'fmt="%.17g"' in perf_doc
+
+
+def test_pyright_covers_all_production_modules_and_uses_active_venv() -> None:
+    repo = partitions.REPOSITORY_ROOT
+    pyproject = tomllib.loads((repo / "pyproject.toml").read_text(encoding="utf-8"))
+    pyright_cfg = pyproject["tool"]["pyright"]
+
+    # Active VIRTUAL_ENV / UV_PROJECT_ENVIRONMENT must drive Pyright without hardcoded .venv paths.
+    assert "venvPath" not in pyright_cfg and "venv" not in pyright_cfg
+    assert pyright_cfg["reportIncompatibleMethodOverride"] == "error"
+    assert pyright_cfg["reportImplicitOverride"] == "error"
+
+    include = pyright_cfg["include"]
+    exclude = pyright_cfg.get("exclude", [])
+    assert {"hardware", "logic", "ui"}.issubset(include), (
+        "Production packages must be included at directory level so new modules cannot escape Pyright."
+    )
+
+    include_paths = [(repo / entry).resolve() for entry in include]
+    for entry, path in zip(include, include_paths, strict=True):
+        assert path.exists(), f"[tool.pyright] include entry {entry!r} does not exist"
+
+    exclude_paths = [(repo / entry).resolve() for entry in exclude]
+
+    def _is_covered(py_file: Path) -> bool:
+        resolved = py_file.resolve()
+        included = any(resolved == inc or inc in resolved.parents for inc in include_paths)
+        excluded = any(resolved == exc or exc in resolved.parents for exc in exclude_paths)
+        return included and not excluded
+
+    prod_files = sorted(
+        [
+            *repo.glob("*.py"),
+            *(repo / "hardware").rglob("*.py"),
+            *(repo / "logic").rglob("*.py"),
+            *(repo / "ui").rglob("*.py"),
+        ]
+    )
+    assert len(prod_files) >= 84
+    uncovered = [p.relative_to(repo).as_posix() for p in prod_files if not _is_covered(p)]
+    assert not uncovered, f"Production modules escaped [tool.pyright]: {uncovered}"
+
+    expected_tools = {
+        "tools/audit_pm5020_sync_run.py",
+        "tools/benchmark_startup.py",
+        "tools/check_environment.py",
+        "tools/ci_pytest_partition.py",
+        "tools/edfa_readonly_probe.py",
+        "tools/frozen_opengl_viewer.py",
+        "tools/inventory_frozen.py",
+        "tools/measure_frozen_startup.py",
+        "tools/performance_baseline.py",
+        "tools/qt_reliability_campaign.py",
+        "tools/qt_stall_stress_child.py",
+        "tools/qt_stall_stress_supervisor.py",
+        "tools/qt_test_lifecycle.py",
+        "tools/smoke_frozen.py",
+        "tools/smoke_frozen_opengl.py",
+    }
+    assert expected_tools.issubset(include)
+
+    bare_ignore_re = re.compile(r"#\s*pyright:\s*ignore(?!\[[^\]]+\])")
+    bare_ignores = [
+        f"{p.relative_to(repo).as_posix()}:{idx + 1}"
+        for p in prod_files
+        for idx, line in enumerate(p.read_text(encoding="utf-8").splitlines())
+        if bare_ignore_re.search(line)
+    ]
+    assert not bare_ignores, f"Bare # pyright: ignore directives without bracketed rule codes: {bare_ignores}"

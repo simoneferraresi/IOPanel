@@ -811,3 +811,36 @@ def test_edfa_probe_error_preservation_and_dark_offset_summary(caplog) -> None:
     assert (
         summary["output_power"] == {"value": 0.0, "unit": "W"} and "raw_negative_offset" not in summary["output_power"]
     )
+
+
+def test_default_manager_factory_surfaces_real_import_and_visa_errors(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def _missing_submod(_name: str):
+        raise ModuleNotFoundError("No module named 'pyvisa.ctwrapper'")
+
+    monkeypatch.setattr(edfa_backend_module.importlib, "import_module", _missing_submod)
+    with (
+        caplog.at_level("WARNING", logger="LabApp.IPGEAD2KC"),
+        pytest.raises(EDFACommunicationError) as import_exc,
+    ):
+        edfa_backend_module._default_manager_factory()
+    msg = str(import_exc.value)
+    assert "ModuleNotFoundError" in msg and "pyvisa.ctwrapper" in msg
+    assert "M2 does not modify" not in msg
+    assert isinstance(import_exc.value.__cause__, ModuleNotFoundError)
+
+    class _BrokenPyVisa:
+        @staticmethod
+        def ResourceManager():
+            raise OSError("VI_ERROR_LIBRARY_NFOUND: visa64.dll missing")
+
+    monkeypatch.setattr(edfa_backend_module.importlib, "import_module", lambda _name: _BrokenPyVisa)
+    with (
+        caplog.at_level("WARNING", logger="LabApp.IPGEAD2KC"),
+        pytest.raises(EDFACommunicationError) as visa_exc,
+    ):
+        edfa_backend_module._default_manager_factory()
+    visa_msg = str(visa_exc.value)
+    assert "OSError" in visa_msg and "VI_ERROR_LIBRARY_NFOUND" in visa_msg
+    assert isinstance(visa_exc.value.__cause__, OSError)

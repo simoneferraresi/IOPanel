@@ -18,7 +18,7 @@ Python's `configparser` into a format Pydantic can validate.
 import logging
 import re
 from collections.abc import Mapping
-from typing import ClassVar, Literal
+from typing import Any, ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -459,7 +459,7 @@ class AppConfig(BaseModel):
         if not config_dict:
             raise ConfigSemanticError("The parsed configuration contains no sections.")
 
-        init_data: dict[str, object] = {}
+        init_data: dict[str, Any] = {}
         cameras_data: dict[str, CameraConfig] = {}
         seen_sections: dict[str, str] = {}
         seen_camera_sections: dict[str, str] = {}

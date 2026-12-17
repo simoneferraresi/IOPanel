@@ -36,6 +36,8 @@ def _reset_log_console(console: LogConsole) -> None:
     console._dropped_records = 0
     console.overflow_notice.hide()
     console.diagnostics_text.clear()
+    console.config_path = None
+    console.log_file = Path("lab_app.log")
     console.tabs.setCurrentWidget(console.log_page)
     _, console._cursor = console.handler.snapshot()
 
@@ -216,23 +218,30 @@ def test_copy_visible_uses_qt_clipboard(shared_console, monkeypatch):
     assert shared_console.text.createMimeDataFromSelection().text() == "first visible line"
 
 
-def test_diagnostics_action_uses_api_and_displays_report(qtbot, shared_console, monkeypatch):
+def test_diagnostics_action_uses_api_and_displays_report(qtbot, shared_console, monkeypatch, tmp_path):
     from tools import check_environment
 
     clipboard = _MemoryClipboard()
     monkeypatch.setattr(QApplication, "clipboard", staticmethod(lambda: clipboard))
-    calls, c = [], shared_console
+    calls, received_configs, c = [], [], shared_console
+    active_config = tmp_path / "active-session.ini"
+    c.config_path = active_config
     rendered = (
         "IOPanel environment diagnostics\n\nPython environment\n------------------\n"
         "[OK] Python version\n  Action: Keep the supported runtime installed.\n\n"
         "Overall assessment: REVIEW\nStatic diagnostics do not qualify physical hardware.\n"
     )
-    monkeypatch.setattr(check_environment, "collect_diagnostics", lambda: calls.append("collect") or {"checks": []})
+    monkeypatch.setattr(
+        check_environment,
+        "collect_diagnostics",
+        lambda config_path=None: (received_configs.append(config_path), calls.append("collect"), {"checks": []})[2],
+    )
     monkeypatch.setattr(check_environment, "render_report", lambda _r: calls.append("render") or rendered)
     c.show()
     c.tabs.setCurrentWidget(c.diagnostics_page)
     c.run_diagnostics_button.click()
     assert calls == ["collect", "render"]
+    assert received_configs == [active_config]
     disp = c.diagnostics_text.toPlainText()
     assert disp.startswith("Python environment") and not disp.startswith("IOPanel environment diagnostics")
     assert not disp.endswith("Static diagnostics do not qualify physical hardware.")
@@ -247,13 +256,79 @@ def test_diagnostics_action_uses_api_and_displays_report(qtbot, shared_console, 
 def test_diagnostics_failure_is_visible_and_logged(shared_console, monkeypatch):
     from tools import check_environment
 
-    def boom():
+    def boom(_config_path=None):
         raise RuntimeError("static inspection failed")
 
     monkeypatch.setattr(check_environment, "collect_diagnostics", boom)
     shared_console.run_diagnostics()
     assert "static inspection failed" in shared_console.diagnostics_text.toPlainText()
     assert "Environment diagnostics failed" in shared_console.handler.snapshot()[0][-1].formatted_text
+
+
+def test_open_log_file_validates_suffix_and_resolved_target_before_open_url(shared_console, monkeypatch, tmp_path):
+    from PySide6.QtGui import QDesktopServices
+    from PySide6.QtWidgets import QMessageBox
+
+    opened_urls: list[str] = []
+    warnings: list[tuple[str, str]] = []
+    infos: list[tuple[str, str]] = []
+
+    monkeypatch.setattr(
+        QDesktopServices, "openUrl", staticmethod(lambda url: (opened_urls.append(url.toLocalFile()), True)[1])
+    )
+    monkeypatch.setattr(QMessageBox, "warning", staticmethod(lambda _p, title, text: warnings.append((title, text))))
+    monkeypatch.setattr(QMessageBox, "information", staticmethod(lambda _p, title, text: infos.append((title, text))))
+
+    # Valid .log and .txt files open cleanly.
+    for name in ("session.log", "notes.TXT"):
+        valid = tmp_path / name
+        valid.write_text("log line\n", encoding="utf-8")
+        shared_console.log_file = valid
+        shared_console.open_log_file()
+    assert [Path(p).name for p in opened_urls] == ["session.log", "notes.TXT"]
+    assert not warnings and not infos
+
+    # Missing .log file reports info without invoking openUrl.
+    opened_urls.clear()
+    shared_console.log_file = tmp_path / "missing.log"
+    shared_console.open_log_file()
+    assert not opened_urls and len(infos) == 1 and not warnings
+
+    # Dangerous / non-text extensions and ADS names are rejected before QDesktopServices.openUrl.
+    for bad_name in (
+        "payload.bat",
+        "script.cmd",
+        "runner.exe",
+        "evil.ps1",
+        "macro.vbs",
+        "shortcut.lnk",
+        "plain",
+        "a.log:evil.exe",
+    ):
+        candidate = tmp_path / bad_name
+        if ":" not in bad_name:
+            candidate.write_text("@echo off\n", encoding="utf-8")
+        shared_console.log_file = candidate
+        shared_console.open_log_file()
+    assert not opened_urls
+    assert len(warnings) == 8
+    assert all(title == "Could Not Open Log File" for title, _ in warnings)
+
+    # A .log path resolving to an executable suffix (e.g. symlink target) is also rejected.
+    warnings.clear()
+    deceptive = tmp_path / "looks_safe.log"
+    deceptive.write_text("hi\n", encoding="utf-8")
+    evil_target = tmp_path / "target.bat"
+    evil_target.write_text("@echo off\n", encoding="utf-8")
+    orig_resolve = Path.resolve
+    monkeypatch.setattr(
+        Path,
+        "resolve",
+        lambda self, *a, **kw: evil_target if self == deceptive else orig_resolve(self, *a, **kw),
+    )
+    shared_console.log_file = deceptive
+    shared_console.open_log_file()
+    assert not opened_urls and len(warnings) == 1 and "resolved target" in warnings[0][1]
 
 
 def test_hidden_console_pauses_timer_and_flushes_queued_entries_on_show(qtbot):

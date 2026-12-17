@@ -7,9 +7,11 @@ import math
 from ctypes import POINTER, WinDLL, byref, c_char_p, c_double, c_int, create_string_buffer
 from pathlib import Path
 from threading import RLock
-from typing import Any, ClassVar
+from typing import Any, ClassVar, override
 
 import serial.tools.list_ports
+
+from hardware.interfaces import AbstractPiezo
 
 logger = logging.getLogger("LabApp.Piezo")
 
@@ -26,7 +28,7 @@ class PiezoConnectionError(PiezoError):
     """Raised when piezo connection, identification, or disconnected access fails."""
 
 
-def _validate_axis(axis: str) -> str:
+def validate_piezo_axis(axis: str) -> str:
     """Validate and normalize a piezo axis name to 'x', 'y', or 'z'."""
     normalized = axis.strip().lower() if isinstance(axis, str) else ""
     if normalized not in _VALID_AXES:
@@ -34,11 +36,15 @@ def _validate_axis(axis: str) -> str:
     return normalized
 
 
-def _validate_finite_real(value: float, *, name: str) -> float:
+def validate_finite_piezo_real(value: float, *, name: str) -> float:
     """Reject booleans, non-numbers, and NaN/Inf values before any hardware I/O."""
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         raise ValueError(f"{name} must be a finite real number, got {value!r}.")
     return float(value)
+
+
+_validate_axis = validate_piezo_axis
+_validate_finite_real = validate_finite_piezo_real
 
 
 def _decode_id_buffer(buffer: Any) -> str:
@@ -47,7 +53,7 @@ def _decode_id_buffer(buffer: Any) -> str:
     return raw.decode("utf-8", errors="replace").strip()
 
 
-class PiezoController:
+class PiezoController(AbstractPiezo):
     _dll_cache: ClassVar[dict[Path, Any]] = {}
     _dll_io_lock: ClassVar[RLock] = RLock()
     _primed_dlls: ClassVar[dict[Path | None, Any]] = {}
@@ -122,6 +128,7 @@ class PiezoController:
             dll.SetZAxisVoltage.restype = c_int
             dll.signatures_configured = True
 
+    @override
     def get_max_voltage(self, axis: str) -> float:
         """Gets the maximum voltage for a specific axis ('x', 'y', or 'z')."""
         norm_axis = _validate_axis(axis)
@@ -137,6 +144,7 @@ class PiezoController:
                 raise PiezoError(f"GetMaxVoltage returned non-finite value {voltage.value!r} for axis {norm_axis}")
             return float(voltage.value)
 
+    @override
     def get_min_voltage(self, axis: str) -> float:
         """Gets the minimum voltage for a specific axis ('x', 'y', or 'z')."""
         norm_axis = _validate_axis(axis)
@@ -226,6 +234,7 @@ class PiezoController:
                 close_rc,
             )
 
+    @override
     def connect(self, port: str, baud_rate: int = 115200, timeout: int = 3) -> None:
         # Physical qualification on COM3: the vendor DLL's first Open returned
         # -1 without List, but List -> Open returned handle 0 (success). Keep
@@ -275,6 +284,7 @@ class PiezoController:
             self.device_id = device_id
             logger.info("Successfully connected to Piezo on %s with handle %d (ID: %s)", port, handle, device_id)
 
+    @override
     def disconnect(self) -> None:
         with PiezoController._dll_io_lock:
             hdl = self.hdl
@@ -296,9 +306,11 @@ class PiezoController:
                 logger.error("Piezo Close() failed on port %s (handle %d) with return code %d.", port, hdl, rc)
                 raise PiezoError(f"Failed to close Piezo on {port} (handle {hdl}). DLL error code: {rc}")
 
+    @override
     def is_connected(self) -> bool:
         return self.hdl is not None
 
+    @override
     def get_id(self) -> str:
         with PiezoController._dll_io_lock:
             if not self.is_connected():
@@ -309,6 +321,7 @@ class PiezoController:
                 raise PiezoError(f"GetId failed with code {rc}")
             return _decode_id_buffer(buffer)
 
+    @override
     def get_voltage(self, axis: str) -> float:
         norm_axis = _validate_axis(axis)
         with PiezoController._dll_io_lock:
@@ -323,6 +336,7 @@ class PiezoController:
                 raise PiezoError(f"GetVoltage returned non-finite value {voltage.value!r} for axis {norm_axis}")
             return float(voltage.value)
 
+    @override
     def set_voltage(self, axis: str, voltage: float) -> None:
         norm_axis = _validate_axis(axis)
         voltage_f = _validate_finite_real(voltage, name=f"Voltage for axis '{norm_axis}'")
@@ -349,6 +363,7 @@ class PiezoController:
             if rc < 0:
                 raise PiezoError(f"SetVoltage failed for axis {norm_axis} with code {rc}")
 
+    @override
     def move_nm(self, axis: str, distance_nm: float) -> None:
         norm_axis = _validate_axis(axis)
         distance_f = _validate_finite_real(distance_nm, name=f"Distance (nm) for axis '{norm_axis}'")

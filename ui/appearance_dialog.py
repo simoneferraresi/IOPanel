@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import override
+
 from PySide6.QtCore import QEvent, QSize, Qt, QTimer
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
@@ -160,6 +162,7 @@ class AppearanceDialog(QDialog):
         self.setTabOrder(self.selection_buttons["optical_burst"], self.selection_buttons["prism_spectrum"])
         self.selection_buttons[self._selected_icon_id].setFocus()
 
+    @override
     def eventFilter(self, watched, event):
         for icon_id, button in self.selection_buttons.items():
             if watched is not button:

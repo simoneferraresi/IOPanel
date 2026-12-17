@@ -60,6 +60,33 @@ LEVEL_THRESHOLDS = {
 }
 _CLI_REPORT_TITLE = "IOPanel environment diagnostics"
 _CLI_REPORT_DISCLAIMER = "Static diagnostics do not qualify physical hardware."
+ALLOWED_LOG_OPEN_SUFFIXES: frozenset[str] = frozenset({".log", ".txt"})
+
+
+def _validate_openable_log_path(raw_path: str | Path) -> Path:
+    """Validate that a configured log path resolves to a safe plain-text log file."""
+    if not isinstance(raw_path, (str, Path)):
+        raise TypeError("Log file path must be a valid filesystem path.")
+    raw_text = str(raw_path).strip()
+    if not raw_text:
+        raise ValueError("Log file path is empty.")
+    if "\x00" in raw_text:
+        raise ValueError("Log file path contains an invalid NUL character.")
+    candidate = Path(raw_text)
+    if ":" in candidate.name:
+        raise ValueError("Refusing to open log file path with an alternate data stream suffix.")
+    allowed_display = ", ".join(sorted(ALLOWED_LOG_OPEN_SUFFIXES))
+    if candidate.suffix.casefold() not in ALLOWED_LOG_OPEN_SUFFIXES:
+        raise ValueError(
+            f"Refusing to open '{candidate.name}': only plain-text log files ({allowed_display}) may be opened."
+        )
+    resolved = candidate.expanduser().resolve()
+    if ":" in resolved.name or resolved.suffix.casefold() not in ALLOWED_LOG_OPEN_SUFFIXES:
+        raise ValueError(
+            f"Refusing to open resolved target '{resolved.name}': "
+            f"only plain-text log files ({allowed_display}) may be opened."
+        )
+    return resolved
 
 
 def _gui_diagnostics_report(report: str) -> str:
@@ -274,6 +301,8 @@ class LogConsole(QWidget):
         super().__init__(parent)
         self.logger = logger or logging.getLogger("LabApp")
         self.handler = install_log_handler(self.logger)
+        self.log_file: Path = Path("lab_app.log")
+        self.config_path: Path | None = None
         self._cursor = 0
         self._paused = False
         self._updates_stopped = False
@@ -563,7 +592,8 @@ class LogConsole(QWidget):
 
     def open_log_file(self) -> None:
         try:
-            path = Path(getattr(self, "log_file", Path("lab_app.log"))).expanduser().resolve()
+            raw_path = getattr(self, "log_file", Path("lab_app.log"))
+            path = _validate_openable_log_path(raw_path)
             if not path.is_file():
                 QMessageBox.information(self, "Log File", f"Log file does not exist yet:\n{path}")
                 return
@@ -572,14 +602,14 @@ class LogConsole(QWidget):
 
             if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
                 raise OSError("The operating system declined to open the file.")
-        except (OSError, RuntimeError) as error:
+        except (OSError, RuntimeError, TypeError, ValueError) as error:
             QMessageBox.warning(self, "Could Not Open Log File", str(error))
 
     def run_diagnostics(self) -> None:
         try:
             from tools.check_environment import collect_diagnostics, render_report
 
-            report_data = collect_diagnostics()
+            report_data = collect_diagnostics(self.config_path)
             report = _gui_diagnostics_report(render_report(report_data))
         except Exception as error:
             report = f"Environment diagnostics failed: {type(error).__name__}: {error}"

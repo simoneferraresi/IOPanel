@@ -53,6 +53,7 @@ class ScanExportDialog(ExportDialogBase):
     def _recognized_suffixes(self) -> frozenset[str]:
         return frozenset({".csv", ".mat", ".fig"})
 
+    @override
     def _accept_request(self) -> None:
         values = self._validated_values()
         if values is None:

@@ -68,7 +68,7 @@ def test_fresh_window_navigation_menus_qss_defaults_error_cinema_and_deferred_ta
     assert labels("View") == ["Application Icon…", "Log Console", "Cinema Mode"]
     assert all(x in labels("Instruments") for x in ("CT400 ETA Calibration…", "Connect PM5020", "Connect EDFA"))
     assert "CT400 ETA Calibration…" not in labels("File")
-    assert labels("Cameras") == ["Discover Cameras..."] and labels("Help") == ["&About"]
+    assert labels("Cameras") == ["Discover Cameras..."] and labels("Help") == ["&Third-Party Notices…", "&About"]
     assert not menus["Cameras"].actions()[0].isSeparator() and not menus["Cameras"].actions()[-1].isSeparator()
     assert (
         next(a for a in menus["Instruments"].actions() if a.objectName() == "ct400EtaCalibrationAction").text()

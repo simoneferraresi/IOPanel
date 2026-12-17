@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from pathlib import Path
+from typing import override
 
 from PySide6.QtCore import Signal, Slot
 
@@ -54,6 +55,7 @@ class PowerMonitorExportWorker(BaseWorker):
         self._targets = dict(targets)
         self._confirmed_overwrites = confirmed_overwrites
 
+    @override
     @Slot()
     def run(self) -> None:
         try:

@@ -1,6 +1,7 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from threading import Event
+from typing import ClassVar
 
 import numpy as np
 
@@ -136,6 +137,11 @@ def is_non_simulated_ct400(device: object | None) -> bool:
 class AbstractPM5020(ABC):
     """Small shared contract for the PM5020 hardware and simulated backends."""
 
+    @property
+    def is_simulated(self) -> bool:
+        """Whether this PM5020 backend is a software simulator rather than physical hardware."""
+        return False
+
     @abstractmethod
     def is_connected(self) -> bool: ...
 
@@ -179,6 +185,11 @@ class AbstractEDFA(ABC):
     """Read-only amplifier contract. Connecting does not authorize emission."""
 
     @property
+    def is_simulated(self) -> bool:
+        """Whether this EDFA backend is a software simulator rather than physical hardware."""
+        return False
+
+    @property
     @abstractmethod
     def state(self) -> EDFAState: ...
 
@@ -199,3 +210,56 @@ class AbstractEDFA(ABC):
 
     @abstractmethod
     def close(self) -> None: ...
+
+
+class AbstractPiezo(ABC):
+    """Shared contract for 3-axis piezo controllers (hardware MDT69xB and simulators)."""
+
+    VOLTS_PER_NM: ClassVar[float] = 0.0037
+    volts_per_nm: float
+    port: str | None
+    device_id: str | None
+    discovered_port: str | None
+
+    @property
+    def is_simulated(self) -> bool:
+        """Whether this piezo backend is a software simulator rather than physical hardware."""
+        return False
+
+    @abstractmethod
+    def is_connected(self) -> bool: ...
+
+    @abstractmethod
+    def connect(self, port: str, baud_rate: int = 115200, timeout: int = 3) -> None: ...
+
+    @abstractmethod
+    def disconnect(self) -> None: ...
+
+    def close(self) -> None:
+        """Alias for :meth:`disconnect` providing uniform lifecycle parity across instruments."""
+        self.disconnect()
+
+    @abstractmethod
+    def get_id(self) -> str: ...
+
+    @abstractmethod
+    def get_min_voltage(self, axis: str) -> float: ...
+
+    @abstractmethod
+    def get_max_voltage(self, axis: str) -> float: ...
+
+    @abstractmethod
+    def get_voltage(self, axis: str) -> float: ...
+
+    @abstractmethod
+    def set_voltage(self, axis: str, voltage: float) -> None: ...
+
+    @abstractmethod
+    def move_nm(self, axis: str, distance_nm: float) -> None: ...
+
+
+def is_simulated_piezo(device: object | None) -> bool:
+    """Return True when *device* declares itself a simulated piezo backend."""
+    if device is None:
+        return False
+    return bool(getattr(device, "is_simulated", False))

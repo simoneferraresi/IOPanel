@@ -13,6 +13,7 @@ import tempfile
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING, override
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QCloseEvent
@@ -38,6 +39,9 @@ from logic.ct400_calibration import (
 )
 from logic.laser_power import validate_laser_power_mw
 
+if TYPE_CHECKING:
+    from ui.main_window import MainWindow
+
 logger = logging.getLogger("LabApp.ct400_calibration_campaign")
 
 
@@ -46,9 +50,9 @@ class CT400SupervisedCampaignDialog(QDialog):
 
     _INTER_RUN_DELAY_MS = 2500
 
-    def __init__(self, window):
+    def __init__(self, window: MainWindow) -> None:
         super().__init__(window)
-        self.window = window
+        self.host: MainWindow = window
         self.panel = window.control_panel
         self.runs = build_calibration_matrix()
         self.campaign = CalibrationCampaign(
@@ -152,20 +156,15 @@ class CT400SupervisedCampaignDialog(QDialog):
             self._shutdown_requested
             or self._close_after_stop
             or self._closing_or_closed
-            or getattr(self.window, "_shutdown_requested", False)
-            or getattr(self.window, "_shutdown_complete", False)
-            or getattr(self.window, "_hardware_cleanup_complete", False)
-            or getattr(self.window, "_pending_scan_close", False)
-            or getattr(self.window, "_pending_init_close", False)
-            or getattr(self.window, "_pending_ct400_operation_close", False)
+            or self.host.is_shutdown_in_progress()
         )
 
     def _physical_ready(self, required_speed: float) -> bool:
         """Fail closed on shutdown, loss of connection, handle, device identity, speed or input."""
         if self._is_closing_or_shutting_down():
             return False
-        window = self.window
-        device = window.ct400_device
+        snap = self.host.ct400_connection_snapshot()
+        device = snap.device
         if not isinstance(device, CT400):
             return False
         if getattr(device, "handle", None) is None:
@@ -175,15 +174,15 @@ class CT400SupervisedCampaignDialog(QDialog):
         if self.panel.ct400 is not device:
             return False
         if (
-            not window._ct400_connection_configured
-            or window._ct400_scan_state_uncertain
-            or window._ct400_recovery_disconnect_completed
-            or window._ct400_connected_laser_input is None
-            or window._ct400_connected_laser_input is not window._ct400_cleanup_laser_input
-            or self.panel.connected_laser_input is not window._ct400_connected_laser_input
-            or window._ct400_connected_speed_nm_s != required_speed
-            or float(window.effective_ct400_next_connect_speed_nm_s()) != required_speed
-            or window._ct400_operation_state.name != "IDLE"
+            not snap.connection_configured
+            or snap.scan_state_uncertain
+            or snap.recovery_disconnect_completed
+            or snap.connected_laser_input is None
+            or snap.connected_laser_input is not snap.cleanup_laser_input
+            or self.panel.connected_laser_input is not snap.connected_laser_input
+            or snap.connected_speed_nm_s != required_speed
+            or float(snap.next_connect_speed_nm_s) != required_speed
+            or snap.operation_state_name != "IDLE"
             or self.panel.scanning
             or self.panel.scan_thread is not None
         ):
@@ -192,8 +191,8 @@ class CT400SupervisedCampaignDialog(QDialog):
         if not isinstance(selected_input, LaserInput):
             return False
         if self._laser_input is not None:
-            return window._ct400_connected_laser_input is self._laser_input
-        return window._ct400_connected_laser_input is selected_input
+            return snap.connected_laser_input is self._laser_input
+        return snap.connected_laser_input is selected_input
 
     def _validate_preflight(self) -> None:
         if self._is_closing_or_shutting_down():
@@ -202,13 +201,11 @@ class CT400SupervisedCampaignDialog(QDialog):
             raise ValueError("Operator must confirm physical laboratory readiness")
         if not self._physical_ready(self.runs[self.next_index].speed_block_nm_s):
             raise ValueError("CT400 must be idle and explicitly connected at the required Connect-time speed")
-        if self.window.config.scan_defaults.min_wavelength_nm > min(
+        if self.host.config.scan_defaults.min_wavelength_nm > min(
             r.start_wavelength_nm for r in self.runs
-        ) or self.window.config.scan_defaults.max_wavelength_nm < max(r.end_wavelength_nm for r in self.runs):
+        ) or self.host.config.scan_defaults.max_wavelength_nm < max(r.end_wavelength_nm for r in self.runs):
             raise ValueError("The configured laser wavelength limits do not cover the campaign")
-        if self.window._pending_init_close or self.window._pending_ct400_operation_close:
-            raise ValueError("Application shutdown is pending")
-        power = validate_laser_power_mw(self.panel._get_laser_power_mw())
+        power = validate_laser_power_mw(self.panel.get_laser_power_mw())
         directory = Path(self.export_directory.text().strip())
         if not str(self.export_directory.text()).strip():
             raise ValueError("An export directory is required")
@@ -234,9 +231,10 @@ class CT400SupervisedCampaignDialog(QDialog):
                 probe_path.unlink(missing_ok=True)
             if renamed_path is not None:
                 renamed_path.unlink(missing_ok=True)
+        snap = self.host.ct400_connection_snapshot()
         self._power_mw = power
-        self._laser_input = self.window._ct400_connected_laser_input
-        self._device = self.window.ct400_device
+        self._laser_input = snap.connected_laser_input
+        self._device = snap.device if isinstance(snap.device, CT400) else None
 
     def _start(self) -> None:
         if self.state != "ready" or self._is_closing_or_shutting_down():
@@ -278,15 +276,16 @@ class CT400SupervisedCampaignDialog(QDialog):
             "power": self.panel.laser_power.text(),
             "power_unit": self.panel.power_unit.currentText(),
             "input_port": self.panel.input_port.currentData(),
-            "detectors": tuple(self.panel._selected_scan_detectors()),
+            "detectors": tuple(self.panel.selected_scan_detectors()),
         }
         try:
             self.panel.reserve_calibration(self)
-            self.window.histogram_control.set_calibration_blocked(True)
+            self.host.histogram_control.set_calibration_blocked(True)
         except RuntimeError as exc:
             self._status(f"Unable to reserve CT400: {exc}")
             return
         self._owns_panel = True
+        assert self._laser_input is not None
         self.campaign.settings.update(
             {
                 "laser_input": self._laser_input.name,
@@ -344,12 +343,13 @@ class CT400SupervisedCampaignDialog(QDialog):
         self.state = "in_run"
         self._refresh_controls()
         try:
+            assert self._power_mw is not None and self._laser_input is not None
             self.panel.run_calibration_scan(self, run=run, laser_power_mw=self._power_mw, laser_input=self._laser_input)
         except Exception as exc:  # noqa: BLE001  # Unexpected dispatch failure must not schedule later physical scans.
             if self.panel.scan_thread is not None or self.panel.scanning:
                 self._stop_requested = True
                 self.state = "stopping"
-                self.panel._stop_scan(cancelled=True)
+                self.panel.request_cancel_scan()
                 self._status(f"Dispatch failed after worker creation; Stop requested: {exc}")
             else:
                 self.active_run = None
@@ -379,7 +379,7 @@ class CT400SupervisedCampaignDialog(QDialog):
         if (
             self.panel.scanning
             or self.panel.scan_thread is not None
-            or self.window._ct400_operation_state.name != "IDLE"
+            or self.host.ct400_connection_snapshot().operation_state_name != "IDLE"
         ):
             self._stop_requested = True
             self._status("Waiting for CT400 worker cleanup/operation ownership")
@@ -431,7 +431,7 @@ class CT400SupervisedCampaignDialog(QDialog):
             "simulated": False,
             "laser_input": self._laser_input.name if self._laser_input is not None else None,
             "entered_power_mw": self._power_mw,
-            "configured_connect_speed_nm_s": self.window._ct400_connected_speed_nm_s,
+            "configured_connect_speed_nm_s": self.host.ct400_connection_snapshot().connected_speed_nm_s,
             "gui_start_to_completion_seconds": (
                 timing.get("gui_start_to_completion_seconds") if timing is not None else None
             ),
@@ -488,7 +488,7 @@ class CT400SupervisedCampaignDialog(QDialog):
         self._stop_requested = True
         if self.active_run is not None:
             self.state = "stopping"
-            self.panel._stop_scan(cancelled=True)  # Existing ScanWorker cancellation; no direct DLL call.
+            self.panel.request_cancel_scan()  # Existing ScanWorker cancellation; no direct DLL call.
             self._status("Stop requested. Waiting for worker cleanup; no later runs will start.")
             self._refresh_controls()
         else:
@@ -505,15 +505,20 @@ class CT400SupervisedCampaignDialog(QDialog):
         if not self._owns_panel and not self._closing_or_closed:
             self.close()
 
+    def _ct400_disconnected_for_speed_change(self, *, require_no_recovery_disconnect: bool) -> bool:
+        snap = self.host.ct400_connection_snapshot()
+        return (
+            snap.operation_state_name == "IDLE"
+            and snap.connected_laser_input is None
+            and not snap.connection_configured
+            and not snap.scan_state_uncertain
+            and (not require_no_recovery_disconnect or not snap.recovery_disconnect_completed)
+        )
+
     def _prepare_initial_connect_speed(self) -> None:
         if self.state != "ready" or self._is_closing_or_shutting_down():
             return
-        if (
-            self.window._ct400_operation_state.name != "IDLE"
-            or self.window._ct400_connected_laser_input is not None
-            or self.window._ct400_connection_configured
-            or self.window._ct400_scan_state_uncertain
-        ):
+        if not self._ct400_disconnected_for_speed_change(require_no_recovery_disconnect=False):
             self._status("Disconnect normally and confirm optical safe state before setting the next Connect speed")
             return
         answer = QMessageBox.question(
@@ -530,25 +535,16 @@ class CT400SupervisedCampaignDialog(QDialog):
         if (
             self.state != "ready"
             or self._is_closing_or_shutting_down()
-            or self.window._ct400_operation_state.name != "IDLE"
-            or self.window._ct400_connected_laser_input is not None
-            or self.window._ct400_connection_configured
-            or self.window._ct400_scan_state_uncertain
+            or not self._ct400_disconnected_for_speed_change(require_no_recovery_disconnect=False)
         ):
             return
-        self.window.set_ct400_next_connect_speed_override(10)
+        self.host.set_ct400_next_connect_speed_override(10)
         self._status("Next Connect configured to 10 nm/s, not instrument readback. Connect normally.")
 
     def _prepare_next_connect_speed(self) -> None:
         if self.state != "checkpoint" or self._stop_requested or self._is_closing_or_shutting_down():
             return
-        if (
-            self.window._ct400_operation_state.name != "IDLE"
-            or self.window._ct400_connected_laser_input is not None
-            or self.window._ct400_connection_configured
-            or self.window._ct400_scan_state_uncertain
-            or self.window._ct400_recovery_disconnect_completed
-        ):
+        if not self._ct400_disconnected_for_speed_change(require_no_recovery_disconnect=True):
             self._status("Use ordinary Disconnect and independently confirm safe state before changing Connect speed")
             return
         answer = QMessageBox.question(
@@ -566,14 +562,10 @@ class CT400SupervisedCampaignDialog(QDialog):
             self.state != "checkpoint"
             or self._stop_requested
             or self._is_closing_or_shutting_down()
-            or self.window._ct400_operation_state.name != "IDLE"
-            or self.window._ct400_connected_laser_input is not None
-            or self.window._ct400_connection_configured
-            or self.window._ct400_scan_state_uncertain
-            or self.window._ct400_recovery_disconnect_completed
+            or not self._ct400_disconnected_for_speed_change(require_no_recovery_disconnect=True)
         ):
             return
-        self.window.set_ct400_next_connect_speed_override(5)
+        self.host.set_ct400_next_connect_speed_override(5)
         self._status("Next Connect configured to 5 nm/s (not instrument readback). Use normal Connect, then confirm.")
 
     def _acknowledge_speed_checkpoint(self) -> None:
@@ -619,7 +611,7 @@ class CT400SupervisedCampaignDialog(QDialog):
                 logger.exception("Unable to release CT400 calibration scan reservation")
                 self._status("CT400 calibration reservation release failed; shutdown deferred.")
                 return
-            self.window.histogram_control.set_calibration_blocked(False)
+            self.host.histogram_control.set_calibration_blocked(False)
             self._owns_panel = False
             self._restore_fields()
         if not self._owns_panel:
@@ -640,7 +632,7 @@ class CT400SupervisedCampaignDialog(QDialog):
             self.close()
         if self._resume_window_close_on_finish and not self._owns_panel:
             self._resume_window_close_on_finish = False
-            QTimer.singleShot(0, self.window, self.window.close)
+            self.host.request_deferred_close()
 
     def _restore_fields(self) -> None:
         fields = self._original_fields
@@ -692,8 +684,9 @@ class CT400SupervisedCampaignDialog(QDialog):
         return self._owns_panel
 
     def _clear_next_connect_speed_override(self) -> None:
-        self.window.set_ct400_next_connect_speed_override(None)
+        self.host.set_ct400_next_connect_speed_override(None)
 
+    @override
     def reject(self) -> None:
         if self._defer_close_for_owned_panel():
             return
@@ -702,6 +695,7 @@ class CT400SupervisedCampaignDialog(QDialog):
         self._closing_or_closed = True
         super().reject()
 
+    @override
     def done(self, result: int) -> None:
         if self._defer_close_for_owned_panel():
             return
@@ -710,6 +704,7 @@ class CT400SupervisedCampaignDialog(QDialog):
         self._closing_or_closed = True
         super().done(result)
 
+    @override
     def closeEvent(self, event: QCloseEvent) -> None:
         if self._defer_close_for_owned_panel():
             event.ignore()

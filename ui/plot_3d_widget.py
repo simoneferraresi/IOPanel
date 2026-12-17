@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import override
+from typing import Any, override
 
 import numpy as np
 import pyqtgraph as pg
@@ -45,9 +45,10 @@ class Plot3DWidget(QWidget):
         surface_format.setVersion(2, 1)
         surface_format.setProfile(QSurfaceFormat.OpenGLContextProfile.CompatibilityProfile)
         self.view.setFormat(surface_format)
-        self.view.opts["distance"] = 40
-        self.view.opts["elevation"] = 30
-        self.view.opts["azimuth"] = -30
+        view_opts: dict[str, Any] = self.view.opts
+        view_opts["distance"] = 40
+        view_opts["elevation"] = 30
+        view_opts["azimuth"] = -30
         layout.addWidget(self.view, stretch=1)
 
         # --- NEW: Initialize plot items that will be updated later ---
@@ -82,8 +83,10 @@ class Plot3DWidget(QWidget):
         self._clear_surface_plot()
         view = getattr(self, "view", None)
         if view is not None and (not isinstance(view, QWidget) or shiboken6.isValid(view)):
-            for item in list(getattr(view, "items", ())):
-                view.removeItem(item)
+            remove_item = getattr(view, "removeItem", None)
+            if callable(remove_item):
+                for item in list(getattr(view, "items", ())):
+                    remove_item(item)
 
     @override
     def closeEvent(self, event: QCloseEvent) -> None:
@@ -161,7 +164,8 @@ class Plot3DWidget(QWidget):
             normalized_z = np.clip(((z_plot / 2.0) - (z_min / 2.0)) / z_half_span, 0.0, 1.0)
             z_scaled_shifted = normalized_z * desired_z_height
             cmap = pg.colormap.get("viridis")
-            colors = np.array(cmap.map(normalized_z, "float"), dtype=float, copy=True)
+            assert cmap is not None
+            colors = np.array(cmap.map(normalized_z, pg.ColorMap.FLOAT), dtype=float, copy=True)
         if not np.all(finite_z_mask):
             colors[~finite_z_mask] = self._NONFINITE_CELL_COLOR
 

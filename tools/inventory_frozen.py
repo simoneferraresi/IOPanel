@@ -14,7 +14,7 @@ from pathlib import Path
 
 def _pyinstaller_version() -> str | None:
     try:
-        import PyInstaller
+        import PyInstaller  # pyright: ignore[reportMissingImports, reportMissingModuleSource]  # Optional dev extra.
     except ImportError:
         return None
     return PyInstaller.__version__

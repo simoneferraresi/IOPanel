@@ -85,7 +85,7 @@ def plot_title_font() -> QFont:
     return font
 
 
-def make_font(role: str, point_size: int, weight: QFont.Weight | int | None = None) -> QFont:
+def make_font(role: str, point_size: int, weight: QFont.Weight | None = None) -> QFont:
     """Build a sized font, falling back to Qt's application font if unavailable."""
     font = QFont()
     font.setPointSize(point_size)

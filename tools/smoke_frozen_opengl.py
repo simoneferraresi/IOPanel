@@ -16,7 +16,14 @@ UNAVAILABLE_MARKER = "SMOKE_OPENGL_UNAVAILABLE"
 FAILURE_MARKER = "SMOKE_OPENGL_FAILED"
 
 
-def run_smoke(executable: Path, timeout_seconds: float, qt_platform: str, evidence_dir: Path | None) -> None:
+def run_smoke(
+    executable: Path,
+    timeout_seconds: float,
+    qt_platform: str,
+    evidence_dir: Path | None,
+    *,
+    require_rendered: bool = False,
+) -> None:
     with tempfile.TemporaryDirectory(prefix="iopanel-opengl-smoke-") as temp_name:
         root = Path(temp_name)
         cwd = root / "different-working-directory"
@@ -26,6 +33,8 @@ def run_smoke(executable: Path, timeout_seconds: float, qt_platform: str, eviden
         env = os.environ.copy()
         env["LOCALAPPDATA"] = str(local_app_data)
         env["QT_QPA_PLATFORM"] = qt_platform
+        # Preserve caller-supplied QT_OPENGL policy without silently overriding it.
+        qt_opengl_policy = env.get("QT_OPENGL", "default")
         command = [str(executable.resolve()), "--log-file", str(log_path), "--smoke-opengl-test"]
         try:
             result = subprocess.run(
@@ -54,6 +63,8 @@ def run_smoke(executable: Path, timeout_seconds: float, qt_platform: str, eviden
                         {
                             "result": "failed",
                             "qt_platform": qt_platform,
+                            "qt_opengl": qt_opengl_policy,
+                            "require_rendered": require_rendered,
                             "exit_code": result.returncode,
                             "executable": executable.name,
                         },
@@ -115,6 +126,7 @@ def run_smoke(executable: Path, timeout_seconds: float, qt_platform: str, eviden
             print("This is an explicit capability result, not rendering qualification.")
         else:
             raise RuntimeError(f"OpenGL smoke log contained no known result marker:\n{log}\n{combined}")
+
         if evidence_dir is not None:
             evidence_dir.mkdir(parents=True, exist_ok=True)
             shutil.copy2(log_path, evidence_dir / "opengl-smoke.log")
@@ -127,6 +139,8 @@ def run_smoke(executable: Path, timeout_seconds: float, qt_platform: str, eviden
                     {
                         "result": outcome,
                         "qt_platform": qt_platform,
+                        "qt_opengl": qt_opengl_policy,
+                        "require_rendered": require_rendered,
                         "exit_code": result.returncode,
                         "executable": executable.name,
                     },
@@ -136,16 +150,33 @@ def run_smoke(executable: Path, timeout_seconds: float, qt_platform: str, eviden
                 encoding="utf-8",
             )
 
+        if outcome == "unavailable" and require_rendered:
+            raise RuntimeError(
+                "Packaged OpenGL smoke reported SMOKE_OPENGL_UNAVAILABLE while --require-rendered was specified "
+                f"(platform={qt_platform}, QT_OPENGL={qt_opengl_policy})."
+            )
 
-def main() -> int:
+
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("executable", type=Path)
     parser.add_argument("--timeout", type=float, default=30)
     parser.add_argument("--platform", choices=("windows", "offscreen"), default="windows")
     parser.add_argument("--evidence-dir", type=Path)
-    args = parser.parse_args()
+    parser.add_argument(
+        "--require-rendered",
+        action="store_true",
+        help="fail with exit code 1 when OpenGL rendering is unavailable instead of exiting 0",
+    )
+    args = parser.parse_args(argv)
     try:
-        run_smoke(args.executable, args.timeout, args.platform, args.evidence_dir)
+        run_smoke(
+            args.executable,
+            args.timeout,
+            args.platform,
+            args.evidence_dir,
+            require_rendered=args.require_rendered,
+        )
     except (OSError, RuntimeError) as exc:
         print(f"PACKAGED_OPENGL_SMOKE_FAILED: {exc}", file=sys.stderr)
         return 1

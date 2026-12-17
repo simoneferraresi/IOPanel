@@ -122,9 +122,11 @@ the present packaged build does not bundle VmbPy or MATLAB Engine.
 ## Configuration
 
 Instrument paths, addresses, camera identities, and backend selection live in
-`config.ini`. The checked-in configuration contains laboratory-specific
-settings: **review or replace them before use on another computer**.
-For driver-free exploration, use `packaging/config.simulation.ini`.
+`config.ini`. The checked-in `config.ini` is a sanitized template that defaults
+to simulation backends with physical cameras disabled; copy it to a git-ignored
+`config.local.ini` (or `config.lab.ini`) with your workstation paths and
+verified instrument IDs before connecting physical hardware.
+For driver-free exploration with a simulated camera, use `packaging/config.simulation.ini`.
 
 See [configuration instructions](docs/technical-guide.md#configuration).
 
