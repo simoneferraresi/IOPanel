@@ -27,7 +27,6 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal, override
 
-import cv2
 import numpy as np
 import shiboken6
 from PySide6 import QtCore, QtGui
@@ -80,6 +79,18 @@ from ui.constants import (
 from ui.typography import make_font
 
 logger = logging.getLogger("LabApp.camera_widgets")
+
+_CV2_MODULE: Any = None
+
+
+def _get_cv2() -> Any:
+    """Lazily import and cache OpenCV on first color-frame conversion."""
+    global _CV2_MODULE
+    if _CV2_MODULE is None:
+        import cv2
+
+        _CV2_MODULE = cv2
+    return _CV2_MODULE
 
 
 def _is_finite_number(value: Any) -> bool:
@@ -234,6 +245,7 @@ class ImageConversionWorker(QObject):
                     raise TypeError(f"Mono camera provided unexpected frame shape: {frame.shape}")
             else:  # Color
                 if frame.ndim == 3 and frame.shape[2] == 3:
+                    cv2 = _get_cv2()
                     frame_rgb = np.asarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
                     if frame_rgb.dtype == np.uint16:
                         frame_rgb = np.right_shift(frame_rgb, 8).astype(np.uint8)
@@ -241,6 +253,7 @@ class ImageConversionWorker(QObject):
                         frame_rgb = np.ascontiguousarray(frame_rgb)
                     q_img = QImage(frame_rgb.data, w, h, frame_rgb.strides[0], QImage.Format.Format_RGB888)
                 elif frame.ndim == 3 and frame.shape[2] == 4:
+                    cv2 = _get_cv2()
                     frame_rgba = np.asarray(cv2.cvtColor(frame, cv2.COLOR_BGRA2RGBA))
                     if frame_rgba.dtype == np.uint16:
                         frame_rgba = np.right_shift(frame_rgba, 8).astype(np.uint8)

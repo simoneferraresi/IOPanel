@@ -54,6 +54,11 @@ class DummyPM5020(AbstractPM5020):
         self._state_lock = threading.Lock()
         self._io_lock = threading.Lock()
 
+    @property
+    @override
+    def is_simulated(self) -> bool:
+        return True
+
     @override
     def is_connected(self) -> bool:
         return self.state is not PM5020State.DISCONNECTED

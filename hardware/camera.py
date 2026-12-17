@@ -35,7 +35,7 @@ from hardware.camera_discovery import (
 )
 
 try:
-    from vmbpy import (
+    from vmbpy import (  # pyright: ignore[reportMissingImports]  # Optional lab dependency.
         COLOR_PIXEL_FORMATS,
         MONO_PIXEL_FORMATS,
         OPENCV_PIXEL_FORMATS,
@@ -61,9 +61,13 @@ except Exception as exc:
         raise
 
     COLOR_PIXEL_FORMATS = MONO_PIXEL_FORMATS = OPENCV_PIXEL_FORMATS = ()
-    Camera = Frame = FrameStatus = PixelFormat = Stream = object
-    VmbSystem = None
-    intersect_pixel_formats = None
+    Camera: Any = object
+    Frame: Any = object
+    FrameStatus: Any = object
+    PixelFormat: Any = object
+    Stream: Any = object
+    VmbSystem: Any = None
+    intersect_pixel_formats: Any = None
     VIMBA_AVAILABLE = False
     VIMBA_IMPORT_ERROR: Exception | None = exc
 
@@ -148,7 +152,7 @@ class CameraSettings:
     exposure_us: float = 10000.0
     gamma: float = 1.0
     gain_db: float = 0.0
-    pixel_format: PixelFormat | None = None
+    pixel_format: Any = None
     is_auto_exposure_on: bool = False
     is_auto_gain_on: bool = False
 
@@ -269,7 +273,7 @@ class VimbaCam(QObject):
         self.camera_name = camera_name or identifier
         self.flip_horizontal = flip_horizontal
 
-        self.device: Camera | None = None
+        self.device: Any = None
         self.lock = QMutex()
         self._frame_callback_condition = threading.Condition()
         self._active_frame_callbacks = 0
@@ -321,7 +325,7 @@ class VimbaCam(QObject):
             A list of dictionaries, where each dictionary represents a camera
             and contains keys like 'id', 'serial', 'model', and 'name'.
         """
-        if not VIMBA_AVAILABLE:
+        if not VIMBA_AVAILABLE or VmbSystem is None:
             logger.warning("Camera discovery is unavailable: the optional Vimba binding is not installed.")
             return []
 
@@ -372,7 +376,7 @@ class VimbaCam(QObject):
         return cameras_info
 
     # --- Vimba Frame Callback Handler ---
-    def _frame_handler(self, cam: Camera, stream: Stream, frame: Frame):
+    def _frame_handler(self, cam: Any, stream: Any, frame: Any):
         """Callback executed by Vimba for each incoming frame."""
         with self._frame_callback_condition:
             if self._is_closing or not self._stream_accepting_frames:
@@ -427,7 +431,7 @@ class VimbaCam(QObject):
     def open(self) -> bool:
         """Opens the camera and starts streaming."""
         logger.info(f"Attempting to open camera: {self.camera_name} (ID: {self.identifier})")
-        if not VIMBA_AVAILABLE:
+        if not VIMBA_AVAILABLE or VmbSystem is None:
             message = "Vimba camera support is unavailable. Use a VmbPy binding compatible with the installed Vimba X/VmbC runtime."
             logger.error(message)
             self.error.emit(message)
@@ -560,6 +564,8 @@ class VimbaCam(QObject):
         """Internal: Opens device. Assumes VimbaSystem is ACTIVE."""
         entered_camera = None
         try:
+            if VmbSystem is None:
+                raise VmbCameraError("Vimba system is unavailable.")
             vmb = VmbSystem.get_instance()
             cam_opened = wait_for_camera_by_id(
                 vmb,
@@ -651,6 +657,8 @@ class VimbaCam(QObject):
         """Determines and sets the best OpenCV-compatible pixel format."""
         if not self.device:
             raise VmbCameraError("Cannot set pixel format: device not open.")
+        if intersect_pixel_formats is None:
+            raise VmbCameraError("Vimba pixel format helpers are unavailable.")
 
         dev_formats = self.device.get_pixel_formats()
         cv_formats = intersect_pixel_formats(dev_formats, OPENCV_PIXEL_FORMATS)

@@ -10,6 +10,7 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import override
 
 from PySide6.QtCore import Signal, Slot
 
@@ -41,6 +42,7 @@ class ScanImportWorker(BaseWorker):
         self._path = Path(path)
         self._loader = loader
 
+    @override
     @Slot()
     def run(self) -> None:
         try:

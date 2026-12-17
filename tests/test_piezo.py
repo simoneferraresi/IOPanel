@@ -12,6 +12,17 @@ from typing import Any
 import pytest
 
 from hardware import piezo as piezo_module
+from hardware.dummy_ct400 import DummyCT400
+from hardware.dummy_edfa import DummyEDFA
+from hardware.dummy_piezo import DummyPiezo
+from hardware.dummy_pm5020 import DummyPM5020
+from hardware.interfaces import (
+    AbstractCT400,
+    AbstractEDFA,
+    AbstractPiezo,
+    AbstractPM5020,
+    is_simulated_piezo,
+)
 from hardware.piezo import PiezoConnectionError, PiezoController, PiezoError
 from hardware.piezo_ports import PiezoPortInfo, resolve_piezo_port, unique_usb_serials
 
@@ -289,3 +300,169 @@ def test_port_resolution_usb_serial_fallback_and_duplicate_rules():
     legacy = (_port("COM3"), _port("COM4"))
     assert resolve_piezo_port(legacy, configured_port="com3") == "COM3"
     assert resolve_piezo_port(legacy, configured_port="COM5") is None and resolve_piezo_port(legacy) is None
+
+
+def test_abstract_piezo_and_is_simulated_interface_conformance(monkeypatch, tmp_path) -> None:
+    """IOP-057 / ARCH-010: PiezoController & DummyPiezo conform to AbstractPiezo; is_simulated parity across all dummies."""
+    assert issubclass(PiezoController, AbstractPiezo)
+    assert issubclass(DummyPiezo, AbstractPiezo)
+
+    dll = FakeMDTDLL()
+    phys = _make_connected_controller(monkeypatch, tmp_path, dll)
+    sim = DummyPiezo()
+    assert isinstance(phys, AbstractPiezo) and phys.is_simulated is False and not is_simulated_piezo(phys)
+    assert isinstance(sim, AbstractPiezo) and sim.is_simulated is True and is_simulated_piezo(sim)
+    assert not is_simulated_piezo(None)
+
+    # Consistent is_simulated contract across all four instrument abstractions.
+    ct = DummyCT400(scan_duration=0)
+    pm = DummyPM5020()
+    edfa = DummyEDFA()
+    assert isinstance(ct, AbstractCT400) and ct.is_simulated is True
+    assert isinstance(pm, AbstractPM5020) and pm.is_simulated is True
+    assert isinstance(edfa, AbstractEDFA) and edfa.is_simulated is True
+
+    # AbstractPiezo.close() delegates to disconnect() for uniform lifecycle parity.
+    phys.close()
+    assert not phys.is_connected() and dll.closed_handles == [0]
+
+
+def test_dummy_piezo_contract_validation_bounds_clamping_and_faults(caplog) -> None:
+    """IOP-057 / ARCH-010: DummyPiezo mirrors PiezoController validation, bounds, clamping, faults, and threading."""
+    # Constructor validation.
+    for bad_scale in (0.0, -0.001, float("nan"), float("inf"), True, False):
+        with pytest.raises(ValueError, match="volts_per_nm"):
+            DummyPiezo(volts_per_nm=bad_scale)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="device_id"):
+        DummyPiezo(device_id="   ")
+    with pytest.raises(ValueError, match="Invalid voltage limits"):
+        DummyPiezo(min_voltage=50.0, max_voltage=10.0)
+    with pytest.raises(ValueError, match="initial_voltage"):
+        DummyPiezo(min_voltage=0.0, max_voltage=75.0, initial_voltage=80.0)
+    with pytest.raises(ValueError, match="Invalid piezo axis"):
+        DummyPiezo(min_voltage={"w": 0.0})
+
+    # Per-axis maps and initial disconnected state.
+    piezo = DummyPiezo(
+        min_voltage={"x": 0.0, "y": 5.0, "z": 10.0},
+        max_voltage={"x": 75.0, "y": 70.0, "z": 60.0},
+        initial_voltage={"x": 20.0, "y": 25.0},
+        volts_per_nm=0.005,
+        device_id="THORLABS MDT693B SIM-UNIT",
+    )
+    assert not piezo.is_connected() and piezo.hdl is None and piezo.port is None and piezo.device_id is None
+
+    # Invalid axis / non-finite / bool rejected BEFORE connection check (matching PiezoController).
+    for bad_v in (float("nan"), float("inf"), float("-inf"), True, False, "5.0", None):
+        with pytest.raises(ValueError, match="finite real number"):
+            piezo.set_voltage("x", bad_v)  # type: ignore[arg-type]
+    for bad_d in (float("nan"), float("inf"), float("-inf"), True, False):
+        with pytest.raises(ValueError, match="finite real number"):
+            piezo.move_nm("y", bad_d)  # type: ignore[arg-type]
+    for bad_axis in ("w", "", "xy", 1, None):
+        with pytest.raises(ValueError, match="Invalid piezo axis"):
+            piezo.get_voltage(bad_axis)  # type: ignore[arg-type]
+
+    # Disconnected access raises PiezoConnectionError.
+    for op in (
+        lambda: piezo.get_id(),
+        lambda: piezo.get_min_voltage("x"),
+        lambda: piezo.get_max_voltage("x"),
+        lambda: piezo.get_voltage("x"),
+        lambda: piezo.set_voltage("x", 10.0),
+        lambda: piezo.move_nm("x", 100.0),
+    ):
+        with pytest.raises(PiezoConnectionError):
+            op()
+
+    # Connect argument validation & connect/reconnect/close semantics.
+    with pytest.raises(ValueError, match="port"):
+        piezo.connect("  ")
+    with pytest.raises(ValueError, match="port"):
+        piezo.connect("COM1\0bad")
+    with pytest.raises(ValueError, match="baud_rate"):
+        piezo.connect("COM3", baud_rate=0)
+    with pytest.raises(ValueError, match="timeout"):
+        piezo.connect("COM3", timeout=0)
+
+    piezo.connect("COM3")
+    assert piezo.is_connected() and piezo.hdl == 0 and piezo.port == "COM3"
+    assert piezo.get_id() == "THORLABS MDT693B SIM-UNIT"
+    assert piezo.get_min_voltage("y") == pytest.approx(5.0)
+    assert piezo.get_max_voltage("z") == pytest.approx(60.0)
+    assert piezo.get_voltage("z") == pytest.approx(35.0)  # midpoint of [10, 60]
+
+    # Reconnect cleanly swaps handle and port.
+    piezo.connect("COM4")
+    assert piezo.is_connected() and piezo.hdl == 1 and piezo.port == "COM4"
+
+    # Clamping, case/whitespace axis normalization, move_nm, and history.
+    with caplog.at_level(logging.WARNING, logger="LabApp.DummyPiezo"):
+        piezo.set_voltage(" X ", 120.0)
+        piezo.set_voltage("y", -10.0)
+        piezo.move_nm("z", 1000.0)
+    assert piezo.get_voltage("x") == pytest.approx(75.0)
+    assert piezo.get_voltage("y") == pytest.approx(5.0)
+    assert piezo.get_voltage("z") == pytest.approx(40.0)
+    assert "out of range" in caplog.text
+    assert piezo.voltage_history[-3:] == [
+        ("x", 120.0, 75.0),
+        ("y", -10.0, 5.0),
+        ("z", 40.0, 40.0),
+    ]
+
+    # Inverted limits raise PiezoError without mutating voltage.
+    piezo.set_voltage_limits("x", 50.0, 10.0)
+    with pytest.raises(PiezoError, match="Invalid voltage limits"):
+        piezo.set_voltage("x", 20.0)
+    piezo.set_voltage_limits("x", 0.0, 75.0)
+
+    # Fault injection across every operation including failed close clearing handle.
+    for op_name, call in (
+        ("get_id", lambda: piezo.get_id()),
+        ("get_min_voltage", lambda: piezo.get_min_voltage("x")),
+        ("get_max_voltage", lambda: piezo.get_max_voltage("x")),
+        ("get_voltage", lambda: piezo.get_voltage("x")),
+        ("set_voltage", lambda: piezo.set_voltage("x", 12.0)),
+    ):
+        piezo.set_fail_operations({op_name})
+        with pytest.raises(PiezoError):
+            call()
+    piezo.set_fail_operations(set())
+    assert piezo.get_voltage("x") == pytest.approx(75.0)  # failed set_voltage did not mutate state
+
+    piezo.set_fail_operations({"close"})
+    with pytest.raises(PiezoError, match="close failure"):
+        piezo.close()
+    assert not piezo.is_connected() and piezo.hdl is None and piezo.port is None and piezo.device_id is None
+    piezo.disconnect()  # idempotent once disconnected
+
+    # Failed connect / GetId rollback leaves device disconnected.
+    for fail_op in ("connect", "get_id"):
+        piezo.set_fail_operations({fail_op})
+        with pytest.raises(PiezoConnectionError):
+            piezo.connect("COM9")
+        assert not piezo.is_connected() and piezo.hdl is None
+
+    # Concurrent multi-thread access remains thread-safe.
+    sim_live = DummyPiezo(connected=True, port="SIM_CONC", initial_voltage=20.0)
+    errors: list[Exception] = []
+
+    def _worker(axis: str) -> None:
+        try:
+            for step in range(40):
+                sim_live.set_voltage(axis, 10.0 + step * 0.5)
+                sim_live.move_nm(axis, 50.0)
+                _ = sim_live.get_voltage(axis)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker, args=(ax,)) for ax in ("x", "y", "z")]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5.0)
+        assert not t.is_alive()
+    assert errors == [] and sim_live.is_connected()
+    sim_live.close()
+    assert not sim_live.is_connected()

@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import math
 import threading
+from typing import override
 
 import numpy as np
 from PySide6.QtCore import QMutexLocker
@@ -58,6 +59,7 @@ class SimulatedCamera(VimbaCam):
         self._frame_count = 0
         self._is_open = False
 
+    @override
     def open(self) -> bool:
         """Start deterministic frame delivery without loading the Vimba SDK."""
         with QMutexLocker(self.lock):
@@ -124,6 +126,7 @@ class SimulatedCamera(VimbaCam):
                 self.error.emit("Simulated camera acquisition failure")
                 return
 
+    @override
     def close(self) -> None:
         """Stop frame delivery and release buffered images; safe to call repeatedly."""
         with self._frame_callback_condition:

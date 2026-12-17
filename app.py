@@ -608,8 +608,11 @@ def main() -> int:
         configure_qt_application(app, app_config.app_name)
 
         if args.smoke_test:
+            import importlib
+
             from PySide6.QtCore import QTimer
 
+            from tools.check_environment import Status, collect_diagnostics
             from ui.application_icons import application_icon
             from ui.typography import _FONT_FAMILIES
 
@@ -618,6 +621,28 @@ def main() -> int:
                 logger.error("Smoke resource verification failed: bundled icon or fonts unavailable.")
                 return 3
             logger.info("SMOKE_RESOURCES_OK icon=optical_burst fonts=%s,%s", *_FONT_FAMILIES.values())
+
+            try:
+                importlib.import_module("pyvisa.ctwrapper")
+                importlib.import_module("pyvisa.resources.gpib")
+            except Exception:
+                logger.exception("Smoke PyVISA import verification failed.")
+                return 6
+            logger.info("SMOKE_PYVISA_OK modules=pyvisa.ctwrapper,pyvisa.resources.gpib")
+
+            diagnostics_report = collect_diagnostics(config_path)
+            misconfigured = [
+                check["id"]
+                for check in diagnostics_report.get("checks", [])
+                if check.get("status") == Status.MISCONFIGURED
+            ]
+            if misconfigured:
+                logger.error("Smoke diagnostics reported MISCONFIGURED checks: %s", ", ".join(misconfigured))
+                return 7
+            logger.info(
+                "SMOKE_DIAGNOSTICS_OK checks=%d misconfigured=0",
+                len(diagnostics_report.get("checks", [])),
+            )
 
         if args.smoke_opengl_test:
             return run_frozen_opengl_smoke(app, log_file_path, logger)
@@ -632,6 +657,7 @@ def main() -> int:
             emergency_hook = candidate_emergency_hook
             register_emergency_safe_state_hook(emergency_hook)
         window.log_console.log_file = log_file_path
+        window.log_console.config_path = config_path
         window.show()
         if args.smoke_test:
 
@@ -661,7 +687,8 @@ def main() -> int:
                             QTimer.singleShot(100, close_when_initialized)
                             return
                         image_path = Path(log_file_path).parent / "smoke-camera.png"
-                        if displayed_pixmaps[0].save(str(image_path)):
+                        first_pixmap = displayed_pixmaps[0]
+                        if first_pixmap is not None and first_pixmap.save(str(image_path)):
                             logger.info("SMOKE_CAMERA_FRAME_OK screenshot=%s", image_path)
                         else:
                             logger.error("Smoke camera frame could not be saved.")

@@ -291,6 +291,11 @@ class EDFAReadOnlyPanel(QWidget):
         self._update_controls()
 
     @property
+    def backend_state(self) -> EDFAState:
+        """Current read-only EDFA backend connection state."""
+        return self._backend_state
+
+    @property
     def shutdown_finished(self) -> bool:
         return self._shutdown_complete or not self._thread_started
 

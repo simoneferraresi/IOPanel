@@ -40,8 +40,7 @@ from hardware.alignment_worker import (
     estimate_mapping_point_count,
 )
 from hardware.ct400_types import LaserInput
-from hardware.interfaces import AbstractCT400, CT400SafetyIssue
-from hardware.piezo import PiezoController
+from hardware.interfaces import AbstractCT400, AbstractPiezo, CT400SafetyIssue
 from logic.laser_power import (
     DEFAULT_MAX_WAVELENGTH_NM,
     DEFAULT_MIN_WAVELENGTH_NM,
@@ -136,8 +135,8 @@ class AlignmentPanel(QWidget):
     def __init__(
         self,
         ct400: AbstractCT400 | None,
-        piezo_left: PiezoController | None,
-        piezo_right: PiezoController | None,
+        piezo_left: AbstractPiezo | None,
+        piezo_right: AbstractPiezo | None,
         parent: QWidget | None = None,
         config: AppConfig | None = None,
     ):
@@ -478,6 +477,7 @@ class AlignmentPanel(QWidget):
             self._plot3d_widget = None
         self._plot_placeholder.show()
 
+    @override
     def showEvent(self, event):
         super().showEvent(event)
         try:
@@ -524,8 +524,8 @@ class AlignmentPanel(QWidget):
     def set_hardware(
         self,
         ct400: AbstractCT400,
-        piezo_left: PiezoController,
-        piezo_right: PiezoController,
+        piezo_left: AbstractPiezo,
+        piezo_right: AbstractPiezo,
     ):
         """Bind the persistent worker to one current hardware tuple."""
         if self._is_shutting_down():
@@ -732,9 +732,12 @@ class AlignmentPanel(QWidget):
         self.power_group.setEnabled(
             self._hardware_ready and not shutting_down and not self._safety_quarantined and self._is_start_authorized()
         )
-        alignment_owned = self._ct400_operation_state == "ALIGNMENT" and self._active_mode is not None
+        active_mode = self._active_mode
+        alignment_owned = self._ct400_operation_state == "ALIGNMENT" and active_mode is not None
         self.stop_operation_button.setEnabled(alignment_owned and not self._stop_requested)
-        self.stop_operation_button.setText(f"Stop {self._active_mode.title()}" if alignment_owned else "Stop Alignment")
+        self.stop_operation_button.setText(
+            f"Stop {active_mode.title()}" if alignment_owned and active_mode is not None else "Stop Alignment"
+        )
 
     def _can_start_operation(self) -> bool:
         if (
@@ -764,7 +767,12 @@ class AlignmentPanel(QWidget):
             self._active_mode = None
             self._update_control_availability()
             return False
-        self.alignment_worker.begin_operation()
+        worker = self.alignment_worker
+        if worker is None:
+            self._active_mode = None
+            self._update_control_availability()
+            return False
+        worker.begin_operation()
         self._update_control_availability()
         return True
 
@@ -775,7 +783,8 @@ class AlignmentPanel(QWidget):
             logger.exception("Could not start alignment worker operation.")
             if not self._is_shutting_down():
                 QMessageBox.critical(self, "Alignment Start Error", str(exc))
-            self.alignment_worker.stop()
+            if self.alignment_worker is not None:
+                self.alignment_worker.stop()
             self._active_mode = None
             self._stop_requested = False
             self.operation_finished.emit()
@@ -785,7 +794,8 @@ class AlignmentPanel(QWidget):
             return
         self._stop_requested = True
         self.status_label.setText(f"Status: Stopping {self._active_mode}…")
-        self.alignment_worker.stop()
+        if self.alignment_worker is not None:
+            self.alignment_worker.stop()
         self._update_control_availability()
 
     def _setup_worker_and_connections(self):
@@ -794,7 +804,7 @@ class AlignmentPanel(QWidget):
             # Already initialized
             return
 
-        if not all([self.ct400, self.piezo_left, self.piezo_right]):
+        if self.ct400 is None or self.piezo_left is None or self.piezo_right is None:
             logger.error("Cannot setup worker, hardware dependencies are missing.")
             return
 

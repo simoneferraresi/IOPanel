@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import configparser
+import re
+from pathlib import Path
+
 import pytest
 from pydantic import ValidationError
 
@@ -288,3 +292,26 @@ def test_numeric_config_fields_reject_booleans_and_underscore_literals() -> None
     ):
         with pytest.raises(ValidationError):
             AppConfig.from_ini_dict(bad)
+
+
+def test_committed_config_ini_is_sanitized_valid_and_simulation_default() -> None:
+    config_path = Path(__file__).resolve().parents[1] / "config.ini"
+    raw_text = config_path.read_text(encoding="utf-8")
+    assert re.search(r"(?i)[a-z]:[/\\]users[/\\]", raw_text) is None, "Committed config.ini must not contain user paths"
+    assert re.search(r"DEV_[0-9A-Fa-f]{12}\b", raw_text) is None, "Committed config.ini must not embed camera MAC IDs"
+
+    parser = configparser.ConfigParser()
+    parser.read_string(raw_text)
+    cfg = AppConfig.from_ini_dict({section: dict(parser.items(section)) for section in parser.sections()})
+    assert cfg.instruments.ct400_backend == "simulation"
+    assert cfg.instruments.pm5020_backend == "simulation"
+    assert cfg.instruments.edfa_backend == "simulation"
+    assert cfg.instruments.ct400_dll_path == ""
+    assert cfg.instruments.pm5020_resource_name == ""
+    assert cfg.instruments.pm5020_dll_path == ""
+    assert cfg.instruments.piezo_dll_path == ""
+    assert cfg.instruments.piezo_left_serial == ""
+    assert cfg.instruments.piezo_right_serial == ""
+    assert cfg.instruments.piezo_left_usb_serial == ""
+    assert cfg.instruments.piezo_right_usb_serial == ""
+    assert all(not cam.enabled or cam.backend == "simulation" for cam in cfg.cameras.values())

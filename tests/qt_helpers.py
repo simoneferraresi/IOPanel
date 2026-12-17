@@ -381,6 +381,7 @@ def reset_mainwindow_for_reuse(window: MainWindow) -> None:
 
     window._ct400_error_reset_timer.stop()
     window._lazy_init_timer.stop()
+    window.shutdown_coordinator.reset()
     for attr in _MW_FALSE_FLAGS:
         setattr(window, attr, False)
     for attr in _MW_NONE_ATTRS:

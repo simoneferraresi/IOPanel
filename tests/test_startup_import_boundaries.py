@@ -18,6 +18,7 @@ PURE_ZERO_QT_MODULES = (
     "cameras_info",
     "config_model",
     "find_piezos",
+    "hardware.dummy_piezo",
     "logic.ct400_calibration",
     "logic.ct400_calibration_simulation",
     "logic.device_lease_registry",
@@ -34,6 +35,7 @@ PURE_ZERO_QT_MODULES = (
     "logic.scan_import",
     "logic.scan_measurement",
     "logic.scan_settings",
+    "logic.shutdown_coordinator",
     "logic.simulated_synchronized_acquisition",
     "logic.simulated_synchronized_archive",
     "logic.synchronized_owner_leases",
@@ -166,6 +168,8 @@ def test_static_production_import_closures_preserve_architectural_boundaries() -
     assert "matlab.engine" not in alignment_closure
 
     app_closure = _transitive_closure("app", graph)
+    assert "cv2" not in _transitive_closure("ui.camera_widgets", graph)
+    assert "cv2" not in app_closure
     assert not any(
         item == p or item.startswith(f"{p}.")
         for p in ("scipy.io", "pyqtgraph.opengl", "OpenGL")
@@ -205,7 +209,7 @@ import app
 
 deferred = {DEFERRED_STARTUP_MODULES!r}
 assert not set(deferred).intersection(sys.modules), set(deferred).intersection(sys.modules)
-for forbidden in ("scipy.io", "TLPMX", "matlab.engine", "pyqtgraph.opengl", "OpenGL.GL"):
+for forbidden in ("cv2", "scipy.io", "TLPMX", "matlab.engine", "pyqtgraph.opengl", "OpenGL.GL"):
     assert forbidden not in sys.modules, f"{{forbidden}} imported eagerly during app import"
 for loaded in ("pyqtgraph", "logic.scan_import", "logic.scan_export_worker", "logic.power_monitor_export_worker"):
     assert loaded in sys.modules, loaded

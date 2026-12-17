@@ -14,6 +14,8 @@ from PySide6.QtWidgets import QApplication
 from config_model import InstrumentsConfig
 from hardware import piezo_init_worker
 from hardware.dummy_ct400 import DummyCT400
+from hardware.dummy_piezo import DummyPiezo
+from hardware.interfaces import AbstractPiezo
 from hardware.piezo import PiezoConnectionError, PiezoController
 from hardware.piezo_ports import PiezoPortInfo
 from logic.device_lease_registry import DeviceLeaseRegistry
@@ -781,3 +783,32 @@ def test_stable_binding_worker_usb_recheck_and_passive_config_dialog(qtbot, monk
     dialog.copy_button.click()
     assert "piezo_left_usb_serial = ONE" in clip_state["text"] and "piezo_right_usb_serial = " in clip_state["text"]
     dialog.close()
+
+
+def test_dummy_piezo_integrates_with_mainwindow_alignment_and_connection_worker(piezo_window) -> None:
+    """IOP-057: DummyPiezo satisfies AbstractPiezo across MainWindow, PiezoConnectionWorker, and AlignmentPanel."""
+    w = piezo_window
+    left, right = DummyPiezo(initial_voltage=15.0), DummyPiezo(initial_voltage=25.0)
+    assert isinstance(left, AbstractPiezo) and left.is_simulated is True
+
+    # PiezoConnectionWorker connects and disconnects DummyPiezo without DLLs.
+    cw_conn = PiezoConnectionWorker(left, "left", "SIM_L", True)
+    succ_spy = QSignalSpy(cw_conn.signals.connection_succeeded)
+    cw_conn.run()
+    assert succ_spy.count() == 1 and left.is_connected() and left.port == "SIM_L"
+
+    right.connect("SIM_R")
+    w.ct400_device = DummyCT400(scan_duration=0)
+    w.piezo_left, w.piezo_right = left, right
+    w._sync_alignment_hardware()
+    assert w.alignment_tab._hardware_ready
+    assert w.alignment_tab.alignment_worker is not None
+    assert w.alignment_tab.alignment_worker.piezo_left is left
+    assert w.alignment_tab.alignment_worker.piezo_right is right
+
+    cw_disc = PiezoConnectionWorker(left, "left", "SIM_L", False)
+    disc_spy = QSignalSpy(cw_disc.signals.disconnection_succeeded)
+    cw_disc.run()
+    assert disc_spy.count() == 1 and not left.is_connected()
+    right.close()
+    assert not right.is_connected()

@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import builtins
+import hashlib
 import importlib
 import json
+import re
 import struct
 import sys
+import tomllib
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -14,7 +17,22 @@ import pytest
 
 import cameras_info
 import find_piezos
+from hardware import pm5020 as pm5020_driver
 from tools import check_environment as diagnostics
+
+ROOT = Path(__file__).resolve().parents[1]
+
+_VALID_CORE_VERSIONS: dict[str, str] = {
+    "PySide6": "6.12.0",
+    "numpy": "2.5.3",
+    "pyqtgraph": "0.14.0",
+    "scipy": "1.18.1",
+    "opencv-python-headless": "5.0.0.93",
+    "pydantic": "2.13.5",
+    "pyserial": "3.5",
+    "PyOpenGL": "3.1.10",
+    "pyvisa": "1.16.2",
+}
 
 
 def _write_pe(path: Path, machine: int = 0x8664) -> Path:
@@ -78,12 +96,35 @@ def test_python_dependency_and_optional_package_checks(monkeypatch: pytest.Monke
         assert all(result[k].status == v for k, v in expected.items())
         if prefix != base:
             assert result["python.venv"].observed == prefix
+        assert py_ver in result["python.project"].description
+        assert "3.12.8" not in result["python.project"].description or py_ver == "3.12.8"
+        assert result["python.project"].observed["running_python"] == py_ver
 
-    monkeypatch.setattr(diagnostics, "_version", lambda pkg: None if pkg == "numpy" else "2.0")
+    monkeypatch.setattr(
+        diagnostics,
+        "_version",
+        lambda pkg: None if pkg == "numpy" else _VALID_CORE_VERSIONS.get(pkg, "2.0"),
+    )
     assert _statuses(diagnostics._dependency_checks())["dependency.numpy"] == diagnostics.Status.MISCONFIGURED
     assert _statuses(diagnostics._dependency_checks())["dependency.pydantic"] == diagnostics.Status.OK
-    monkeypatch.setattr(diagnostics, "_version", lambda pkg: "1.0" if pkg == "pydantic" else "99.0")
+    monkeypatch.setattr(
+        diagnostics,
+        "_version",
+        lambda pkg: "1.0" if pkg == "pydantic" else _VALID_CORE_VERSIONS.get(pkg, "99.0"),
+    )
     assert _statuses(diagnostics._dependency_checks())["dependency.pydantic"] == diagnostics.Status.MISCONFIGURED
+    monkeypatch.setattr(
+        diagnostics,
+        "_version",
+        lambda pkg: "6.11.2" if pkg == "PySide6" else _VALID_CORE_VERSIONS.get(pkg),
+    )
+    assert _statuses(diagnostics._dependency_checks())["dependency.pyside6"] == diagnostics.Status.MISCONFIGURED
+    monkeypatch.setattr(
+        diagnostics,
+        "_version",
+        lambda pkg: "1.15.0" if pkg == "pyvisa" else _VALID_CORE_VERSIONS.get(pkg),
+    )
+    assert _statuses(diagnostics._dependency_checks())["dependency.pyvisa"] == diagnostics.Status.MISCONFIGURED
 
     for pkg, compat, cat, ver, exp in (
         ("vmbpy", {"1.2.2", "1.0.5"}, "Camera software", None, diagnostics.Status.MISSING_OPTIONAL),
@@ -163,7 +204,11 @@ def test_diagnostics_cli_json_schema_missing_optionals_and_zero_hardware_imports
         return orig_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", guarded_import)
-    monkeypatch.setattr(diagnostics, "_version", lambda pkg: None if pkg in ("vmbpy", "matlabengine") else "99.0")
+    monkeypatch.setattr(
+        diagnostics,
+        "_version",
+        lambda pkg: None if pkg in ("vmbpy", "matlabengine") else _VALID_CORE_VERSIONS.get(pkg, "99.0"),
+    )
     monkeypatch.setattr(diagnostics.platform, "platform", lambda: "Windows-Test")
 
     report = diagnostics.collect_diagnostics(config)
@@ -174,6 +219,9 @@ def test_diagnostics_cli_json_schema_missing_optionals_and_zero_hardware_imports
     found = _statuses([diagnostics.Check(**c) for c in report["checks"]])
     assert found["optional.vmbpy"] == diagnostics.Status.MISSING_OPTIONAL
     assert found["optional.matlabengine"] == diagnostics.Status.MISSING_OPTIONAL
+    assert found["pm5020.backend"] == diagnostics.Status.NOT_CHECKED
+    assert found["piezo.dll"] == diagnostics.Status.NOT_CHECKED
+    assert found["edfa.config"] == diagnostics.Status.NOT_CHECKED
 
     assert diagnostics.main(["--json", "--config", str(config)]) == 0
     assert json.loads(capsys.readouterr().out) == report
@@ -181,6 +229,191 @@ def test_diagnostics_cli_json_schema_missing_optionals_and_zero_hardware_imports
     human = capsys.readouterr().out
     assert human.startswith("IOPanel environment diagnostics\n") and "Overall assessment:" in human
     assert human.rstrip().endswith("Static diagnostics do not qualify physical hardware.")
+
+
+def test_core_dependency_specs_cover_all_pyproject_dependencies_and_frozen_defaults(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    declared: list[tuple[str, str, str]] = []
+    for raw in pyproject["project"]["dependencies"]:
+        match = re.fullmatch(r"([A-Za-z0-9_.-]+)\s*(==|>=)\s*([0-9.]+)", raw.strip())
+        assert match is not None, raw
+        declared.append((match.group(1), match.group(2), match.group(3)))
+
+    assert len(declared) == 9
+    assert list(diagnostics.CORE_DEPENDENCY_SPECS) == declared
+
+    monkeypatch.setattr(diagnostics, "_version", lambda pkg: _VALID_CORE_VERSIONS.get(pkg))
+    all_ok = diagnostics._dependency_checks()
+    assert len(all_ok) == 9 and all(c.status == diagnostics.Status.OK for c in all_ok)
+
+    # Frozen mode changes remediation advice away from `uv sync --locked` and resolves config beside EXE.
+    monkeypatch.setattr(diagnostics.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(diagnostics.sys, "executable", str(tmp_path / "dist" / "IOPanel.exe"))
+    assert diagnostics.default_config_path() == tmp_path / "dist" / "config.ini"
+    monkeypatch.setattr(diagnostics, "_version", lambda pkg: None if pkg == "pyvisa" else _VALID_CORE_VERSIONS.get(pkg))
+    missing_pyvisa = next(c for c in diagnostics._dependency_checks() if c.id == "dependency.pyvisa")
+    assert missing_pyvisa.status == diagnostics.Status.MISCONFIGURED
+    assert missing_pyvisa.recommendation is not None and "uv sync" not in missing_pyvisa.recommendation
+
+    monkeypatch.delattr(diagnostics.sys, "frozen", raising=False)
+    assert diagnostics.default_config_path() == Path("config.ini")
+
+
+def test_static_pm5020_piezo_and_edfa_config_preflight_without_hardware_imports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert diagnostics.VERIFIED_PM5020_DLL_X64_SHA256 == pm5020_driver._VERIFIED_PM5020_DLL_X64_SHA256
+    assert diagnostics.KNOWN_BROKEN_PM5020_DLL_X64_SHA256 == pm5020_driver._KNOWN_BROKEN_PM5020_DLL_X64_SHA256
+
+    orig_import = builtins.__import__
+
+    def forbid_hardware_imports(name, *args, **kwargs):
+        if name == "pyvisa" or name.startswith(("pyvisa.", "hardware.pm5020", "hardware.piezo", "hardware.ipg_ead2kc")):
+            raise AssertionError(f"Static preflight must not import hardware/VISA module: {name}")
+        return orig_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", forbid_hardware_imports)
+    monkeypatch.setattr(diagnostics.struct, "calcsize", lambda _: 8)
+    monkeypatch.setattr(diagnostics.platform, "machine", lambda: "AMD64")
+
+    # 1. Physical PM5020: missing files, bad DLL hash, known-broken hash, mismatched wrapper hash, then valid hashes.
+    pm_dll = _write_pe(tmp_path / "TLPMX_64.dll")
+    pm_wrapper = tmp_path / "TLPMX.py"
+    pm_wrapper.write_text("class TLPMX:\n    pass\n", encoding="utf-8")
+    wrapper_sha = hashlib.sha256(pm_wrapper.read_bytes()).hexdigest()
+
+    cfg = tmp_path / "pm5020.ini"
+    cfg.write_text("[Instruments]\nct400_backend = simulation\npm5020_backend = physical\n", encoding="utf-8")
+    found = _statuses(diagnostics._config_checks(cfg)[0])
+    assert found["pm5020.resource"] == diagnostics.Status.MISCONFIGURED
+    assert found["pm5020.dll"] == diagnostics.Status.MISCONFIGURED
+    assert found["pm5020.wrapper"] == diagnostics.Status.MISCONFIGURED
+
+    cfg.write_text(
+        "[Instruments]\nct400_backend = simulation\npm5020_backend = physical\n"
+        f"pm5020_resource_name = USB0::0x1313::0x807B::P0000001::INSTR\n"
+        f"pm5020_dll_path = {pm_dll}\npm5020_wrapper_path = {pm_wrapper}\npm5020_wrapper_sha256 = {'0' * 64}\n",
+        encoding="utf-8",
+    )
+    found = _statuses(diagnostics._config_checks(cfg)[0])
+    assert found["pm5020.resource"] == diagnostics.Status.OK
+    assert found["pm5020.dll"] == diagnostics.Status.MISCONFIGURED
+    assert found["pm5020.wrapper"] == diagnostics.Status.MISCONFIGURED
+
+    monkeypatch.setattr(
+        diagnostics,
+        "_file_sha256",
+        lambda path: diagnostics.KNOWN_BROKEN_PM5020_DLL_X64_SHA256 if path == pm_dll else wrapper_sha,
+    )
+    broken_checks = {c.id: c for c in diagnostics._config_checks(cfg)[0]}
+    assert broken_checks["pm5020.dll"].status == diagnostics.Status.MISCONFIGURED
+    assert "known-broken" in broken_checks["pm5020.dll"].description
+
+    cfg.write_text(
+        "[Instruments]\nct400_backend = simulation\npm5020_backend = physical\n"
+        f"pm5020_resource_name = USB0::0x1313::0x807B::P0000001::INSTR\n"
+        f"pm5020_dll_path = {pm_dll}\npm5020_wrapper_path = {pm_wrapper}\npm5020_wrapper_sha256 = {wrapper_sha}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        diagnostics,
+        "_file_sha256",
+        lambda path: diagnostics.VERIFIED_PM5020_DLL_X64_SHA256 if path == pm_dll else wrapper_sha,
+    )
+    found = _statuses(diagnostics._config_checks(cfg)[0])
+    assert found["pm5020.dll"] == diagnostics.Status.OK
+    assert found["pm5020.wrapper"] == diagnostics.Status.OK
+
+    # 2. Piezo static DLL check: bindings without DLL -> MISCONFIGURED; valid x64 DLL -> OK; x86 DLL -> MISCONFIGURED.
+    piezo_cfg = tmp_path / "piezo.ini"
+    piezo_cfg.write_text("[Instruments]\nct400_backend = simulation\npiezo_left_serial = COM3\n", encoding="utf-8")
+    assert _statuses(diagnostics._config_checks(piezo_cfg)[0])["piezo.dll"] == diagnostics.Status.MISCONFIGURED
+
+    piezo_dll = _write_pe(tmp_path / "MDT_COMMAND_LIB_x64.dll", machine=0x8664)
+    piezo_cfg.write_text(
+        f"[Instruments]\nct400_backend = simulation\npiezo_left_serial = COM3\npiezo_dll_path = {piezo_dll}\n",
+        encoding="utf-8",
+    )
+    assert _statuses(diagnostics._config_checks(piezo_cfg)[0])["piezo.dll"] == diagnostics.Status.OK
+
+    piezo_x86 = _write_pe(tmp_path / "MDT_32.dll", machine=0x14C)
+    piezo_cfg.write_text(
+        f"[Instruments]\nct400_backend = simulation\npiezo_left_serial = COM3\npiezo_dll_path = {piezo_x86}\n",
+        encoding="utf-8",
+    )
+    assert _statuses(diagnostics._config_checks(piezo_cfg)[0])["piezo.dll"] == diagnostics.Status.MISCONFIGURED
+
+    # 3. Physical EDFA static preflight: unmocked find_spec must not import pyvisa, and ImportError/missing ctwrapper -> MISCONFIGURED.
+    edfa_cfg = tmp_path / "edfa.ini"
+    edfa_cfg.write_text("[Instruments]\nct400_backend = simulation\nedfa_backend = physical\n", encoding="utf-8")
+    monkeypatch.setattr(diagnostics, "_version", lambda _pkg: None)
+    found = _statuses(diagnostics._config_checks(edfa_cfg)[0])
+    assert found["edfa.resource"] == diagnostics.Status.MISCONFIGURED
+    assert found["edfa.pyvisa"] == diagnostics.Status.MISCONFIGURED
+
+    edfa_cfg.write_text(
+        "[Instruments]\nct400_backend = simulation\nedfa_backend = physical\nedfa_gpib_resource_name = GPIB0::12::INSTR\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(diagnostics, "_version", lambda pkg: "1.16.2" if pkg == "pyvisa" else None)
+
+    # Unmocked find_spec against the real environment succeeds without importing pyvisa (guarded by forbid_hardware_imports).
+    pyvisa_loaded_before = "pyvisa" in sys.modules
+    found = _statuses(diagnostics._config_checks(edfa_cfg)[0])
+    assert found["edfa.resource"] == diagnostics.Status.OK
+    assert found["edfa.pyvisa"] == diagnostics.Status.OK
+    assert ("pyvisa" in sys.modules) is pyvisa_loaded_before
+
+    # find_spec returning None or raising ModuleNotFoundError/ValueError returns MISCONFIGURED cleanly without crashing.
+    for fake_find_spec in (
+        lambda _name: None,
+        lambda _name: (_ for _ in ()).throw(ModuleNotFoundError("No module named 'pyvisa'")),
+        lambda _name: (_ for _ in ()).throw(ValueError("pyvisa.__spec__ is None")),
+        lambda name: (
+            SimpleNamespace(submodule_search_locations=None, loader=None)
+            if name == "pyvisa"
+            else (_ for _ in ()).throw(ModuleNotFoundError("No module named 'pyvisa.ctwrapper'"))
+        ),
+    ):
+        monkeypatch.setattr(diagnostics.importlib.util, "find_spec", fake_find_spec)
+        found = _statuses(diagnostics._config_checks(edfa_cfg)[0])
+        assert found["edfa.pyvisa"] == diagnostics.Status.MISCONFIGURED
+
+    # Filesystem package location without ctwrapper -> MISCONFIGURED without importing pyvisa.
+    empty_pkg_dir = tmp_path / "empty_pyvisa"
+    empty_pkg_dir.mkdir()
+    monkeypatch.setattr(
+        diagnostics.importlib.util,
+        "find_spec",
+        lambda name: (
+            SimpleNamespace(submodule_search_locations=[str(empty_pkg_dir)], loader=None) if name == "pyvisa" else None
+        ),
+    )
+    assert _statuses(diagnostics._config_checks(edfa_cfg)[0])["edfa.pyvisa"] == diagnostics.Status.MISCONFIGURED
+
+    # FrozenImporter-style TOC loader checks pyvisa.ctwrapper statically without importing pyvisa.
+    monkeypatch.setattr(
+        diagnostics.importlib.util,
+        "find_spec",
+        lambda name: (
+            SimpleNamespace(submodule_search_locations=None, loader=SimpleNamespace(toc={"pyvisa"}))
+            if name == "pyvisa"
+            else None
+        ),
+    )
+    assert _statuses(diagnostics._config_checks(edfa_cfg)[0])["edfa.pyvisa"] == diagnostics.Status.MISCONFIGURED
+    monkeypatch.setattr(
+        diagnostics.importlib.util,
+        "find_spec",
+        lambda name: (
+            SimpleNamespace(submodule_search_locations=None, loader=SimpleNamespace(toc={"pyvisa", "pyvisa.ctwrapper"}))
+            if name == "pyvisa"
+            else None
+        ),
+    )
+    assert _statuses(diagnostics._config_checks(edfa_cfg)[0])["edfa.pyvisa"] == diagnostics.Status.OK
 
 
 # --- 2. Standalone operator discovery CLIs (cameras_info.py & find_piezos.py) ---

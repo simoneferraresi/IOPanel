@@ -75,8 +75,12 @@ follow-up plotting and MainWindow coverage is reviewed in PRs #263 and #264:
 - `ui/main_window.py`: 30 initial errors, 29 after the status-bar
   regression fix (#262), and 0 on the combined #263 + #264 Windows run.
 
-Once #263 and #264 are merged, the explicit Pyright `include` list will cover
-**37 modules** (up from 32 at the initial audit). These counts refer to
+Following the merge of #263 and #264, the explicit Pyright `include` list covered
+**37 modules** (up from 32 at the initial audit); subsequent updates added
+`logic/matlab_engine_manager.py` (Phase E3) and `logic/laser_power.py` (bringing
+the explicit list to **39 modules** prior to broader directory-level Pyright
+expansion — see `[tool.pyright]` in `pyproject.toml` as the authoritative list).
+These counts refer to
 `typeCheckingMode = "basic"` with Python 3.12; they do not imply strict-mode
 coverage or physical vendor SDK validation. The absent optional MATLAB Engine
 and VmbPy re-export symbols require only two narrowly scoped, documented

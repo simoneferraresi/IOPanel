@@ -38,16 +38,16 @@ contexts. Qt plugins and all collected translations are unchanged. NumPy,
 SciPy, PySide6, OpenGL, OpenCV itself, and their dynamic imports are unchanged.
 
 The baseline inventory is
-[`windows-package-baseline-397e4eb.json`](windows-package-baseline-397e4eb.json);
+[`windows-package-baseline-397e4eb.json`](packaging/windows-package-baseline-397e4eb.json);
 the candidate inventory is
-[`windows-package-candidate-397e4eb.json`](windows-package-candidate-397e4eb.json).
+[`windows-package-candidate-397e4eb.json`](packaging/windows-package-candidate-397e4eb.json).
 Five fresh packaged processes per revision measured median time to the
 resource-ready marker at **1.753 s baseline / 1.760 s candidate**. Median
 process wall time was **2.360 s / 2.414 s**. These differences are smaller than
 the observed run-to-run spread and do not show a meaningful startup change. The candidate smoke also waits for
 and saves the first simulated frame, so its full process wall time includes
 extra work and should not be read as a startup regression. Raw timings are in
-[`windows-package-startup-397e4eb.json`](windows-package-startup-397e4eb.json).
+[`windows-package-startup-397e4eb.json`](packaging/windows-package-startup-397e4eb.json).
 
 ## Validation
 

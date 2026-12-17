@@ -75,6 +75,11 @@ class DummyEDFA(AbstractEDFA):
 
     @property
     @override
+    def is_simulated(self) -> bool:
+        return True
+
+    @property
+    @override
     def state(self) -> EDFAState:
         with self._lock:
             return self._state

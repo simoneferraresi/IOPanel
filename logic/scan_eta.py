@@ -7,6 +7,15 @@ duration*, not a speed readback, and are only used within observed settings.
 
 import math
 from dataclasses import dataclass
+from typing import Any, cast
+
+
+def _coerce_float(value: object) -> float:
+    return float(cast(Any, value))
+
+
+def _coerce_int(value: object) -> int:
+    return int(cast(Any, value))
 
 
 @dataclass(frozen=True)
@@ -18,9 +27,9 @@ class ScanTimeEstimate:
 def estimate_sweep_seconds(start_nm: object, end_nm: object, speed_nm_s: object) -> float | None:
     """Return nominal wavelength sweep seconds, or ``None`` for invalid inputs."""
     try:
-        start = float(start_nm)
-        end = float(end_nm)
-        speed = float(speed_nm_s)
+        start = _coerce_float(start_nm)
+        end = _coerce_float(end_nm)
+        speed = _coerce_float(speed_nm_s)
     except (TypeError, ValueError, OverflowError):
         return None
     if not all(math.isfinite(value) for value in (start, end, speed)) or speed <= 0:
@@ -49,17 +58,19 @@ def estimate_scan_duration(
     if sweep is None:
         return None
     try:
-        span = abs(float(end_nm) - float(start_nm))
-        speed = float(speed_nm_s)
-        resolution = float(resolution_pm)
-        count = int(detector_count)
+        start = _coerce_float(start_nm)
+        end = _coerce_float(end_nm)
+        span = abs(end - start)
+        speed = _coerce_float(speed_nm_s)
+        resolution = _coerce_float(resolution_pm)
+        count = _coerce_int(detector_count)
     except (TypeError, ValueError, OverflowError):
         return ScanTimeEstimate(sweep, calibrated=False)
 
     if (
         not math.isfinite(resolution)
-        or not 1530.0 <= float(start_nm) <= 1565.0
-        or not 1530.0 <= float(end_nm) <= 1565.0
+        or not 1530.0 <= start <= 1565.0
+        or not 1530.0 <= end <= 1565.0
         or not 5.0 <= span <= 35.0
         or (speed, resolution) not in ((10.0, 1.0), (10.0, 10.0), (5.0, 1.0))
         or (resolution == 10.0 and abs(span - 35.0) > 1e-6)

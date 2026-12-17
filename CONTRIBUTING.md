@@ -16,7 +16,7 @@ silently alter device behavior.
 
 ## Driver-free development
 
-Use Python 3.12 and the pinned uv environment:
+Use Python 3.12 and a compatible uv release (`>=0.13.4,<0.14` locally; CI pins `0.13.4`):
 
 ~~~powershell
 uv sync --locked --no-default-groups --extra test --extra typecheck --extra lint

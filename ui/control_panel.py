@@ -218,7 +218,7 @@ class CT400ConnectionWorker(QRunnable):
                 logger.info(f"ConnectionWorker: {success_msg}")
                 self.signals.disconnection_succeeded.emit(success_msg, self.operation_token, self.ct400)
 
-        except (CT400Error, ValueError, KeyError, Exception) as e:
+        except Exception as e:
             error_msg = f"Operation Failed: {e}"
             logger.exception(f"ConnectionWorker: {error_msg}")
             if self.is_connect_operation:
@@ -1043,6 +1043,10 @@ class BaseControlPanel(QWidget, ABC, metaclass=QABCMeta):
         if converted is not None and converted != current_text:
             self.laser_power.setText(converted)
 
+    def get_laser_power_mw(self) -> float:
+        """Public facade returning the validated laser power setpoint in mW."""
+        return self._get_laser_power_mw()
+
     def _get_laser_power_mw(self) -> float:
         """Validate and convert the power input from mW or dBm to bounded finite mW."""
         unit = self.power_unit.currentText()
@@ -1349,6 +1353,10 @@ class CT400ControlPanel(BaseControlPanel):
             self.scan_detector_cbs[Detector.DE_3],
             self.scan_detector_cbs[Detector.DE_4],
         ]
+
+    def selected_scan_detectors(self) -> tuple[Detector, ...]:
+        """Return this panel's mandatory DE1 and selected optical scan detectors."""
+        return self._selected_scan_detectors()
 
     def _selected_scan_detectors(self) -> tuple[Detector, ...]:
         """Return this panel's mandatory DE1 and selected optical scan detectors."""
@@ -1690,6 +1698,10 @@ class CT400ControlPanel(BaseControlPanel):
             self._reset_scan_ui()
             if operation_claimed:
                 self.operation_finished.emit()
+
+    def request_cancel_scan(self) -> None:
+        """Request cooperative cancellation of any active CT400 scan."""
+        self._stop_scan(cancelled=True)
 
     def _stop_scan(self, cancelled=False):
         logger.info(f"Stopping scan (Cancelled: {cancelled}).")

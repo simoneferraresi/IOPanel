@@ -13,8 +13,7 @@ import numpy as np
 from PySide6.QtCore import QObject, QThread, Signal, Slot
 
 from hardware.ct400_types import Detector, Enable, LaserInput
-from hardware.interfaces import AbstractCT400, CT400SafetyIssue, is_non_simulated_ct400
-from hardware.piezo import PiezoController
+from hardware.interfaces import AbstractCT400, AbstractPiezo, CT400SafetyIssue, is_non_simulated_ct400
 from logic.laser_power import (
     DEFAULT_MAX_WAVELENGTH_NM,
     DEFAULT_MIN_WAVELENGTH_NM,
@@ -71,8 +70,8 @@ def _require_non_negative_int(value: int, *, name: str) -> int:
     return value
 
 
-def _piezo_volts_per_nm(piezo: PiezoController) -> float:
-    raw = getattr(piezo, "volts_per_nm", getattr(piezo, "VOLTS_PER_NM", PiezoController.VOLTS_PER_NM))
+def _piezo_volts_per_nm(piezo: AbstractPiezo) -> float:
+    raw = getattr(piezo, "volts_per_nm", getattr(piezo, "VOLTS_PER_NM", AbstractPiezo.VOLTS_PER_NM))
     return _require_finite_positive(raw, name="Piezo volts_per_nm")
 
 
@@ -269,8 +268,8 @@ class AlignmentWorker(QObject):
     def __init__(
         self,
         ct400: AbstractCT400,
-        piezo_left: PiezoController,
-        piezo_right: PiezoController,
+        piezo_left: AbstractPiezo,
+        piezo_right: AbstractPiezo,
         config: AppConfig | None = None,
     ):
         super().__init__()
@@ -326,7 +325,7 @@ class AlignmentWorker(QObject):
             return ("x", "z")
         return ("x", "y")
 
-    def _butt_z_max_delta_v(self, piezo: PiezoController, settings: AlignmentSettings) -> float:
+    def _butt_z_max_delta_v(self, piezo: AbstractPiezo, settings: AlignmentSettings) -> float:
         """Return maximum allowed voltage travel along Z from starting voltage in butt mode."""
         if settings.butt_z_max_delta_v is not None:
             return float(settings.butt_z_max_delta_v)
@@ -466,7 +465,7 @@ class AlignmentWorker(QObject):
 
     def _find_coarse_peak_spiral(
         self,
-        piezo: PiezoController,
+        piezo: AbstractPiezo,
         settings: SpiralSearchSettings,
         samples_per_point: int,
         *,
@@ -677,7 +676,7 @@ class AlignmentWorker(QObject):
 
     def _align_stage(
         self,
-        piezo: PiezoController,
+        piezo: AbstractPiezo,
         settings: AlignmentSettings,
         *,
         stage: str | None = None,
@@ -699,7 +698,7 @@ class AlignmentWorker(QObject):
 
     def _climb_hill(
         self,
-        piezo: PiezoController,
+        piezo: AbstractPiezo,
         axis: str,
         settings: AlignmentSettings,
         *,
@@ -845,7 +844,7 @@ class AlignmentWorker(QObject):
         logger.info("Starting power mapping with settings: %s", settings)
         cancelled = False
         restored = False
-        piezo_to_use: PiezoController | None = None
+        piezo_to_use: AbstractPiezo | None = None
         axes: tuple[str, str] | None = None
         initial_a1_v: float | None = None
         initial_a2_v: float | None = None

@@ -9,10 +9,15 @@ strongly referenced until QObject.destroyed arrives.
 from __future__ import annotations
 
 from collections.abc import Callable
+from typing import Any, Protocol, cast
 
 from PySide6.QtCore import QObject, Qt
 
 from logic.task_runner import BaseWorker, TaskRunner
+
+
+class _HasOutcomeSignal(Protocol):
+    outcome: Any
 
 
 class ExportTaskLifecycle[Outcome]:
@@ -53,7 +58,7 @@ class ExportTaskLifecycle[Outcome]:
         self.result = None
         self.thread_stopped = False
         self._idle_notified = False
-        worker.outcome.connect(on_outcome, Qt.ConnectionType.QueuedConnection)
+        cast(_HasOutcomeSignal, worker).outcome.connect(on_outcome, Qt.ConnectionType.QueuedConnection)
         task.worker_thread.finished.connect(on_thread_finished, Qt.ConnectionType.QueuedConnection)
         task.start()
 
