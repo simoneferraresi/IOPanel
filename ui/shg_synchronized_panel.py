@@ -1,16 +1,21 @@
 """M4-E2B: Qt-owner synchronized acquisition, strictly Dummy instruments.
 
 A PM5020 QThread owns every PM backend call. A dedicated CT400 scan QThread
-owns all CT scan commands. This is NOT physical-trigger qualification.
+owns all CT scan commands. Sync parsing, alignment, CSV writing, and streaming
+SHA-256 archival execute off the GUI thread via ``ExportTaskLifecycle`` /
+``TaskRunner``. This is NOT physical-trigger qualification.
 """
 
 from __future__ import annotations
 
 import logging
 import threading
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, override
 
+import numpy as np
 from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtWidgets import (
     QFileDialog,
@@ -23,18 +28,26 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from hardware.ct400_types import CT400ScanResultKind, Enable
+from hardware.ct400_types import LaserInput, LaserSource, ScanWaitResult
 from hardware.dummy_ct400 import DummyCT400
-from hardware.pm5020_types import BurstAcquisitionConfig, BurstPowerData
+from hardware.pm5020_types import BurstAcquisitionConfig, BurstPowerData, ChannelConfig, PowerChannel
+from logic.export_task_lifecycle import ExportTaskLifecycle
+from logic.laser_power import resolve_laser_source, resolve_safe_disable_parameters
 from logic.qt_worker_lifecycle import retire_worker_on_thread_finish
 from logic.simulated_synchronized_acquisition import (
+    CT400SynchronizedPhaseResult,
     SimulatedSynchronizedCapture,
     SimulatedSyncSettings,
-    synthetic_ct400_sync_text,
+    execute_ct400_synchronized_scan,
 )
 from logic.simulated_synchronized_archive import archive_simulated_synchronized_capture
 from logic.synchronized_owner_leases import OwnerRequest
-from logic.trigger_sync_alignment import align_ct400_burst, parse_ct400_sync_text
+from logic.task_runner import BaseWorker
+from logic.trigger_sync_alignment import (
+    DEFAULT_TICK_STEP_RELATIVE_TOLERANCE,
+    align_ct400_burst,
+    parse_ct400_sync_text,
+)
 
 if TYPE_CHECKING:
     from ui.main_window import MainWindow
@@ -42,10 +55,104 @@ if TYPE_CHECKING:
 logger = logging.getLogger("LabApp.shg_simulation")
 
 
-class SimulatedCT400SyncWorker(QObject):
-    """Never accepts a physical handle; completion follows sync-output cleanup."""
+@dataclass(frozen=True, slots=True)
+class SimulatedSHGArchiveOutcome:
+    """Result of off-GUI sync parsing, alignment, and checksummed archival."""
 
-    completed = Signal(object, str)
+    success: bool
+    message: str
+    archive_path: Path | None = None
+
+
+class SimulatedSHGArchiveWorker(BaseWorker):
+    """Run sync parsing, burst alignment, CSV writing, and SHA-256 off the GUI thread."""
+
+    outcome = Signal(object)
+
+    def __init__(
+        self,
+        *,
+        settings: SimulatedSyncSettings,
+        status: ScanWaitResult,
+        pm_burst: BurstPowerData,
+        sync_text: str,
+        ct400_wavelengths_nm: np.ndarray,
+        ct400_detector_data: np.ndarray,
+        destination_root: Path,
+        milestone: str,
+        burst_config: BurstAcquisitionConfig,
+        pm5020_channel_configs: tuple[tuple[PowerChannel, ChannelConfig], ...],
+        completed_at_utc: datetime,
+        max_tick_step_relative_deviation: float | None = DEFAULT_TICK_STEP_RELATIVE_TOLERANCE,
+    ) -> None:
+        super().__init__()
+        self._settings = settings
+        self._status = status
+        self._pm_burst = pm_burst
+        self._sync_text = sync_text
+        self._ct400_wavelengths_nm = ct400_wavelengths_nm
+        self._ct400_detector_data = ct400_detector_data
+        self._destination_root = destination_root
+        self._milestone = milestone
+        self._burst_config = burst_config
+        self._pm5020_channel_configs = pm5020_channel_configs
+        self._completed_at_utc = completed_at_utc
+        self._max_tick_step_relative_deviation = max_tick_step_relative_deviation
+
+    @Slot()
+    @override
+    def run(self) -> None:
+        try:
+            pulses = parse_ct400_sync_text(self._sync_text)
+            aligned = align_ct400_burst(
+                pulses,
+                self._pm_burst,
+                index_base=0,
+                max_tick_step_relative_deviation=self._max_tick_step_relative_deviation,
+            )
+            capture = SimulatedSynchronizedCapture(
+                settings=self._settings,
+                status=self._status,
+                pm_burst=self._pm_burst,
+                sync_text=self._sync_text,
+                pulses=pulses,
+                aligned=aligned,
+                ct400_wavelengths_nm=self._ct400_wavelengths_nm,
+                ct400_detector_data=self._ct400_detector_data,
+                completed_at_utc=self._completed_at_utc,
+                burst_config=self._burst_config,
+                pm5020_channel_configs=self._pm5020_channel_configs,
+                tick_step_relative_tolerance=self._max_tick_step_relative_deviation,
+            )
+            path = archive_simulated_synchronized_capture(
+                capture,
+                self._destination_root,
+                milestone=self._milestone,
+            )
+            self.outcome.emit(
+                SimulatedSHGArchiveOutcome(
+                    success=True,
+                    message=f"Simulated SHG capture archived to {path}",
+                    archive_path=path,
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 - never report a partial archive as success.
+            logger.warning("Simulated SHG background archival failed: %s", exc)
+            self.outcome.emit(
+                SimulatedSHGArchiveOutcome(
+                    success=False,
+                    message=f"Archive failed: {exc}",
+                    archive_path=None,
+                )
+            )
+        finally:
+            self.finished.emit()
+
+
+class SimulatedCT400SyncWorker(QObject):
+    """Never accepts a physical handle; completion follows sync and laser safe-state cleanup."""
+
+    completed = Signal(object, str, bool)
 
     def __init__(self, device: DummyCT400, settings: SimulatedSyncSettings) -> None:
         super().__init__()
@@ -54,71 +161,49 @@ class SimulatedCT400SyncWorker(QObject):
         self.device = device
         self.settings = settings
         self.cancel_event = threading.Event()
+        self._stop_call_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._scan_started = False
+        self._stop_issued = False
+        self._stop_error = ""
+
+    def _set_scan_started(self, active: bool) -> None:
+        with self._state_lock:
+            self._scan_started = active
+
+    def _await_stop_error(self) -> str:
+        with self._stop_call_lock, self._state_lock:
+            return self._stop_error
+
+    def _issue_stop_once(self) -> None:
+        with self._stop_call_lock:
+            with self._state_lock:
+                if not self._scan_started or self._stop_issued:
+                    return
+                self._stop_issued = True
+            try:
+                # Uses only AbstractCT400.stop_scan(), never inspecting device._is_scanning.
+                self.device.stop_scan()
+            except Exception as exc:
+                logger.exception("CT400 stop_scan failed during synchronized cancellation")
+                with self._state_lock:
+                    self._stop_error = str(exc)
 
     def cancel(self) -> None:
         self.cancel_event.set()
-        # The sole documented concurrent stop/wait pattern, simulation ONLY.
-        if self.device.is_scanning:
-            self.device.stop_scan()
+        self._issue_stop_once()
 
     @Slot()
     def run(self) -> None:
-        result = None
-        error = ""
-        enabled = False
-        started = False
-        try:
-            if self.cancel_event.is_set():
-                raise RuntimeError("Cancelled before CT setup")
-            settings = self.settings
-            self.device.set_sampling_res(settings.resolution_pm)
-            selected = set(settings.detectors)
-            from hardware.ct400_types import Detector
-
-            self.device.set_detector_array(
-                Enable.ENABLE if Detector.DE_2 in selected else Enable.DISABLE,
-                Enable.ENABLE if Detector.DE_3 in selected else Enable.DISABLE,
-                Enable.ENABLE if Detector.DE_4 in selected else Enable.DISABLE,
-                Enable.DISABLE,
-            )
-            self.device.set_scan(settings.laser_power_mw, settings.start_nm, settings.stop_nm)
-            self.device.set_external_synchronization(Enable.ENABLE)
-            enabled = True
-            if self.cancel_event.is_set():
-                raise RuntimeError("Cancelled before CT scan start")
-            self.device.start_scan()
-            started = True
-            if self.cancel_event.is_set():
-                self.device.stop_scan()
-            status = self.device.scan_wait_end()
-            started = False
-            if self.cancel_event.is_set() or status.kind is CT400ScanResultKind.USER_CANCELLED:
-                raise RuntimeError("Synchronized CT scan cancelled")
-            if status.kind not in (CT400ScanResultKind.SUCCESS, CT400ScanResultKind.WARNING):
-                raise RuntimeError(f"CT scan returned vendor code {status.raw_code}: {status.error_message}")
-            wavelengths, detector_data = self.device.get_data_points(list(settings.detectors))
-            sync_text = synthetic_ct400_sync_text(start_nm=settings.start_nm, stop_nm=settings.stop_nm)
-            result = (
-                status,
-                tuple(float(value) for value in wavelengths),
-                tuple(tuple(float(value) for value in channel) for channel in detector_data),
-                sync_text,
-            )
-        except Exception as exc:  # noqa: BLE001 - retain partial native outcome as a failed run.
-            error = str(exc)
-            if started:
-                try:
-                    self.device.stop_scan()
-                    self.device.scan_wait_end()
-                except Exception as cleanup_exc:  # noqa: BLE001 - refuse confirmed cleanup.
-                    error += f"; CT stop/wait cleanup failed: {cleanup_exc}"
-        finally:
-            if enabled:
-                try:
-                    self.device.set_external_synchronization(Enable.DISABLE)
-                except Exception as cleanup_exc:  # noqa: BLE001 - never report an unsafe cleanup as success.
-                    error += f"; CT sync disable failed: {cleanup_exc}"
-            self.completed.emit(None if error else result, error)
+        result, error, cleanup_failed = execute_ct400_synchronized_scan(
+            self.device,
+            self.settings,
+            cancel_event=self.cancel_event,
+            on_scan_active_changed=self._set_scan_started,
+            issue_stop=self._issue_stop_once,
+            await_stop_error=self._await_stop_error,
+        )
+        self.completed.emit(result, error, cleanup_failed)
 
 
 class SimulatedSHGPanel(QWidget):
@@ -135,11 +220,13 @@ class SimulatedSHGPanel(QWidget):
         self._pm_generation: int | None = None
         self._request: OwnerRequest | None = None
         self._settings: SimulatedSyncSettings | None = None
+        self._burst_config = BurstAcquisitionConfig()
+        self._pm_channel_configs: tuple[tuple[PowerChannel, ChannelConfig], ...] = ()
         self._destination: Path | None = None
         self._ct_thread: QThread | None = None
         self._ct_worker: SimulatedCT400SyncWorker | None = None
         self._ct_thread_stopped = True
-        self._ct_result: tuple | None = None
+        self._ct_result: CT400SynchronizedPhaseResult | None = None
         self._ct_error = ""
         self._ct_ack = False
         self._pm_ack = False
@@ -150,6 +237,8 @@ class SimulatedSHGPanel(QWidget):
         self._cancelled = False
         self._timed_out = False
         self._closing = False
+        self._archive_lifecycle = ExportTaskLifecycle[SimulatedSHGArchiveOutcome](self)
+        self._pending_archive_outcome: SimulatedSHGArchiveOutcome | None = None
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.setInterval(30_000)
@@ -196,8 +285,13 @@ class SimulatedSHGPanel(QWidget):
         worker.synchronized_cleaned.connect(self._on_pm_cleaned, Qt.ConnectionType.QueuedConnection)
 
     @property
+    def archiving(self) -> bool:
+        """Whether background sync parsing, alignment, and archival is active."""
+        return self._archive_lifecycle.busy
+
+    @property
     def active(self) -> bool:
-        return self._token is not None
+        return self._token is not None or self._archive_lifecycle.busy
 
     @property
     def quarantined(self) -> bool:
@@ -212,11 +306,44 @@ class SimulatedSHGPanel(QWidget):
         """Whether this panel currently holds or quarantines a synchronized lease request."""
         return self._request is not None
 
+    def _default_sync_settings(self) -> SimulatedSyncSettings:
+        """Derive safe-state and laser-configuration defaults from MainWindow config."""
+        defaults = self.host.config.scan_defaults
+        instruments = self.host.config.instruments
+        try:
+            laser_input = LaserInput(defaults.input_port)
+        except ValueError:
+            laser_input = LaserInput.LI_1
+        try:
+            laser_type = resolve_laser_source(instruments.tunics_laser_type)
+        except ValueError:
+            laser_type = LaserSource.LS_TunicsPlus
+        gpib_address = instruments.tunics_gpib_address if 0 <= instruments.tunics_gpib_address <= 30 else 10
+        speed_nm_s = defaults.speed_nm_s if 10 <= defaults.speed_nm_s <= 100 else 10
+        disable_params = resolve_safe_disable_parameters(defaults)
+        disable_power = disable_params.power_mw if 1.0 <= disable_params.power_mw <= 10.0 else 1.0
+        start_nm = 1545.0
+        stop_nm = 1555.0
+        laser_min = min(float(defaults.min_wavelength_nm), start_nm) if defaults.min_wavelength_nm > 0 else start_nm
+        laser_max = max(float(defaults.max_wavelength_nm), stop_nm) if defaults.max_wavelength_nm > 0 else stop_nm
+        return SimulatedSyncSettings(
+            start_nm=start_nm,
+            stop_nm=stop_nm,
+            speed_nm_s=speed_nm_s,
+            laser_input=laser_input,
+            gpib_address=gpib_address,
+            laser_type=laser_type,
+            laser_min_wavelength_nm=laser_min,
+            laser_max_wavelength_nm=laser_max,
+            safe_disable_wavelength_nm=disable_params.wavelength_nm,
+            safe_disable_power_mw=disable_power,
+        )
+
     def _update_recovery_controls(self) -> None:
         is_quarantined = self.quarantined
         can_interact = not self._closing and not self.host.is_shutdown_requested()
         self.start_button.setEnabled(can_interact and not self.active and not is_quarantined)
-        self.stop_button.setEnabled(self.active)
+        self.stop_button.setEnabled(self._token is not None)
         self.recover_button.setVisible(is_quarantined)
         self.recover_button.setEnabled(can_interact and is_quarantined)
 
@@ -302,6 +429,12 @@ class SimulatedSHGPanel(QWidget):
         if not str(destination).strip() or (destination_root is None and not self.output_path.text().strip()):
             self.status_label.setText("Choose an archive directory before starting.")
             return
+        try:
+            resolved_settings = settings if settings is not None else self._default_sync_settings()
+        except (TypeError, ValueError) as exc:
+            self.status_label.setText(f"Refused: invalid synchronized settings: {exc}")
+            return
+        pm_channel_configs = panel.synchronized_channel_configs()
         self._generation += 1
         token = self._generation
         try:
@@ -312,7 +445,9 @@ class SimulatedSHGPanel(QWidget):
         self._token = token
         self._pm_generation = generation
         self._request = None
-        self._settings = settings or SimulatedSyncSettings()
+        self._settings = resolved_settings
+        self._burst_config = BurstAcquisitionConfig()
+        self._pm_channel_configs = pm_channel_configs
         self._destination = destination
         self._ct_result = None
         self._ct_error = ""
@@ -320,7 +455,7 @@ class SimulatedSHGPanel(QWidget):
         self._pm_ack = False
         self._pm_quiesced = False
         self._pm_cleanup_requested = False
-        self._pm_data: BurstPowerData | None = None
+        self._pm_data = None
         self._failure = ""
         self._cancelled = False
         self._timed_out = False
@@ -360,7 +495,9 @@ class SimulatedSHGPanel(QWidget):
             self.host.begin_synchronized_acquisition_ui()
             protocol.acknowledge_pm_quiesced(req, generation=generation)
             protocol.acknowledge_ct400_ready(req, generation=token)
-            self.host.pm5020_panel.sync_arm_requested.emit(token, generation, req.lease, BurstAcquisitionConfig())
+            self.host.pm5020_panel.sync_arm_requested.emit(
+                token, generation, req.lease, self._burst_config, self._pm_channel_configs
+            )
             self.status_label.setText("Both resources atomically reserved; awaiting PM arm acknowledgement…")
         except Exception as exc:  # noqa: BLE001 - an invalid lease is never permission to scan.
             self._fail(f"Synchronized reservation failed: {exc}")
@@ -415,14 +552,16 @@ class SimulatedSHGPanel(QWidget):
                 self._ct_worker = None
             self._fail(f"CT scan dispatch failed: {exc}")
 
-    @Slot(object, str)
-    def _on_ct_result(self, result: object, error: str) -> None:
-        if not self.active:
+    @Slot(object, str, bool)
+    def _on_ct_result(self, result: object, error: str, cleanup_failed: bool) -> None:
+        if self._token is None:
             return
-        self._ct_result = result if isinstance(result, tuple) else None
+        self._ct_result = result if isinstance(result, CT400SynchronizedPhaseResult) else None
         self._ct_error = error
-        if ("cleanup failed" in error or "sync disable failed" in error) and self._request is not None:
-            self.host.synchronized_owner_leases.quarantine(self._request, error)
+        if cleanup_failed and self._request is not None:
+            self.host.synchronized_owner_leases.quarantine(
+                self._request, error or "CT400 synchronized cleanup did not confirm safe state"
+            )
         self._on_ct_completion_ready()
 
     @Slot()
@@ -433,7 +572,7 @@ class SimulatedSHGPanel(QWidget):
         self._on_ct_completion_ready()
 
     def _on_ct_completion_ready(self) -> None:
-        if not self.active or not self._ct_thread_stopped or self._ct_ack:
+        if self._token is None or not self._ct_thread_stopped or self._ct_ack:
             return
         if self._ct_result is None and not self._ct_error:
             return
@@ -444,7 +583,10 @@ class SimulatedSHGPanel(QWidget):
         self._ct_ack = True
         if self._ct_error or self._cancelled:
             self._fail(self._ct_error or "CT scan cancelled")
-        elif self._pm_generation is not None and self._token is not None:
+        elif self._pm_generation is not None and self._token is not None and self._ct_result is not None:
+            self.host.pm5020_panel.sync_triggers_delivered.emit(
+                self._token, self._pm_generation, self._ct_result.emitted_trigger_count
+            )
             self.host.pm5020_panel.sync_retrieve_requested.emit(self._token, self._pm_generation)
 
     @Slot(int, int, object, str)
@@ -458,7 +600,7 @@ class SimulatedSHGPanel(QWidget):
         self._request_pm_cleanup()
 
     def _request_pm_cleanup(self) -> None:
-        if self._pm_cleanup_requested or not self.active:
+        if self._pm_cleanup_requested or self._token is None:
             return
         self._pm_cleanup_requested = True
         self.host.pm5020_panel.sync_cleanup_requested.emit(self._token, self._pm_generation)
@@ -498,12 +640,81 @@ class SimulatedSHGPanel(QWidget):
             self._ct_ack = True
         self._finalize()
 
+    def _start_background_archive(
+        self,
+        *,
+        settings: SimulatedSyncSettings,
+        ct_result: CT400SynchronizedPhaseResult,
+        pm_burst: BurstPowerData,
+        destination: Path,
+        burst_config: BurstAcquisitionConfig,
+        pm_channel_configs: tuple[tuple[PowerChannel, ChannelConfig], ...],
+    ) -> None:
+        worker = SimulatedSHGArchiveWorker(
+            settings=settings,
+            status=ct_result.status,
+            pm_burst=pm_burst,
+            sync_text=ct_result.sync_text,
+            ct400_wavelengths_nm=ct_result.wavelengths_nm,
+            ct400_detector_data=ct_result.detector_data,
+            destination_root=destination,
+            milestone="M4-E2B",
+            burst_config=burst_config,
+            pm5020_channel_configs=pm_channel_configs,
+            completed_at_utc=datetime.now(UTC),
+        )
+        self._pending_archive_outcome = None
+        self._archive_lifecycle.start(
+            worker,
+            on_outcome=self._on_archive_outcome,
+            on_thread_finished=self._on_archive_thread_finished,
+            on_destroyed=self._on_archive_task_destroyed,
+        )
+
+    @Slot(object)
+    def _on_archive_outcome(self, outcome: object) -> None:
+        if isinstance(outcome, SimulatedSHGArchiveOutcome):
+            self._archive_lifecycle.set_outcome(outcome)
+        else:
+            self._archive_lifecycle.set_outcome(SimulatedSHGArchiveOutcome(False, "Unexpected archive worker outcome"))
+        self._finish_archive_if_ready()
+
+    @Slot()
+    def _on_archive_thread_finished(self) -> None:
+        self._archive_lifecycle.set_thread_finished()
+        self._finish_archive_if_ready()
+
+    def _finish_archive_if_ready(self) -> None:
+        result = self._archive_lifecycle.take_ready_result()
+        if result is not None:
+            self._pending_archive_outcome = result
+        self._notify_archive_idle()
+
+    def _on_archive_task_destroyed(self, task_id: int) -> None:
+        self._archive_lifecycle.release_destroyed(task_id)
+        self._notify_archive_idle()
+
+    def _notify_archive_idle(self) -> None:
+        if not self._archive_lifecycle.take_idle_notification():
+            return
+        outcome = self._pending_archive_outcome or SimulatedSHGArchiveOutcome(
+            False, "Archive worker stopped without reporting an outcome"
+        )
+        self._pending_archive_outcome = None
+        self._update_recovery_controls()
+        self.host.refresh_synchronized_status_ui()
+        self.status_label.setText(outcome.message)
+        self.finished.emit(outcome.success, outcome.message)
+        if self._closing and not self.host.is_shutdown_complete():
+            self.host.request_deferred_close()
+
     def _finalize(self) -> None:
         request = self._request
         success = bool(
             not self._failure
             and not self._cancelled
             and not self._timed_out
+            and not self._closing
             and self._pm_data is not None
             and self._ct_result is not None
         )
@@ -524,37 +735,15 @@ class SimulatedSHGPanel(QWidget):
                 if self.host.synchronized_owner_leases.active_request is request:
                     quarantined_request = request
                 success = False
-                message = f"Recovery required: {exc}"
-        if success:
-            try:
-                if (
-                    self._settings is None
-                    or self._ct_result is None
-                    or self._destination is None
-                    or self._pm_data is None
-                ):
-                    raise RuntimeError("Missing synchronized capture state")
-                status, wavelengths, detector_data, sync_text = self._ct_result
-                pulses = parse_ct400_sync_text(sync_text)
-                aligned = align_ct400_burst(pulses, self._pm_data, index_base=0)
-                from datetime import UTC, datetime
+                message = f"{self._failure}; Recovery required: {exc}" if self._failure else f"Recovery required: {exc}"
 
-                capture = SimulatedSynchronizedCapture(
-                    settings=self._settings,
-                    status=status,
-                    pm_burst=self._pm_data,
-                    sync_text=sync_text,
-                    pulses=pulses,
-                    aligned=aligned,
-                    ct400_wavelengths_nm=wavelengths,
-                    ct400_detector_data=detector_data,
-                    completed_at_utc=datetime.now(UTC),
-                )
-                path = archive_simulated_synchronized_capture(capture, self._destination, milestone="M4-E2B")
-                message = f"Simulated SHG capture archived to {path}"
-            except Exception as exc:  # noqa: BLE001 - never report a partial archive as success.
-                success = False
-                message = f"Archive failed: {exc}"
+        archive_settings = self._settings
+        archive_ct_result = self._ct_result
+        archive_destination = self._destination
+        archive_pm_data = self._pm_data
+        archive_burst_config = self._burst_config
+        archive_pm_configs = self._pm_channel_configs
+
         self._timer.stop()
         pm_panel = self.host.initialized_pm5020_panel()
         if pm_panel is not None:
@@ -564,7 +753,34 @@ class SimulatedSHGPanel(QWidget):
         self._pm_generation = None
         self._request = quarantined_request
         self._ct_result = None
-        self._pm_data: BurstPowerData | None = None
+        self._pm_data = None
+
+        if success:
+            try:
+                if (
+                    archive_settings is None
+                    or archive_ct_result is None
+                    or archive_destination is None
+                    or archive_pm_data is None
+                ):
+                    raise RuntimeError("Missing synchronized capture state")
+                self._start_background_archive(
+                    settings=archive_settings,
+                    ct_result=archive_ct_result,
+                    pm_burst=archive_pm_data,
+                    destination=archive_destination,
+                    burst_config=archive_burst_config,
+                    pm_channel_configs=archive_pm_configs,
+                )
+            except Exception as exc:  # noqa: BLE001 - never report a failed dispatch as success.
+                success = False
+                message = f"Archive failed: {exc}"
+            else:
+                self._update_recovery_controls()
+                self.host.refresh_synchronized_status_ui()
+                self.status_label.setText("Archiving simulated SHG capture in background…")
+                return
+
         self._update_recovery_controls()
         self.host.refresh_synchronized_status_ui()
         self.status_label.setText(message)
@@ -574,7 +790,7 @@ class SimulatedSHGPanel(QWidget):
 
     @Slot()
     def cancel(self) -> None:
-        if not self.active:
+        if self._token is None:
             return
         self._cancelled = True
         if self._request is not None:
@@ -584,13 +800,12 @@ class SimulatedSHGPanel(QWidget):
     def request_shutdown(self) -> None:
         self._closing = True
         self._update_recovery_controls()
-        if not self.active:
-            return
-        self.cancel()
+        if self._token is not None:
+            self.cancel()
 
     @Slot()
     def _on_timeout(self) -> None:
-        if not self.active:
+        if self._token is None:
             return
         self._timed_out = True
         if self._request is not None:

@@ -118,6 +118,8 @@ class PM5020MonitorWorker(BaseWorker):
         self._sync_generation = 0
         self._sync_lease: DeviceLease | None = None
         self._sync_simulation_allowed = False
+        self._sync_trigger_delivery_error = ""
+        self._sync_applied_channel_configs: tuple[tuple[PowerChannel, ChannelConfig], ...] = ()
 
     def allow_simulated_sync(self) -> None:
         """Configured before QThread startup; never authorizes a physical PM5020."""
@@ -174,7 +176,15 @@ class PM5020MonitorWorker(BaseWorker):
             self.synchronized_quiesced.emit(token, generation, False, str(exc))
 
     @Slot(int, int, object, object)
-    def arm_synchronized(self, token: int, generation: int, lease: DeviceLease, config: BurstAcquisitionConfig) -> None:
+    @Slot(int, int, object, object, object)
+    def arm_synchronized(
+        self,
+        token: int,
+        generation: int,
+        lease: DeviceLease,
+        config: BurstAcquisitionConfig,
+        channel_configs: Sequence[tuple[PowerChannel, ChannelConfig]] = (),
+    ) -> None:
         """Arm ONLY the DummyPM5020 on the permanent PM owner QThread."""
         if not self._sync_matches(token, generation):
             self.synchronized_armed.emit(token, generation, False, "Stale synchronized PM request")
@@ -186,11 +196,20 @@ class PM5020MonitorWorker(BaseWorker):
             if self._sync_lease is not None or self._backend is not None:
                 raise RuntimeError("PM synchronized request already owns a backend")
             self._sync_lease = lease
+            self._sync_trigger_delivery_error = ""
+            self._sync_applied_channel_configs = ()
             backend = self._simulator_factory()
             if not isinstance(backend, DummyPM5020):
                 raise TypeError("Simulated synchronized PM backend must be DummyPM5020")
             self._backend = backend
             backend.connect(None)
+            for channel, ch_config in channel_configs:
+                if not isinstance(ch_config, ChannelConfig):
+                    raise TypeError("Synchronized PM5020 channel configs must be ChannelConfig instances")
+                backend.configure_channel(coerce_power_channel(channel), ch_config)
+            self._sync_applied_channel_configs = tuple(
+                sorted(backend.channel_configs.items(), key=lambda item: item[0].value)
+            )
             backend.configure_burst(config)
             backend.start_burst()
             if backend.state is not PM5020State.ARMED:
@@ -200,12 +219,33 @@ class PM5020MonitorWorker(BaseWorker):
         except Exception as exc:  # noqa: BLE001 - do not interpret unknown PM state as arm success.
             self.synchronized_armed.emit(token, generation, False, str(exc))
 
+    @Slot(int, int, int)
+    def deliver_synchronized_triggers(self, token: int, generation: int, pulse_count: int) -> None:
+        """Deliver simulated CT400 trigger pulses on the PM owner thread while ARMED."""
+        if not self._sync_matches(token, generation) or self._sync_lease is None:
+            return
+        if self._backend is None or not isinstance(self._backend, DummyPM5020):
+            self._sync_trigger_delivery_error = "Missing simulated PM backend during trigger delivery"
+            return
+        try:
+            self._require_active_sync_lease(self._sync_lease)
+            accepted = self._backend.receive_simulated_triggers(pulse_count)
+            if accepted != pulse_count:
+                self._sync_trigger_delivery_error = (
+                    f"PM5020 accepted {accepted} of {pulse_count} simulated triggers (state={self._backend.state.name})"
+                )
+        except Exception as exc:
+            self._sync_trigger_delivery_error = f"Simulated synchronized trigger delivery failed: {exc}"
+            logger.exception("Simulated synchronized trigger delivery failed")
+
     @Slot(int, int)
     def retrieve_synchronized(self, token: int, generation: int) -> None:
         if not self._sync_matches(token, generation) or self._sync_lease is None:
             self.synchronized_data.emit(token, generation, None, "Stale/unowned PM retrieval")
             return
         try:
+            if self._sync_trigger_delivery_error:
+                raise RuntimeError(self._sync_trigger_delivery_error)
             if self._backend is None or not isinstance(self._backend, DummyPM5020):
                 raise RuntimeError("Missing simulated PM backend")
             self._require_active_sync_lease(self._sync_lease)
@@ -227,6 +267,8 @@ class PM5020MonitorWorker(BaseWorker):
             self._backend = None
             self._sync_lease = None  # Only coordinator releases the combined lease.
             self._sync_token = None
+            self._sync_trigger_delivery_error = ""
+            self._sync_applied_channel_configs = ()
             self._publish_state()
             self.activity_state.emit("Disconnected")
             self.synchronized_cleaned.emit(token, generation, True, "")
@@ -259,6 +301,8 @@ class PM5020MonitorWorker(BaseWorker):
         self._sync_lease = None
         self._sync_token = None
         self._sync_generation = 0
+        self._sync_trigger_delivery_error = ""
+        self._sync_applied_channel_configs = ()
         self._publish_state()
         self.activity_state.emit("Disconnected")
 

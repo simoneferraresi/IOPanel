@@ -4351,6 +4351,7 @@ class MainWindow(QMainWindow):
         trace = self.power_monitor_trace_widget
         snapshot = ActiveWorkSnapshot(
             shg_active=bool(shg is not None and shg.active),
+            shg_archiving=bool(shg is not None and shg.archiving),
             edfa_present=edfa_panel is not None,
             edfa_shutdown_finished=bool(edfa_panel.shutdown_finished) if edfa_panel is not None else True,
             pm5020_present=pm5020_panel is not None,

@@ -14,7 +14,13 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from hardware.pm5020_types import BurstPowerData
-from logic.trigger_sync_alignment import TriggerSyncError, align_ct400_burst, parse_ct400_sync_text
+from logic.trigger_sync_alignment import (
+    DEFAULT_TICK_STEP_RELATIVE_TOLERANCE,
+    TriggerSyncError,
+    _validate_tick_step_tolerance,
+    align_ct400_burst,
+    parse_ct400_sync_text,
+)
 
 _RAW_HEADER = (
     "pm5020_buffer_index_0_based",
@@ -38,6 +44,8 @@ class IndexBaseCandidate:
     unmatched_suffix_samples: int | None = None
     min_tick_step: int | None = None
     max_tick_step: int | None = None
+    median_tick_step: float | None = None
+    max_tick_step_relative_deviation: float | None = None
     timing_qualified: bool = False
 
 
@@ -51,10 +59,18 @@ class BurstRunAudit:
     wavelength_start_nm: float
     wavelength_end_nm: float
     candidates: tuple[IndexBaseCandidate, IndexBaseCandidate]
+    shg_provenance: dict[str, object] | None = None
     timing_qualified: bool = False
 
     def as_dict(self) -> dict[str, object]:
         return asdict(self)
+
+
+def _extract_shg_provenance(metadata: dict[str, object]) -> dict[str, object] | None:
+    """Collect optional SHG/CT400/PM5020 provenance blocks without failing legacy v1 fixtures."""
+    keys = ("ct400_settings", "pm5020_burst_config", "pm5020_channel_calibration", "trigger_sync_provenance")
+    extracted = {key: metadata[key] for key in keys if isinstance(metadata.get(key), dict)}
+    return extracted or None
 
 
 def _verified_path(directory: Path, name: str, metadata: dict[str, object]) -> Path:
@@ -71,7 +87,8 @@ def _verified_path(directory: Path, name: str, metadata: dict[str, object]) -> P
     path = directory / expected_file
     if not path.is_file():
         raise CaptureAuditError(f"Missing archived file: {expected_file}")
-    actual_sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    with path.open("rb") as handle:
+        actual_sha = hashlib.file_digest(handle, "sha256").hexdigest()
     if actual_sha != expected_sha:
         raise CaptureAuditError(f"SHA-256 mismatch: {expected_file}; archive may be modified/incomplete")
     return path
@@ -105,8 +122,16 @@ def _read_pm5020_csv(path: Path) -> BurstPowerData:
         raise CaptureAuditError(f"Malformed PM5020 raw CSV: {exc}") from exc
 
 
-def audit_pm5020_burst_run(run_directory: str | Path) -> BurstRunAudit:
+def audit_pm5020_burst_run(
+    run_directory: str | Path,
+    *,
+    max_tick_step_relative_deviation: float | None = DEFAULT_TICK_STEP_RELATIVE_TOLERANCE,
+) -> BurstRunAudit:
     """Audit raw archive and report both mapping hypotheses, without choosing one."""
+    try:
+        validated_tolerance = _validate_tick_step_tolerance(max_tick_step_relative_deviation)
+    except TriggerSyncError as exc:
+        raise CaptureAuditError(str(exc)) from exc
     directory = Path(run_directory)
     if not directory.is_dir():
         raise CaptureAuditError(f"Run directory does not exist: {directory}")
@@ -137,7 +162,12 @@ def audit_pm5020_burst_run(run_directory: str | Path) -> BurstRunAudit:
     candidates: list[IndexBaseCandidate] = []
     for base in (0, 1):
         try:
-            aligned = align_ct400_burst(pulses, burst, index_base=base)
+            aligned = align_ct400_burst(
+                pulses,
+                burst,
+                index_base=base,
+                max_tick_step_relative_deviation=validated_tolerance,
+            )
         except TriggerSyncError as exc:
             candidates.append(IndexBaseCandidate(base, False, str(exc)))
         else:
@@ -151,6 +181,8 @@ def audit_pm5020_burst_run(run_directory: str | Path) -> BurstRunAudit:
                     unmatched_suffix_samples=burst.sample_count - aligned.buffer_indices[-1] - 1,
                     min_tick_step=aligned.min_tick_step,
                     max_tick_step=aligned.max_tick_step,
+                    median_tick_step=aligned.median_tick_step,
+                    max_tick_step_relative_deviation=aligned.max_tick_step_relative_deviation,
                 )
             )
 
@@ -163,4 +195,5 @@ def audit_pm5020_burst_run(run_directory: str | Path) -> BurstRunAudit:
         wavelength_start_nm=pulses[0].wavelength_nm,
         wavelength_end_nm=pulses[-1].wavelength_nm,
         candidates=(candidates[0], candidates[1]),
+        shg_provenance=_extract_shg_provenance(metadata),
     )

@@ -34,6 +34,7 @@ class DummyPM5020(AbstractPM5020):
         burst_sample_count: int = 257,
         available_channels: set[PowerChannel] | None = None,
         fail_operations: set[str] | None = None,
+        require_external_triggers: bool = False,
     ):
         if burst_sample_count < 0:
             raise ValueError("burst_sample_count must be non-negative")
@@ -46,6 +47,8 @@ class DummyPM5020(AbstractPM5020):
             for channel in ((PowerChannel.CH1, PowerChannel.CH2) if available_channels is None else available_channels)
         }
         self._burst_sample_count = burst_sample_count
+        self._require_external_triggers = bool(require_external_triggers)
+        self._received_trigger_count: int | None = None
         self._fail_operations = set(fail_operations or ())
         self._connected = False
         self._state = PM5020State.DISCONNECTED
@@ -53,6 +56,28 @@ class DummyPM5020(AbstractPM5020):
         self._burst_config: BurstAcquisitionConfig | None = None
         self._state_lock = threading.Lock()
         self._io_lock = threading.Lock()
+
+    @property
+    def channel_configs(self) -> dict[PowerChannel, ChannelConfig]:
+        """Read-only snapshot of configured simulated channel calibration settings."""
+        with self._io_lock:
+            return dict(self._channel_configs)
+
+    @property
+    def burst_config(self) -> BurstAcquisitionConfig | None:
+        """Most recently configured burst acquisition settings, if any."""
+        with self._io_lock:
+            return self._burst_config
+
+    def receive_simulated_triggers(self, pulse_count: int) -> int:
+        """Deliver simulated external BNC triggers; dropped unless meter is ARMED."""
+        if type(pulse_count) is not int or pulse_count < 0:
+            raise ValueError("pulse_count must be a non-negative integer")
+        with self._io_lock:
+            if not self._connected or self.state is not PM5020State.ARMED:
+                return 0
+            self._received_trigger_count = (self._received_trigger_count or 0) + pulse_count
+            return pulse_count
 
     @property
     @override
@@ -85,6 +110,7 @@ class DummyPM5020(AbstractPM5020):
             self._set_state(PM5020State.IDLE)
             self._channel_configs.clear()
             self._burst_config = None
+            self._received_trigger_count = None
             logger.info("Connected to deterministic PM5020 simulator")
 
     @override
@@ -150,6 +176,7 @@ class DummyPM5020(AbstractPM5020):
             except PM5020CommunicationError:
                 self._set_state(PM5020State.ERROR)
                 raise
+            self._received_trigger_count = None
             self._set_state(PM5020State.ARMED)
 
     @override
@@ -177,20 +204,26 @@ class DummyPM5020(AbstractPM5020):
                 self._maybe_fail("retrieve_burst")
                 if cancel_event is not None and cancel_event.is_set():
                     raise PM5020Cancelled("PM5020 simulator burst retrieval cancelled")
-                if self._burst_sample_count == 0:
+                if self._received_trigger_count is not None:
+                    sample_count = self._received_trigger_count
+                elif self._require_external_triggers:
+                    sample_count = 0
+                else:
+                    sample_count = self._burst_sample_count
+                if sample_count == 0:
                     raise PM5020AcquisitionError("PM5020 simulator has zero burst samples")
-                if self._burst_sample_count > effective_capacity:
+                if sample_count > effective_capacity:
                     raise PM5020AcquisitionError(
-                        f"PM5020 simulator has {self._burst_sample_count} samples, exceeding capacity {effective_capacity}"
+                        f"PM5020 simulator has {sample_count} samples, exceeding capacity {effective_capacity}"
                     )
 
                 timestamps: list[int] = []
                 ch1: list[float] = []
                 ch2: list[float] = []
-                for start in range(0, self._burst_sample_count, config.chunk_size):
+                for start in range(0, sample_count, config.chunk_size):
                     if cancel_event is not None and cancel_event.is_set():
                         raise PM5020Cancelled(f"PM5020 simulator retrieval cancelled after {len(timestamps)} samples")
-                    end = min(start + config.chunk_size, self._burst_sample_count)
+                    end = min(start + config.chunk_size, sample_count)
                     for index in range(start, end):
                         timestamps.append(index * 1000)
                         modulation = 1.0 + 0.02 * math.sin(index / 13.0)
@@ -198,11 +231,14 @@ class DummyPM5020(AbstractPM5020):
                         ch2.append(self._power_levels[PowerChannel.CH2] * (2.0 - modulation))
                 result = BurstPowerData(tuple(timestamps), tuple(ch1), tuple(ch2))
             except (PM5020AcquisitionError, PM5020Cancelled):
+                self._received_trigger_count = None
                 self._set_state(PM5020State.ERROR)
                 raise
             except PM5020CommunicationError:
+                self._received_trigger_count = None
                 self._set_state(PM5020State.ERROR)
                 raise
+            self._received_trigger_count = None
             self._set_state(PM5020State.IDLE)
             return result
 
@@ -212,6 +248,7 @@ class DummyPM5020(AbstractPM5020):
             self._connected = False
             self._set_state(PM5020State.DISCONNECTED)
             self._burst_config = None
+            self._received_trigger_count = None
             self._channel_configs.clear()
 
     def _require_idle(self) -> None:

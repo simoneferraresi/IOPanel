@@ -380,7 +380,8 @@ class PM5020Panel(QWidget):
 
     connection_status_changed = Signal(object, str)
     sync_quiesce_requested = Signal(int, int)
-    sync_arm_requested = Signal(int, int, object, object)
+    sync_arm_requested = Signal(int, int, object, object, object)
+    sync_triggers_delivered = Signal(int, int, int)
     sync_retrieve_requested = Signal(int, int)
     sync_cleanup_requested = Signal(int, int)
     sync_recovery_requested = Signal(bool)
@@ -803,6 +804,9 @@ class PM5020Panel(QWidget):
         self.shutdown_requested.connect(self.worker.shutdown)
         self.sync_quiesce_requested.connect(self.worker.quiesce_for_synchronized, Qt.ConnectionType.QueuedConnection)
         self.sync_arm_requested.connect(self.worker.arm_synchronized, Qt.ConnectionType.QueuedConnection)
+        self.sync_triggers_delivered.connect(
+            self.worker.deliver_synchronized_triggers, Qt.ConnectionType.QueuedConnection
+        )
         self.sync_retrieve_requested.connect(self.worker.retrieve_synchronized, Qt.ConnectionType.QueuedConnection)
         self.sync_cleanup_requested.connect(self.worker.cleanup_synchronized, Qt.ConnectionType.QueuedConnection)
         self.sync_recovery_requested.connect(self.worker.recover_synchronized, Qt.ConnectionType.QueuedConnection)
@@ -835,6 +839,16 @@ class PM5020Panel(QWidget):
             self._thread_started = True
             self.task.setParent(QCoreApplication.instance())
             self.task.start()
+
+    def synchronized_channel_configs(self) -> tuple[tuple[PowerChannel, ChannelConfig], ...]:
+        """Snapshot valid CH1/CH2 calibration configs for synchronized SHG archive provenance."""
+        configs: list[tuple[PowerChannel, ChannelConfig]] = []
+        for controls in (self.ch1, self.ch2):
+            try:
+                configs.append((controls.channel, controls.channel_config()))
+            except ValueError:
+                continue
+        return tuple(configs)
 
     def begin_synchronized_handoff(self, token: int) -> int:
         """Lock ordinary UI before emitting the queued PM owner request."""
