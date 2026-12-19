@@ -10,23 +10,44 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 import logic.simulated_synchronized_archive as archive_module
-from hardware.ct400_types import CT400ScanResultKind, Detector, Enable, LaserInput, LaserSource
+from hardware.ct400 import CT400
+from hardware.ct400_types import (
+    CT400ScanResultKind,
+    Detector,
+    Enable,
+    LaserInput,
+    LaserSource,
+    PowerData,
+    ScanWaitResult,
+)
 from hardware.dummy_ct400 import DummyCT400
 from hardware.dummy_pm5020 import DummyPM5020
-from hardware.pm5020_types import BurstPowerData, PM5020State
+from hardware.interfaces import AbstractCT400, AbstractPM5020
+from hardware.pm5020 import TLPMXPM5020, PM5020AcquisitionError
+from hardware.pm5020_types import (
+    BurstAcquisitionConfig,
+    BurstPowerData,
+    ChannelConfig,
+    PM5020State,
+    PowerChannel,
+    PowerReading,
+)
 from logic.pm5020_capture_audit import CaptureAuditError, audit_pm5020_burst_run
 from logic.simulated_synchronized_acquisition import (
     SimulatedSynchronizedCoordinator,
     SimulatedSyncSettings,
     SynchronizedAcquisitionCancelled,
     SynchronizedAcquisitionError,
+    _AbstractSynchronizedCoordinator,
     synthetic_ct400_sync_text,
 )
 from logic.simulated_synchronized_archive import archive_simulated_synchronized_capture
 from logic.trigger_sync_alignment import (
+    DEFAULT_TICK_STEP_RELATIVE_TOLERANCE,
     SyncPulse,
     TriggerSyncError,
     align_ct400_burst,
@@ -57,6 +78,18 @@ def test_simulated_capture_ordering_warning_and_preflight():
     events: list[str] = []
 
     class RecordingCT(DummyCT400):
+        def cmd_laser(self, laser_input, enable, wavelength, power):
+            events.append(f"ct.cmd_laser({enable.name})")
+            super().cmd_laser(laser_input, enable, wavelength, power)
+
+        def set_laser(self, laser_input, enable, gpib_address, laser_type, min_wavelength, max_wavelength, speed):
+            events.append(f"ct.set_laser({speed})")
+            super().set_laser(laser_input, enable, gpib_address, laser_type, min_wavelength, max_wavelength, speed)
+
+        def set_external_synchronization(self, enable):
+            events.append(f"ct.ext_sync({enable.name})")
+            super().set_external_synchronization(enable)
+
         def start_scan(self):
             events.append("ct.start")
             super().start_scan()
@@ -75,13 +108,28 @@ def test_simulated_capture_ordering_warning_and_preflight():
             return super().retrieve_burst(**kw)
 
     ct, pm = _connected_pair(ct=RecordingCT(scan_duration=0), pm=RecordingPM(burst_sample_count=257))
-    capture = _coordinator(ct, pm).run()
-    assert events == ["pm.arm", "ct.start", "ct.wait", "pm.retrieve"]
+    events.clear()
+    capture = _coordinator(ct, pm, settings=SimulatedSyncSettings(speed_nm_s=25)).run()
+    assert events == [
+        "ct.cmd_laser(DISABLE)",
+        "ct.set_laser(25)",
+        "pm.arm",
+        "ct.ext_sync(ENABLE)",
+        "ct.start",
+        "ct.wait",
+        "pm.retrieve",
+        "ct.ext_sync(DISABLE)",
+        "ct.cmd_laser(DISABLE)",
+    ]
+    assert ct.scan_speed_nm_s == 25
     assert capture.simulated is True and capture.index_base == 0 and capture.timing_qualified is False
     assert capture.status.kind is CT400ScanResultKind.SUCCESS and capture.pm_burst.sample_count == 257
     assert len(capture.pulses) == 240 and capture.aligned.buffer_indices == tuple(range(14, 254))
     assert (capture.aligned.timestamps_ticks[0], capture.aligned.timestamps_ticks[-1]) == (14000, 253000)
     assert capture.aligned.power_ch1_w[0] == capture.pm_burst.power_ch1_w[14]
+    assert isinstance(capture.ct400_wavelengths_nm, np.ndarray) and capture.ct400_wavelengths_nm.dtype == np.float64
+    assert isinstance(capture.ct400_detector_data, np.ndarray) and capture.ct400_detector_data.dtype == np.float64
+    assert not capture.ct400_wavelengths_nm.flags.writeable and not capture.ct400_detector_data.flags.writeable
     assert (
         len(capture.ct400_wavelengths_nm) == 201
         and len(capture.ct400_detector_data) == 1
@@ -417,3 +465,417 @@ def test_trigger_sync_parser_alignment_and_interpolation():
     for bad_pts in ((), (float("nan"),), (-1,), (1551, float("inf"))):
         with pytest.raises(TriggerSyncError):
             interpolate_within_sync_bounds(asc, bad_pts)
+
+
+def test_trigger_sync_aligned_window_statistics_and_outlier_rejection(tmp_path):
+    # Pre-sweep huge idle gap + duplicate pre-sweep ticks + post-sweep huge gap must NOT
+    # pollute aligned sweep diagnostics for either index_base=0 or index_base=1.
+    raw_ticks = (10, 10, 50_000, 50_100, 50_200, 50_300, 50_400, 999_000)
+    burst = BurstPowerData(
+        timestamps_ticks=raw_ticks,
+        power_ch1_w=tuple(1e-3 * (i + 1) for i in range(len(raw_ticks))),
+        power_ch2_w=tuple(1e-6 * (i + 1) for i in range(len(raw_ticks))),
+    )
+    pulses_b0 = parse_ct400_sync_text("2 1550.0\n3 1550.1\n4 1550.2\n5 1550.3\n6 1550.4\n")
+    aligned_b0 = align_ct400_burst(pulses_b0, burst, index_base=0)
+    assert aligned_b0.buffer_indices == (2, 3, 4, 5, 6)
+    assert (aligned_b0.first_tick_step, aligned_b0.min_tick_step, aligned_b0.max_tick_step) == (100, 100, 100)
+    assert aligned_b0.median_tick_step == 100.0 and aligned_b0.max_tick_step_relative_deviation == 0.0
+
+    pulses_b1 = parse_ct400_sync_text("3 1550.0\n4 1550.1\n5 1550.2\n6 1550.3\n7 1550.4\n")
+    aligned_b1 = align_ct400_burst(pulses_b1, burst, index_base=1)
+    assert aligned_b1.buffer_indices == (2, 3, 4, 5, 6)
+    assert (aligned_b1.first_tick_step, aligned_b1.min_tick_step, aligned_b1.max_tick_step) == (100, 100, 100)
+    assert aligned_b1.median_tick_step == 100.0 and aligned_b1.max_tick_step_relative_deviation == 0.0
+
+    # Paired missed trigger (2x gap) + extra post-sweep pulse keeping total length N unchanged
+    # MUST be rejected so wavelengths cannot silently shift after the drop (IOP-042 / SCI-009).
+    pulses_10 = parse_ct400_sync_text("".join(f"{i} {1550.0 + i * 0.01:.3f}\n" for i in range(10)))
+    missed_plus_extra_ticks = tuple(p * 1000 for p in (0, 1, 2, 3, 5, 6, 7, 8, 9, 10))
+    missed_burst = BurstPowerData(missed_plus_extra_ticks, (1e-3,) * 10, (1e-6,) * 10)
+    with pytest.raises(TriggerSyncError, match="outlier"):
+        align_ct400_burst(pulses_10, missed_burst, index_base=0)
+
+    # Paired missed trigger + mid-sweep spurious glitch (0.3x + 0.7x) keeping total length unchanged.
+    paired_glitch_ticks = (0, 1000, 2000, 4000, 5000, 5300, 6000, 7000, 8000, 9000)
+    glitch_burst = BurstPowerData(paired_glitch_ticks, (1e-3,) * 10, (1e-6,) * 10)
+    with pytest.raises(TriggerSyncError, match="outlier"):
+        align_ct400_burst(pulses_10, glitch_burst, index_base=0)
+
+    # Normal jitter within tolerance passes and reports exact median/deviation diagnostics.
+    jitter_ticks = (0, 950, 2000, 3080, 4080, 5030, 6030, 7090, 8090, 9090)
+    jitter_burst = BurstPowerData(jitter_ticks, (1e-3,) * 10, (1e-6,) * 10)
+    ok_jitter = align_ct400_burst(pulses_10, jitter_burst, index_base=0)
+    assert ok_jitter.median_tick_step == 1000.0
+    assert ok_jitter.max_tick_step_relative_deviation is not None
+    assert 0.07 < ok_jitter.max_tick_step_relative_deviation < DEFAULT_TICK_STEP_RELATIVE_TOLERANCE
+
+    # Disabling outlier check via None still reports diagnostics; invalid tolerance fails cleanly.
+    relaxed = align_ct400_burst(pulses_10, missed_burst, index_base=0, max_tick_step_relative_deviation=None)
+    assert relaxed.median_tick_step == 1000.0 and relaxed.max_tick_step_relative_deviation == 1.0
+    for bad_tol in (-0.1, float("nan"), float("inf"), True):
+        with pytest.raises(TriggerSyncError, match="max_tick_step_relative_deviation"):
+            align_ct400_burst(pulses_10, jitter_burst, index_base=0, max_tick_step_relative_deviation=bad_tol)  # type: ignore[arg-type]
+
+    # Sparse alignment with uneven intentional index skips normalizes per-index steps.
+    sparse_uneven = parse_ct400_sync_text("0 1550\n2 1551\n3 1552\n")
+    sparse_ok = align_ct400_burst(sparse_uneven, _burst(5), index_base=0, allow_sparse=True)
+    assert sparse_ok.max_tick_step_relative_deviation == 0.0
+    sparse_missed = BurstPowerData((1000, 1100, 1400, 1500, 1600), (1.0,) * 5, (2.0,) * 5)
+    with pytest.raises(TriggerSyncError, match="outlier"):
+        align_ct400_burst(sparse_uneven, sparse_missed, index_base=0, allow_sparse=True)
+
+    # Offline burst audit rejects a paired missed+extra archive and reports diagnostics cleanly.
+    bad_dir = _audit_fixture(tmp_path / "paired_outlier", indices=tuple(range(10)), samples=10)
+    raw = bad_dir / "pm5020_raw_burst.csv"
+    with raw.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(("pm5020_buffer_index_0_based", "timestamp_raw_uint32_ticks", "ch1_power_W", "ch2_power_W"))
+        for idx, tick in enumerate(missed_plus_extra_ticks):
+            writer.writerow((idx, tick, 0.01, 1e-7))
+    _mutate_metadata(
+        bad_dir,
+        lambda m: m["files"]["pm5020_raw_burst"].__setitem__("sha256", hashlib.sha256(raw.read_bytes()).hexdigest()),
+    )
+    bad_audit = audit_pm5020_burst_run(bad_dir)
+    assert not bad_audit.candidates[0].structurally_valid and "outlier" in bad_audit.candidates[0].reason
+    for bad_tol in (-0.1, float("nan"), True):
+        with pytest.raises(CaptureAuditError, match="max_tick_step_relative_deviation"):
+            audit_pm5020_burst_run(bad_dir, max_tick_step_relative_deviation=bad_tol)  # type: ignore[arg-type]
+
+
+def test_coupled_simulator_parity_speed_and_abstract_contract(tmp_path):
+    # 1. Dynamic coupling mode (sync_text_source=None): pulse and PM sample counts scale with span/resolution.
+    ct, pm = _connected_pair(
+        ct=DummyCT400(scan_duration=0, pre_sweep_pulses=14, post_sweep_pulses=3),
+        pm=DummyPM5020(require_external_triggers=True),
+    )
+    pm.configure_channel(PowerChannel.CH1, ChannelConfig(wavelength_nm=1550.0))
+    pm.configure_channel(PowerChannel.CH2, ChannelConfig(wavelength_nm=775.0))
+    custom_settings = SimulatedSyncSettings(
+        start_nm=1548.0,
+        stop_nm=1550.0,
+        speed_nm_s=45,
+        laser_power_mw=2.5,
+        resolution_pm=20,
+        detectors=(Detector.DE_1, Detector.DE_2),
+        laser_input=LaserInput.LI_3,
+        safe_disable_wavelength_nm=1540.0,
+        safe_disable_power_mw=1.5,
+    )
+    capture = SimulatedSynchronizedCoordinator(ct, pm, settings=custom_settings).run()
+    # 2 nm / 20 pm + 1 = 101 sweep points; 14 pre + 101 sweep + 3 post = 118 PM samples.
+    assert len(capture.pulses) == 101
+    assert capture.pm_burst.sample_count == 118
+    assert ct.scan_speed_nm_s == 45
+    assert ct.cmd_laser_calls[0][1] == {
+        "laser_input": LaserInput.LI_3,
+        "enable": Enable.DISABLE,
+        "wavelength": 1540.0,
+        "power": 1.5,
+    }
+    assert ct.cmd_laser_calls[-1][1] == ct.cmd_laser_calls[0][1]
+
+    # 2. Disabled external sync or unarmed PM drops triggers -> zero-sample failure.
+    ct_no_sync = DummyCT400(scan_duration=0)
+    pm_strict = DummyPM5020(require_external_triggers=True)
+    ct_no_sync.set_laser(LaserInput.LI_1, Enable.ENABLE, 10, LaserSource.LS_TunicsPlus, 1545.0, 1555.0, 10)
+    pm_strict.connect()
+    pm_strict.configure_burst(BurstAcquisitionConfig())
+    ct_no_sync.set_trigger_listener(pm_strict.receive_simulated_triggers)
+    # Inverted order: scan BEFORE PM is armed -> triggers dropped even with sync enabled.
+    ct_no_sync.set_external_synchronization(Enable.ENABLE)
+    ct_no_sync.set_sampling_res(50)
+    ct_no_sync.set_scan(1.0, 1545.0, 1555.0)
+    ct_no_sync.start_scan()
+    ct_no_sync.scan_wait_end()
+    pm_strict.start_burst()
+    with pytest.raises(PM5020AcquisitionError, match="zero burst samples"):
+        pm_strict.retrieve_burst()
+    pm_strict.close()
+
+    # 3. Capacity overflow modeling: dynamic trigger count > burst max_samples fails cleanly.
+    ct_cap, pm_cap = _connected_pair(
+        ct=DummyCT400(scan_duration=0),
+        pm=DummyPM5020(require_external_triggers=True),
+    )
+    with pytest.raises(PM5020AcquisitionError, match="exceeding capacity"):
+        SimulatedSynchronizedCoordinator(
+            ct_cap,
+            pm_cap,
+            settings=SimulatedSyncSettings(start_nm=1545.0, stop_nm=1555.0, resolution_pm=50),
+            burst_config=BurstAcquisitionConfig(max_samples=50, chunk_size=25),
+        ).run()
+
+    # 4. Contract test against strict fake-physical AbstractCT400 + AbstractPM5020 (NO _is_scanning/is_scanning).
+    contract_events: list[str] = []
+
+    class _FakePhysicalCT400(AbstractCT400):
+        def __init__(self, *, fail_final_disable: bool = False) -> None:
+            self._connected = True
+            self._disable_count = 0
+            self._fail_final_disable = fail_final_disable
+
+        def is_connected(self) -> bool:
+            return self._connected
+
+        def set_laser(self, laser_input, enable, gpib_address, laser_type, min_wavelength, max_wavelength, speed):
+            contract_events.append(f"ct.set_laser(speed={speed})")
+
+        def cmd_laser(self, laser_input, enable, wavelength, power):
+            contract_events.append(f"ct.cmd_laser({enable.name})")
+            if enable is Enable.DISABLE:
+                self._disable_count += 1
+                if self._fail_final_disable and self._disable_count >= 2:
+                    raise RuntimeError("simulated final disable comms loss")
+
+        def set_sampling_res(self, resolution_pm: int) -> None:
+            contract_events.append(f"ct.set_sampling_res({resolution_pm})")
+
+        def set_detector_array(self, det2, det3, det4, ext) -> None:
+            contract_events.append("ct.set_detector_array")
+
+        def set_external_synchronization(self, enable: Enable) -> None:
+            contract_events.append(f"ct.ext_sync({enable.name})")
+
+        def set_scan(self, laser_power: float, min_wavelength: float, max_wavelength: float) -> None:
+            contract_events.append("ct.set_scan")
+
+        def start_scan(self) -> None:
+            contract_events.append("ct.start_scan")
+
+        def stop_scan(self) -> None:
+            contract_events.append("ct.stop_scan")
+
+        def scan_wait_end(self) -> ScanWaitResult:
+            contract_events.append("ct.scan_wait_end")
+            return ScanWaitResult(0, "")
+
+        def get_data_points(self, dets_used: list[Detector]) -> tuple[np.ndarray, np.ndarray]:
+            contract_events.append("ct.get_data_points")
+            wl = np.linspace(1545.0, 1555.0, 11, dtype=np.float64)
+            return wl, np.full((len(dets_used), 11), -30.0, dtype=np.float64)
+
+        def get_all_powers(self) -> PowerData:
+            return PowerData(pout=-20.0, detectors={Detector.DE_1: -30.0})
+
+        def close(self) -> None:
+            self._connected = False
+
+    class _FakePhysicalPM5020(AbstractPM5020):
+        def __init__(self) -> None:
+            self._state = PM5020State.IDLE
+
+        def is_connected(self) -> bool:
+            return self._state is not PM5020State.DISCONNECTED
+
+        @property
+        def state(self) -> PM5020State:
+            return self._state
+
+        def connect(self, resource_name=None) -> None:
+            self._state = PM5020State.IDLE
+
+        def configure_channel(self, channel, config) -> None:
+            pass
+
+        def read_power(self, channel) -> PowerReading:
+            return PowerReading.now(channel, 1e-3)
+
+        def configure_burst(self, config: BurstAcquisitionConfig) -> None:
+            contract_events.append("pm.configure_burst")
+
+        def start_burst(self) -> None:
+            contract_events.append("pm.start_burst")
+            self._state = PM5020State.ARMED
+
+        def retrieve_burst(self, *, max_samples=None, cancel_event=None) -> BurstPowerData:
+            contract_events.append("pm.retrieve_burst")
+            self._state = PM5020State.IDLE
+            return BurstPowerData(
+                timestamps_ticks=tuple(i * 1000 for i in range(15)),
+                power_ch1_w=(1e-3,) * 15,
+                power_ch2_w=(1e-6,) * 15,
+            )
+
+        def close(self) -> None:
+            self._state = PM5020State.DISCONNECTED
+
+    fake_ct = _FakePhysicalCT400()
+    fake_pm = _FakePhysicalPM5020()
+    assert not hasattr(fake_ct, "_is_scanning") and not hasattr(fake_ct, "is_scanning")
+    sync_10 = synthetic_ct400_sync_text(first_index=2, point_count=11, start_nm=1545.0, stop_nm=1555.0)
+    contract_coord = _AbstractSynchronizedCoordinator(
+        fake_ct,
+        fake_pm,
+        lambda: sync_10,
+        settings=SimulatedSyncSettings(speed_nm_s=35),
+    )
+    contract_cap = contract_coord.run()
+    assert contract_events == [
+        "ct.cmd_laser(DISABLE)",
+        "ct.set_laser(speed=35)",
+        "ct.set_sampling_res(50)",
+        "ct.set_detector_array",
+        "ct.set_scan",
+        "pm.configure_burst",
+        "pm.start_burst",
+        "ct.ext_sync(ENABLE)",
+        "ct.start_scan",
+        "ct.scan_wait_end",
+        "ct.get_data_points",
+        "pm.retrieve_burst",
+        "ct.ext_sync(DISABLE)",
+        "ct.cmd_laser(DISABLE)",
+    ]
+    assert contract_cap.timing_qualified is False and contract_cap.simulated is False
+    assert not contract_coord.quarantine_required
+
+    # Final laser-disable cleanup failure must fail run and flag quarantine_required,
+    # even when run() is invoked inside an enclosing caller's except block (Defect #3).
+    failing_disable_coord = _AbstractSynchronizedCoordinator(
+        _FakePhysicalCT400(fail_final_disable=True),
+        _FakePhysicalPM5020(),
+        lambda: sync_10,
+    )
+    try:
+        raise RuntimeError("outer unrelated context")
+    except RuntimeError:
+        with pytest.raises(SynchronizedAcquisitionError, match="DISABLE safe state"):
+            failing_disable_coord.run()
+    assert failing_disable_coord.quarantine_required
+
+    # Repeated cancel() issues stop_scan() at most once, never raises from cancel(),
+    # and quarantines if stop_scan() raises (Defect #2).
+    stop_calls = 0
+    scan_gate = threading.Event()
+    scan_entered = threading.Event()
+
+    class _FailingStopCT(_FakePhysicalCT400):
+        def start_scan(self) -> None:
+            scan_entered.set()
+
+        def stop_scan(self) -> None:
+            nonlocal stop_calls
+            stop_calls += 1
+            scan_gate.set()
+            raise RuntimeError("simulated stop_scan failure")
+
+        def scan_wait_end(self) -> ScanWaitResult:
+            scan_gate.wait(timeout=2.0)
+            return ScanWaitResult(0, "")
+
+    stop_coord = _AbstractSynchronizedCoordinator(_FailingStopCT(), _FakePhysicalPM5020(), lambda: sync_10)
+    stop_outcomes: list[BaseException] = []
+
+    def _run_stop_coord() -> None:
+        try:
+            stop_coord.run()
+        except BaseException as exc:  # noqa: BLE001
+            stop_outcomes.append(exc)
+
+    stop_thread = threading.Thread(target=_run_stop_coord)
+    stop_thread.start()
+    assert scan_entered.wait(timeout=2.0)
+    stop_coord.cancel()
+    stop_coord.cancel()
+    stop_thread.join(timeout=2.0)
+    assert not stop_thread.is_alive() and stop_calls == 1
+    assert len(stop_outcomes) == 1 and isinstance(stop_outcomes[0], SynchronizedAcquisitionError)
+    assert stop_coord.quarantine_required and "stop_scan failed" in stop_coord.quarantine_reason
+
+    # Boolean values must be rejected in float settings fields.
+    with pytest.raises(TypeError, match="not bool"):
+        SimulatedSyncSettings(laser_power_mw=True)  # type: ignore[arg-type]
+
+    # 5. Hard physical driver gate: real CT400 / TLPMXPM5020 classes are unconditionally refused.
+    raw_ct400 = CT400.__new__(CT400)
+    raw_pm5020 = TLPMXPM5020.__new__(TLPMXPM5020)
+    with pytest.raises(TypeError, match="hard-gated off"):
+        _AbstractSynchronizedCoordinator(raw_ct400, fake_pm, lambda: sync_10)
+    with pytest.raises(TypeError, match="hard-gated off"):
+        _AbstractSynchronizedCoordinator(fake_ct, raw_pm5020, lambda: sync_10)
+
+
+def test_shg_archive_provenance_streaming_sha256_and_optional_mat(tmp_path, monkeypatch):
+    ct, pm = _connected_pair(
+        ct=DummyCT400(scan_duration=0),
+        pm=DummyPM5020(require_external_triggers=True),
+    )
+    pm.configure_channel(PowerChannel.CH1, ChannelConfig(wavelength_nm=1550.0, auto_range=True))
+    pm.configure_channel(
+        PowerChannel.CH2,
+        ChannelConfig(wavelength_nm=775.0, auto_range=False, power_range_w=1e-6, input_filter_enabled=True),
+    )
+    settings = SimulatedSyncSettings(
+        start_nm=1545.0,
+        stop_nm=1555.0,
+        speed_nm_s=30,
+        laser_power_mw=2.0,
+        resolution_pm=50,
+        detectors=(Detector.DE_1, Detector.DE_3),
+        laser_input=LaserInput.LI_2,
+        safe_disable_wavelength_nm=1535.0,
+        safe_disable_power_mw=1.0,
+    )
+    capture = SimulatedSynchronizedCoordinator(ct, pm, settings=settings).run()
+
+    # Streaming SHA-256 must never re-read written files via Path.read_bytes during archiving.
+    orig_read_bytes = Path.read_bytes
+
+    def _forbid_read_bytes(self: Path) -> bytes:
+        raise AssertionError(f"archive_simulated_synchronized_capture must stream SHA-256, not read_bytes({self})")
+
+    monkeypatch.setattr(Path, "read_bytes", _forbid_read_bytes)
+    monkeypatch.setattr(archive_module, "_WRITE_CHUNK_ROWS", 64)
+    monkeypatch.setattr(archive_module, "_TEXT_CHUNK_CHARS", 128)
+    archive_dir = archive_simulated_synchronized_capture(capture, tmp_path / "provenance", include_mat=True)
+    monkeypatch.setattr(Path, "read_bytes", orig_read_bytes)
+
+    metadata = json.loads((archive_dir / "acquisition_metadata.json").read_text(encoding="utf-8"))
+    assert metadata["timing_qualified"] is False
+    assert set(metadata["files"]) == {"pm5020_raw_burst", "ct400_sync", "ct400_processed", "shg_synchronized_mat"}
+    for record in metadata["files"].values():
+        assert hashlib.sha256((archive_dir / record["file"]).read_bytes()).hexdigest() == record["sha256"]
+
+    ch_cal = metadata["pm5020_channel_calibration"]
+    assert ch_cal["ch1"]["calibration_wavelength_nm"] == 1550.0
+    assert ch_cal["ch1"]["expected_signal_wavelength_relation"] == "lambda_fundamental"
+    assert ch_cal["ch1"]["expected_signal_range_nm"] == [1545.0, 1555.0]
+    assert ch_cal["ch2"]["role"] == "shg_second_harmonic"
+    assert ch_cal["ch2"]["calibration_wavelength_nm"] == 775.0
+    assert ch_cal["ch2"]["power_range_w"] == 1e-6 and ch_cal["ch2"]["input_filter_enabled"] is True
+    assert ch_cal["ch2"]["expected_signal_wavelength_relation"] == "lambda_fundamental / 2"
+    assert ch_cal["ch2"]["expected_signal_range_nm"] == [772.5, 777.5]
+
+    trig = metadata["trigger_sync_provenance"]
+    assert trig["ct400_external_synchronization_enabled"] is True
+    assert trig["trigger_edge_polarity"] == "unqualified_pending_m4_bench_gate"
+    assert trig["median_tick_step"] == 1000.0 and trig["max_tick_step_relative_deviation"] == 0.0
+    assert trig["timing_qualified"] is False
+
+    ct_meta = metadata["ct400_settings"]
+    assert ct_meta["speed_nm_s"] == 30 and ct_meta["laser_input_name"] == "LI_2"
+    assert ct_meta["safe_disable_wavelength_nm"] == 1535.0 and ct_meta["safe_disable_power_mw"] == 1.0
+
+    # Lazy SciPy .mat verification (never imported at module top level).
+    from scipy.io import loadmat
+
+    mat = loadmat(archive_dir / "shg_synchronized.mat", squeeze_me=True)
+    np.testing.assert_allclose(mat["aligned_ch2_shg_expected_wavelengths_nm"], mat["aligned_wavelengths_nm"] / 2.0)
+    assert bool(mat["timing_qualified"]) is False and bool(mat["simulated"]) is True
+
+    # Offline audit verifies streaming SHA-256 and surfaces provenance metadata.
+    audit = audit_pm5020_burst_run(archive_dir)
+    assert audit.shg_provenance is not None
+    assert "pm5020_channel_calibration" in audit.shg_provenance
+    assert audit.candidates[0].median_tick_step == 1000.0
+    assert audit.candidates[0].max_tick_step_relative_deviation == 0.0
+
+    # Non-finite CT400 data rejected cleanly without leaving partial staging artifacts.
+    bad_wl = capture.ct400_wavelengths_nm.copy()
+    bad_wl[0] = float("nan")
+    bad_root = tmp_path / "nan_ct_data"
+    with pytest.raises(ValueError, match="non-finite"):
+        archive_simulated_synchronized_capture(replace(capture, ct400_wavelengths_nm=bad_wl), bad_root)
+    assert not bad_root.exists()

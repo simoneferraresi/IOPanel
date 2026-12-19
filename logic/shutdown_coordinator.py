@@ -109,6 +109,7 @@ class ActiveWorkSnapshot:
 
     campaign_active: bool = False
     shg_active: bool = False
+    shg_archiving: bool = False
     edfa_present: bool = False
     edfa_shutdown_finished: bool = True
     pm5020_present: bool = False
@@ -404,10 +405,15 @@ class ShutdownCoordinator:
                 status_message="Stopping CT400 ETA campaign and saving its final record…",
             )
         if snapshot.shg_active:
+            status = (
+                "Waiting for synchronized SHG background archive to finish…"
+                if snapshot.shg_archiving
+                else "Cancelling synchronized simulation; waiting for both owner cleanups…"
+            )
             return ActiveWorkDecision(
                 should_defer=True,
                 reason=ActiveWorkReason.SHG,
-                status_message="Cancelling synchronized simulation; waiting for both owner cleanups…",
+                status_message=status,
             )
         if snapshot.edfa_present and not snapshot.edfa_shutdown_finished:
             self._pending_flags.add(PendingCloseFlag.EDFA)
