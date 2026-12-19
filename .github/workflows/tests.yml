@@ -109,3 +109,32 @@ jobs:
             pytest-ci-diagnostics/pytest.stderr.log
           if-no-files-found: warn
           retention-days: 14
+
+  python-313-compat:
+    needs: checks-and-collection
+    runs-on: windows-latest
+    timeout-minutes: 15
+    continue-on-error: true
+    name: pytest / python-3.13 (informational)
+    env:
+      UV_PYTHON: "3.13"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        with:
+          version: "0.13.4"
+          enable-cache: true
+      # Non-blocking driver-free Python 3.13 readiness probe. The qualified lab
+      # profile stays on Python 3.12 while matlabengine==24.2.2 requires <3.13.
+      - name: Sync driver-free test environment on Python 3.13
+        run: uv sync --locked --python 3.13 --no-default-groups --extra test
+      - name: Verify Python 3.13 interpreter and partition collection
+        shell: pwsh
+        run: |
+          uv run --no-sync --python 3.13 python -c "import sys; assert sys.version_info[:2] == (3, 13), sys.version"
+          uv run --no-sync --python 3.13 python -m tools.ci_pytest_partition --verify
+      - name: Run driver-free test suite on Python 3.13
+        run: uv run --no-sync --python 3.13 python -m tools.ci_pytest_partition --run-parallel

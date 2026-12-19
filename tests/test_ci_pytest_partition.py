@@ -637,6 +637,11 @@ def test_ci_supply_chain_uv_policy_ruff_dependabot_and_docs_sync() -> None:
             assert "Get-AuthenticodeSignature" in text and "CN=" in text
 
     assert setup_uv_count >= 7 and set(procdump_workflows) == {"qt-stall-diagnostic.yml", "tests.yml"}
+    tests_wf = (WORKFLOWS_DIR / "tests.yml").read_text(encoding="utf-8")
+    assert "python-313-compat:" in tests_wf
+    assert "continue-on-error: true" in tests_wf
+    assert 'python-version: "3.13"' in tests_wf
+    assert "--python 3.13 --no-default-groups --extra test" in tests_wf
 
     pyproject = tomllib.loads((repo / "pyproject.toml").read_text(encoding="utf-8"))
     assert pyproject["tool"]["uv"]["required-version"] == ">=0.13.4,<0.14"
