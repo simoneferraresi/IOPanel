@@ -6,7 +6,7 @@ tools/inventory_frozen.py dist/IOPanel --archive <artifact.zip> --output
 <inventory.json>`. The JSON records the revision, lockfile hash, build versions,
 per-file sizes, directory totals, dependency groups, and largest 50 files.
 
-## Baseline and candidate
+## Historical baseline and candidate (October 2026, `397e4eb`)
 
 Measurements use the same x64 Windows host, CPython 3.12.8, PyInstaller 6.22.3,
 and lockfile SHA-256 `6319d9346e57b4e88284670c83a085fba2e114bf61027dbcee68a397a55c395d`.
@@ -38,16 +38,16 @@ contexts. Qt plugins and all collected translations are unchanged. NumPy,
 SciPy, PySide6, OpenGL, OpenCV itself, and their dynamic imports are unchanged.
 
 The baseline inventory is
-[`windows-package-baseline-397e4eb.json`](packaging/windows-package-baseline-397e4eb.json);
+[`windows-package-baseline-397e4eb.json`](../packaging/windows-package-baseline-397e4eb.json);
 the candidate inventory is
-[`windows-package-candidate-397e4eb.json`](packaging/windows-package-candidate-397e4eb.json).
+[`windows-package-candidate-397e4eb.json`](../packaging/windows-package-candidate-397e4eb.json).
 Five fresh packaged processes per revision measured median time to the
 resource-ready marker at **1.753 s baseline / 1.760 s candidate**. Median
 process wall time was **2.360 s / 2.414 s**. These differences are smaller than
 the observed run-to-run spread and do not show a meaningful startup change. The candidate smoke also waits for
 and saves the first simulated frame, so its full process wall time includes
 extra work and should not be read as a startup regression. Raw timings are in
-[`windows-package-startup-397e4eb.json`](packaging/windows-package-startup-397e4eb.json).
+[`windows-package-startup-397e4eb.json`](../packaging/windows-package-startup-397e4eb.json).
 
 ## Validation
 
@@ -58,3 +58,21 @@ directory, verified bundled resources and simulated CT400/camera startup,
 waited for a displayed simulated camera frame and saved its PNG, closed cleanly,
 and rejected a physical configuration before constructing the GUI. No
 physical hardware or MATLAB Engine was started.
+
+## Current `IOPanel.spec` Wave-4 pruning addendum
+
+The historical `397e4eb` candidate above excluded only `opencv_videoio_ffmpeg*.dll`
+(`321.62 MiB` extracted). Subsequent Wave-4 pruning in `packaging/IOPanel.spec`
+(verified against the `397e4eb` candidate manifest by `tests/test_windows_packaging.py`)
+removes an additional **`28.61 MiB`** (reducing the effective extracted size to
+**`293.02 MiB`**) by pruning:
+
+- Unused Qt6 binaries (`PRUNED_QT_BINARIES`: Network, Pdf, Qml, Quick, Sql,
+  Test, VirtualKeyboard, WebChannel, WebEngine): **`20.52 MiB`**
+- Unused Qt6 plugins (`PRUNED_QT_PLUGINS`): **`0.88 MiB`**
+- Non-English Qt `.qm` translations (retaining `*_en.qm`): **`6.44 MiB`**
+- 32-bit OpenGL DLLs (`freeglut32.*`, `gle32.*`): **`0.77 MiB`**
+
+`QtSvg`, `QtOpenGLWidgets`, `opengl32sw.dll`, `qwindows.dll`, `qoffscreen.dll`,
+the `--onedir` dynamic Qt6 `.dll` layout (for LGPL-3.0 relinkability), and all
+five compliance/license files remain retained.

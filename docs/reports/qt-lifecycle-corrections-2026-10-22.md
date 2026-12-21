@@ -380,7 +380,7 @@ records belong in reviewable evidence.
 ## Acceptance results and remaining limits
 
 The complete process ledger is published as
-[qt-lifecycle-validation-2026-10-22.json](performance-evidence/qt-lifecycle-validation-2026-10-22.json).
+[qt-lifecycle-validation-2026-10-22.json](../performance-evidence/qt-lifecycle-validation-2026-10-22.json).
 Only complete, zero-failure campaigns qualify; earlier clean entries do not
 erase a failed or interrupted campaign.
 

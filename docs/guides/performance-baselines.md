@@ -4,7 +4,7 @@
 
 The tools/performance_baseline.py script is a **driver-free capture/comparison wrapper** around the existing tools/benchmark_scan_overlays.py, with a separate synthetic scan schema-v2 file I/O workload. It reuses that benchmark's deterministic synthetic schema-v2 CSV/MAT scan fixtures, 10k/50k/100k samples, 1/4 detectors, 0–8 overlays, PyQtGraph rendering timers, Qt event-loop callback timing, process CPU and Windows working-set measurements. It makes no new device calls and never starts instrument acquisition.
 
-The existing [scan-overlay performance report](scan-overlay-performance.md) explains the workload and its previous measurements. The power monitor benchmark remains available separately in tools/benchmark_power_monitor_display.py. The *operator-supervised physical-camera* script tools/camera_display_characterize.py is intentionally **not** run by this harness. Physical CT400 timing calibration remains under Issue #140. Cold startup, camera controls, conversion/painting, file I/O responsiveness and piezo mock measurements are separate investigations #152–#157: this first tool does **not** claim to profile them yet.
+The existing [scan-overlay performance report](scan-overlay-performance.md) explains the workload and its previous measurements. The one-off power monitor display script (`tools/benchmark_power_monitor_display.py`) was retired once Power Monitor display behavior was covered directly in `tests/test_power_monitor_core.py`. The *operator-supervised physical-camera* script tools/camera_display_characterize.py is intentionally **not** run by this harness. Physical CT400 timing calibration remains under Issue #140. Cold startup, camera controls, conversion/painting, file I/O responsiveness and piezo mock measurements are separate investigations #152–#157: this first tool does **not** claim to profile them yet.
 
 ## Hardware-free commands
 
@@ -56,7 +56,7 @@ This harness establishes a common *scan-overlay* report protocol; it does not by
 
 ## Archived Windows Actions baseline (separate workflow)
 
-The optional [Synthetic Windows performance baseline](../.github/workflows/performance-baseline.yml) GitHub Actions workflow runs the same hardware-free `capture` CLI in a locked **Python 3.12 / Windows runner / Qt offscreen** environment. It uploads the actual versioned JSON as a 30-day Actions artifact rather than relying solely on a transient test fixture. The default workflow matrix is 10k/50k points × 1/4 detectors × 0/4/8 overlays, with one discarded startup subprocess and three recorded repetitions. For 100k-point and native interactive desktop characterization, use the manual commands above.
+The optional [Synthetic Windows performance baseline](../../.github/workflows/performance-baseline.yml) GitHub Actions workflow runs the same hardware-free `capture` CLI in a locked **Python 3.12 / Windows runner / Qt offscreen** environment. It uploads the actual versioned JSON as a 30-day Actions artifact rather than relying solely on a transient test fixture. The default workflow matrix is 10k/50k points × 1/4 detectors × 0/4/8 overlays, with one discarded startup subprocess and three recorded repetitions. For 100k-point and native interactive desktop characterization, use the manual commands above.
 
 The workflow runs on pull requests that change its own definition or the benchmark scripts, **once when the workflow file is merged to `main`**, and through the Actions **Run workflow** control afterward. It is informational only: neither a required status check nor a regression threshold. A failed benchmark is still reported as a failed diagnostic workflow, but it does not establish a production application regression without investigation. CI does not initialize a Vimba camera, CT400, piezo or real MATLAB Engine. Download the run's `scan-overlays-offscreen-<commit>` artifact for the JSON, and record the run URL with any analysis.
 
@@ -151,7 +151,7 @@ uv run --no-sync python -m tools.performance_baseline compare startup-main.json 
 ```
 
 The informational Windows
-[`performance-baseline.yml`](../.github/workflows/performance-baseline.yml)
+[`performance-baseline.yml`](../../.github/workflows/performance-baseline.yml)
 job `startup` runs **five** offscreen child subprocesses (no warmups) and
 archives `startup-offscreen-<commit>.json` for 30 days. It does not gate CI on
 wall-clock performance. Read the report's commit/lock/package/platform data,

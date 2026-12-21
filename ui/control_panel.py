@@ -1746,7 +1746,7 @@ class CT400ControlPanel(BaseControlPanel):
     @Slot(str)
     def _handle_stop_failed(self, message: str):
         logger.error("CT400 stop request failed: %s", message)
-        if self is not None and self._is_shutting_down():
+        if self._is_shutting_down():
             logger.error("Suppressing CT400 Stop Failed modal during shutdown: %s", message)
             self.scan_warning.emit(f"CT400 Stop Failed during shutdown: {message}")
             return

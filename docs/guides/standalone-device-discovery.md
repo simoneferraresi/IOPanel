@@ -2,7 +2,7 @@
 
 ## Status and scope
 
-**Retained intentionally.** The [October 2026 legacy audit](test-legacy-audit-2026-10-18.md)
+**Retained intentionally.** The [October 2026 legacy audit](../reports/test-legacy-audit-2026-10-18.md)
 found no in-repository callers for `cameras_info.py` or `find_piezos.py`.
 That **does not establish that operators never invoke them manually**. Both
 commands remain at their original paths, and running either with no arguments
@@ -70,7 +70,7 @@ presence, parsing, negative vendor results and the **List-only** call boundary.
 The tests never load the real vendor libraries or connect to a device.
 
 For real hardware, perform separate supervised validation using the
-[laboratory hardware protocol](laboratory-hardware-validation.md); CI success
+[laboratory hardware protocol](../qualification/laboratory-hardware-validation.md); CI success
 is not physical qualification. Do not run either inventory during a live
 experiment or while another process owns the same instrument. Keep serial
 numbers and lab installation paths out of public logs and issues where

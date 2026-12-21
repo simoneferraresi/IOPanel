@@ -91,12 +91,12 @@ the existing four Qt dash patterns, then four distinct custom dash patterns
 for overlays five through eight. Antialiasing remains off. Solid lines were not
 materially faster and are less useful for telling same-color scans apart. The
 benchmark screenshots show overlay views at overview and resonance zoom:
-[2 overlay overview](screenshots/2-overlays-overview.png),
-[2 overlay resonance zoom](screenshots/2-overlays-resonance-zoom.png),
-[4 overlay overview](screenshots/4-overlays-overview.png), and
-[4 overlay resonance zoom](screenshots/4-overlays-resonance-zoom.png),
-[8 overlay overview](screenshots/8-overlays-overview.png), and
-[8 overlay resonance zoom](screenshots/8-overlays-resonance-zoom.png).
+[2 overlay overview](../screenshots/2-overlays-overview.png),
+[2 overlay resonance zoom](../screenshots/2-overlays-resonance-zoom.png),
+[4 overlay overview](../screenshots/4-overlays-overview.png), and
+[4 overlay resonance zoom](../screenshots/4-overlays-resonance-zoom.png),
+[8 overlay overview](../screenshots/8-overlays-overview.png), and
+[8 overlay resonance zoom](../screenshots/8-overlays-resonance-zoom.png).
 
 ### Resolution strategy
 

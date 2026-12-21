@@ -43,7 +43,6 @@ from ui.typography import install_application_fonts
 # Application Metadata
 APP_NAME = "IOPanel"
 APP_VERSION = "0.3.0"
-DEFAULT_LOG_FILE = Path("lab_app.log")
 DEFAULT_CONFIG_FILE = Path("config.ini")
 
 

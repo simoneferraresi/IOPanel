@@ -4,7 +4,7 @@
 
 Remote `main` fetched on 26 October 2026 is
 `502bb2bdd616c19c2251355958c4bfeeef2160e4`. The original checkout is
-`C:/Users/bellanca/Desktop/IOPanel`, branch `feat/edfa-readonly-gui-m3`, HEAD
+`<repo-root>`, branch `feat/edfa-readonly-gui-m3`, HEAD
 `3ded509e6c3657865a915f37c6b1f4eeddaa0a95`. It has a modified `config.ini`
 and untracked `config.lab.ini`; neither was changed. There were no stashes or
 commits absent from all fetched remotes. Its divergence from main was 19 local

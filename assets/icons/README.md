@@ -1,8 +1,11 @@
-# IOPanel application-icon candidates
+# IOPanel application icons
 
-These two candidates are deliberately separate from the active application icon.
-No application resource, window-icon call, acquisition code, or packaging behavior
-has been changed. Selection and integration require a later review.
+Both vector masters below are integrated into IOPanel via `application_icon_registry.py`
+and compiled into `resources/resources_rc.py` (`resources/icons/app/`):
+**Optical Burst** (`optical_burst`) is the active default application and
+Windows executable icon (`assets/icons/windows/optical_burst.ico` in
+`packaging/IOPanel.spec`), and **Prism Spectrum** (`prism_spectrum`) is
+available as a runtime-selectable alternative via **View → Application Icon…**.
 
 ## Authoritative references
 
@@ -30,7 +33,7 @@ have not been edited or replaced.
 * `validation/`: regenerated metrics, full-resolution renders, comparisons,
   heatmaps, overlays, crops, native-size sheets, and HTML report.
 * `FINAL_REPORT.md`: measured assessment and scope audit for this reconstruction.
-* `../../tools/icons/`: reconstruction, export, and independent geometry/Windows
+* `../../tools/icons/`: build, runtime-resource export, and Windows ICO
   validation utilities; isolated development requirements.
 
 PNG exports and diagnostic outputs are retained locally but ignored by Git to
@@ -148,7 +151,7 @@ Use Python 3.12 in an isolated tools environment. From the repository root:
 python -m venv .icon-tools
 .icon-tools\Scripts\python -m pip install -r tools/icons/requirements-icon-tools.txt
 .icon-tools\Scripts\python tools/icons/build_icons.py
-.icon-tools\Scripts\python tools/icons/measure_geometry.py
+.icon-tools\Scripts\python tools/icons/export_runtime_resources.py
 .icon-tools\Scripts\python tools/icons/windows_preview.py
 ```
 
@@ -156,19 +159,13 @@ The last command requires Windows. It loads each ICO using `LoadImageW` and
 composites it with `DrawIconEx` into offscreen DIBs, without opening application
 windows. This verifies native loading and transparency, not taskbar behavior.
 
-The default export command reads the maintained SVG masters; it does not replace
-their geometry. To explicitly reconstruct them again from the hash-verified PNGs:
-
-```powershell
-.icon-tools\Scripts\python tools/icons/reconstruct.py
-.icon-tools\Scripts\python tools/icons/build_icons.py
-```
-
-Back up manual SVG edits before invoking reconstruction. Different numerical
-library versions or platforms can shift floating-point fitted coordinates;
-the pinned environment and recorded reference hashes define this reconstruction.
-Changing approved artwork requires updating reference hashes deliberately and
-rerunning the comparisons; never edit the reference to improve a metric.
+The build and export commands read the maintained SVG masters (`svg/`); they do
+not replace their geometry. The one-off SVG fitting and geometry measurement
+scripts (`tools/icons/reconstruct.py` and `tools/icons/measure_geometry.py`)
+were retired after the vector masters were finalized (recoverable from Git
+history). Changing approved artwork requires updating reference hashes
+deliberately and rerunning the comparisons; never edit the reference to improve
+a metric.
 
 ## Validation methodology and limitations
 
@@ -198,18 +195,14 @@ separation; their independence cannot be guaranteed by full-resolution geometry.
 The authoritative master is unchanged. A separate, explicitly approved small-size
 variant could improve legibility; no such variant has been created or selected.
 
-## Later integration audit
+## Integration status
 
-At baseline HEAD `1f30e2f22452c025e38c7259d4273cdb7b9b45db`,
-`ui/main_window.py:679` sets `QIcon(":/icons/laser.svg")` after importing the
-compiled Qt resources. `app.py` configures QApplication but does not set an
-application-wide icon. `resources/resources.qrc` contains UI SVG aliases, and
-`resources/resources_rc.py` is tracked generated output. The README documents
-resource regeneration with `pyside6-rcc`. There is no checked-in ICO, PyInstaller
-specification, installer, or executable-icon build configuration.
-
-After selecting a candidate, a separate change can add the selected SVG to qrc,
-set the window/application icon, regenerate the compiled resource module, and
-pass the selected ICO to PyInstaller's executable-icon build configuration.
-Resource tests and a packaged Windows/taskbar smoke test belong to that later
-change. No candidate is currently selected or installed.
+At the pre-integration baseline HEAD `1f30e2f22452c025e38c7259d4273cdb7b9b45db`,
+`ui/main_window.py` used `QIcon(":/icons/laser.svg")` and there was no
+checked-in ICO or PyInstaller executable-icon configuration. Both icons have
+since been integrated: `application_icon_registry.py` registers `optical_burst`
+(default) and `prism_spectrum`, `tools/icons/export_runtime_resources.py`
+exports pre-rendered PNGs into `resources/icons/app/` for
+`resources/resources.qrc`, `packaging/IOPanel.spec` embeds
+`assets/icons/windows/optical_burst.ico`, and `tests/test_qt_resources.py`
+verifies the compiled icon resources.

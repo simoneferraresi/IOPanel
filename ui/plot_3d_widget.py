@@ -22,9 +22,6 @@ class Plot3DWidget(QWidget):
     # Signal to update the color bar: cmap object, min value, max value
     colormap_updated = Signal(object, float, float)
 
-    # This factor scales the Z-axis to make height variations visible.
-    # Tune this value to adjust the "peakiness" of the plot.
-    Z_SCALE_FACTOR = 200.0
     _FLAT_Z_SPAN_THRESHOLD = 1e-9
     _FLAT_SURFACE_COLOR = (0.8, 0.8, 0.8, 1.0)
     _NONFINITE_CELL_COLOR = (0.5, 0.5, 0.5, 1.0)

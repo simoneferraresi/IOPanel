@@ -1,6 +1,6 @@
 # Qt test lifecycle and native-Windows reliability standards
 
-These standards are mandatory for new and modified IOPanel GUI tests. They complement the automatic `tests/conftest.py` lifecycle fixture and the agent rules in [AGENTS.md](../AGENTS.md). Evidence and validated design decisions: [Qt lifecycle corrections (2026-10-22)](qt-lifecycle-corrections-2026-10-22.md).
+These standards are mandatory for new and modified IOPanel GUI tests. They complement the automatic `tests/conftest.py` lifecycle fixture and the agent rules in [AGENTS.md](../../AGENTS.md). Evidence and validated design decisions: [Qt lifecycle corrections (2026-10-22)](../reports/qt-lifecycle-corrections-2026-10-22.md).
 
 ## Why these rules exist
 
@@ -42,7 +42,7 @@ Avoid unregistered top-level widgets when possible. If a specialized test intent
 
 Every `tests/test_*.py` / `tests/*_test.py` module is eligible for collection. CI verifies **exact test node-ID equality** between the original pytest suite and the five disjoint `pure`/`core`/`instruments`/`camera`/`plot` processes via `python -m tools.ci_pytest_partition --verify`, then fails on any failing partition or nonzero native child exit. `tests/conftest.py` applies session-INI QSettings isolation, runtime double-`QApplication` protection, zero-Qt verification in `pure` (`-p no:pytest-qt`), accepted window close and deferred deletion to **every test**, and checks outstanding QThreads/windows/fatal Qt warnings at session exit.
 
-Static test hygiene is enforced in `checks-and-collection` via test-scoped Ruff rules (`PT` and `TID251` in `pyproject.toml`, banning `time.sleep` and `QTest.qWait` in `tests/`) and `tools/ci_pytest_partition.py::check_test_hygiene` (blocking direct `MainWindow(...)` calls, live `QApplication.clipboard()` calls, top-level `scipy`/`OpenGL`/`pyqtgraph.opengl` imports, new `test_pr<N>_*.py` files, unallowlisted subprocess spawns, and hidden `slow`/`skip` markers). Use `pytest --reverse-order` or `--shuffle-seed=N` (built into `tests/conftest.py` and forwarded by `--run-parallel`) to verify order independence on shared-fixture files. More complex lifecycle correctness cannot be proven statically and must be asserted by focused regression tests and code review. See [tests/AGENTS.md](../tests/AGENTS.md) for the helper catalog and writing conventions.
+Static test hygiene is enforced in `checks-and-collection` via test-scoped Ruff rules (`PT` and `TID251` in `pyproject.toml`, banning `time.sleep` and `QTest.qWait` in `tests/`) and `tools/ci_pytest_partition.py::check_test_hygiene` (blocking direct `MainWindow(...)` calls, live `QApplication.clipboard()` calls, top-level `scipy`/`OpenGL`/`pyqtgraph.opengl` imports, new `test_pr<N>_*.py` files, unallowlisted subprocess spawns, and hidden `slow`/`skip` markers). Use `pytest --reverse-order` or `--shuffle-seed=N` (built into `tests/conftest.py` and forwarded by `--run-parallel`) to verify order independence on shared-fixture files. More complex lifecycle correctness cannot be proven statically and must be asserted by focused regression tests and code review. See [tests/AGENTS.md](../../tests/AGENTS.md) for the helper catalog and writing conventions.
 
 ## PR checklist
 

@@ -21,7 +21,8 @@ If the trace is hidden, acquisition and recording continue while curve updates
 are skipped. Showing it again renders from the current raw trace state. The
 separate live current/max histogram remains unchanged.
 
-Run `uv run --no-sync python -m tools.benchmark_power_monitor_display` for a
-hardware-free synthetic 4 Hz characterization at 5 minutes, 1 hour, 4 hours,
-and 8 hours. It reports raw and plotted point counts, reduction, construction
-and rebuild duration, and approximate raw Python-list memory.
+Hardware-free verification of `PowerMonitorDisplayHistory` bucket compression,
+extrema/NaN preservation, and rebuild behavior is covered in
+`tests/test_power_monitor_core.py` (the historical one-off standalone script
+`tools/benchmark_power_monitor_display.py` was retired and remains recoverable
+from Git history).

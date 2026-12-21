@@ -27,4 +27,4 @@ For PRs that touch GUI, Qt workers, plotting, test fixtures, test tools or instr
 - [ ] No raw native dumps or private hardware identifiers were committed/uploaded.
 - [ ] New tests are discovered and included exactly once by the CI collection-parity and hygiene gate (`--verify`).
 
-See [AGENTS.md](../AGENTS.md), [tests/AGENTS.md](../tests/AGENTS.md), and [Qt test lifecycle standards](../docs/qt-test-lifecycle-guidelines.md). Do not mark conditional hardware, OpenGL or unqualified Qt 6.12 compatibility as fully validated.
+See [AGENTS.md](../AGENTS.md), [tests/AGENTS.md](../tests/AGENTS.md), and [Qt test lifecycle standards](../docs/guides/qt-test-lifecycle-guidelines.md). Do not mark conditional hardware, OpenGL or unqualified Qt 6.12 compatibility as fully validated.

@@ -205,7 +205,7 @@ LEGACY_TEST_PRIVATE_POKE_ALLOWLIST: dict[str, int] = {
 # Monotonic <= ratchet: default production file LOC <= 600; 19 legacy monoliths allowlisted.
 DEFAULT_MAX_PROD_FILE_LOC = 600
 LEGACY_LARGE_FILE_ALLOWLIST: dict[str, int] = {
-    "app.py": 749,
+    "app.py": 748,
     "hardware/alignment_worker.py": 1006,
     "hardware/camera.py": 1580,  # Baseline 1445; temporary R-04 lock-hardening headroom (tightened on R-04 integration)
     "hardware/ct400.py": 754,
@@ -220,8 +220,8 @@ LEGACY_LARGE_FILE_ALLOWLIST: dict[str, int] = {
     "ui/ct400_calibration_campaign.py": 715,
     "ui/edfa_panel.py": 672,
     "ui/log_console.py": 644,
-    "ui/main_window.py": 4607,
-    "ui/plot_widgets.py": 3339,
+    "ui/main_window.py": 4574,
+    "ui/plot_widgets.py": 3338,
     "ui/pm5020_panel.py": 1947,
     "ui/shg_synchronized_panel.py": 828,
 }

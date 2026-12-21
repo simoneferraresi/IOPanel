@@ -43,7 +43,6 @@ CAMERA_RESIZE_UPDATE_DELAY_MS = 50  # Delay after a resize event before redrawin
 # =============================================================================
 MSG_CAMERA_CONNECTING = "Connecting to\n{}"
 MSG_CAMERA_WAITING = "Waiting for frames..."
-MSG_CAMERA_FAILED = "{}\n(Failed to Open)"
 MSG_SCAN_READY = "Status: Ready"
 MSG_SCAN_SCANNING = "Status: Scanning…"
 MSG_SCAN_STOPPING = "Status: Stopping…"
