@@ -39,7 +39,6 @@ from tests.qt_helpers import (
 )
 from tools import camera_display_characterize as display_diagnostic
 from tools.camera_display_characterize import DiagnosticCameraWindow, InstrumentedCameraPanel, validate_args
-from ui import camera_widgets
 from ui import discovery_dialog as discovery_mod
 from ui import main_window as main_window_module
 from ui.camera_widgets import AutoOpWorker, CameraPanel
@@ -161,19 +160,18 @@ def test_vimba_startup_failure_is_nonmodal_and_still_initializes_failure_placeho
     qtbot.waitUntil(lambda: window._shutdown_complete, timeout=4000)
 
 
-def _block_cvt_color(monkeypatch, *, events=None):
+def _block_frame_conversion(monkeypatch, worker, *, events=None):
     entered, release = make_gate()
-    cv2_module = camera_widgets._get_cv2()
-    native_convert = cv2_module.cvtColor
+    orig_process = worker.process_frame
 
-    def blocked(*args):
+    def blocked(frame):
         entered.set()
         assert release.wait(5)
         if events is not None:
             events.append("conversion-returned")
-        return native_convert(*args)
+        return orig_process(frame)
 
-    monkeypatch.setattr(cv2_module, "cvtColor", blocked)
+    monkeypatch.setattr(worker, "process_frame", blocked)
     return entered, release
 
 
@@ -185,7 +183,7 @@ def test_close_retains_blocked_converter_until_native_return(qtbot, monkeypatch)
     worker, thread = panel.conversion_worker, panel.conversion_thread
     worker.is_mono = False
     worker.set_active(True)
-    entered, release = _block_cvt_color(monkeypatch)
+    entered, release = _block_frame_conversion(monkeypatch, worker)
     worker.submit_frame(np.zeros((8, 8, 3), dtype=np.uint8))
     qtbot.waitUntil(entered.is_set)
     heartbeat: list[bool] = []
@@ -215,7 +213,7 @@ def test_mainwindow_retains_panel_and_camera_system_during_conversion(qtbot, mon
     worker.is_mono = False
     worker.set_active(True)
     events, orig_close = [], camera.close
-    entered, release = _block_cvt_color(monkeypatch, events=events)
+    entered, release = _block_frame_conversion(monkeypatch, worker, events=events)
     monkeypatch.setattr(camera, "close", lambda: (events.append("producer-stopped"), orig_close())[1])
     monkeypatch.setattr(window, "_cleanup_vimbasystem", lambda: events.append("system-closed"))
     worker.submit_frame(np.zeros((8, 8, 3), dtype=np.uint8))

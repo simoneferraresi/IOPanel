@@ -55,7 +55,6 @@ LEGACY_PROD_TO_TOOLS_ALLOWLIST: frozenset[tuple[str, str]] = frozenset()
 PROD_CV2_ALLOWLIST = frozenset(
     {
         "hardware/camera.py",
-        "ui/camera_widgets.py",
     }
 )
 LEGACY_TYPE_CHECKING_SCC_ALLOWLIST: frozenset[tuple[str, ...]] = frozenset(
@@ -115,11 +114,10 @@ STDLIB_PRIVATE_RECEIVERS = frozenset(
     }
 )
 
-# Monotonic <= ratchet: 60 production cross-object private pokes across 8 files (0 for unlisted).
+# Monotonic <= ratchet: 58 production cross-object private pokes across 7 files (0 for unlisted).
 LEGACY_PROD_PRIVATE_POKE_ALLOWLIST: dict[str, int] = {
     "hardware/piezo.py": 1,
     "ui/alignment_panel.py": 3,
-    "ui/camera_widgets.py": 2,
     "ui/discovery_dialog.py": 2,
     "ui/edfa_panel.py": 1,
     "ui/main_window.py": 39,
@@ -145,8 +143,8 @@ LEGACY_TEST_PRIVATE_POKE_ALLOWLIST: dict[str, int] = {
     "tests/test_app_settings.py": 14,
     "tests/test_camera_analysis.py": 12,
     "tests/test_camera_driver.py": 23,
-    "tests/test_camera_panel_ui.py": 130,
-    "tests/test_camera_qt_lifecycle.py": 101,
+    "tests/test_camera_panel_ui.py": 117,
+    "tests/test_camera_qt_lifecycle.py": 100,
     "tests/test_check_environment.py": 2,
     "tests/test_ci_pytest_partition.py": 28,
     "tests/test_control_panel_scan.py": 42,
@@ -190,7 +188,7 @@ LEGACY_TEST_PRIVATE_POKE_ALLOWLIST: dict[str, int] = {
     "tests/test_windows_packaging.py": 10,
 }
 
-# Monotonic <= ratchet: default production file LOC <= 600; 11 legacy monoliths allowlisted (0 in logic/).
+# Monotonic <= ratchet: default production file LOC <= 600; 10 legacy monoliths allowlisted (0 in logic/).
 DEFAULT_MAX_PROD_FILE_LOC = 600
 LEGACY_LARGE_FILE_ALLOWLIST: dict[str, int] = {
     "hardware/alignment_worker.py": 1006,
@@ -198,7 +196,6 @@ LEGACY_LARGE_FILE_ALLOWLIST: dict[str, int] = {
     "hardware/ct400.py": 754,
     "hardware/pm5020.py": 610,
     "ui/alignment_panel.py": 1299,
-    "ui/camera_widgets.py": 2029,
     "ui/ct400_calibration_campaign.py": 715,
     "ui/edfa_panel.py": 672,
     "ui/main_window.py": 4355,
@@ -240,11 +237,6 @@ LEGACY_COMPLEX_FUNC_ALLOWLIST: dict[str, tuple[int, int, int, int]] = {
     "ui/alignment_panel.py::AlignmentPanel._update_control_availability": (16, 7, 0, 0),
     "ui/alignment_panel.py::AlignmentPanel.on_alignment_finished": (17, 28, 3, 5),
     "ui/alignment_panel.py::AlignmentPanel.on_mapping_finished": (21, 26, 3, 3),
-    "ui/camera_widgets.py::CameraPanel._init_ui": (25, 31, 2, 0),
-    "ui/camera_widgets.py::CameraPanel._refresh_view_mode_from_camera": (18, 18, 1, 1),
-    "ui/camera_widgets.py::CameraPanel.take_screenshot": (27, 29, 3, 0),
-    "ui/camera_widgets.py::ImageConversionWorker.process_frame": (25, 41, 4, 1),
-    "ui/camera_widgets.py::ParameterControl.__init__": (6, 4, 1, 7),
     "ui/ct400_calibration_campaign.py::CT400SupervisedCampaignDialog._dispatch_next": (17, 16, 2, 0),
     "ui/ct400_calibration_campaign.py::CT400SupervisedCampaignDialog._finalize_active_run": (19, 23, 2, 0),
     "ui/ct400_calibration_campaign.py::CT400SupervisedCampaignDialog._physical_ready": (20, 10, 1, 1),
