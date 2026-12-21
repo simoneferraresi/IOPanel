@@ -1,0 +1,28 @@
+name: Setup Python and uv
+description: Install pinned Python and uv toolchains with caching enabled by default.
+
+inputs:
+  python-version:
+    description: Python version to install
+    required: false
+    default: "3.12"
+  architecture:
+    description: Target Python CPU architecture
+    required: false
+    default: "x64"
+  enable-cache:
+    description: Whether to enable the setup-uv dependency cache
+    required: false
+    default: "true"
+
+runs:
+  using: "composite"
+  steps:
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: ${{ inputs.python-version }}
+        architecture: ${{ inputs.architecture }}
+    - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+      with:
+        version: "0.13.4"
+        enable-cache: ${{ inputs.enable-cache }}
