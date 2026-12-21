@@ -199,3 +199,24 @@ class BurstPowerData:
     @property
     def sample_count(self) -> int:
         return len(self.timestamps_ticks)
+
+
+def validate_burst_max_samples_arg(max_samples: object) -> int | None:
+    """Validate optional ``retrieve_burst(max_samples=...)`` before lock/state checks.
+
+    Raises ``ValueError`` (including for ``bool`` and ``float``) to preserve the
+    PM5020 burst API contract across physical and simulated backends.
+    """
+    if max_samples is None:
+        return None
+    if isinstance(max_samples, bool) or not isinstance(max_samples, int) or not 1 <= max_samples <= 15_000:
+        raise ValueError("max_samples must be between 1 and 15000")
+    return max_samples
+
+
+def resolve_burst_capacity(config: BurstAcquisitionConfig, max_samples: int | None) -> int:
+    """Resolve effective burst capacity against *config*, rejecting requests above it."""
+    effective_capacity = config.max_samples if max_samples is None else max_samples
+    if effective_capacity > config.max_samples:
+        raise ValueError("max_samples cannot exceed the configured burst capacity")
+    return effective_capacity

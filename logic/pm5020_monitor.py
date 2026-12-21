@@ -366,12 +366,8 @@ class PM5020MonitorWorker(BaseWorker):
             return
         assert self._connection_lease is not None
         self.activity_state.emit("Disconnecting")
-        from hardware.pm5020 import TLPMXPM5020
-
         if (
-            err := _h.execute_operator_recovery(
-                self._backend, self._connection_lease, self._lease_registry, physical_cls=TLPMXPM5020
-            )
+            err := _h.execute_operator_recovery(self._backend, self._connection_lease, self._lease_registry)
         ) is not None:
             self._emit_state(self._recovery_or_disconnected())
             self._emit_recovery_done(generation, False, err, emit_error=True)

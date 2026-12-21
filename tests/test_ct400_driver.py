@@ -405,9 +405,9 @@ def test_dummy_ct400_contract_scan_determinism_sync_and_close():
     device.set_laser(LaserInput.LI_1, Enable.ENABLE, 1, LaserSource.LS_TunicsT100s_HP, 1500.0, 1600.0, 1)
     assert device.is_connected()
     device.cmd_laser(LaserInput.LI_1, Enable.ENABLE, 1550.0, 1.0)
-    assert device._laser_enabled
+    assert device.laser_enabled
     device.cmd_laser(laser_input=LaserInput.LI_1, enable=Enable.DISABLE, wavelength=1550.0, power=1.0)
-    assert device.is_connected() and not device._laser_enabled
+    assert device.is_connected() and not device.laser_enabled
     assert device.cmd_laser_calls == [
         ((), {"laser_input": LaserInput.LI_1, "enable": Enable.ENABLE, "wavelength": 1550.0, "power": 1.0}),
         ((), {"laser_input": LaserInput.LI_1, "enable": Enable.DISABLE, "wavelength": 1550.0, "power": 1.0}),
@@ -449,16 +449,16 @@ def test_dummy_ct400_contract_scan_determinism_sync_and_close():
     sync_dev.set_external_synchronization(Enable.ENABLE)
     sync_dev.set_external_synchronization(Enable.DISABLE)
     assert sync_dev.external_synchronization_calls == [Enable.ENABLE, Enable.DISABLE]
-    assert (
-        not sync_dev._external_synchronization_enabled and not sync_dev._is_scanning and sync_dev.cmd_laser_calls == []
-    )
+    assert not sync_dev.external_synchronization_enabled and not sync_dev.is_scanning and sync_dev.cmd_laser_calls == []
     with pytest.raises(TypeError, match="Enable"):
         sync_dev.set_external_synchronization(1)  # type: ignore[arg-type]
 
     sync_dev.cmd_laser(LaserInput.LI_1, Enable.ENABLE, 1550.0, 1.0)
     sync_dev.start_scan()
     sync_dev.close()
-    assert not sync_dev.is_connected() and not sync_dev._is_scanning and not sync_dev._laser_enabled
+    assert not sync_dev.is_connected() and not sync_dev.is_scanning and sync_dev.laser_enabled
+    sync_dev.cmd_laser(LaserInput.LI_1, Enable.DISABLE, 1550.0, 1.0)
+    assert not sync_dev.laser_enabled
 
 
 def _power_measurement(power_trace):

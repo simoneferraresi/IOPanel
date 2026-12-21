@@ -2,10 +2,20 @@ import logging
 import threading
 import time
 from collections.abc import Callable
-from typing import override
+from types import TracebackType
+from typing import Self, override
 
 import numpy as np
 
+from hardware._validation import (
+    C_INT32_MAX,
+    require_c_int32,
+    require_c_uint32,
+    require_enum_choice,
+    require_finite_positive,
+    require_finite_real,
+    require_non_negative_int,
+)
 from hardware.ct400_types import (
     CT400ScanResultKind,
     Detector,
@@ -88,6 +98,11 @@ class DummyCT400(AbstractCT400):
         return self._is_scanning
 
     @property
+    def laser_enabled(self) -> bool:
+        """Whether simulated laser emission is currently commanded enabled."""
+        return self._laser_enabled
+
+    @property
     def scan_speed_nm_s(self) -> int:
         """Most recently configured simulated CT400 sweep speed in nm/s."""
         return self._scan_speed_nm_s
@@ -132,31 +147,42 @@ class DummyCT400(AbstractCT400):
         max_wavelength: float,
         speed: int,
     ) -> None:
+        validated_input = require_enum_choice(laser_input, LaserInput, "laser_input")
+        validated_enable = require_enum_choice(enable, Enable, "enable")
+        validated_type = require_enum_choice(laser_type, LaserSource, "laser_type")
+        validated_gpib = require_c_int32(gpib_address, "gpib_address", min_value=0)
+        validated_speed = require_c_int32(speed, "speed", min_value=1)
+        validated_min_wl = require_finite_positive(min_wavelength, "min_wavelength")
+        validated_max_wl = require_finite_positive(max_wavelength, "max_wavelength")
+        if validated_min_wl >= validated_max_wl:
+            raise ValueError(
+                f"min_wavelength ({validated_min_wl}) must be less than max_wavelength ({validated_max_wl})."
+            )
         logger.info(
             "Dummy set_laser called for input %s with enable=%s, address=%s, type=%s, wavelength range=%s-%s, speed=%s",
-            laser_input,
-            enable,
-            gpib_address,
-            laser_type,
-            min_wavelength,
-            max_wavelength,
-            speed,
+            validated_input,
+            validated_enable,
+            validated_gpib,
+            validated_type,
+            validated_min_wl,
+            validated_max_wl,
+            validated_speed,
         )
-        self._configured_laser_input = laser_input
-        self._configured_gpib_address = int(gpib_address)
-        self._configured_laser_type = laser_type
-        self._configured_min_wavelength = float(min_wavelength)
-        self._configured_max_wavelength = float(max_wavelength)
-        self._scan_speed_nm_s = int(speed)
+        self._configured_laser_input = validated_input
+        self._configured_gpib_address = validated_gpib
+        self._configured_laser_type = validated_type
+        self._configured_min_wavelength = validated_min_wl
+        self._configured_max_wavelength = validated_max_wl
+        self._scan_speed_nm_s = validated_speed
         self.set_laser_calls.append(
             {
-                "laser_input": laser_input,
-                "enable": enable,
-                "gpib_address": int(gpib_address),
-                "laser_type": laser_type,
-                "min_wavelength": float(min_wavelength),
-                "max_wavelength": float(max_wavelength),
-                "speed": int(speed),
+                "laser_input": validated_input,
+                "enable": validated_enable,
+                "gpib_address": validated_gpib,
+                "laser_type": validated_type,
+                "min_wavelength": validated_min_wl,
+                "max_wavelength": validated_max_wl,
+                "speed": validated_speed,
             }
         )
         # In a dummy, we can consider 'set_laser' as connecting.
@@ -164,53 +190,73 @@ class DummyCT400(AbstractCT400):
 
     @override
     def cmd_laser(self, laser_input: LaserInput, enable: Enable, wavelength: float, power: float) -> None:
+        validated_input = require_enum_choice(laser_input, LaserInput, "laser_input")
+        validated_enable = require_enum_choice(enable, Enable, "enable")
+        validated_wl = require_finite_positive(wavelength, "wavelength")
+        validated_power = require_finite_real(power, "power", min_value=0.0)
         logger.info(
             "Dummy cmd_laser called for input %s with enable=%s, wavelength=%s, power=%s",
-            laser_input,
-            enable,
-            wavelength,
-            power,
+            validated_input,
+            validated_enable,
+            validated_wl,
+            validated_power,
         )
         named_args = {
-            "laser_input": laser_input,
-            "enable": enable,
-            "wavelength": wavelength,
-            "power": power,
+            "laser_input": validated_input,
+            "enable": validated_enable,
+            "wavelength": validated_wl,
+            "power": validated_power,
         }
         self.cmd_laser_calls.append(((), named_args))
-        if enable == Enable.DISABLE:
+        if validated_enable == Enable.DISABLE:
             self._laser_enabled = False
-        elif enable == Enable.ENABLE:
+        elif validated_enable == Enable.ENABLE:
             self._laser_enabled = True
 
     @override
     def set_sampling_res(self, resolution_pm: int) -> None:
-        logger.info("Dummy set_sampling_res called with resolution: %s pm", resolution_pm)
-        if int(resolution_pm) <= 0:
-            raise ValueError("resolution_pm must be positive")
-        self._sampling_resolution_pm = int(resolution_pm)
+        validated_res = require_c_uint32(resolution_pm, "resolution_pm", min_value=1)
+        logger.info("Dummy set_sampling_res called with resolution: %s pm", validated_res)
+        self._sampling_resolution_pm = validated_res
 
     @override
     def set_detector_array(self, det2: Enable, det3: Enable, det4: Enable, ext: Enable) -> None:
-        logger.info("Dummy set_detector_array called with det2=%s, det3=%s, det4=%s, ext=%s", det2, det3, det4, ext)
+        validated_det2 = require_enum_choice(det2, Enable, "det2")
+        validated_det3 = require_enum_choice(det3, Enable, "det3")
+        validated_det4 = require_enum_choice(det4, Enable, "det4")
+        validated_ext = require_enum_choice(ext, Enable, "ext")
+        logger.info(
+            "Dummy set_detector_array called with det2=%s, det3=%s, det4=%s, ext=%s",
+            validated_det2,
+            validated_det3,
+            validated_det4,
+            validated_ext,
+        )
 
     @override
     def set_external_synchronization(self, enable: Enable) -> None:
         """Record a simulated trigger-output setting; no pulses are generated."""
-        if not isinstance(enable, Enable):
-            raise TypeError("enable must be Enable.ENABLE or Enable.DISABLE")
-        self._external_synchronization_enabled = enable is Enable.ENABLE
-        self.external_synchronization_calls.append(enable)
+        validated_enable = require_enum_choice(enable, Enable, "enable")
+        self._external_synchronization_enabled = validated_enable is Enable.ENABLE
+        self.external_synchronization_calls.append(validated_enable)
 
     @override
     def set_scan(self, laser_power: float, min_wavelength: float, max_wavelength: float) -> None:
-        logger.info("Dummy set_scan called from %s nm to %s nm at %s mW", min_wavelength, max_wavelength, laser_power)
-        min_wavelength = float(min_wavelength)
-        max_wavelength = float(max_wavelength)
-        if min_wavelength >= max_wavelength:
-            raise ValueError("min_wavelength must be less than max_wavelength")
-        self._scan_min_wavelength = min_wavelength
-        self._scan_max_wavelength = max_wavelength
+        validated_power = require_finite_positive(laser_power, "laser_power")
+        validated_min_wl = require_finite_positive(min_wavelength, "min_wavelength")
+        validated_max_wl = require_finite_positive(max_wavelength, "max_wavelength")
+        if validated_min_wl >= validated_max_wl:
+            raise ValueError(
+                f"min_wavelength ({validated_min_wl}) must be less than max_wavelength ({validated_max_wl})."
+            )
+        logger.info(
+            "Dummy set_scan called from %s nm to %s nm at %s mW",
+            validated_min_wl,
+            validated_max_wl,
+            validated_power,
+        )
+        self._scan_min_wavelength = validated_min_wl
+        self._scan_max_wavelength = validated_max_wl
 
     @override
     def start_scan(self) -> None:
@@ -305,9 +351,8 @@ class DummyCT400(AbstractCT400):
     @override
     def get_output_power_resampled(self, num_points: int) -> np.ndarray:
         """Synthetic dBm-labeled laser-path trace, distinct from detector traces."""
-        if num_points < 0:
-            raise ValueError("num_points must be non-negative")
-        return -0.25 + 0.01 * np.arange(num_points, dtype=float)
+        count = require_non_negative_int(num_points, "num_points", max_value=C_INT32_MAX)
+        return -0.25 + 0.01 * np.arange(count, dtype=float)
 
     @override
     def get_all_powers(self) -> PowerData:
@@ -323,7 +368,19 @@ class DummyCT400(AbstractCT400):
 
     @override
     def close(self) -> None:
+        """Release simulated connection without altering commanded laser emission state."""
         logger.info("Dummy CT400 close called.")
         self._is_scanning = False
-        self._laser_enabled = False
         self._is_connected = False
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        """Release simulated connection; context exit does not control laser state."""
+        self.close()

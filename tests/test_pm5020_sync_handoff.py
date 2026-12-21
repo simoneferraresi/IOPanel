@@ -407,7 +407,7 @@ def test_pure_monitor_validation_and_recovery_helpers() -> None:
     )
     assert validate_operator_recovery_request(False, True, True, None) is None
 
-    rec_err = execute_operator_recovery(bad_pm, conn_lease, reg, physical_cls=_NonDummyBackend)
+    rec_err = execute_operator_recovery(bad_pm, conn_lease, reg)
     assert rec_err is None and bad_pm.discard_calls == [True]
     assert reg.snapshot_for(DeviceResource.PM5020).state is None
 

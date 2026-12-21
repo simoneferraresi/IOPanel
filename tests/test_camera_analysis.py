@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import subprocess
 import sys
 import textwrap
 import threading
+import tracemalloc
 from itertools import count
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -118,6 +120,373 @@ def test_analyze_frames_color_uint16_metrics_timing_and_invalid_inputs():
     for bad_bits in (0, -1, True):
         with pytest.raises(ValueError):
             analyze_frames([frame], bit_depth=bad_bits)  # type: ignore[arg-type]
+
+
+def _reference_analyze_frames(
+    frames: list[np.ndarray],
+    *,
+    signal_roi: tuple[int, int, int, int] | None = None,
+    background_roi: tuple[int, int, int, int] | None = None,
+    saturation_threshold: float | None = None,
+    near_zero_threshold: float = 2.0,
+    centroid: bool = False,
+    bit_depth: int | None = None,
+    centered_std: bool = False,
+) -> dict[str, float | int | None]:
+    """Independent reference implementation using full-stack NumPy reductions and 2D mgrid."""
+    stack = np.asarray(tuple(np.asarray(f) for f in frames))
+    if stack.ndim == 4:
+        if stack.shape[3] == 1:
+            stack = stack[..., 0]
+        elif stack.shape[3] == 4:
+            stack = stack[..., :3]
+    if saturation_threshold is None:
+        if bit_depth is not None:
+            eff_sat = 250.0 if bit_depth == 8 else float((1 << bit_depth) - 1) * (250.0 / 255.0)
+        elif stack.dtype == np.uint8:
+            eff_sat = 250.0
+        elif np.issubdtype(stack.dtype, np.integer):
+            eff_sat = float(np.iinfo(stack.dtype).max) * (250.0 / 255.0)
+        else:
+            eff_sat = 250.0
+    else:
+        eff_sat = float(saturation_threshold)
+
+    height, width = stack.shape[1], stack.shape[2]
+    sy, sx = (
+        (slice(0, height), slice(0, width))
+        if signal_roi is None
+        else (slice(signal_roi[1], signal_roi[1] + signal_roi[3]), slice(signal_roi[0], signal_roi[0] + signal_roi[2]))
+    )
+    signal = stack[:, sy, sx]
+    stack_f = stack.astype(np.float64, copy=False)
+    sig_f = stack_f[:, sy, sx]
+    mean_img = float(sig_f.mean())
+    if centered_std:
+        sigma_img = float((sig_f - sig_f[0]).std(axis=0, ddof=0).mean())
+        full_sigma = float((stack_f - stack_f[0]).std(axis=0, ddof=0).mean())
+    else:
+        sigma_img = float(sig_f.std(axis=0, ddof=0).mean())
+        full_sigma = float(stack_f.std(axis=0, ddof=0).mean())
+    res: dict[str, float | int | None] = {
+        "frame_count": int(stack.shape[0]),
+        "mean_intensity": mean_img,
+        "median_intensity": float(np.median(signal)),
+        "temporal_sigma": sigma_img,
+        "coefficient_of_variation": sigma_img / abs(mean_img) if mean_img else None,
+        "temporal_snr": mean_img / sigma_img if sigma_img > 0 else None,
+        "near_zero_fraction": float(np.mean(signal <= near_zero_threshold)),
+        "near_saturated_fraction": float(np.mean(signal >= eff_sat)),
+        "full_frame_temporal_sigma": full_sigma,
+    }
+    if background_roi is not None:
+        by = slice(background_roi[1], background_roi[1] + background_roi[3])
+        bx = slice(background_roi[0], background_roi[0] + background_roi[2])
+        bg_f = stack_f[:, by, bx]
+        bg_mean = float(bg_f.mean())
+        bg_sigma = float(
+            (bg_f - bg_f[0]).std(axis=0, ddof=0).mean() if centered_std else bg_f.std(axis=0, ddof=0).mean()
+        )
+        res["background_mean"] = bg_mean
+        res["background_temporal_sigma"] = bg_sigma
+        res["signal_background_contrast"] = mean_img - bg_mean
+        res["signal_background_ratio"] = mean_img / bg_mean if bg_mean != 0 else None
+    if centroid:
+        yy, xx = np.mgrid[sy, sx]
+        cx_vals: list[float] = []
+        cy_vals: list[float] = []
+        integ: list[float] = []
+        for frame in stack:
+            sig_view = frame[sy, sx]
+            v2d = sig_view if sig_view.ndim == 2 else sig_view.mean(axis=2, dtype=np.float64)
+            v2d_f = v2d.astype(np.float64, copy=False)
+            weights = np.maximum(v2d_f - float(v2d_f.min()), 0.0)
+            total = float(weights.sum())
+            integ.append(float(v2d_f.sum()))
+            if total > 0.0:
+                cx_vals.append(float((xx * weights).sum() / total))
+                cy_vals.append(float((yy * weights).sum() / total))
+        res["centroid_mean_x"] = float(np.mean(cx_vals)) if cx_vals else None
+        res["centroid_mean_y"] = float(np.mean(cy_vals)) if cy_vals else None
+        res["centroid_sigma_x"] = float(np.std(cx_vals)) if cx_vals else None
+        res["centroid_sigma_y"] = float(np.std(cy_vals)) if cy_vals else None
+        res["integrated_signal_mean"] = float(np.mean(integ))
+        res["integrated_signal_sigma"] = float(np.std(integ))
+    return res
+
+
+def _assert_metrics_parity(
+    actual: dict[str, float | int | None],
+    expected: dict[str, float | int | None],
+    *,
+    exact_keys: tuple[str, ...] = ("frame_count", "median_intensity", "near_zero_fraction", "near_saturated_fraction"),
+    rel: float = 1e-12,
+    abs_tol: float = 1e-12,
+) -> None:
+    assert set(actual) == set(expected)
+    for key, exp_val in expected.items():
+        act_val = actual[key]
+        if exp_val is None or key in exact_keys:
+            assert act_val == exp_val, f"{key}: {act_val!r} != {exp_val!r}"
+        else:
+            assert act_val == pytest.approx(exp_val, rel=rel, abs=abs_tol), f"{key}: {act_val!r} != {exp_val!r}"
+
+
+def test_analyze_frames_streaming_memory_ceiling_perf_a2():
+    """PERF-A2 CI gate: streaming 30x 1280x1024 Mono8 analysis with centroid stays <= 95.0 MiB peak."""
+    rng = np.random.default_rng(99)
+    frames = [rng.integers(10, 240, size=(1024, 1280), dtype=np.uint8) for _ in range(30)]
+    gc.collect()
+    tracemalloc.start()
+    try:
+        result = analyze_frames(frames, centroid=True)
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    peak_mib = peak_bytes / (1024 * 1024)
+    assert peak_mib <= 95.0, f"PERF-A2 regression: peak traced memory {peak_mib:.2f} MiB exceeded 95.0 MiB ceiling"
+    assert result["frame_count"] == 30
+    for key, val in result.items():
+        if key != "frame_count":
+            assert val is not None and np.isfinite(val), f"Non-finite {key}: {val!r}"
+
+
+def test_analyze_frames_exact_median_shifted_std_and_fallback_parity():
+    """Differential parity for exact even/odd bincount median, shifted-sum std, 1D centroids, fallbacks & errors."""
+    rng = np.random.default_rng(12345)
+
+    # 1. Bimodal / gapped even-N uint8 & uint16 medians (exact 0.0 diff across empty interior bins).
+    u8_bimodal = [np.zeros((8, 8), dtype=np.uint8), np.full((8, 8), 255, dtype=np.uint8)]
+    res_u8_bi = analyze_frames(u8_bimodal, centroid=True)
+    _assert_metrics_parity(res_u8_bi, _reference_analyze_frames(u8_bimodal, centroid=True))
+    assert res_u8_bi["median_intensity"] == 127.5
+
+    u16_bimodal = [np.full((8, 8), 10, dtype=np.uint16), np.full((8, 8), 65000, dtype=np.uint16)]
+    res_u16_bi = analyze_frames(u16_bimodal, centroid=True)
+    _assert_metrics_parity(res_u16_bi, _reference_analyze_frames(u16_bimodal, centroid=True))
+    assert res_u16_bi["median_intensity"] == 32505.0
+
+    # 2. Odd-N total pixels (53 vs 52 -> 255.0, 52 vs 53 -> 0.0, and random uint16).
+    for hi_count, expected_med in ((53, 255.0), (52, 0.0)):
+        flat = np.zeros(105, dtype=np.uint8)
+        flat[:hi_count] = 255
+        odd_frames = [flat.reshape(3, 5, 7)[i] for i in range(3)]
+        res_odd = analyze_frames(odd_frames)
+        _assert_metrics_parity(res_odd, _reference_analyze_frames(odd_frames))
+        assert res_odd["median_intensity"] == expected_med
+
+    odd_u16 = [rng.integers(0, 65536, size=(5, 7), dtype=np.uint16) for _ in range(3)]
+    _assert_metrics_parity(
+        analyze_frames(odd_u16, centroid=True),
+        _reference_analyze_frames(odd_u16, centroid=True),
+    )
+
+    # 3. Histogram threshold boundary precision on uint8.
+    ramp_u8 = [np.arange(256, dtype=np.uint8).reshape(16, 16)]
+    for nz, sat in ((-0.5, 255.5), (0.0, 255.0), (2.5, 250.1), (255.5, -0.5)):
+        _assert_metrics_parity(
+            analyze_frames(ramp_u8, near_zero_threshold=nz, saturation_threshold=sat),
+            _reference_analyze_frames(ramp_u8, near_zero_threshold=nz, saturation_threshold=sat),
+        )
+
+    # 4. N=1 & constant frames (uint8, uint16, float64(0.3), float64(1e12)).
+    for const_frame in (
+        np.zeros((10, 10), dtype=np.uint8),
+        np.full((10, 10), 42, dtype=np.uint8),
+        np.full((10, 10), 65000, dtype=np.uint16),
+        np.full((100, 100), 0.3, dtype=np.float64),
+        np.full((16, 16), 1e12, dtype=np.float64),
+    ):
+        for n_rep in (1, 3):
+            seq = [const_frame.copy() for _ in range(n_rep)]
+            res_c = analyze_frames(seq, centroid=True)
+            assert res_c["temporal_sigma"] == 0.0
+            assert res_c["full_frame_temporal_sigma"] == 0.0
+            assert res_c["temporal_snr"] is None
+            assert res_c["centroid_mean_x"] is None and res_c["centroid_mean_y"] is None
+            assert res_c["centroid_sigma_x"] is None and res_c["centroid_sigma_y"] is None
+            assert res_c["integrated_signal_sigma"] == 0.0
+            if float(const_frame[0, 0]) == 0.0:
+                assert res_c["coefficient_of_variation"] is None
+            else:
+                assert res_c["coefficient_of_variation"] == 0.0
+
+    # 5. Large DC + small noise (uint16 65000+{0,1,2}, float64 1e9+1e-3, float64 1e12+10.0 spot centroid).
+    dc_u16 = [np.full((8, 8), 65000 + d, dtype=np.uint16) for d in (0, 1, 2)]
+    _assert_metrics_parity(
+        analyze_frames(dc_u16, centroid=True),
+        _reference_analyze_frames(dc_u16, centroid=True),
+        rel=1e-13,
+        abs_tol=1e-13,
+    )
+
+    dc_f64 = [1e9 + rng.normal(0.0, 1e-3, size=(8, 8)) for _ in range(12)]
+    _assert_metrics_parity(
+        analyze_frames(dc_f64),
+        _reference_analyze_frames(dc_f64, centered_std=True),
+        rel=1e-12,
+        abs_tol=1e-14,
+    )
+
+    spot_hi = np.full((12, 16), 1e12, dtype=np.float64)
+    spot_hi[7, 11] += 10.0
+    res_spot_hi = analyze_frames([spot_hi], signal_roi=(4, 2, 10, 8), centroid=True)
+    assert res_spot_hi["centroid_mean_x"] == 11.0
+    assert res_spot_hi["centroid_mean_y"] == 7.0
+
+    # 6. Signed ints (int8, int16, int32 with negatives), uint32, int64, bool.
+    for dtype, lo, hi in (
+        (np.int8, -100, 100),
+        (np.int16, -20000, 20000),
+        (np.int32, -1_000_000, 1_000_000),
+        (np.uint32, 0, 1_000_000),
+        (np.int64, -100_000, 100_000),
+    ):
+        signed_frames = [rng.integers(lo, hi, size=(10, 12), dtype=dtype) for _ in range(4)]
+        _assert_metrics_parity(
+            analyze_frames(signed_frames, signal_roi=(2, 1, 8, 6), background_roi=(0, 0, 2, 2), centroid=True),
+            _reference_analyze_frames(
+                signed_frames, signal_roi=(2, 1, 8, 6), background_roi=(0, 0, 2, 2), centroid=True
+            ),
+        )
+    bool_frames = [rng.integers(0, 2, size=(8, 8), dtype=np.uint8).astype(np.bool_) for _ in range(3)]
+    _assert_metrics_parity(
+        analyze_frames(bool_frames, centroid=True),
+        _reference_analyze_frames(bool_frames, centroid=True),
+    )
+
+    # 7. Floats (float32, float64 with negatives + late-frame NaN/Inf rejection).
+    for fdt in (np.float32, np.float64):
+        f_frames = [rng.normal(-5.0, 25.0, size=(10, 12)).astype(fdt) for _ in range(5)]
+        _assert_metrics_parity(
+            analyze_frames(f_frames, signal_roi=(1, 2, 8, 6), centroid=True),
+            _reference_analyze_frames(f_frames, signal_roi=(1, 2, 8, 6), centroid=True),
+        )
+    for bad_val in (float("nan"), float("inf"), float("-inf")):
+        bad_late = np.zeros((6, 6), dtype=np.float64)
+        bad_late[3, 3] = bad_val
+        with pytest.raises(ValueError, match="finite"):
+            analyze_frames([np.zeros((6, 6), dtype=np.float64), bad_late])
+        with pytest.raises(ValueError, match="finite"):
+            analyze_frames([np.zeros((6, 6), dtype=np.uint8), bad_late])
+
+    # 8. Mixed dtypes ([u8, u16], [u8, i8], [u8, f64]) & promoted default saturation threshold.
+    mixed_cases = (
+        [np.full((6, 6), 255, dtype=np.uint8), np.full((6, 6), 300, dtype=np.uint16)],
+        [np.full((6, 6), 200, dtype=np.uint8), np.full((6, 6), -10, dtype=np.int8)],
+        [np.full((6, 6), 200, dtype=np.uint8), np.full((6, 6), 252.0, dtype=np.float64)],
+    )
+    for mixed in mixed_cases:
+        res_mix = analyze_frames(mixed, centroid=True)
+        _assert_metrics_parity(res_mix, _reference_analyze_frames(mixed, centroid=True))
+    assert analyze_frames(mixed_cases[0])["near_saturated_fraction"] == 0.0
+    assert analyze_frames(mixed_cases[2])["near_saturated_fraction"] == 0.5
+
+    # 9. Single-pass generator input (uniform uint8 histogram path & mixed fallback path).
+    gen_src = [rng.integers(0, 256, size=(10, 12), dtype=np.uint8) for _ in range(5)]
+    res_list = analyze_frames(gen_src, signal_roi=(2, 2, 6, 6), background_roi=(0, 0, 2, 2), centroid=True)
+    res_gen = analyze_frames((f for f in gen_src), signal_roi=(2, 2, 6, 6), background_roi=(0, 0, 2, 2), centroid=True)
+    assert res_gen == res_list
+    assert analyze_frames(f for f in mixed_cases[0]) == analyze_frames(mixed_cases[0])
+
+    # 10. background_roi with bg_mean == 0 -> signal_background_ratio is None.
+    bg_zero_frames = []
+    for v in (40, 50, 60):
+        arr = np.zeros((12, 12), dtype=np.uint8)
+        arr[6:10, 6:10] = v
+        bg_zero_frames.append(arr)
+    res_bg0 = analyze_frames(bg_zero_frames, signal_roi=(6, 6, 4, 4), background_roi=(0, 0, 4, 4))
+    _assert_metrics_parity(
+        res_bg0,
+        _reference_analyze_frames(bg_zero_frames, signal_roi=(6, 6, 4, 4), background_roi=(0, 0, 4, 4)),
+    )
+    assert res_bg0["background_mean"] == 0.0
+    assert res_bg0["signal_background_ratio"] is None
+    assert res_bg0["signal_background_contrast"] == res_bg0["mean_intensity"]
+
+    # 11. BGR8 / BGRA8 + ROI + background + centroid + alpha exclusion (including float alpha NaN).
+    bgr_seq = [rng.integers(0, 256, size=(16, 20, 3), dtype=np.uint8) for _ in range(4)]
+    bgra_seq = [np.concatenate([f, rng.integers(0, 256, size=(16, 20, 1), dtype=np.uint8)], axis=2) for f in bgr_seq]
+    res_bgr = analyze_frames(bgr_seq, signal_roi=(4, 3, 10, 8), background_roi=(0, 0, 3, 3), centroid=True)
+    res_bgra = analyze_frames(bgra_seq, signal_roi=(4, 3, 10, 8), background_roi=(0, 0, 3, 3), centroid=True)
+    assert res_bgra == res_bgr
+    _assert_metrics_parity(
+        res_bgr,
+        _reference_analyze_frames(bgr_seq, signal_roi=(4, 3, 10, 8), background_roi=(0, 0, 3, 3), centroid=True),
+    )
+    float_bgra = np.zeros((6, 6, 4), dtype=np.float64)
+    float_bgra[:, :, :3] = 10.0
+    float_bgra[:, :, 3] = float("nan")
+    assert analyze_frames([float_bgra])["mean_intensity"] == 10.0
+
+    # 12. Partial-zero centroid (mix of constant frame and spotted frames).
+    f_flat = np.full((8, 8), 50, dtype=np.uint8)
+    f_spot1 = np.full((8, 8), 50, dtype=np.uint8)
+    f_spot1[2, 5] = 200
+    f_spot2 = np.full((8, 8), 50, dtype=np.uint8)
+    f_spot2[6, 3] = 200
+    partial_seq = [f_flat, f_spot1, f_spot2]
+    _assert_metrics_parity(
+        analyze_frames(partial_seq, centroid=True),
+        _reference_analyze_frames(partial_seq, centroid=True),
+    )
+
+    # 13. Shape/ndim mismatch, empty spatial/channel (0, 4)/(4, 4, 0), and np.bool_ rejections.
+    for empty_arr in (
+        np.empty((0, 4), dtype=np.uint8),
+        np.empty((4, 0), dtype=np.uint8),
+        np.empty((4, 4, 0), dtype=np.uint8),
+        np.zeros((8,), dtype=np.uint8),
+        np.zeros((2, 4, 4, 3), dtype=np.uint8),
+    ):
+        with pytest.raises(ValueError, match="at least one non-empty 2D frame"):
+            analyze_frames([empty_arr])
+    with pytest.raises(ValueError, match="at least one non-empty 2D frame"):
+        analyze_frames(iter(()))
+
+    for mismatch in (
+        [np.zeros((8, 8), dtype=np.uint8), np.zeros((8, 9), dtype=np.uint8)],
+        [np.zeros((8, 8), dtype=np.uint8), np.zeros((8, 8, 1), dtype=np.uint8)],
+        [np.zeros((8, 8, 1), dtype=np.uint8), np.zeros((8, 8), dtype=np.uint8)],
+    ):
+        with pytest.raises(ValueError):
+            analyze_frames(mismatch)
+
+    sample = np.full((4, 4), 10, dtype=np.uint8)
+    for bad_nz in (float("nan"), float("inf"), float("-inf"), True, False, np.bool_(True)):
+        with pytest.raises(ValueError, match="finite"):
+            analyze_frames([sample], near_zero_threshold=bad_nz)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="finite"):
+        analyze_frames([sample], saturation_threshold=np.bool_(True))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="bit_depth"):
+        analyze_frames([sample], bit_depth=np.bool_(True))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="outside frame bounds"):
+        analyze_frames([sample], signal_roi=(0, 0, 5, 4))
+    with pytest.raises(ValueError, match="outside frame bounds"):
+        analyze_frames([sample], background_roi=(0, 0, 4, 5))
+
+
+def test_analyze_frames_reused_mutable_buffer_generator():
+    """Streaming analysis yields exact mean/median/sigma when a generator reuses a single mutable frame buffer."""
+
+    def _yield_reused(values: tuple[int | float, ...], dtype: np.dtype):
+        buf = np.empty((6, 8), dtype=dtype)
+        for val in values:
+            buf.fill(val)
+            yield buf
+
+    for values, dtype in (
+        ((10, 20, 30), np.dtype(np.uint8)),
+        ((10.0, 20.0, 30.0), np.dtype(np.float64)),
+    ):
+        fresh = [np.full((6, 8), val, dtype=dtype) for val in values]
+        res_reused = analyze_frames(_yield_reused(values, dtype), centroid=True)
+        res_fresh = analyze_frames(fresh, centroid=True)
+        _assert_metrics_parity(res_reused, res_fresh)
+        assert res_reused["mean_intensity"] == pytest.approx(20.0)
+        assert res_reused["median_intensity"] == 20.0
+        assert res_reused["temporal_sigma"] == pytest.approx(float(np.std(values, ddof=0)))
 
 
 # =============================================================================

@@ -43,6 +43,44 @@ def _coerce_axis_map(
     return {axis: scalar for axis in _AXES}
 
 
+def _coerce_voltage_bounds(
+    min_voltage: float | Mapping[str, float],
+    max_voltage: float | Mapping[str, float],
+) -> tuple[dict[str, float], dict[str, float]]:
+    """Validate axis voltage limits and ensure min <= max on every axis."""
+    min_map = _coerce_axis_map(min_voltage, name="min_voltage")
+    max_map = _coerce_axis_map(max_voltage, name="max_voltage")
+    for axis in _AXES:
+        if min_map[axis] > max_map[axis]:
+            raise ValueError(f"Invalid voltage limits for axis {axis!r}: min {min_map[axis]} > max {max_map[axis]}.")
+    return min_map, max_map
+
+
+def _coerce_initial_voltages(
+    initial_voltage: float | Mapping[str, float],
+    min_map: Mapping[str, float],
+    max_map: Mapping[str, float],
+) -> dict[str, float]:
+    """Validate scalar or per-axis initial voltages against axis [min, max] bounds."""
+    if isinstance(initial_voltage, Mapping):
+        init_map: dict[str, float] = {}
+        for raw_axis, raw_value in initial_voltage.items():
+            axis = validate_piezo_axis(raw_axis)
+            init_map[axis] = validate_finite_piezo_real(raw_value, name=f"initial_voltage[{axis!r}]")
+        for axis in _AXES:
+            init_map.setdefault(axis, 0.5 * (min_map[axis] + max_map[axis]))
+    else:
+        init_map = _coerce_axis_map(initial_voltage, name="initial_voltage")
+
+    for axis in _AXES:
+        if not (min_map[axis] <= init_map[axis] <= max_map[axis]):
+            raise ValueError(
+                f"initial_voltage for axis {axis!r} ({init_map[axis]}) must lie within "
+                f"[{min_map[axis]}, {max_map[axis]}]."
+            )
+    return init_map
+
+
 class DummyPiezo(AbstractPiezo):
     """Repeatable, thread-safe 3-axis piezo simulator for offline use and tests.
 
@@ -79,31 +117,8 @@ class DummyPiezo(AbstractPiezo):
             raise ValueError(f"device_id must be a non-empty alphanumeric string, got {device_id!r}.")
         self._configured_device_id: str = device_id.strip()
 
-        min_map = _coerce_axis_map(min_voltage, name="min_voltage")
-        max_map = _coerce_axis_map(max_voltage, name="max_voltage")
-        for axis in _AXES:
-            if min_map[axis] > max_map[axis]:
-                raise ValueError(
-                    f"Invalid voltage limits for axis {axis!r}: min {min_map[axis]} > max {max_map[axis]}."
-                )
-
-        default_mid = None
-        if isinstance(initial_voltage, Mapping):
-            init_map: dict[str, float] = {}
-            for raw_axis, raw_value in initial_voltage.items():
-                axis = validate_piezo_axis(raw_axis)
-                init_map[axis] = validate_finite_piezo_real(raw_value, name=f"initial_voltage[{axis!r}]")
-            for axis in _AXES:
-                init_map.setdefault(axis, 0.5 * (min_map[axis] + max_map[axis]))
-        else:
-            init_map = _coerce_axis_map(initial_voltage, name="initial_voltage", default_value=default_mid)
-
-        for axis in _AXES:
-            if not (min_map[axis] <= init_map[axis] <= max_map[axis]):
-                raise ValueError(
-                    f"initial_voltage for axis {axis!r} ({init_map[axis]}) must lie within "
-                    f"[{min_map[axis]}, {max_map[axis]}]."
-                )
+        min_map, max_map = _coerce_voltage_bounds(min_voltage, max_voltage)
+        init_map = _coerce_initial_voltages(initial_voltage, min_map, max_map)
 
         self._min_voltages: dict[str, float] = min_map
         self._max_voltages: dict[str, float] = max_map

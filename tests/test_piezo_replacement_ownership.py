@@ -7,9 +7,10 @@ from pathlib import Path
 
 import pytest
 import shiboken6
+from PySide6.QtCore import QThreadPool
 from PySide6.QtGui import QCloseEvent, QIcon
 from PySide6.QtTest import QSignalSpy
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox, QWidget
 
 from config_model import InstrumentsConfig
 from hardware import piezo_init_worker
@@ -17,6 +18,7 @@ from hardware.dummy_ct400 import DummyCT400
 from hardware.dummy_piezo import DummyPiezo
 from hardware.interfaces import AbstractPiezo
 from hardware.piezo import PiezoConnectionError, PiezoController
+from hardware.piezo_connection_worker import PiezoConnectionSignals, PiezoConnectionWorker
 from hardware.piezo_ports import PiezoPortInfo
 from logic.device_lease_registry import DeviceLeaseRegistry
 from logic.synchronized_owner_leases import SynchronizedOwnerLeases
@@ -33,7 +35,7 @@ from tests.qt_helpers import (
 from ui import alignment_panel as alignment_panel_module
 from ui import main_window as main_window_module
 from ui.alignment_panel import AlignmentPanel
-from ui.main_window import CT400OperationState, CT400Status, PiezoConnectionWorker
+from ui.main_window import CT400OperationState, CT400Status
 from ui.piezo_configuration_dialog import PiezoConfigurationDialog
 
 
@@ -763,25 +765,44 @@ def test_stable_binding_worker_usb_recheck_and_passive_config_dialog(qtbot, monk
             succs.count() == 1 if ok else (fails.count() == 1 and "identity changed" in fails.at(0)[1])
         )
 
-    # Passive configuration dialog refuses duplicate/unverified bindings & copies verified config.
+    # Passive configuration dialog refuses duplicate/padded/unverified bindings, warns cleanly on invalid serials, & copies verified config.
     clip_state = {"text": ""}
     fake_clip = type(
         "C", (), {"setText": lambda _s, t: clip_state.__setitem__("text", t), "text": lambda _s: clip_state["text"]}
     )()
+    warnings: list[tuple[str, str]] = []
     monkeypatch.setattr(QApplication, "clipboard", staticmethod(lambda: fake_clip))
+    monkeypatch.setattr(QMessageBox, "warning", staticmethod(lambda _p, title, text: warnings.append((title, text))))
     monkeypatch.setattr(
         "ui.piezo_configuration_dialog.enumerate_piezo_ports",
-        lambda: (_port_info("COM3", "ONE"), _port_info("COM4", "TWO"), _port_info("COM5", "TWO")),
+        lambda: (
+            _port_info("COM3", "ONE"),
+            _port_info("COM4", "TWO"),
+            _port_info("COM5", "TWO"),
+            _port_info("COM6", "  one  "),
+            _port_info("COM7", "FT%01"),
+        ),
     )
     dialog = PiezoConfigurationDialog(InstrumentsConfig(piezo_left_serial="COM3", piezo_right_serial="COM4"))
     qtbot.addWidget(dialog)
-    assert dialog.port_table.rowCount() == 3 and dialog.left_combo.count() == 2 and not dialog.copy_button.isEnabled()
+    assert dialog.port_table.rowCount() == 5 and dialog.left_combo.count() == 4 and not dialog.copy_button.isEnabled()
     dialog.left_combo.setCurrentIndex(1)
     assert not dialog.copy_button.isEnabled()
     dialog.verified.setChecked(True)
     assert dialog.copy_button.isEnabled()
     dialog.copy_button.click()
     assert "piezo_left_usb_serial = ONE" in clip_state["text"] and "piezo_right_usb_serial = " in clip_state["text"]
+
+    # Padded case-insensitive duplicate disables copy button.
+    dialog.right_combo.setCurrentIndex(2)
+    assert not dialog.copy_button.isEnabled()
+
+    # Invalid '%' serial warns cleanly without raising or mutating clipboard.
+    prev_clip = clip_state["text"]
+    dialog.right_combo.setCurrentIndex(3)
+    assert dialog.copy_button.isEnabled()
+    dialog.copy_button.click()
+    assert clip_state["text"] == prev_clip and len(warnings) == 1 and "%" in warnings[0][1]
     dialog.close()
 
 
@@ -812,3 +833,77 @@ def test_dummy_piezo_integrates_with_mainwindow_alignment_and_connection_worker(
     assert disc_spy.count() == 1 and not left.is_connected()
     right.close()
     assert not right.is_connected()
+
+
+def test_piezo_connection_worker_canonical_module_usb_checks_and_threadpool_lifetime(qtbot, monkeypatch) -> None:
+    """R-11: Canonical Layer 2B worker, re-export identity, error paths, USB rechecks, and QThreadPool lifetime."""
+    assert main_window_module.PiezoConnectionWorker is PiezoConnectionWorker
+    assert main_window_module.PiezoConnectionSignals is PiezoConnectionSignals
+
+    # 1. Connect and disconnect failure paths emit connection_failed without letting exceptions escape run().
+    fail_conn = DummyPiezo(fail_operations={"connect"})
+    cw_fail_conn = PiezoConnectionWorker(fail_conn, "left", "SIM_FAIL", True)
+    fail_spy = QSignalSpy(cw_fail_conn.signals.connection_failed)
+    succ_spy = QSignalSpy(cw_fail_conn.signals.connection_succeeded)
+    cw_fail_conn.run()
+    assert succ_spy.count() == 0 and fail_spy.count() == 1
+    assert fail_spy.at(0)[0] == "left" and "Simulated Piezo connect failure" in fail_spy.at(0)[1]
+    assert not fail_conn.is_connected()
+
+    fail_disc = DummyPiezo(connected=True, port="SIM_DISC", fail_operations={"disconnect"})
+    cw_fail_disc = PiezoConnectionWorker(fail_disc, "right", "SIM_DISC", False)
+    disc_fail_spy = QSignalSpy(cw_fail_disc.signals.connection_failed)
+    disc_succ_spy = QSignalSpy(cw_fail_disc.signals.disconnection_succeeded)
+    cw_fail_disc.run()
+    assert disc_succ_spy.count() == 0 and disc_fail_spy.count() == 1
+    assert disc_fail_spy.at(0)[0] == "right" and "Simulated Piezo close failure" in disc_fail_spy.at(0)[1]
+
+    # 2. Case-insensitive USB identity recheck accepts matching port and rejects moved/missing/duplicate bindings.
+    monkeypatch.setattr("hardware.piezo_ports.enumerate_piezo_ports", lambda: (_port_info("COM7", "ABC123"),))
+    piezo_ci = DummyPiezo()
+    cw_ci = PiezoConnectionWorker(piezo_ci, "left", "com7", True, usb_serial="abc123")
+    ci_succ = QSignalSpy(cw_ci.signals.connection_succeeded)
+    ci_fail = QSignalSpy(cw_ci.signals.connection_failed)
+    cw_ci.run()
+    assert ci_succ.count() == 1 and ci_fail.count() == 0 and piezo_ci.is_connected() and piezo_ci.port == "com7"
+    piezo_ci.disconnect()
+
+    for bad_ports in (
+        (),
+        (_port_info("COM8", "ABC123"),),
+        (_port_info("COM7", "ABC123"), _port_info("COM8", "abc123")),
+    ):
+        monkeypatch.setattr("hardware.piezo_ports.enumerate_piezo_ports", lambda p=bad_ports: p)
+        piezo_bad = DummyPiezo()
+        cw_bad = PiezoConnectionWorker(piezo_bad, "right", "COM7", True, usb_serial="ABC123")
+        bad_fail = QSignalSpy(cw_bad.signals.connection_failed)
+        bad_succ = QSignalSpy(cw_bad.signals.connection_succeeded)
+        cw_bad.run()
+        assert bad_succ.count() == 0 and bad_fail.count() == 1
+        assert bad_fail.at(0)[0] == "right" and "Right piezo USB identity changed" in bad_fail.at(0)[1]
+        assert not piezo_bad.is_connected()
+
+    # 3. Real QThreadPool dispatch with GUI-parented signals + handler-before-deleteLater lifetime contract.
+    host = QWidget()
+    qtbot.addWidget(host)
+    pool = QThreadPool.globalInstance()
+    pool_piezo = DummyPiezo()
+
+    for do_connect, expected_event in ((True, ("connected", "left")), (False, ("disconnected", "left"))):
+        events: list[tuple[str, str]] = []
+        worker = PiezoConnectionWorker(pool_piezo, "left", "SIM_POOL", do_connect)
+        signals = worker.signals
+        signals.setParent(host)
+        signals.connection_succeeded.connect(lambda side, ev=events: ev.append(("connected", side)))
+        signals.disconnection_succeeded.connect(lambda side, ev=events: ev.append(("disconnected", side)))
+        signals.connection_failed.connect(lambda side, msg, ev=events: ev.append(("failed", f"{side}:{msg}")))
+        signals.connection_succeeded.connect(signals.deleteLater)
+        signals.disconnection_succeeded.connect(signals.deleteLater)
+        signals.connection_failed.connect(signals.deleteLater)
+
+        pool.start(worker)
+        qtbot.waitUntil(lambda ev=events: len(ev) == 1, timeout=3000)
+        assert events == [expected_event]
+        qtbot.waitUntil(lambda s=signals: not shiboken6.isValid(s), timeout=3000)
+        assert pool.waitForDone(3000)
+        assert pool_piezo.is_connected() is do_connect

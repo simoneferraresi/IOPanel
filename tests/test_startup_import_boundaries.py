@@ -20,12 +20,13 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 # zero-Qt at import time. Stale entries fail immediately.
 EXPLICIT_QT_BACKEND_MODULES = frozenset(
     {
-        # hardware (8)
+        # hardware (9)
         "hardware.alignment_worker",
         "hardware.camera",
         "hardware.camera_init_worker",
         "hardware.camera_recovery_worker",
         "hardware.ct400_init_worker",
+        "hardware.piezo_connection_worker",
         "hardware.piezo_init_worker",
         "hardware.simulated_camera",
         "hardware.vimba_system_init_worker",

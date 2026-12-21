@@ -1,9 +1,12 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from threading import Event
-from typing import ClassVar
+from types import TracebackType
+from typing import Any, ClassVar, Protocol, Self, runtime_checkable
 
 import numpy as np
+
+from .camera_capabilities import ROI, FeatureCapability
 
 # Import the new, clean types file, including structured errors.
 from .ct400_types import (
@@ -181,6 +184,13 @@ class AbstractPM5020(ABC):
     def close(self) -> None: ...
 
 
+@runtime_checkable
+class SupportsPM5020OperatorRecovery(Protocol):
+    """Structural contract for PM5020 backends supporting operator-confirmed handle discard."""
+
+    def discard_after_operator_recovery(self, *, operator_confirmed: bool = False) -> None: ...
+
+
 class AbstractEDFA(ABC):
     """Read-only amplifier contract. Connecting does not authorize emission."""
 
@@ -257,9 +267,121 @@ class AbstractPiezo(ABC):
     @abstractmethod
     def move_nm(self, axis: str, distance_nm: float) -> None: ...
 
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.close()
+
 
 def is_simulated_piezo(device: object | None) -> bool:
     """Return True when *device* declares itself a simulated piezo backend."""
     if device is None:
         return False
     return bool(getattr(device, "is_simulated", False))
+
+
+@runtime_checkable
+class CameraProtocol(Protocol):
+    """Zero-Qt structural contract shared by physical and simulated camera backends."""
+
+    @property
+    def identifier(self) -> str: ...
+
+    @property
+    def camera_name(self) -> str: ...
+
+    @property
+    def flip_horizontal(self) -> bool: ...
+
+    @property
+    def flip_handled_by_viewport(self) -> bool: ...
+
+    @property
+    def pixel_format(self) -> str: ...
+
+    @property
+    def is_mono(self) -> bool | None: ...
+
+    @property
+    def is_streaming(self) -> bool: ...
+
+    @property
+    def is_simulated(self) -> bool: ...
+
+    def open(self) -> bool: ...
+
+    def close(self) -> None: ...
+
+    def recover_once(self) -> bool: ...
+
+    def cancel_discovery(self) -> None: ...
+
+    def clear_discovery_cancel(self) -> None: ...
+
+
+@runtime_checkable
+class SupportsCameraControls(Protocol):
+    """Zero-Qt structural contract for cameras exposing GenICam feature/ROI controls."""
+
+    @property
+    def exposure_us(self) -> float: ...
+
+    @property
+    def gamma(self) -> float: ...
+
+    @property
+    def gain_db(self) -> float: ...
+
+    @property
+    def is_auto_exposure_on(self) -> bool: ...
+
+    @property
+    def is_auto_gain_on(self) -> bool: ...
+
+    def get_feature_range(self, feature_name: str) -> tuple[Any, Any] | None: ...
+
+    def get_feature_capability(self, feature_name: str) -> FeatureCapability | None: ...
+
+    def is_feature_writable(self, feature_name: str) -> bool: ...
+
+    def get_control_metadata(self, *, refresh: bool = False) -> dict[str, Any] | None: ...
+
+    def get_view_mode_geometry(self, *, refresh: bool = False) -> dict[str, dict[str, Any]] | None: ...
+
+    def get_cached_roi(self) -> ROI | None: ...
+
+    def get_exposure(self) -> float: ...
+
+    def get_gain(self) -> float: ...
+
+    def get_gamma(self) -> float: ...
+
+    def get_capabilities(self, *, refresh: bool = False) -> dict[str, Any] | None: ...
+
+    def get_roi(self) -> ROI | None: ...
+
+    def set_roi(self, roi: ROI) -> bool: ...
+
+    def apply_view_mode(self, width: int, height: int, maximize_rate: bool = True) -> dict[str, Any]: ...
+
+    def restore_view_mode_baseline(self, baseline: dict[str, Any], *, restart_streaming: bool = False) -> None: ...
+
+    def get_frame_rate_capability(self) -> dict[str, Any] | None: ...
+
+    def set_frame_rate(self, value_fps: float) -> bool: ...
+
+    def set_exposure(self, value_us: float) -> bool: ...
+
+    def set_gain(self, value_db: float) -> bool: ...
+
+    def set_gamma(self, value: float) -> bool: ...
+
+    def set_auto_exposure_once(self) -> bool: ...
+
+    def set_auto_gain_once(self) -> bool: ...

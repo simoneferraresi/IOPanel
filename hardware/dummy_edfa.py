@@ -6,10 +6,13 @@ import math
 import threading
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
-from typing import override
+from types import TracebackType
+from typing import Self, override
 
 from hardware.edfa_types import (
+    CONFIGURATION_CONSISTENCY_BITS,
     LINEAR_DARK_OFFSET_FLOOR_MW,
+    TELEMETRY_CONSISTENCY_BITS,
     EDFACommunicationError,
     EDFAConfiguration,
     EDFAOpticalPower,
@@ -23,8 +26,6 @@ from hardware.edfa_types import (
 from hardware.interfaces import AbstractEDFA
 
 _DEFAULT_STATUS = (1 << 0) | (1 << 21) | (1 << 22)  # APC selected, monitors available; emission not inferred.
-_CONSISTENCY_BITS = (1 << 18) | (1 << 21) | (1 << 22)
-_CONFIGURATION_CONSISTENCY_BITS = _CONSISTENCY_BITS | (1 << 0) | (1 << 9) | (1 << 16) | (1 << 20)
 
 
 class DummyEDFA(AbstractEDFA):
@@ -125,7 +126,7 @@ class DummyEDFA(AbstractEDFA):
                 input_power = EDFAOpticalPower(0.0, input_unit)
             self._apply_mid_snapshot_check(
                 start_status=status,
-                consistency_bits=_CONSISTENCY_BITS,
+                consistency_bits=TELEMETRY_CONSISTENCY_BITS,
                 message="EDFA power-unit or monitor-capability status changed during a multi-query snapshot",
             )
             return EDFATelemetry(
@@ -154,7 +155,7 @@ class DummyEDFA(AbstractEDFA):
             unit = PowerUnit.DBM if status.logarithmic_power_units else PowerUnit.W
             self._apply_mid_snapshot_check(
                 start_status=status,
-                consistency_bits=_CONFIGURATION_CONSISTENCY_BITS,
+                consistency_bits=CONFIGURATION_CONSISTENCY_BITS,
                 message="EDFA mode, units or capabilities changed during configuration readback",
             )
             return EDFAConfiguration(
@@ -204,6 +205,19 @@ class DummyEDFA(AbstractEDFA):
                 return
             self._fail("close")
             self._state = EDFAState.DISCONNECTED
+
+    def __enter__(self) -> Self:
+        with self._lock:
+            self._require_idle()
+            return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.close()
 
     def _apply_mid_snapshot_check(self, *, start_status: EDFAStatus, consistency_bits: int, message: str) -> None:
         if self._pending_mid_snapshot_status is not None:
