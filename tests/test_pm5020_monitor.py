@@ -711,6 +711,48 @@ def test_manual_range_all_16_unit_switches_validation_and_update_interval_range(
         assert float(p.interval.text()) == pytest.approx(back_val) and p._interval_ms() == ms
 
 
+def test_d9_validators_reject_group_separators_and_preserve_scientific_notation(shared_panel):
+    p, ch = shared_panel, shared_panel.ch1
+    ch.auto_range.setChecked(False)
+
+    # Wavelength validator: rejects thousands group separators while keeping scientific notation.
+    wl_val = ch.wavelength.validator()
+    assert isinstance(wl_val, QDoubleValidator)
+    assert wl_val.notation() is QDoubleValidator.Notation.ScientificNotation
+    assert bool(wl_val.locale().numberOptions() & QLocale.NumberOption.RejectGroupSeparator)
+    ch.wavelength.setText("1,550.0")
+    assert not ch.wavelength.hasAcceptableInput()
+    ch.wavelength.setText("1.55e3")
+    assert ch.wavelength.hasAcceptableInput()
+
+    # Manual range validator across unit changes: preserves 1e-15..1e3 W scientific notation, rejects "1,000".
+    for unit in ("W", "mW", "µW", "nW"):
+        ch.range_unit.setCurrentText(unit)
+        mr_val = ch.manual_range.validator()
+        assert isinstance(mr_val, QDoubleValidator)
+        assert mr_val.notation() is QDoubleValidator.Notation.ScientificNotation
+        assert bool(mr_val.locale().numberOptions() & QLocale.NumberOption.RejectGroupSeparator)
+        ch.manual_range.setText("1,000")
+        assert not ch.manual_range.hasAcceptableInput()
+    ch.range_unit.setCurrentText("W")
+    ch.manual_range.setText("1e-15")
+    assert ch.manual_range.hasAcceptableInput() and ch.manual_range_w() == pytest.approx(1e-15, rel=1e-12)
+    ch.manual_range.setText("1e-4")
+    assert ch.manual_range.hasAcceptableInput() and ch.manual_range_w() == pytest.approx(1e-4, rel=1e-12)
+
+    # Interval validator across s / ms switches: rejects "1,000", accepts scientific notation within bounds.
+    for unit, valid_sci in (("ms", "1e3"), ("s", "5e-1")):
+        p.interval_unit.setCurrentText(unit)
+        iv_val = p.interval.validator()
+        assert isinstance(iv_val, QDoubleValidator)
+        assert iv_val.notation() is QDoubleValidator.Notation.ScientificNotation
+        assert bool(iv_val.locale().numberOptions() & QLocale.NumberOption.RejectGroupSeparator)
+        p.interval.setText("1,000")
+        assert not p.interval.hasAcceptableInput()
+        p.interval.setText(valid_sci)
+        assert p.interval.hasAcceptableInput()
+
+
 def test_preferences_save_restore_extremes_and_disabled_recovery(qtbot, shared_panel, tmp_path):
     # 1. Constructor restores saved preferences without starting worker thread or acknowledging.
     s = make_settings(path := tmp_path / "panel-prefs.ini")

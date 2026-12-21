@@ -32,7 +32,7 @@ EXPLICIT_QT_BACKEND_MODULES = frozenset(
         "hardware.piezo_init_worker",
         "hardware.simulated_camera",
         "hardware.vimba_system_init_worker",
-        # logic (12)
+        # logic (13)
         "logic.csv_mat_export_worker",
         "logic.ct400_scan_worker",
         "logic.ct400_workers",
@@ -44,6 +44,7 @@ EXPLICIT_QT_BACKEND_MODULES = frozenset(
         "logic.qt_worker_lifecycle",
         "logic.scan_export_worker",
         "logic.scan_import_worker",
+        "logic.shg_sync_workers",
         "logic.task_runner",
     }
 )
@@ -59,7 +60,7 @@ PROD_CV2_ALLOWLIST = frozenset(
 )
 LEGACY_TYPE_CHECKING_SCC_ALLOWLIST: frozenset[tuple[str, ...]] = frozenset(
     {
-        ("ui.ct400_calibration_campaign", "ui.main_window", "ui.shg_synchronized_panel"),
+        ("ui.ct400_calibration_campaign", "ui.main_window"),
     }
 )
 
@@ -114,14 +115,12 @@ STDLIB_PRIVATE_RECEIVERS = frozenset(
     }
 )
 
-# Monotonic <= ratchet: 58 production cross-object private pokes across 7 files (0 for unlisted).
+# Monotonic <= ratchet: 49 production cross-object private pokes across 5 files (0 for unlisted).
 LEGACY_PROD_PRIVATE_POKE_ALLOWLIST: dict[str, int] = {
     "hardware/piezo.py": 1,
     "ui/alignment_panel.py": 3,
     "ui/discovery_dialog.py": 2,
-    "ui/edfa_panel.py": 1,
     "ui/main_window.py": 39,
-    "ui/pm5020_panel.py": 8,
     "ui/unsaved_prompts.py": 4,
 }
 
@@ -188,7 +187,7 @@ LEGACY_TEST_PRIVATE_POKE_ALLOWLIST: dict[str, int] = {
     "tests/test_windows_packaging.py": 10,
 }
 
-# Monotonic <= ratchet: default production file LOC <= 600; 10 legacy monoliths allowlisted (0 in logic/).
+# Monotonic <= ratchet: default production file LOC <= 600; 7 legacy monoliths allowlisted (0 in logic/).
 DEFAULT_MAX_PROD_FILE_LOC = 600
 LEGACY_LARGE_FILE_ALLOWLIST: dict[str, int] = {
     "hardware/alignment_worker.py": 1006,
@@ -197,10 +196,7 @@ LEGACY_LARGE_FILE_ALLOWLIST: dict[str, int] = {
     "hardware/pm5020.py": 610,
     "ui/alignment_panel.py": 1299,
     "ui/ct400_calibration_campaign.py": 715,
-    "ui/edfa_panel.py": 672,
     "ui/main_window.py": 4355,
-    "ui/pm5020_panel.py": 1947,
-    "ui/shg_synchronized_panel.py": 828,
 }
 
 # Monotonic <= ratchet: default prod function limits (McCabe CC, Sonar Cognitive, Block Nesting, Effective Params).
@@ -241,8 +237,6 @@ LEGACY_COMPLEX_FUNC_ALLOWLIST: dict[str, tuple[int, int, int, int]] = {
     "ui/ct400_calibration_campaign.py::CT400SupervisedCampaignDialog._finalize_active_run": (19, 23, 2, 0),
     "ui/ct400_calibration_campaign.py::CT400SupervisedCampaignDialog._physical_ready": (20, 10, 1, 1),
     "ui/ct400_calibration_campaign.py::CT400SupervisedCampaignDialog._record": (16, 15, 1, 4),
-    "ui/edfa_panel.py::EDFAReadOnlyPanel.__init__": (7, 6, 1, 7),
-    "ui/edfa_panel.py::EDFAReadOnlyPanel._on_telemetry": (26, 24, 1, 1),
     "ui/main_window.py::MainWindow._defer_close_for_active_work": (45, 50, 3, 1),
     "ui/main_window.py::MainWindow._ensure_lazy_tab": (23, 30, 3, 1),
     "ui/main_window.py::MainWindow._handle_ct400_connect_action_triggered": (47, 62, 3, 1),
@@ -252,15 +246,6 @@ LEGACY_COMPLEX_FUNC_ALLOWLIST: dict[str, tuple[int, int, int, int]] = {
     "ui/main_window.py::MainWindow._refresh_global_status": (21, 26, 2, 0),
     "ui/main_window.py::MainWindow._set_ct400_operation_state": (24, 32, 2, 1),
     "ui/main_window.py::MainWindow._update_pm5020_action": (17, 23, 2, 0),
-    "ui/pm5020_panel.py::PM5020Panel.__init__": (14, 14, 1, 10),
-    "ui/pm5020_panel.py::PM5020Panel._on_activity_state": (27, 29, 3, 1),
-    "ui/pm5020_panel.py::PM5020Panel._on_instrument_state": (18, 18, 2, 1),
-    "ui/pm5020_panel.py::PM5020Panel._save_traces": (38, 26, 2, 0),
-    "ui/pm5020_panel.py::PM5020Panel._start": (16, 11, 2, 0),
-    "ui/pm5020_panel.py::PM5020Panel._update_controls": (39, 33, 2, 1),
-    "ui/shg_synchronized_panel.py::SimulatedSHGArchiveWorker.__init__": (1, 0, 0, 12),
-    "ui/shg_synchronized_panel.py::SimulatedSHGPanel._finalize": (25, 27, 3, 0),
-    "ui/shg_synchronized_panel.py::SimulatedSHGPanel.start_capture": (16, 15, 1, 2),
 }
 
 

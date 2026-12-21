@@ -30,7 +30,7 @@ EXPLICIT_QT_BACKEND_MODULES = frozenset(
         "hardware.piezo_init_worker",
         "hardware.simulated_camera",
         "hardware.vimba_system_init_worker",
-        # logic (12)
+        # logic (13)
         "logic.csv_mat_export_worker",
         "logic.ct400_scan_worker",
         "logic.ct400_workers",
@@ -42,6 +42,7 @@ EXPLICIT_QT_BACKEND_MODULES = frozenset(
         "logic.qt_worker_lifecycle",
         "logic.scan_export_worker",
         "logic.scan_import_worker",
+        "logic.shg_sync_workers",
         "logic.task_runner",
     }
 )
