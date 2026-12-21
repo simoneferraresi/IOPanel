@@ -113,7 +113,7 @@ STDLIB_PRIVATE_RECEIVERS = frozenset(
     }
 )
 
-# Monotonic <= ratchet: 66 production cross-object private pokes across 10 files (0 for unlisted).
+# Monotonic <= ratchet: 63 production cross-object private pokes across 9 files (0 for unlisted).
 LEGACY_PROD_PRIVATE_POKE_ALLOWLIST: dict[str, int] = {
     "hardware/piezo.py": 1,
     "ui/alignment_panel.py": 3,
@@ -121,8 +121,7 @@ LEGACY_PROD_PRIVATE_POKE_ALLOWLIST: dict[str, int] = {
     "ui/control_panel.py": 3,
     "ui/discovery_dialog.py": 2,
     "ui/edfa_panel.py": 1,
-    "ui/main_window.py": 40,
-    "ui/plot_widgets.py": 2,
+    "ui/main_window.py": 39,
     "ui/pm5020_panel.py": 8,
     "ui/unsaved_prompts.py": 4,
 }
@@ -177,7 +176,7 @@ LEGACY_TEST_PRIVATE_POKE_ALLOWLIST: dict[str, int] = {
     "tests/test_pm5020.py": 15,
     "tests/test_pm5020_monitor.py": 317,
     "tests/test_power_monitor_core.py": 5,
-    "tests/test_power_monitor_trace_widget.py": 29,
+    "tests/test_power_monitor_trace_widget.py": 25,
     "tests/test_pr09_unsaved_and_leases.py": 70,
     "tests/test_scan_export.py": 1,
     "tests/test_scan_export_async.py": 56,
@@ -190,7 +189,7 @@ LEGACY_TEST_PRIVATE_POKE_ALLOWLIST: dict[str, int] = {
     "tests/test_windows_packaging.py": 10,
 }
 
-# Monotonic <= ratchet: default production file LOC <= 600; 13 legacy monoliths allowlisted (0 in logic/).
+# Monotonic <= ratchet: default production file LOC <= 600; 12 legacy monoliths allowlisted (0 in logic/).
 DEFAULT_MAX_PROD_FILE_LOC = 600
 LEGACY_LARGE_FILE_ALLOWLIST: dict[str, int] = {
     "hardware/alignment_worker.py": 1006,
@@ -203,7 +202,6 @@ LEGACY_LARGE_FILE_ALLOWLIST: dict[str, int] = {
     "ui/ct400_calibration_campaign.py": 715,
     "ui/edfa_panel.py": 672,
     "ui/main_window.py": 4355,
-    "ui/plot_widgets.py": 3338,
     "ui/pm5020_panel.py": 1947,
     "ui/shg_synchronized_panel.py": 828,
 }
@@ -268,18 +266,6 @@ LEGACY_COMPLEX_FUNC_ALLOWLIST: dict[str, tuple[int, int, int, int]] = {
     "ui/main_window.py::MainWindow._refresh_global_status": (21, 26, 2, 0),
     "ui/main_window.py::MainWindow._set_ct400_operation_state": (24, 32, 2, 1),
     "ui/main_window.py::MainWindow._update_pm5020_action": (17, 23, 2, 0),
-    "ui/plot_3d_widget.py::Plot3DWidget.update_plot": (21, 17, 1, 3),
-    "ui/plot_widgets.py::MatlabSaveWorker._render_matlab_figure": (21, 23, 5, 9),
-    "ui/plot_widgets.py::MatlabSaveWorker.save_matlab_fig": (26, 29, 3, 5),
-    "ui/plot_widgets.py::PlotWidget._on_mouse_moved": (35, 85, 7, 1),
-    "ui/plot_widgets.py::PlotWidget._refresh_output_power_display": (21, 30, 2, 4),
-    "ui/plot_widgets.py::PlotWidget.add_imported_overlay": (23, 23, 3, 1),
-    "ui/plot_widgets.py::PlotWidget.export_plot_image": (23, 35, 3, 0),
-    "ui/plot_widgets.py::PlotWidget.freeze_current_trace": (13, 27, 4, 0),
-    "ui/plot_widgets.py::PlotWidget.save_scan_data": (40, 36, 2, 0),
-    "ui/plot_widgets.py::PlotWidget.set_measurement": (21, 34, 3, 1),
-    "ui/plot_widgets.py::PlotWidget.update_plot": (17, 24, 3, 3),
-    "ui/plot_widgets.py::PowerMonitorTraceWidget.save_recording": (21, 20, 2, 0),
     "ui/pm5020_panel.py::PM5020Panel.__init__": (14, 14, 1, 10),
     "ui/pm5020_panel.py::PM5020Panel._on_activity_state": (27, 29, 3, 1),
     "ui/pm5020_panel.py::PM5020Panel._on_instrument_state": (18, 18, 2, 1),

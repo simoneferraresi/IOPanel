@@ -164,10 +164,13 @@ class ServiceTaskController(QObject):
         return self._retired
 
     @property
+    def shutdown_timer(self) -> QTimer:
+        return self._shutdown_timer
+
+    @property
     def is_running(self) -> bool:
         return (
-            self._started
-            and shiboken6.isValid(self._task)
+            shiboken6.isValid(self._task)
             and shiboken6.isValid(self._task.worker_thread)
             and self._task.worker_thread.isRunning()
         )
@@ -232,6 +235,18 @@ class AsyncExportRunner[Outcome](QObject):
     def __init__(self, owner: QObject) -> None:
         super().__init__(owner)
         self._lifecycle = ExportTaskLifecycle[Outcome](owner)
+
+    @property
+    def lifecycle(self) -> ExportTaskLifecycle[Outcome]:
+        return self._lifecycle
+
+    @property
+    def active_task(self) -> TaskRunner | None:
+        return self._lifecycle.active_task
+
+    @property
+    def owned_tasks(self) -> dict[int, TaskRunner]:
+        return self._lifecycle.owned_tasks
 
     @property
     def busy(self) -> bool:

@@ -213,6 +213,11 @@ def test_static_production_import_closures_preserve_architectural_boundaries() -
     assert not any(item == p or item.startswith(f"{p}.") for p in ("pyqtgraph", "OpenGL") for item in alignment_closure)
     assert "matlab.engine" not in alignment_closure
 
+    host_3d_closure = _transitive_closure("ui.alignment_3d_host", graph)
+    assert not {"ui.plot_widgets", "ui.plot_3d_widget"}.intersection(host_3d_closure)
+    assert not any(item == p or item.startswith(f"{p}.") for p in ("pyqtgraph", "OpenGL") for item in host_3d_closure)
+    assert "matlab.engine" not in host_3d_closure
+
     app_closure = _transitive_closure("app", graph)
     assert "cv2" not in _transitive_closure("ui.camera_widgets", graph)
     assert "cv2" not in app_closure
@@ -222,6 +227,18 @@ def test_static_production_import_closures_preserve_architectural_boundaries() -
         for item in app_closure
     )
     assert "TLPMX" not in app_closure and "matlab.engine" not in app_closure
+    deferred_plot_and_export = {
+        "ui.alignment_3d_host",
+        "ui.plot_widgets",
+        "ui.plots.scan_plot_widget",
+        "ui.plots.power_monitor_trace",
+        "ui.plots.scan_export",
+        "ui.plots.scan_overlays_and_cursor",
+        "logic.scan_export_worker",
+        "logic.power_monitor_export_worker",
+    }
+    leaked_plot = deferred_plot_and_export.intersection(app_closure)
+    assert not leaked_plot, f"app import closure eagerly loads deferred plot/export modules: {sorted(leaked_plot)}"
     leaked = set(DEFERRED_STARTUP_MODULES).intersection(app_closure)
     assert not leaked, f"app import closure eagerly loads deferred modules: {sorted(leaked)}"
 
@@ -289,9 +306,24 @@ import app
 
 deferred = {DEFERRED_STARTUP_MODULES!r}
 assert not set(deferred).intersection(sys.modules), set(deferred).intersection(sys.modules)
-for forbidden in ("cv2", "scipy.io", "TLPMX", "matlab.engine", "pyqtgraph.opengl", "OpenGL.GL"):
+for forbidden in (
+    "cv2",
+    "scipy.io",
+    "TLPMX",
+    "matlab.engine",
+    "pyqtgraph.opengl",
+    "OpenGL.GL",
+    "ui.alignment_3d_host",
+    "ui.plot_widgets",
+    "ui.plots.scan_plot_widget",
+    "ui.plots.power_monitor_trace",
+    "ui.plots.scan_export",
+    "ui.plots.scan_overlays_and_cursor",
+    "logic.scan_export_worker",
+    "logic.power_monitor_export_worker",
+):
     assert forbidden not in sys.modules, f"{{forbidden}} imported eagerly during app import"
-for loaded in ("pyqtgraph", "logic.scan_import", "logic.scan_export_worker", "logic.power_monitor_export_worker"):
+for loaded in ("pyqtgraph", "logic.scan_import"):
     assert loaded in sys.modules, loaded
 
 from ui.control_panel import ScanSettings as LegacyScanSettings, ScanWorker
