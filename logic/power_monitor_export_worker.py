@@ -9,20 +9,23 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from pathlib import Path
-from typing import override
 
-from PySide6.QtCore import Signal, Slot
-
-from logic.export_file_io import CsvMatPayload, export_selected_formats, write_staged_csv_mat
-from logic.task_runner import BaseWorker
+from logic.csv_mat_export_worker import (
+    CsvMatExportJob,
+    CsvMatExportOutcome,
+    CsvMatExportPolicy,
+    CsvMatExportWorker,
+)
+from logic.export_file_io import CsvMatPayload, write_staged_csv_mat
 
 logger = logging.getLogger("LabApp.power_monitor_export_worker")
 
+__all__ = ["PowerMonitorExportOutcome", "PowerMonitorExportWorker"]
 
-@dataclass(frozen=True)
-class PowerMonitorExportOutcome:
-    saved: tuple[Path, ...]
-    errors: tuple[str, ...]
+
+@dataclass(frozen=True, slots=True)
+class PowerMonitorExportOutcome(CsvMatExportOutcome):
+    """Power Monitor export outcome preserving the nominal monitor outcome type."""
 
 
 def _write_staged_power_monitor_format(
@@ -39,10 +42,24 @@ def _write_staged_power_monitor_format(
     )
 
 
-class PowerMonitorExportWorker(BaseWorker):
-    """One shot: write the approved formats from a frozen GUI-created payload."""
+def _dispatch_power_monitor_format(
+    name: str, destination: Path, payload: CsvMatPayload, *, overwrite_confirmed: bool
+) -> None:
+    """Resolve ``_write_staged_power_monitor_format`` dynamically so monkeypatches remain effective."""
+    _write_staged_power_monitor_format(name, destination, payload, overwrite_confirmed=overwrite_confirmed)
 
-    outcome = Signal(object)
+
+_POWER_MONITOR_EXPORT_POLICY = CsvMatExportPolicy[CsvMatPayload, PowerMonitorExportOutcome](
+    write_format=_dispatch_power_monitor_format,
+    outcome_factory=PowerMonitorExportOutcome,
+    logger=logger,
+    error_log_template="Power Monitor %s export failed: %s",
+    build_error_label="Power Monitor export",
+)
+
+
+class PowerMonitorExportWorker(CsvMatExportWorker[CsvMatPayload, PowerMonitorExportOutcome]):
+    """One shot: write the approved formats from a frozen GUI-created payload."""
 
     def __init__(
         self,
@@ -50,28 +67,11 @@ class PowerMonitorExportWorker(BaseWorker):
         targets: dict[str, Path],
         confirmed_overwrites: frozenset[Path],
     ) -> None:
-        super().__init__()
-        self._payload = payload
-        self._targets = dict(targets)
-        self._confirmed_overwrites = confirmed_overwrites
-
-    @override
-    @Slot()
-    def run(self) -> None:
-        try:
-
-            def write_format(name: str, destination: Path, overwrite_confirmed: bool) -> None:
-                _write_staged_power_monitor_format(
-                    name, destination, self._payload, overwrite_confirmed=overwrite_confirmed
-                )
-
-            saved, errors = export_selected_formats(
-                self._targets,
-                self._confirmed_overwrites,
-                write_format,
-                logger=logger,
-                error_log_template="Power Monitor %s export failed: %s",
-            )
-            self.outcome.emit(PowerMonitorExportOutcome(saved, errors))
-        finally:
-            self.finished.emit()
+        super().__init__(
+            CsvMatExportJob(
+                targets=targets,
+                confirmed_overwrites=confirmed_overwrites,
+                payload=payload,
+            ),
+            _POWER_MONITOR_EXPORT_POLICY,
+        )

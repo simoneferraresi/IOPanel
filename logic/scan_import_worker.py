@@ -19,8 +19,10 @@ from logic.task_runner import BaseWorker
 
 logger = logging.getLogger("LabApp.scan_import_worker")
 
+__all__ = ["ScanImportOutcome", "ScanImportWorker"]
 
-@dataclass(frozen=True)
+
+@dataclass(frozen=True, slots=True)
 class ScanImportOutcome:
     scan: ImportedScan | None
     error: str | None
