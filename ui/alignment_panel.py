@@ -116,13 +116,6 @@ def _c_locale_no_group_sep() -> QLocale:
     return locale
 
 
-def _panel_is_shutting_down(panel: object) -> bool:
-    checker = getattr(panel, "_is_shutting_down", None)
-    if callable(checker):
-        return bool(checker())
-    return bool(getattr(panel, "_shutdown_requested", False))
-
-
 class AlignmentPanel(QWidget):
     start_alignment_requested = Signal(object)
     start_mapping_requested = Signal(object)
@@ -139,13 +132,15 @@ class AlignmentPanel(QWidget):
         piezo_right: AbstractPiezo | None,
         parent: QWidget | None = None,
         config: AppConfig | None = None,
+        *,
+        suppress_modals: bool = False,
     ):
         super().__init__(parent)
-        # --- MODIFICATION: Store hardware, but don't use it yet ---
         self.ct400 = ct400
         self.piezo_left = piezo_left
         self.piezo_right = piezo_right
         self.config = config
+        self._suppress_modals = bool(suppress_modals)
         self._min_wavelength_nm = (
             config.scan_defaults.min_wavelength_nm if config is not None else DEFAULT_MIN_WAVELENGTH_NM
         )
@@ -154,7 +149,6 @@ class AlignmentPanel(QWidget):
         )
         self._power_unit_value: PowerUnit = "mW"
 
-        # --- MODIFICATION: These will be initialized later ---
         self.worker_thread: QThread | None = None
         self.alignment_worker: AlignmentWorker | None = None
         self._retiring_threads: set[QThread] = set()
@@ -175,10 +169,6 @@ class AlignmentPanel(QWidget):
         self._last_mapping_result: MappingResult | None = None
 
         self._init_ui()
-        # --- MODIFICATION: Don't initialize worker immediately ---
-        # self._init_worker() # This is now called from set_hardware
-
-        # --- MODIFICATION: Set initial state based on hardware availability ---
         self.set_hardware_ready(bool(ct400 and piezo_left and piezo_right))
 
     def _init_ui(self):
@@ -359,7 +349,6 @@ class AlignmentPanel(QWidget):
         style_group_box_title(self.power_group)
         power_box_layout = QVBoxLayout()
 
-        # NEW: Status label
         self.status_label = QLabel("Status: Idle")
         self.status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         power_box_layout.addWidget(self.status_label)
@@ -371,7 +360,6 @@ class AlignmentPanel(QWidget):
         self.power_label.setMinimumHeight(60)
         power_box_layout.addWidget(self.power_label)
 
-        # NEW: Power bar
         self.power_bar = QProgressBar()
         self.power_bar.setRange(-80, 0)  # Typical dBm range
         self.power_bar.setValue(-80)
@@ -420,7 +408,20 @@ class AlignmentPanel(QWidget):
         self.spiral_align_button.clicked.connect(self.toggle_spiral_alignment)
         self.stop_operation_button.clicked.connect(self.request_stop)
 
-        # --- NEW: Connect the plot's signal to the color bar's slot ---
+    @property
+    def plot_3d_widget(self):
+        """Return the initialized 3D viewer widget without triggering lazy creation."""
+        return self._plot3d_widget
+
+    @property
+    def plot_placeholder(self) -> QLabel:
+        """Return the 3D viewer placeholder label."""
+        return self._plot_placeholder
+
+    @property
+    def suppress_modals(self) -> bool:
+        """Whether non-safety informational/error modals are suppressed on this panel."""
+        return self._suppress_modals
 
     @property
     def plot3d_widget(self):
@@ -498,7 +499,7 @@ class AlignmentPanel(QWidget):
                 step_um=self.spiral_step_spin.value(),
             )
         except (ValueError, TypeError) as exc:
-            if _panel_is_shutting_down(self):
+            if self._should_suppress_modals():
                 logger.warning("Invalid spiral alignment input during shutdown (modal suppressed): %s", exc)
             else:
                 QMessageBox.critical(self, "Invalid Input", f"Please check spiral or laser settings. Error: {exc}")
@@ -509,10 +510,6 @@ class AlignmentPanel(QWidget):
                 align_settings,
                 spiral_settings,
             )
-
-    def disable_all_buttons(self):
-        """Compatibility helper that refreshes controls from current ownership."""
-        self._update_control_availability()
 
     def _create_hbox(self, *widgets):
         """Helper to create a QHBoxLayout for a row, reducing boilerplate."""
@@ -707,6 +704,9 @@ class AlignmentPanel(QWidget):
             top_window is not None and top_window is not self and getattr(top_window, "_shutdown_requested", False)
         )
 
+    def _should_suppress_modals(self) -> bool:
+        return self._suppress_modals or self._is_shutting_down()
+
     def _update_control_availability(self):
         shutting_down = self._is_shutting_down()
         idle_ready = (
@@ -781,7 +781,7 @@ class AlignmentPanel(QWidget):
             emit_operation(*args)
         except Exception as exc:
             logger.exception("Could not start alignment worker operation.")
-            if not self._is_shutting_down():
+            if not self._should_suppress_modals():
                 QMessageBox.critical(self, "Alignment Start Error", str(exc))
             if self.alignment_worker is not None:
                 self.alignment_worker.stop()
@@ -851,7 +851,7 @@ class AlignmentPanel(QWidget):
             try:
                 settings = self._alignment_settings()
             except (ValueError, TypeError) as e:
-                if _panel_is_shutting_down(self):
+                if self._should_suppress_modals():
                     logger.warning("Invalid alignment input during shutdown (modal suppressed): %s", e)
                 else:
                     QMessageBox.critical(self, "Invalid Input", f"Please check laser settings. Error: {e}")
@@ -902,7 +902,7 @@ class AlignmentPanel(QWidget):
                     coupling_type=coupling_type,
                 )
             except (ValueError, TypeError) as e:
-                if _panel_is_shutting_down(self):
+                if self._should_suppress_modals():
                     logger.warning("Invalid mapping input during shutdown (modal suppressed): %s", e)
                 else:
                     QMessageBox.critical(self, "Invalid Input", f"Please check mapping or laser settings. Error: {e}")
@@ -1149,12 +1149,12 @@ class AlignmentPanel(QWidget):
             Left Stage:  {left_summary}<br>
             Right Stage: X={final_positions["right_x"]:.2f} <font color='#666'>(Δ{delta_rx:+.2f})</font>, Y={final_positions["right_y"]:.2f} <font color='#666'>(Δ{delta_ry:+.2f})</font>
             """
-            if _panel_is_shutting_down(self):
+            if self._should_suppress_modals():
                 logger.info("Suppressing Alignment Summary modal during shutdown (status=%s).", status)
             else:
                 QMessageBox.information(self, "Alignment Summary", summary_text)
         else:
-            if _panel_is_shutting_down(self):
+            if self._should_suppress_modals():
                 logger.info("Suppressing Alignment Stopped modal during shutdown (status=%s).", status)
             else:
                 QMessageBox.warning(self, "Alignment Stopped", f"Alignment finished with status: {status}")
@@ -1248,7 +1248,7 @@ class AlignmentPanel(QWidget):
             )
         else:
             message = "Power map has been generated."
-        if _panel_is_shutting_down(self):
+        if self._should_suppress_modals():
             logger.info("Suppressing Map Complete modal during shutdown: %s", message)
         else:
             QMessageBox.information(self, "Map Complete", message)
@@ -1256,7 +1256,7 @@ class AlignmentPanel(QWidget):
     @Slot(str)
     def on_worker_error(self, message: str):
         """Handles errors reported by the worker thread."""
-        if _panel_is_shutting_down(self):
+        if self._should_suppress_modals():
             logger.error("Alignment worker error during shutdown (modal suppressed): %s", message)
         else:
             QMessageBox.critical(self, "Worker Error", message)

@@ -32,8 +32,13 @@ from logic.device_lease_registry import (
 from logic.pm5020_monitor import ConfigurationRequest, PM5020MonitorWorker, convert_power, format_power
 from logic.task_runner import TaskRunner
 from tests.pure_helpers import FakeTLPMX, make_in_memory_config
-from tests.qt_helpers import build_test_mainwindow, cleanup_module_widget, make_settings, stub_dialog_exec
-from tools.qt_test_lifecycle import native_window_roots
+from tests.qt_helpers import (
+    build_test_mainwindow,
+    cleanup_module_widget,
+    make_settings,
+    native_window_roots,
+    stub_dialog_exec,
+)
 from ui.pm5020_panel import PM5020Panel
 from ui.unsaved_prompts import suppress_unsaved_prompts
 

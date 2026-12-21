@@ -35,8 +35,14 @@ from logic.scan_import import load_scan
 from tests.pure_helpers import make_imported_scan as _imported
 from tests.pure_helpers import make_scan_measurement as _meas
 from tests.pure_helpers import save_scan_fixture
-from tests.qt_helpers import cleanup_module_widget, fake_left_click, make_settings, reset_plot_widget, stub_dialog_exec
-from tools.qt_test_lifecycle import native_window_roots
+from tests.qt_helpers import (
+    cleanup_module_widget,
+    fake_left_click,
+    make_settings,
+    native_window_roots,
+    reset_plot_widget,
+    stub_dialog_exec,
+)
 from ui import plot_widgets
 from ui.alignment_colorbar import ColorBarWidget
 from ui.control_panel import ScanSettings

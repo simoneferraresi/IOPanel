@@ -22,9 +22,9 @@ from tests.qt_helpers import (
     cleanup_module_widget,
     fake_left_click,
     make_settings,
+    native_window_roots,
     stub_dialog_exec,
 )
-from tools.qt_test_lifecycle import native_window_roots
 from ui import plot_widgets
 from ui.main_window import MainWindow
 from ui.plot_widgets import PowerMonitorTraceWidget

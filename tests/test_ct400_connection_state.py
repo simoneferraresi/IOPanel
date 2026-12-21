@@ -27,8 +27,8 @@ from tests.qt_helpers import (
     fake_physical_ct400,
     make_in_memory_config,
     make_settings,
+    native_window_roots,
 )
-from tools.qt_test_lifecycle import native_window_roots
 from ui.control_panel import (
     CT400ConnectionSignals,
     CT400ConnectionWorker,

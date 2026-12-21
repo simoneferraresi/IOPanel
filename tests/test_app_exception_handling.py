@@ -11,6 +11,7 @@ import sys
 import threading
 from pathlib import Path
 from types import SimpleNamespace
+from typing import override
 
 import pytest
 import shiboken6
@@ -51,7 +52,7 @@ def _run_bounded_python(script: str, *args: str, timeout: float = 30.0) -> subpr
         try:
             stdout, stderr = child.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
-            _terminate_process_tree(child)
+            _terminate_process_tree(child)  # type: ignore[arg-type]
             stdout, stderr = child.communicate(timeout=10)
             pytest.fail(f"Subprocess timed out after {timeout}s:\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}")
         return subprocess.CompletedProcess(child.args, child.returncode, stdout, stderr)
@@ -72,6 +73,7 @@ def test_global_exception_hook_workers_modal_deleted_panel_and_about_to_quit_in_
 import logging, sys, threading
 from pathlib import Path
 from types import SimpleNamespace
+from typing import override
 from unittest.mock import patch
 import shiboken6
 from PySide6.QtCore import QCoreApplication, QEvent, QObject, QThread, QThreadPool, QTimer, Signal, Slot
@@ -205,6 +207,8 @@ for already_closed, expected in ((False, ["emergency"]), (True, [])):
             self.log_console = SimpleNamespace(log_file=None)
             self.matlab_engine_manager = SimpleNamespace(schedule_prewarm=lambda: None)
         def show(self): pass
+        def is_shutdown_complete(self) -> bool:
+            return self._shutdown_complete
         def emergency_hardware_safe_state(self):
             quit_calls.append("emergency"); return True
     QTimer.singleShot(0, lambda: qt_app.exit(0))
@@ -386,6 +390,7 @@ def test_emergency_safe_state_and_live_receiver_bound_init_slots(qtbot, monkeypa
     release_worker, status_emitted = threading.Event(), threading.Event()
 
     class ControlledCT400InitWorker(CT400InitWorker):
+        @override
         def run(self) -> None:
             self.status_updated.emit("CONNECTING", "Starting simulated init")
             status_emitted.set()
@@ -420,9 +425,11 @@ def test_emergency_safe_state_and_live_receiver_bound_init_slots(qtbot, monkeypa
         def __init__(self):
             self.handle, self.disable_calls = 42, []
 
+        @override
         def cmd_laser(self, laser_input, enable, wavelength, power):
             self.disable_calls.append((laser_input, enable, wavelength, power))
 
+        @override
         def close(self):
             self.handle = None
 
@@ -519,7 +526,7 @@ def test_deleted_mainwindow_and_plotwidget_receiver_bound_slots_auto_disconnect(
     _drain_deferred_deletes(qapp)
     assert not shiboken6.isValid(window)
 
-    ct_task.worker.status_updated.emit("UNAVAILABLE", "late status after delete")
+    ct_task.worker.status_updated.emit("UNAVAILABLE", "late status after delete")  # type: ignore[attr-defined]
     for t in (ct_task, pz_task, vimba_task, recovery_task):
         t.worker_thread.finished.emit()
     qapp.processEvents()
@@ -531,7 +538,9 @@ def test_deleted_mainwindow_and_plotwidget_receiver_bound_slots_auto_disconnect(
         def __init__(self, **_kw):
             super().__init__()
 
-        moveToThread = lambda self, _t: None
+        @override
+        def moveToThread(self, _t):
+            return True
 
     monkeypatch.setattr(plot_widgets_module, "QThread", FakeThread)
     monkeypatch.setattr(plot_widgets_module, "MatlabSaveWorker", FakeMatlabWorker)

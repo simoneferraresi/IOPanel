@@ -16,8 +16,7 @@ from hardware.ct400_types import Enable, LaserInput
 from hardware.dummy_ct400 import DummyCT400
 from logic.laser_power import DEFAULT_MAX_LASER_POWER_MW, DEFAULT_MIN_LASER_POWER_MW, format_wavelength_nm
 from logic.scan_settings import ScanSettings
-from tests.qt_helpers import build_test_mainwindow, cleanup_module_widget
-from tools.qt_test_lifecycle import native_window_roots
+from tests.qt_helpers import build_test_mainwindow, cleanup_module_widget, native_window_roots
 from ui.alignment_panel import AlignmentPanel
 from ui.camera_widgets import ParameterControl
 from ui.control_panel import CT400ConnectionWorker, CT400ControlPanel, HistogramControlPanel, ScanWorker

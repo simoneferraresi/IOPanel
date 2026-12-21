@@ -34,8 +34,7 @@ from hardware.ct400_types import Detector, Enable, PowerData
 from hardware.dummy_ct400 import DummyCT400
 from hardware.piezo import PiezoController
 from tests.pure_helpers import FakeAlignmentPiezo, VirtualClock
-from tests.qt_helpers import cleanup_module_widget
-from tools.qt_test_lifecycle import native_window_roots
+from tests.qt_helpers import cleanup_module_widget, native_window_roots
 from ui import alignment_panel as alignment_panel_module
 from ui.alignment_panel import AlignmentPanel
 

@@ -17,8 +17,8 @@ from PySide6.QtWidgets import QVBoxLayout, QWidget
 from hardware.ct400_types import Detector
 from logic.power_monitor_recording import PowerMonitorRecordingSample
 from tests.pure_helpers import make_pm_acquisition_settings
+from tests.qt_helpers import native_window_roots, release_native_windows
 from tools.qt_stall_stress_supervisor import _terminate_process_tree
-from tools.qt_test_lifecycle import native_window_roots, release_native_windows
 from ui.plot_widgets import PowerMonitorTraceWidget
 
 

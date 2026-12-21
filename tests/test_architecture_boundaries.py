@@ -43,17 +43,11 @@ EXPLICIT_QT_BACKEND_MODULES = frozenset(
         "logic.task_runner",
     }
 )
-EXPLICIT_QT_ROOT_MODULES = frozenset({"app", "app_settings"})
+EXPLICIT_QT_ROOT_MODULES = frozenset({"app", "app_opengl_smoke", "app_settings", "app_smoke"})
 
 # Legacy boundary allowlists (monotonic: may only shrink; new violations fail immediately).
 LEGACY_PURE_HARDWARE_TO_LOGIC_ALLOWLIST: frozenset[tuple[str, str]] = frozenset()
-LEGACY_PROD_TO_TOOLS_ALLOWLIST = frozenset(
-    {
-        ("app.py", "tools.frozen_opengl_viewer"),
-        ("app.py", "tools.check_environment"),
-        ("ui/log_console.py", "tools.check_environment"),
-    }
-)
+LEGACY_PROD_TO_TOOLS_ALLOWLIST: frozenset[tuple[str, str]] = frozenset()
 PROD_CV2_ALLOWLIST = frozenset(
     {
         "hardware/camera.py",
@@ -117,16 +111,14 @@ STDLIB_PRIVATE_RECEIVERS = frozenset(
     }
 )
 
-# Monotonic <= ratchet: 75 production cross-object private pokes across 12 files (0 for unlisted).
+# Monotonic <= ratchet: 66 production cross-object private pokes across 10 files (0 for unlisted).
 LEGACY_PROD_PRIVATE_POKE_ALLOWLIST: dict[str, int] = {
-    "app.py": 4,
     "hardware/piezo.py": 1,
-    "ui/alignment_panel.py": 5,
+    "ui/alignment_panel.py": 3,
     "ui/camera_widgets.py": 2,
     "ui/control_panel.py": 3,
     "ui/discovery_dialog.py": 2,
     "ui/edfa_panel.py": 1,
-    "ui/log_console.py": 3,
     "ui/main_window.py": 40,
     "ui/plot_widgets.py": 2,
     "ui/pm5020_panel.py": 8,
@@ -153,7 +145,7 @@ LEGACY_TEST_PRIVATE_POKE_ALLOWLIST: dict[str, int] = {
     "tests/test_camera_driver.py": 23,
     "tests/test_camera_panel_ui.py": 130,
     "tests/test_camera_qt_lifecycle.py": 101,
-    "tests/test_check_environment.py": 42,
+    "tests/test_check_environment.py": 2,
     "tests/test_ci_pytest_partition.py": 28,
     "tests/test_control_panel_scan.py": 42,
     "tests/test_ct400_connection_state.py": 228,
@@ -196,10 +188,9 @@ LEGACY_TEST_PRIVATE_POKE_ALLOWLIST: dict[str, int] = {
     "tests/test_windows_packaging.py": 10,
 }
 
-# Monotonic <= ratchet: default production file LOC <= 600; 18 legacy monoliths allowlisted.
+# Monotonic <= ratchet: default production file LOC <= 600; 17 legacy monoliths allowlisted.
 DEFAULT_MAX_PROD_FILE_LOC = 600
 LEGACY_LARGE_FILE_ALLOWLIST: dict[str, int] = {
-    "app.py": 748,
     "hardware/alignment_worker.py": 1006,
     "hardware/camera.py": 1546,  # Post-R-04 surgical lock hotfix; shrinks to <=500 in R-24
     "hardware/ct400.py": 754,
@@ -209,11 +200,11 @@ LEGACY_LARGE_FILE_ALLOWLIST: dict[str, int] = {
     "logic/shutdown_coordinator.py": 667,
     "logic/simulated_synchronized_acquisition.py": 655,
     "ui/alignment_panel.py": 1299,
-    "ui/camera_widgets.py": 2030,
+    "ui/camera_widgets.py": 2029,
     "ui/control_panel.py": 2790,
     "ui/ct400_calibration_campaign.py": 715,
     "ui/edfa_panel.py": 672,
-    "ui/main_window.py": 4513,
+    "ui/main_window.py": 4398,
     "ui/plot_widgets.py": 3338,
     "ui/pm5020_panel.py": 1947,
     "ui/shg_synchronized_panel.py": 828,
@@ -222,7 +213,6 @@ LEGACY_LARGE_FILE_ALLOWLIST: dict[str, int] = {
 # Monotonic <= ratchet: default prod function limits (McCabe CC, Sonar Cognitive, Block Nesting, Effective Params).
 DEFAULT_COMPLEXITY_LIMITS: tuple[int, int, int, int] = (15, 25, 4, 6)
 LEGACY_COMPLEX_FUNC_ALLOWLIST: dict[str, tuple[int, int, int, int]] = {
-    "app.py::main": (31, 65, 3, 0),
     "hardware/alignment_worker.py::AlignmentWorker._climb_hill": (15, 27, 3, 4),
     "hardware/alignment_worker.py::AlignmentWorker._find_coarse_peak_spiral": (18, 28, 2, 7),
     "hardware/alignment_worker.py::AlignmentWorker.run_mapping": (21, 24, 5, 1),
@@ -1178,7 +1168,7 @@ def test_production_import_graph_has_zero_runtime_cycles_and_ratcheted_type_chec
 
 
 def test_production_cross_object_private_pokes_and_private_imports_ratchet() -> None:
-    """Monotonically ratchet cross-object private pokes (<=75 across 12 files) and private imports (<=1)."""
+    """Monotonically ratchet cross-object private pokes (<=66 across 10 files) and private imports (<=1)."""
     modules = _repo_production_modules()
 
     poke_violations: list[str] = []

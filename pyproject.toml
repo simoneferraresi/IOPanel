@@ -110,7 +110,9 @@ default-groups = ["lab"]
 include = [
     # 100% of root production entrypoints
     "app.py",
+    "app_opengl_smoke.py",
     "app_settings.py",
+    "app_smoke.py",
     "application_icon_registry.py",
     "cameras_info.py",
     "config_model.py",
@@ -125,14 +127,12 @@ include = [
     "tools/check_environment.py",
     "tools/ci_pytest_partition.py",
     "tools/edfa_readonly_probe.py",
-    "tools/frozen_opengl_viewer.py",
     "tools/inventory_frozen.py",
     "tools/measure_frozen_startup.py",
     "tools/performance_baseline.py",
     "tools/qt_reliability_campaign.py",
     "tools/qt_stall_stress_child.py",
     "tools/qt_stall_stress_supervisor.py",
-    "tools/qt_test_lifecycle.py",
     "tools/smoke_frozen.py",
     "tools/smoke_frozen_opengl.py",
 ]

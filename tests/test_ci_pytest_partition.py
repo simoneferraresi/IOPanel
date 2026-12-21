@@ -46,6 +46,7 @@ def test_repository_modules_partition_across_five_disjoint_groups_exactly_once()
         "tests/test_laser_power.py",
         "tests/test_ct400_driver.py",
         "tests/test_camera_analysis.py",
+        "tests/test_packaging_contracts.py",
     ):
         assert pure_mod not in modules or pure_mod in groups["pure"]
     for qt_mod in ("tests/test_app_settings.py", "tests/test_windows_packaging.py"):
@@ -781,18 +782,19 @@ def test_pyright_covers_all_production_modules_and_uses_active_venv() -> None:
         "tools/check_environment.py",
         "tools/ci_pytest_partition.py",
         "tools/edfa_readonly_probe.py",
-        "tools/frozen_opengl_viewer.py",
         "tools/inventory_frozen.py",
         "tools/measure_frozen_startup.py",
         "tools/performance_baseline.py",
         "tools/qt_reliability_campaign.py",
         "tools/qt_stall_stress_child.py",
         "tools/qt_stall_stress_supervisor.py",
-        "tools/qt_test_lifecycle.py",
         "tools/smoke_frozen.py",
         "tools/smoke_frozen_opengl.py",
     }
     assert expected_tools.issubset(include)
+    assert {"app_smoke.py", "app_opengl_smoke.py"}.issubset(include)
+    assert "tools/frozen_opengl_viewer.py" not in include
+    assert "tools/qt_test_lifecycle.py" not in include
 
     bare_ignore_re = re.compile(r"#\s*pyright:\s*ignore(?!\[[^\]]+\])")
     bare_ignores = [
@@ -888,25 +890,29 @@ def test_all_markdown_relative_links_and_windows_user_path_privacy(tmp_path: Pat
     assert [tok for _rel, _ln, tok in syn_privacy] == [r"C:\Users\alice", "C:/Users/bob"]
 
 
-def _extract_top_level_literal_assignment(path: Path, name: str) -> object:
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+def _extract_top_level_assignment_node(tree: ast.Module, name: str, path: Path) -> ast.expr:
     for stmt in tree.body:
         if isinstance(stmt, ast.Assign):
             for target in stmt.targets:
                 if isinstance(target, ast.Name) and target.id == name:
-                    return ast.literal_eval(stmt.value)
+                    return stmt.value
         elif (
             isinstance(stmt, ast.AnnAssign)
             and isinstance(stmt.target, ast.Name)
             and stmt.target.id == name
             and stmt.value is not None
         ):
-            return ast.literal_eval(stmt.value)
-    raise AssertionError(f"Top-level literal assignment {name!r} not found in {path}")
+            return stmt.value
+    raise AssertionError(f"Top-level assignment {name!r} not found in {path}")
+
+
+def _extract_top_level_literal_assignment(path: Path, name: str) -> object:
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    return ast.literal_eval(_extract_top_level_assignment_node(tree, name, path))
 
 
 def test_dependency_manifest_and_pm5020_dll_sha256_single_source_parity() -> None:
-    """Verify pure-AST 1:1 parity across pyproject.toml, IOPanel.spec, check_environment.py, and pm5020.py."""
+    """Verify pure-AST parity across pyproject.toml, IOPanel.spec, environment_diagnostics, dll_diagnostics, pm5020."""
     repo = partitions.REPOSITORY_ROOT
     pyproject = tomllib.loads((repo / "pyproject.toml").read_text(encoding="utf-8"))
     dep_re = re.compile(r"^([A-Za-z0-9_.-]+)\s*(==|>=|<=|~=|!=|>|<)\s*([^\s;]+)$")
@@ -918,19 +924,41 @@ def test_dependency_manifest_and_pm5020_dll_sha256_single_source_parity() -> Non
         pyproject_specs.append((match.group(1), match.group(2), match.group(3)))
     assert len(pyproject_specs) == 9
 
-    spec_distributions = _extract_top_level_literal_assignment(
-        repo / "packaging" / "IOPanel.spec", "CORE_DISTRIBUTIONS"
+    spec_path = repo / "packaging" / "IOPanel.spec"
+    spec_tree = ast.parse(spec_path.read_text(encoding="utf-8"), filename=str(spec_path))
+    has_tomllib_import = any(
+        (isinstance(stmt, ast.Import) and any(alias.name == "tomllib" for alias in stmt.names))
+        or (isinstance(stmt, ast.ImportFrom) and stmt.module == "tomllib")
+        for stmt in spec_tree.body
     )
-    check_env_specs = _extract_top_level_literal_assignment(
-        repo / "tools" / "check_environment.py", "CORE_DEPENDENCY_SPECS"
+    assert has_tomllib_import, "packaging/IOPanel.spec must import tomllib to sync CORE_DISTRIBUTIONS"
+
+    core_dist_node = _extract_top_level_assignment_node(spec_tree, "CORE_DISTRIBUTIONS", spec_path)
+    assert not isinstance(core_dist_node, (ast.Tuple, ast.List)), (
+        "packaging/IOPanel.spec::CORE_DISTRIBUTIONS must not be hardcoded; derive it via _load_core_distributions()"
     )
-    assert isinstance(spec_distributions, tuple)
-    assert isinstance(check_env_specs, tuple)
-    assert tuple(name for name, _, _ in pyproject_specs) == spec_distributions, (
-        "packaging/IOPanel.spec::CORE_DISTRIBUTIONS drifted from pyproject.toml [project.dependencies]"
+    assert (
+        isinstance(core_dist_node, ast.Call)
+        and isinstance(core_dist_node.func, ast.Name)
+        and core_dist_node.func.id == "_load_core_distributions"
+    ), "packaging/IOPanel.spec::CORE_DISTRIBUTIONS must call _load_core_distributions(...)"
+    assert any(
+        isinstance(node, ast.Constant) and node.value == "pyproject.toml" for node in ast.walk(core_dist_node)
+    ), "packaging/IOPanel.spec::CORE_DISTRIBUTIONS must load dependencies from pyproject.toml"
+
+    hidden_node = _extract_top_level_assignment_node(spec_tree, "hiddenimports", spec_path)
+    hidden_strings = {
+        node.value for node in ast.walk(hidden_node) if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    }
+    assert "logic.environment_diagnostics" in hidden_strings
+    assert "tools.check_environment" not in hidden_strings
+
+    env_diag_specs = _extract_top_level_literal_assignment(
+        repo / "logic" / "environment_diagnostics.py", "CORE_DEPENDENCY_SPECS"
     )
-    assert tuple(pyproject_specs) == check_env_specs, (
-        "tools/check_environment.py::CORE_DEPENDENCY_SPECS drifted from pyproject.toml [project.dependencies]"
+    assert isinstance(env_diag_specs, tuple)
+    assert tuple(pyproject_specs) == env_diag_specs, (
+        "logic/environment_diagnostics.py::CORE_DEPENDENCY_SPECS drifted from pyproject.toml [project.dependencies]"
     )
 
     pm5020_verified = _extract_top_level_literal_assignment(
@@ -939,15 +967,15 @@ def test_dependency_manifest_and_pm5020_dll_sha256_single_source_parity() -> Non
     pm5020_broken = _extract_top_level_literal_assignment(
         repo / "hardware" / "pm5020.py", "_KNOWN_BROKEN_PM5020_DLL_X64_SHA256"
     )
-    check_verified = _extract_top_level_literal_assignment(
-        repo / "tools" / "check_environment.py", "VERIFIED_PM5020_DLL_X64_SHA256"
+    dll_diag_verified = _extract_top_level_literal_assignment(
+        repo / "logic" / "dll_diagnostics.py", "VERIFIED_PM5020_DLL_X64_SHA256"
     )
-    check_broken = _extract_top_level_literal_assignment(
-        repo / "tools" / "check_environment.py", "KNOWN_BROKEN_PM5020_DLL_X64_SHA256"
+    dll_diag_broken = _extract_top_level_literal_assignment(
+        repo / "logic" / "dll_diagnostics.py", "KNOWN_BROKEN_PM5020_DLL_X64_SHA256"
     )
     sha256_re = re.compile(r"^[0-9a-f]{64}$")
     assert isinstance(pm5020_verified, str) and sha256_re.fullmatch(pm5020_verified)
     assert isinstance(pm5020_broken, str) and sha256_re.fullmatch(pm5020_broken)
-    assert pm5020_verified == check_verified, "PM5020 verified DLL SHA-256 drifted from tools/check_environment.py"
-    assert pm5020_broken == check_broken, "PM5020 known-broken DLL SHA-256 drifted from tools/check_environment.py"
+    assert pm5020_verified == dll_diag_verified, "PM5020 verified DLL SHA-256 drifted from logic/dll_diagnostics.py"
+    assert pm5020_broken == dll_diag_broken, "PM5020 known-broken DLL SHA-256 drifted from logic/dll_diagnostics.py"
     assert pm5020_verified != pm5020_broken

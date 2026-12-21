@@ -617,6 +617,10 @@ class MainWindow(QMainWindow):
         """Whether window shutdown has finished."""
         return self.shutdown_coordinator.shutdown_complete
 
+    def is_lazy_init_complete(self) -> bool:
+        """Whether deferred startup initialization has started and all init tasks have finished."""
+        return self._lazy_init_started and not self._init_tasks
+
     def is_shutdown_in_progress(self) -> bool:
         """Whether any shutdown phase or pending-close deferral gate is active."""
         return self.shutdown_coordinator.is_shutdown_in_progress
@@ -3351,120 +3355,10 @@ class MainWindow(QMainWindow):
             "A successful CmdLaser return does not independently confirm physical safe-state.",
         )
 
-    @staticmethod
-    def _notice_search_roots() -> tuple[object, ...]:
-        from pathlib import Path
-
-        roots: list[Path] = []
-        if getattr(sys, "frozen", False):
-            roots.append(Path(sys.executable).resolve().parent)
-            meipass = getattr(sys, "_MEIPASS", None)
-            if meipass:
-                roots.append(Path(meipass))
-        roots.append(Path(__file__).resolve().parents[1])
-        deduped: list[Path] = []
-        for root in roots:
-            if root not in deduped:
-                deduped.append(root)
-        return tuple(deduped)
-
-    @classmethod
-    def _read_notice_text(
-        cls,
-        relative_candidates: tuple[str, ...],
-        *,
-        fallback: str,
-    ) -> str:
-        from pathlib import Path
-
-        for root_obj in cls._notice_search_roots():
-            root = Path(str(root_obj))
-            for relative in relative_candidates:
-                candidate = root / relative
-                try:
-                    if not candidate.is_file():
-                        continue
-                    text = candidate.read_text(encoding="utf-8", errors="replace").strip()
-                except OSError:
-                    continue
-                if text:
-                    return text
-        return fallback
-
     def _build_third_party_notices_dialog(self) -> QDialog:
-        from PySide6.QtWidgets import QDialogButtonBox, QPlainTextEdit, QTabWidget
+        from ui.notices_dialog import ThirdPartyNoticesDialog
 
-        from ui.typography import make_font
-
-        dialog = QDialog(self)
-        dialog.setObjectName("ThirdPartyNoticesDialog")
-        dialog.setWindowTitle("Third-Party Notices")
-        dialog.resize(760, 540)
-
-        layout = QVBoxLayout(dialog)
-        tabs = QTabWidget(dialog)
-        tabs.setObjectName("ThirdPartyNoticesTabs")
-
-        notices_fallback = (
-            "IOPanel uses open-source third-party components including PySide6 / Qt 6 (LGPL-3.0), "
-            "OpenCV (Apache-2.0), NumPy/SciPy/OpenBLAS/PySerial/PyOpenGL (BSD-3-Clause), "
-            "PyQtGraph/Pydantic/PyVISA (MIT), and Geist fonts (SIL OFL 1.1).\n"
-            "See THIRD_PARTY_NOTICES.md and licenses/LGPL-3.0.txt in the installation directory."
-        )
-        ofl_fallback = (
-            "Geist Sans and Geist Mono fonts are licensed under the SIL Open Font License 1.1 "
-            "(Copyright 2024 The Geist Project Authors, https://github.com/vercel/geist-font)."
-        )
-        lgpl_fallback = (
-            "PySide6 / shiboken6 / Qt 6 are licensed under the GNU Lesser General Public License "
-            "version 3.0 (LGPL-3.0), incorporating GNU GPL v3.0. Full text: "
-            "https://www.gnu.org/licenses/lgpl-3.0.txt"
-        )
-        mit_fallback = "IOPanel is distributed under the MIT License (Copyright (c) 2025-2026 Simone Ferraresi)."
-
-        entries = (
-            (
-                "Notices",
-                "thirdPartyNoticesText",
-                self._read_notice_text(("THIRD_PARTY_NOTICES.md",), fallback=notices_fallback),
-            ),
-            (
-                "Geist Font (OFL 1.1)",
-                "geistOflLicenseText",
-                self._read_notice_text(
-                    ("licenses/OFL.txt", "packaging/licenses/OFL.txt"),
-                    fallback=ofl_fallback,
-                ),
-            ),
-            (
-                "Qt / PySide6 (LGPL-3.0)",
-                "lgplLicenseText",
-                self._read_notice_text(
-                    ("licenses/LGPL-3.0.txt", "packaging/licenses/LGPL-3.0.txt"),
-                    fallback=lgpl_fallback,
-                ),
-            ),
-            (
-                "IOPanel (MIT)",
-                "iopanelLicenseText",
-                self._read_notice_text(("LICENSE",), fallback=mit_fallback),
-            ),
-        )
-
-        mono_font = make_font("mono", 9)
-        for tab_title, object_name, content in entries:
-            editor = QPlainTextEdit(tabs)
-            editor.setObjectName(object_name)
-            editor.setReadOnly(True)
-            editor.setFont(mono_font)
-            editor.setPlainText(content)
-            tabs.addTab(editor, tab_title)
-
-        layout.addWidget(tabs, 1)
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, dialog)
-        buttons.rejected.connect(dialog.reject)
-        layout.addWidget(buttons)
-        return dialog
+        return ThirdPartyNoticesDialog(self)
 
     @Slot()
     def _show_third_party_notices_dialog(self) -> None:
@@ -3477,20 +3371,11 @@ class MainWindow(QMainWindow):
         finally:
             dialog.deleteLater()
 
-    def _show_about_dialog(self):
+    def _show_about_dialog(self) -> None:
         """Displays the 'About' message box with application info."""
-        app_name = self.config.app_name
-        app_version = QApplication.applicationVersion()
-        QMessageBox.about(
-            self,
-            f"About {app_name}",
-            f"<b>{app_name}</b><br>"
-            f"Version: {app_version}<br><br>"
-            "IOPanel App.<br>"
-            "(c) 2025-2026 Simone Ferraresi / IOP Lab @ UniFe<br><br>"
-            "Uses Qt 6 / PySide6 (LGPL-3.0) and other open-source components.<br>"
-            "See <b>Help → Third-Party Notices…</b> for full license details.",
-        )
+        from ui.notices_dialog import show_about_dialog
+
+        show_about_dialog(self, app_name=self.config.app_name, app_version=QApplication.applicationVersion())
 
     def _init_cameras_lazy(self):
         """Initializes all enabled cameras asynchronously.

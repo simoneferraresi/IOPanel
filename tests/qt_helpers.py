@@ -30,8 +30,8 @@ from app_settings import AppSettings
 from hardware.ct400_types import Detector, Enable, LaserInput, LaserSource, PowerData, ScanWaitResult
 from hardware.dummy_ct400 import DummyCT400
 from hardware.interfaces import AbstractCT400
+from tests._qt_lifecycle import close_native_widget, native_window_roots, release_native_windows
 from tests.pure_helpers import FakeAlignmentPiezo, make_in_memory_config, make_sim_camera_config
-from tools.qt_test_lifecycle import close_native_widget, native_window_roots
 
 if TYPE_CHECKING:
     from config_model import AppConfig
@@ -57,13 +57,16 @@ __all__ = [
     "build_test_mainwindow",
     "cleanup_module_widget",
     "close_and_delete_widget",
+    "close_native_widget",
     "ensure_histogram_worker_stopped",
     "fake_left_click",
     "fake_physical_ct400",
     "make_in_memory_config",
     "make_settings",
     "make_sim_camera_config",
+    "native_window_roots",
     "qt_thread_stopped",
+    "release_native_windows",
     "reset_ct400_panel",
     "reset_mainwindow_for_reuse",
     "reset_plot_widget",

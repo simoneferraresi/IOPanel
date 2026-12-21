@@ -1569,9 +1569,7 @@ class CameraPanel(QFrame):
         prefix = "[SIMULATED]_" if is_simulated else ""
         default_filename = f"{prefix}{safe_name}_{timestamp}.png"
 
-        # --- NEW: Use the memory ---
         initial_path = self.last_save_dir / default_filename
-        # ---------------------------
 
         file_path, _ = QFileDialog.getSaveFileName(
             self,
@@ -1665,15 +1663,8 @@ class CameraPanel(QFrame):
                         timer.deleteLater()
                 break
 
-    # --- REFACTOR: All old slider/edit handler and helper methods are now removed ---
-    # _exposure_to_slider, _slider_to_exposure, _handle_gamma_slider,
-    # _handle_gamma_edit, _update_camera_gamma, _revert_gamma_ui, and their
-    # exposure equivalents have been deleted. Their logic is now encapsulated
-    # within the ParameterControl class.
-
     def _start_auto_op(self, op_type: str):
         """Starts an auto-operation in a worker thread."""
-        # --- FIX: Guard against calls before camera is set ---
         if (
             self._panel_closing
             or not self.camera
@@ -1730,7 +1721,6 @@ class CameraPanel(QFrame):
             return
         logger.info(f"Auto operation '{op_type}' succeeded. Result: {result_value}")
         if op_type == "auto_exposure":
-            # --- REFACTOR: Update ParameterControl directly ---
             self.exposure_control.setValue(result_value)
             self.exposure_status.setText("✓")
             self.exposure_status.setStyleSheet("color: green; font-weight: bold;")
@@ -1750,7 +1740,6 @@ class CameraPanel(QFrame):
             self.exposure_status.setText("✗")
             self.exposure_status.setStyleSheet("color: red; font-weight: bold;")
             QTimer.singleShot(3500, self, lambda: self.clear_status_indicators("exposure"))
-            # --- REFACTOR: Revert UI using ParameterControl ---
             camera = self.camera
             if camera is not None:
                 reverted_value = camera.exposure_us
@@ -1885,7 +1874,6 @@ class CameraPanel(QFrame):
         """Override for QFrame.showEvent."""
         super().showEvent(event)
         self._set_presentation_enabled(True)
-        # --- FIX: Check if camera exists before using it. Use panel title for logging. ---
         if self.camera:
             logger.debug(f"CameraPanel for {self.camera.camera_name} shown, starting watchdog.")
             self._arm_watchdog()
@@ -1897,7 +1885,6 @@ class CameraPanel(QFrame):
         """Override for QFrame.hideEvent."""
         super().hideEvent(event)
         self._set_presentation_enabled(False)
-        # --- FIX: Check if camera exists before using it. Use panel title for logging. ---
         if self.camera:
             logger.debug(f"CameraPanel for {self.camera.camera_name} hidden, stopping watchdog.")
             self.watchdog_timer.stop()
@@ -1913,6 +1900,18 @@ class CameraPanel(QFrame):
         else:
             self._latest_pixmap = None
             self._delayed_display_update()
+
+    def has_rendered_frame(self) -> bool:
+        """Return True when a non-null camera frame pixmap has been rendered."""
+        pixmap = self._latest_pixmap
+        return pixmap is not None and not pixmap.isNull()
+
+    def save_latest_frame(self, path: str | Path) -> bool:
+        """Save the latest rendered full-resolution frame pixmap to ``path``."""
+        pixmap = self._latest_pixmap
+        if pixmap is None or pixmap.isNull():
+            return False
+        return bool(pixmap.save(str(path)))
 
     @Slot(float)
     def update_fps(self, fps: float):
