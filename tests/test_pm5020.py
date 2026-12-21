@@ -789,3 +789,118 @@ def test_pm5020_types_and_backends_reject_python_and_numpy_bool_and_invalid_chan
     finally:
         phys_meter.close()
         sim_meter.close()
+
+
+def test_perf_a3_pm5020_trace_buffer_250k_capacity_memory_and_export_parity() -> None:
+    """PERF-A3 Part 1 (D1): 8h @ 8Hz zero drops, <= 6.5 MiB RAM, FIFO wrap > 250k, column vs tuple export parity."""
+    import io
+    from datetime import timedelta
+
+    import numpy as np
+
+    from logic.export_file_io import write_csv_chunks
+    from logic.io.atomic_io import StreamingSha256Writer
+    from logic.pm5020_trace_buffer import MAX_PM5020_TRACE_SAMPLES, PM5020TraceSampleBuffer
+    from logic.pm5020_trace_export import (
+        PM5020TraceRecording,
+        build_pm5020_trace_export_from_columns,
+        build_pm5020_trace_export_v1,
+    )
+
+    assert MAX_PM5020_TRACE_SAMPLES == 250_000
+    buf = PM5020TraceSampleBuffer()
+    assert buf.maxlen == 250_000 and buf.capacity == 0 and buf.nbytes == 0
+
+    t0 = datetime(2026, 12, 1, 8, 0, 0, tzinfo=UTC)
+    r_ch1 = PowerReading(PowerChannel.CH1, 1.25e-3, t0)
+    r_ch2 = PowerReading(PowerChannel.CH2, 3.5e-7, t0 + timedelta(milliseconds=62))
+    eight_hours_samples = 230_400
+    for idx in range(eight_hours_samples):
+        buf.append((r_ch1 if (idx & 1) == 0 else r_ch2, idx * 0.125))
+
+    max_budget_bytes = int(6.5 * 1024 * 1024)
+    assert len(buf) == eight_hours_samples
+    assert buf.dropped_count == 0
+    assert buf.capacity <= MAX_PM5020_TRACE_SAMPLES
+    assert buf.nbytes <= max_budget_bytes
+
+    snap = buf.snapshot_columns()
+    assert len(snap) == eight_hours_samples and snap.dropped_count == 0
+    assert snap.nbytes <= max_budget_bytes
+    assert all(not arr.flags.writeable for arr in (snap.elapsed_s, snap.acquired_at_us, snap.power_w, snap.channel_ids))
+
+    # Overflow above 250,000 samples wraps FIFO while keeping memory strictly bounded.
+    extra = 20_005
+    for idx in range(eight_hours_samples, eight_hours_samples + extra):
+        evicted = buf.append((r_ch1 if (idx & 1) == 0 else r_ch2, idx * 0.125))
+        assert evicted == (idx >= MAX_PM5020_TRACE_SAMPLES)
+    total_pushed = eight_hours_samples + extra
+    expected_dropped = total_pushed - MAX_PM5020_TRACE_SAMPLES
+    assert len(buf) == MAX_PM5020_TRACE_SAMPLES
+    assert buf.dropped_count == expected_dropped
+    assert buf.nbytes <= max_budget_bytes
+    wrapped = buf.snapshot_columns()
+    assert float(wrapped.elapsed_s[0]) == pytest.approx(expected_dropped * 0.125)
+    assert float(wrapped.elapsed_s[-1]) == pytest.approx((total_pushed - 1) * 0.125)
+
+    # Byte-exact CSV export parity between column buffer path and compatibility tuple recording path.
+    configs = (
+        (PowerChannel.CH1, ChannelConfig(wavelength_nm=1550.0, input_filter_enabled=True)),
+        (PowerChannel.CH2, ChannelConfig(wavelength_nm=775.0)),
+    )
+    small_buf = PM5020TraceSampleBuffer(maxlen=32)
+    samples = tuple(
+        (
+            PowerReading(
+                PowerChannel.CH1 if i % 2 == 0 else PowerChannel.CH2,
+                (i + 1) * 1e-4,
+                t0 + timedelta(milliseconds=125 * i),
+            ),
+            i * 0.125,
+        )
+        for i in range(12)
+    )
+    for item in samples:
+        small_buf.append(item)
+
+    rec = PM5020TraceRecording(
+        samples=samples,
+        channel_configs=configs,
+        started_at_utc=t0,
+        completed_at_utc=t0 + timedelta(seconds=2),
+        backend="simulation",
+        initial_poll_interval_ms=125,
+        final_poll_interval_ms=125,
+    )
+    p_tuple = build_pm5020_trace_export_v1(rec, comment="parity-a3")
+    p_cols = build_pm5020_trace_export_from_columns(
+        small_buf.snapshot_columns(),
+        channel_configs=configs,
+        started_at_utc=t0,
+        completed_at_utc=t0 + timedelta(seconds=2),
+        backend="simulation",
+        initial_poll_interval_ms=125,
+        final_poll_interval_ms=125,
+        comment="parity-a3",
+    )
+    buf_tuple, buf_cols = io.BytesIO(), io.BytesIO()
+    write_csv_chunks(StreamingSha256Writer(buf_tuple), p_tuple.csv_data, header=p_tuple.csv_header)
+    write_csv_chunks(StreamingSha256Writer(buf_cols), p_cols.csv_data, header=p_cols.csv_header)
+    assert buf_cols.getvalue() == buf_tuple.getvalue()
+    np.testing.assert_array_equal(p_cols.mat_data["sample_channel_id"], p_tuple.mat_data["sample_channel_id"])
+
+    # Invalid append inputs must fail before mutating ring invariants on both non-full and full buffers.
+    with pytest.raises(ValueError):
+        small_buf.append((r_ch1, "not-a-float"))  # type: ignore[arg-type]
+    assert len(small_buf) == 12 and small_buf.dropped_count == 0
+
+    full_buf = PM5020TraceSampleBuffer(maxlen=2)
+    full_buf.append((r_ch1, 0.0))
+    full_buf.append((r_ch2, 0.25))
+    with pytest.raises(ValueError):
+        full_buf.append((r_ch1, "bad-elapsed"))  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        full_buf.append((r_ch1, None))  # type: ignore[arg-type]
+    assert len(full_buf) == 2 and full_buf.dropped_count == 0
+    full_snap = full_buf.snapshot_columns()
+    assert full_snap.elapsed_s.tolist() == [0.0, 0.25]

@@ -12,6 +12,7 @@ This pure-Python module is the single source of truth for:
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
@@ -29,8 +30,6 @@ DEFAULT_SAFE_DISABLE_POWER_MW: float = 1.0
 
 POWER_DISPLAY_DECIMALS: int = 3
 WAVELENGTH_DISPLAY_DECIMALS: int = 3
-
-VALID_LASER_SOURCE_NAMES: frozenset[str] = frozenset(LaserSource.__members__)
 
 # 10^(3000/10) = 1e300 stays below IEEE 754 float max (~1.8e308) so overflow is
 # converted cleanly into ValueError before exponentiation.
@@ -113,6 +112,31 @@ def _step_up(candidate: float, decimals: int) -> float:
         if next_val > candidate:
             return next_val
     return math.nextafter(candidate, math.inf)
+
+
+def _adjust_formatted_decimal(
+    candidate: float,
+    decimals: int,
+    *,
+    direction: Literal["up", "down"],
+    is_done: Callable[[str], bool],
+    accept: Callable[[str], bool] | None = None,
+) -> tuple[float, str]:
+    """Step a candidate decimal up or down in bounded iterations until ``is_done`` holds."""
+    formatted = format_c_locale_decimal(candidate, decimals=decimals)
+    step = _step_up if direction == "up" else _step_down
+    for _ in range(_MAX_BOUND_ADJUST_STEPS):
+        if is_done(formatted):
+            break
+        next_candidate = step(candidate, decimals)
+        if (direction == "up" and next_candidate <= candidate) or (direction == "down" and next_candidate >= candidate):
+            break
+        next_formatted = format_c_locale_decimal(next_candidate, decimals=decimals)
+        if accept is not None and not accept(next_formatted):
+            break
+        candidate = next_candidate
+        formatted = next_formatted
+    return candidate, formatted
 
 
 def normalize_power_unit(unit: str) -> PowerUnit:
@@ -283,29 +307,20 @@ def format_power_for_unit(
     candidate = round(raw, decimals) if decimals <= _MAX_DECIMAL_STEP_PRECISION else raw
 
     # Enforce upper safety cap first (guaranteed bounded termination for any decimals).
-    formatted = format_c_locale_decimal(candidate, decimals=decimals)
-    for _ in range(_MAX_BOUND_ADJUST_STEPS):
-        if _value_in_mw(float(formatted), normalized) <= high_mw:
-            break
-        next_candidate = _step_down(candidate, decimals)
-        if next_candidate >= candidate:
-            break
-        candidate = next_candidate
-        formatted = format_c_locale_decimal(candidate, decimals=decimals)
-
+    candidate, formatted = _adjust_formatted_decimal(
+        candidate,
+        decimals,
+        direction="down",
+        is_done=lambda text: _value_in_mw(float(text), normalized) <= high_mw,
+    )
     # Nudge upward onto >= low_mw ONLY when doing so still respects <= high_mw.
-    for _ in range(_MAX_BOUND_ADJUST_STEPS):
-        if _value_in_mw(float(formatted), normalized) >= low_mw:
-            break
-        next_candidate = _step_up(candidate, decimals)
-        if next_candidate <= candidate:
-            break
-        next_formatted = format_c_locale_decimal(next_candidate, decimals=decimals)
-        if _value_in_mw(float(next_formatted), normalized) > high_mw:
-            break
-        candidate = next_candidate
-        formatted = next_formatted
-
+    _, formatted = _adjust_formatted_decimal(
+        candidate,
+        decimals,
+        direction="up",
+        is_done=lambda text: _value_in_mw(float(text), normalized) >= low_mw,
+        accept=lambda text: _value_in_mw(float(text), normalized) <= high_mw,
+    )
     return formatted
 
 
@@ -347,27 +362,20 @@ def convert_display_power_text(
     # Preserve out-of-range unacceptability by rounding strictly outward away from [low_mw, high_mw].
     target = mw if dst == "mW" else mw_to_dbm(mw)
     candidate = round(target, decimals) if decimals <= _MAX_DECIMAL_STEP_PRECISION else target
-    formatted = format_c_locale_decimal(candidate, decimals=decimals)
     if mw < low_mw:
-        for _ in range(_MAX_BOUND_ADJUST_STEPS):
-            parsed = float(formatted)
-            if (dst == "mW" and parsed < low_mw) or (dst == "dBm" and dbm_to_mw(parsed) < low_mw):
-                break
-            next_candidate = _step_down(candidate, decimals)
-            if next_candidate >= candidate:
-                break
-            candidate = next_candidate
-            formatted = format_c_locale_decimal(candidate, decimals=decimals)
+        _, formatted = _adjust_formatted_decimal(
+            candidate,
+            decimals,
+            direction="down",
+            is_done=lambda text: _value_in_mw(float(text), dst) < low_mw,
+        )
     else:
-        for _ in range(_MAX_BOUND_ADJUST_STEPS):
-            parsed = float(formatted)
-            if _value_in_mw(parsed, dst) > high_mw:
-                break
-            next_candidate = _step_up(candidate, decimals)
-            if next_candidate <= candidate:
-                break
-            candidate = next_candidate
-            formatted = format_c_locale_decimal(candidate, decimals=decimals)
+        _, formatted = _adjust_formatted_decimal(
+            candidate,
+            decimals,
+            direction="up",
+            is_done=lambda text: _value_in_mw(float(text), dst) > high_mw,
+        )
     return formatted
 
 
@@ -410,29 +418,19 @@ def format_wavelength_nm(
         raise ValueError(f"decimals must be >= 0 (got {decimals}).")
 
     candidate = round(wl, decimals) if decimals <= _MAX_DECIMAL_STEP_PRECISION else wl
-    formatted = format_c_locale_decimal(candidate, decimals=decimals)
-
-    for _ in range(_MAX_BOUND_ADJUST_STEPS):
-        if float(formatted) <= max_wavelength_nm:
-            break
-        next_candidate = _step_down(candidate, decimals)
-        if next_candidate >= candidate:
-            break
-        candidate = next_candidate
-        formatted = format_c_locale_decimal(candidate, decimals=decimals)
-
-    for _ in range(_MAX_BOUND_ADJUST_STEPS):
-        if float(formatted) >= min_wavelength_nm:
-            break
-        next_candidate = _step_up(candidate, decimals)
-        if next_candidate <= candidate:
-            break
-        next_formatted = format_c_locale_decimal(next_candidate, decimals=decimals)
-        if float(next_formatted) > max_wavelength_nm:
-            break
-        candidate = next_candidate
-        formatted = next_formatted
-
+    candidate, formatted = _adjust_formatted_decimal(
+        candidate,
+        decimals,
+        direction="down",
+        is_done=lambda text: float(text) <= max_wavelength_nm,
+    )
+    _, formatted = _adjust_formatted_decimal(
+        candidate,
+        decimals,
+        direction="up",
+        is_done=lambda text: float(text) >= min_wavelength_nm,
+        accept=lambda text: float(text) <= max_wavelength_nm,
+    )
     return formatted
 
 

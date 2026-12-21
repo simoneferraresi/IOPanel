@@ -10,7 +10,7 @@ import pytest
 from PySide6.QtCore import QTimer
 
 from hardware.ct400_types import Detector
-from logic import scan_export_worker
+from logic import export_file_io, scan_export_worker
 from logic.scan_export import build_scan_export_v2
 from logic.scan_export_worker import ScanExportWorker, _write_staged_format
 from logic.scan_import import ScanImportError, load_scan
@@ -330,7 +330,9 @@ def test_fig_completion_never_marks_schema_v2_data_saved(
         monkeypatch.setattr(plot_widgets.QMessageBox, m, lambda *a: reports.append((a[1], a[2])))
     monkeypatch.setattr(plot_widgets, "MATLAB_ENGINE_AVAILABLE", True)
     if fail_csv:
-        monkeypatch.setattr(plot_widgets.np, "savetxt", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("CSV failed")))
+        monkeypatch.setattr(
+            export_file_io, "write_csv_chunks", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("CSV failed"))
+        )
     if fail_mat:
         monkeypatch.setattr(sio, "savemat", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("MAT failed")))
     monkeypatch.setattr(

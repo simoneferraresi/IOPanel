@@ -24,6 +24,7 @@ from logic.ct400_calibration import (
 )
 
 SimulatedOutcome = Literal["success", "warning", "failed", "cancelled"]
+_VALID_OUTCOMES = ("success", "warning", "failed", "cancelled")
 
 
 class SimulationState(str, Enum):
@@ -38,6 +39,44 @@ class SimulationState(str, Enum):
     ABORTED = "aborted"
     FAILED = "failed"
     COMPLETED = "completed"
+
+
+def _is_nonnegative_finite(value: object) -> bool:
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value) and value >= 0
+
+
+def _validate_completion_timings(
+    run: CalibrationRun,
+    simulated_gui_duration_seconds: float | None,
+    stage_seconds: dict[str, float] | None,
+) -> tuple[float, dict[str, float]]:
+    duration = (
+        run.nominal_sweep_seconds + 0.25 if simulated_gui_duration_seconds is None else simulated_gui_duration_seconds
+    )
+    if not _is_nonnegative_finite(duration):
+        raise ValueError("Synthetic GUI duration must be finite and nonnegative")
+    stages = {} if stage_seconds is None else dict(stage_seconds)
+    if any(not isinstance(name, str) or not _is_nonnegative_finite(value) for name, value in stages.items()):
+        raise ValueError("Synthetic stage timings must be finite, nonnegative numbers")
+    return float(duration), stages
+
+
+def _resolve_completion_sample_count(
+    run: CalibrationRun,
+    outcome: SimulatedOutcome,
+    returned_sample_count: int | None,
+) -> int | None:
+    if returned_sample_count is not None:
+        if (
+            isinstance(returned_sample_count, bool)
+            or not isinstance(returned_sample_count, int)
+            or returned_sample_count < 0
+        ):
+            raise ValueError("Synthetic returned sample count must be a nonnegative integer")
+        return returned_sample_count
+    if outcome in ("success", "warning"):
+        return predicted_sample_count(run.start_wavelength_nm, run.end_wavelength_nm, run.resolution_pm)
+    return None
 
 
 class SimulatedCalibrationCoordinator:
@@ -113,6 +152,22 @@ class SimulatedCalibrationCoordinator:
         self.state = SimulationState.IN_RUN
         return run
 
+    def _apply_completion_transition(self, outcome: SimulatedOutcome, reason: str) -> None:
+        if self.state is SimulationState.FAILED:  # Persistence failure, fail closed.
+            return
+        if self.state is SimulationState.STOPPING or outcome == "cancelled":
+            self.state = SimulationState.STOPPED
+        elif self.state is SimulationState.ABORTING:
+            self.state = SimulationState.ABORTED
+        elif outcome == "failed":
+            self.state = SimulationState.FAILED
+            self.failure_reason = reason or "Synthetic run failed"
+        elif self._pause_after_run or outcome == "warning":
+            self._pause_after_run = False
+            self.state = SimulationState.PAUSED
+        else:
+            self._ready_for_next()
+
     def complete_run(
         self,
         run_id: str,
@@ -128,68 +183,19 @@ class SimulatedCalibrationCoordinator:
         run = self.active_run
         if run is None or run.run_id != run_id:
             raise ValueError("Stale or mismatched simulated run ID")
-        if outcome not in ("success", "warning", "failed", "cancelled"):
+        if outcome not in _VALID_OUTCOMES:
             raise ValueError("Unsupported simulated outcome")
-        duration = (
-            run.nominal_sweep_seconds + 0.25
-            if simulated_gui_duration_seconds is None
-            else simulated_gui_duration_seconds
-        )
-        if (
-            isinstance(duration, bool)
-            or not isinstance(duration, (int, float))
-            or not math.isfinite(duration)
-            or duration < 0
-        ):
-            raise ValueError("Synthetic GUI duration must be finite and nonnegative")
-        stages = {} if stage_seconds is None else dict(stage_seconds)
-        if any(
-            not isinstance(name, str)
-            or isinstance(value, bool)
-            or not isinstance(value, (int, float))
-            or not math.isfinite(value)
-            or value < 0
-            for name, value in stages.items()
-        ):
-            raise ValueError("Synthetic stage timings must be finite, nonnegative numbers")
-        if returned_sample_count is not None:
-            if (
-                isinstance(returned_sample_count, bool)
-                or not isinstance(returned_sample_count, int)
-                or returned_sample_count < 0
-            ):
-                raise ValueError("Synthetic returned sample count must be a nonnegative integer")
-            sample_count: int | None = returned_sample_count
-        elif outcome in ("success", "warning"):
-            sample_count = predicted_sample_count(
-                run.start_wavelength_nm,
-                run.end_wavelength_nm,
-                run.resolution_pm,
-            )
-        else:
-            sample_count = None
+        duration, stages = _validate_completion_timings(run, simulated_gui_duration_seconds, stage_seconds)
+        sample_count = _resolve_completion_sample_count(run, outcome, returned_sample_count)
         self._persist_run(
             run,
             outcome,
-            float(duration),
+            duration,
             stages,
             reason or self._abort_reason or "",
             returned_sample_count=sample_count,
         )
-        if self.state is SimulationState.FAILED:  # Persistence failure, fail closed.
-            return
-        if self.state is SimulationState.STOPPING or outcome == "cancelled":
-            self.state = SimulationState.STOPPED
-        elif self.state is SimulationState.ABORTING:
-            self.state = SimulationState.ABORTED
-        elif outcome == "failed":
-            self.state = SimulationState.FAILED
-            self.failure_reason = reason or "Synthetic run failed"
-        elif self._pause_after_run or outcome == "warning":
-            self._pause_after_run = False
-            self.state = SimulationState.PAUSED
-        else:
-            self._ready_for_next()
+        self._apply_completion_transition(outcome, reason)
 
     def skip_next_run(self, reason: str) -> None:
         """Journal a skipped fake run, e.g. an unwired detector case."""

@@ -617,3 +617,136 @@ def test_trace_export_zero_copy_mat_views_column_parity_dropped_samples_and_inva
             initial_poll_interval_ms=250,
             final_poll_interval_ms=250,
         )
+
+
+def _reference_display_indices(raw_channels: list[list[float]], point_limit: int, channel: int) -> np.ndarray:
+    """Exact O(N) specification oracle for PowerMonitorDisplayHistory.indices(channel)."""
+    count = len(raw_channels[0]) if raw_channels else 0
+    if count <= point_limit:
+        return np.arange(count, dtype=np.int64)
+    recent_points = min(256, max(0, point_limit - 5))
+    bucket_limit = max(1, (point_limit - recent_points) // 5)
+    bucket_width = 1
+    while (count + bucket_width - 1) // bucket_width > bucket_limit:
+        bucket_width *= 2
+    recent_start = max(0, count - recent_points)
+    retained: set[int] = set()
+    values = np.asarray(raw_channels[channel], dtype=np.float64)
+    for start in range(0, count, bucket_width):
+        stop = min(count, start + bucket_width)
+        segment = values[start:stop]
+        finite_mask = np.isfinite(segment)
+        finite_pos = np.flatnonzero(finite_mask)
+        candidates = [start, stop - 1]
+        if finite_pos.size:
+            finite_vals = segment[finite_pos]
+            candidates.append(start + int(finite_pos[int(np.argmin(finite_vals))]))
+            candidates.append(start + int(finite_pos[int(np.argmax(finite_vals))]))
+        nonfinite_pos = np.flatnonzero(~finite_mask)
+        if nonfinite_pos.size:
+            candidates.append(start + int(nonfinite_pos[0]))
+        for idx in candidates:
+            if idx < recent_start:
+                retained.add(idx)
+    retained.update(range(recent_start, count))
+    return np.fromiter(sorted(retained), dtype=np.int64, count=len(retained))
+
+
+def test_perf_a4_display_history_differential_fuzz_ob_work_cache_and_memory() -> None:
+    """PERF-A4: differential fuzzing vs O(N) oracle, O(B) pair-merge stats, read-only cache, and 115.2k RAM budget."""
+    import tracemalloc
+
+    rng = np.random.default_rng(20261221)
+    edge_pool = np.array([0.0, -0.0, 1.0, -1.0, 5.0, 5.0, -5.0, np.nan, np.inf, -np.inf], dtype=np.float64)
+
+    # Covers B=1 (limit=5, 10), odd B (B=3, 5, 7), even B (B=6, 10), ties, -0.0/+0.0, NaN/Inf, and 0..4 detectors.
+    for point_limit, n_det, n_samples in (
+        (5, 2, 40),
+        (10, 3, 60),
+        (271, 2, 520),  # B = 3 (odd)
+        (281, 4, 640),  # B = 5 (odd)
+        (286, 3, 640),  # B = 6 (even)
+        (291, 2, 680),  # B = 7 (odd)
+        (306, 2, 720),  # B = 10 (even)
+    ):
+        recent = min(256, max(0, point_limit - 5))
+        bucket_limit = max(1, (point_limit - recent) // 5)
+        history = PowerMonitorDisplayHistory(n_det, point_limit=point_limit)
+        raw_channels: list[list[float]] = [[] for _ in range(n_det)]
+        history.bind_raw_values(raw_channels)
+        prev_rebuilds = 0
+        check_steps = {1, bucket_limit, bucket_limit + 1, 2 * bucket_limit, 2 * bucket_limit + 1, n_samples}
+
+        for step in range(1, n_samples + 1):
+            row: list[float] = []
+            for ch in range(n_det):
+                if 20 <= step <= 45 and ch == 0:
+                    val = float("nan")
+                elif step % 7 == 0:
+                    val = float(edge_pool[int(rng.integers(0, edge_pool.size))])
+                else:
+                    val = float(np.round(rng.normal(0.0, 10.0), 1))
+                raw_channels[ch].append(val)
+                row.append(val)
+            history.append(tuple(row))
+            stats = history.rebuild_stats
+            if stats.rebuild_count > prev_rebuilds:
+                assert stats.rebuild_count == prev_rebuilds + 1
+                assert stats.last_rebuild_raw_reads == 0
+                assert stats.last_rebuild_bucket_ops <= 2 * bucket_limit
+                prev_rebuilds = stats.rebuild_count
+            if step in check_steps:
+                for ch in range(n_det):
+                    expected = _reference_display_indices(raw_channels, point_limit, ch)
+                    np.testing.assert_array_equal(history.indices(ch), expected)
+
+        # Cached read-only identity & invalidation across bind/rebuild_from_raw/clear.
+        first_view = history.indices(0)
+        assert not first_view.flags.writeable
+        assert history.indices(0) is first_view
+
+        history.rebuild_from_raw()
+        assert history.rebuild_stats.last_rebuild_raw_reads == n_samples * n_det
+        rebuilt_view = history.indices(0)
+        assert rebuilt_view is not first_view
+        np.testing.assert_array_equal(rebuilt_view, first_view)
+
+        history.bind_raw_values(raw_channels)
+        assert history.indices(0) is not rebuilt_view
+
+        history.clear()
+        assert history.rebuild_stats.rebuild_count == 0
+        assert history.indices(0).size == 0
+
+    # 115.2k x 4ch contiguous float64 memory budget <= 5.0 MiB (including elapsed + 4 raw channels + display history).
+    n_8h = 115_200
+    tracemalloc.start()
+    try:
+        elapsed = np.arange(n_8h, dtype=np.float64) * 0.25
+        raw_arrays = [np.sin(elapsed + ch).astype(np.float64) for ch in range(4)]
+        hist_8h = PowerMonitorDisplayHistory(4, point_limit=DEFAULT_DISPLAY_POINT_LIMIT)
+        hist_8h.bind_raw_values(raw_arrays)
+        hist_8h.rebuild_from_raw()
+        for ch in range(4):
+            idx = hist_8h.indices(ch)
+            assert len(idx) <= DEFAULT_DISPLAY_POINT_LIMIT and not idx.flags.writeable
+        current_bytes, _ = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert current_bytes <= 5 * 1024 * 1024
+
+    # Verify zero-copy Fortran-order read-only views in PowerMonitorExportPayload and D5 isolation on recording.
+    backing = np.array([0.0, 0.25, 0.5], dtype=np.float64)
+    ro_view = backing.view()
+    ro_view.setflags(write=False)
+    rec = make_pm_recording(
+        elapsed_s=ro_view, pout_data=[1.0, 2.0, 3.0], detector_data=[[4.0, 5.0, 6.0], [7.0, 8.0, 9.0]]
+    )
+    backing[0] = 99.0
+    np.testing.assert_array_equal(rec.elapsed_s, [0.0, 0.25, 0.5])
+
+    export_payload = build_power_monitor_export_v1(rec)
+    for key in ("elapsed_s", "pout_dBm", "power_det_1_dBm", "power_det_2_dBm", "power_det_3_dBm", "power_det_4_dBm"):
+        col = export_payload.mat_data[key]
+        assert isinstance(col, np.ndarray) and np.shares_memory(col, export_payload.csv_data)
+        assert col.flags.c_contiguous and not col.flags.writeable
