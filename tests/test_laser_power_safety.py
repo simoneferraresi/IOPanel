@@ -8,7 +8,6 @@ import pytest
 from PySide6.QtCore import QLocale
 from PySide6.QtGui import QValidator
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QMessageBox
 
 from config_model import AppConfig
 from hardware.alignment_worker import AlignmentSettings, AlignmentWorker, MappingSettings
@@ -16,7 +15,7 @@ from hardware.ct400_types import Enable, LaserInput
 from hardware.dummy_ct400 import DummyCT400
 from logic.laser_power import DEFAULT_MAX_LASER_POWER_MW, DEFAULT_MIN_LASER_POWER_MW, format_wavelength_nm
 from logic.scan_settings import ScanSettings
-from tests.qt_helpers import build_test_mainwindow, cleanup_module_widget, native_window_roots
+from tests.qt_helpers import build_test_mainwindow, module_widget_scope, stub_message_boxes
 from ui.alignment_panel import AlignmentPanel
 from ui.camera_widgets import ParameterControl, ParameterControlSpec
 from ui.control_panel import (
@@ -52,15 +51,12 @@ def _shutdown_histogram_panel(qtbot, panel: HistogramControlPanel) -> None:
 
 @pytest.fixture(scope="module")
 def shared_safety_panels(qapp):
-    prev = native_window_roots(qapp)
     cfg = AppConfig(instruments={"ct400_backend": "simulation"})
-    scan_panel = CT400ControlPanel(ScanSettings(), None, cfg)
-    align_panel = AlignmentPanel(None, None, None, config=cfg)
-    try:
+    with (
+        module_widget_scope(qapp, lambda: CT400ControlPanel(ScanSettings(), None, cfg)) as scan_panel,
+        module_widget_scope(qapp, lambda: AlignmentPanel(None, None, None, config=cfg)) as align_panel,
+    ):
         yield scan_panel, align_panel
-    finally:
-        cleanup_module_widget(scan_panel, qapp, prev)
-        cleanup_module_widget(align_panel, qapp, prev)
 
 
 def test_gui_unit_toggle_bounds_and_high_precision_config_defaults(qtbot, monkeypatch, tmp_path, shared_safety_panels):
@@ -113,15 +109,7 @@ def test_gui_unit_toggle_bounds_and_high_precision_config_defaults(qtbot, monkey
             _shutdown_histogram_panel(qtbot, hp)
 
         if idx == 0:
-            window = build_test_mainwindow(
-                qtbot,
-                monkeypatch,
-                config=cfg,
-                settings_path=tmp_path / "hp.ini",
-                stub_histogram=True,
-                stub_log_console=True,
-                stub_monitor_thread=True,
-            )
+            window = build_test_mainwindow(qtbot, monkeypatch, config=cfg, settings_path=tmp_path / "hp.ini")
             try:
                 assert (
                     window.histogram_control.wavelength_input.hasAcceptableInput()
@@ -139,13 +127,12 @@ def test_gui_unit_toggle_bounds_and_high_precision_config_defaults(qtbot, monkey
                 assert format_wavelength_nm(1550.1234) == "1550.123"
             finally:
                 window.close()
-                qtbot.waitUntil(lambda w=window: w._shutdown_complete, timeout=3000)
+                qtbot.waitUntil(window.is_shutdown_complete, timeout=3000)
 
 
 def test_panels_negative_dbm_unit_toggle_and_hazardous_input_rejection(qtbot, monkeypatch, shared_safety_panels):
-    dialogs: list[object] = []
-    monkeypatch.setattr(QMessageBox, "critical", lambda *a: dialogs.append(a) or QMessageBox.StandardButton.Ok)
-    monkeypatch.setattr(QMessageBox, "warning", lambda *a: dialogs.append(a) or QMessageBox.StandardButton.Ok)
+    boxes = stub_message_boxes(monkeypatch)
+    dialogs = boxes.calls
 
     cfg = AppConfig.from_ini_dict(
         {
@@ -378,15 +365,7 @@ def test_disable_paths_and_connection_worker_fail_closed(qtbot, monkeypatch, tmp
 
     # 3. ScanWorker, HistogramControlPanel, and MainWindow disable paths & non-double-conversion of dBm defaults.
     spy = _RecordingCT400()
-    window = build_test_mainwindow(
-        qtbot,
-        monkeypatch,
-        config=cfg,
-        settings_path=tmp_path / "dis.ini",
-        stub_histogram=True,
-        stub_log_console=True,
-        stub_monitor_thread=True,
-    )
+    window = build_test_mainwindow(qtbot, monkeypatch, config=cfg, settings_path=tmp_path / "dis.ini")
     try:
         assert (
             window.histogram_control.power_unit.currentText() == "dBm"
@@ -437,4 +416,4 @@ def test_disable_paths_and_connection_worker_fail_closed(qtbot, monkeypatch, tmp
         window.ct400_device = None
         window._ct400_cleanup_laser_input = None
         window.close()
-        qtbot.waitUntil(lambda: window._shutdown_complete, timeout=3000)
+        qtbot.waitUntil(window.is_shutdown_complete, timeout=3000)

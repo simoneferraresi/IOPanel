@@ -2,14 +2,10 @@
 
 from __future__ import annotations
 
-from typing import override
-
-import numpy as np
 import pytest
 
-from hardware.ct400_types import Detector, Enable, LaserInput, LaserSource, PowerData, ScanWaitResult
+from hardware.ct400_types import LaserInput
 from hardware.dummy_ct400 import DummyCT400
-from hardware.interfaces import AbstractCT400
 from logic.ct400_state_machine import (
     ConnectActionKind,
     CT400ConnectionSnapshot,
@@ -25,71 +21,7 @@ from logic.device_lease_registry import (
     DeviceResource,
     LeaseState,
 )
-
-
-class _PhysicalStubCT400(AbstractCT400):
-    """Minimal non-simulated CT400 stub for pure state-machine verification."""
-
-    @override
-    def is_connected(self) -> bool:
-        return True
-
-    @override
-    def set_laser(
-        self,
-        laser_input: LaserInput,
-        enable: Enable,
-        gpib_address: int,
-        laser_type: LaserSource,
-        min_wavelength: float,
-        max_wavelength: float,
-        speed: int,
-    ) -> None:
-        return None
-
-    @override
-    def cmd_laser(self, laser_input: LaserInput, enable: Enable, wavelength: float, power: float) -> None:
-        return None
-
-    @override
-    def set_sampling_res(self, resolution_pm: int) -> None:
-        return None
-
-    @override
-    def set_detector_array(self, det2: Enable, det3: Enable, det4: Enable, ext: Enable) -> None:
-        return None
-
-    @override
-    def set_external_synchronization(self, enable: Enable) -> None:
-        return None
-
-    @override
-    def set_scan(self, laser_power: float, min_wavelength: float, max_wavelength: float) -> None:
-        return None
-
-    @override
-    def start_scan(self) -> None:
-        return None
-
-    @override
-    def stop_scan(self) -> None:
-        return None
-
-    @override
-    def scan_wait_end(self) -> ScanWaitResult:
-        return ScanWaitResult(0, "")
-
-    @override
-    def get_data_points(self, dets_used: list[Detector]) -> tuple[np.ndarray, np.ndarray]:
-        return np.array([]), np.empty((len(dets_used), 0))
-
-    @override
-    def get_all_powers(self) -> PowerData:
-        return PowerData(pout=-20.0, detectors={Detector.DE_1: -30.0})
-
-    @override
-    def close(self) -> None:
-        return None
+from tests.pure_helpers import NonSubclassProtocolCT400 as _PhysicalStubCT400
 
 
 def _state_signature(fsm: CT400StateMachine) -> tuple[object, ...]:

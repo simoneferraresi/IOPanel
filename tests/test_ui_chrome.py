@@ -111,16 +111,7 @@ def test_view_menu_dialog_applies_only_after_accept_and_persists(qapp, qtbot, mo
     original_icon, path = qapp.windowIcon(), tmp_path / "appearance.ini"
     settings = make_settings(path)
     settings.set_application_icon("optical_burst")
-    w = build_test_mainwindow(
-        qtbot,
-        monkeypatch,
-        config=make_in_memory_config(),
-        settings=settings,
-        stub_histogram=True,
-        stub_log_console=True,
-        stub_monitor_thread=True,
-        show=False,
-    )
+    w = build_test_mainwindow(qtbot, monkeypatch, config=make_in_memory_config(), settings=settings)
     try:
         view_menu = next(a.menu() for a in w.menuBar().actions() if a.text().replace("&", "") == "View")
         assert isinstance(view_menu, QtWidgets.QMenu)
@@ -178,10 +169,10 @@ def test_view_menu_dialog_applies_only_after_accept_and_persists(qapp, qtbot, mo
         monkeypatch.setattr(QDialog, "exec", lambda dlg: (notice_execs.append(dlg.objectName()), 0)[1])
         w.third_party_notices_action.trigger()
         assert notice_execs == ["ThirdPartyNoticesDialog"]
-        w._shutdown_requested = True
+        w.shutdown_coordinator.shutdown_requested = True
         w.third_party_notices_action.trigger()
         assert notice_execs == ["ThirdPartyNoticesDialog"]
-        w._shutdown_requested = False
+        w.shutdown_coordinator.shutdown_requested = False
     finally:
         w.close()
         qapp.setWindowIcon(original_icon)
@@ -309,7 +300,7 @@ def test_tabs_splitter_and_pm5020_plot_surface_shrink_without_scroll_areas(qtbot
     assert splitter.sizes()[1] < 400 and controls.height() >= controls.minimumHeight()
     assert not host.findChildren(QScrollArea)
 
-    # HistogramWidget & PowerMonitorTraceWidget vertical-shrinking checks live in test_plot_widgets.py.
+    # HistogramWidget & PowerMonitorTraceWidget vertical-shrinking checks live in test_plot_histogram_widget.py.
     channel = PM5020ChannelControls(PowerChannel.CH1, default_wavelength_nm=1550.0, default_unit="mW")
     qtbot.addWidget(channel)
     assert not channel.findChildren(QScrollArea)

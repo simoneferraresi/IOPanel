@@ -110,7 +110,7 @@ _DEFAULT_MODULE_WEIGHT = 0.10
 ALLOWED_SUBPROCESS_TEST_FILES = frozenset(
     {
         "test_app_exception_handling.py",
-        "test_camera_analysis.py",
+        "test_camera_tools_cli.py",
         "test_ci_pytest_partition.py",
         "test_matlab_engine_manager.py",
         "test_plot_widget_lifetime.py",
@@ -120,8 +120,6 @@ ALLOWED_SUBPROCESS_TEST_FILES = frozenset(
 )
 # Only desktop-OpenGL offscreen fallback may skip; all other tests must run by default.
 ALLOWED_SKIP_TEST_FILES = frozenset({"test_lazy_alignment_viewer.py"})
-# Extend existing domain modules instead of creating new PR-numbered test files.
-ALLOWED_PR_NUMBERED_TEST_FILES = frozenset({"test_pr09_unsaved_and_leases.py"})
 _DISALLOWED_TOP_LEVEL_TEST_IMPORTS = frozenset({"scipy", "OpenGL", "pyqtgraph.opengl"})
 _PR_NUMBERED_TEST_RE = re.compile(r"^test_pr\d+_.*\.py$")
 _SUBPROCESS_SPAWN_ATTRS = frozenset({"run", "Popen", "call", "check_call", "check_output"})
@@ -133,27 +131,33 @@ _MODULE_RUNTIME_WEIGHTS: dict[str, float] = {
     "test_lazy_alignment_viewer.py": 1.87,
     "test_ci_pytest_partition.py": 1.85,
     "test_architecture_boundaries.py": 1.75,
-    "test_pm5020_monitor.py": 1.56,
     "test_plot_widget_lifetime.py": 1.48,
     "test_mainwindow_ct400_shg_lifecycle.py": 1.13,
     "test_mainwindow_navigation.py": 1.04,
     "test_scan_export_async.py": 1.02,
-    "test_plot_widgets.py": 1.01,
-    "test_mainwindow_shutdown_lifecycle.py": 1.01,
-    "test_camera_qt_lifecycle.py": 0.82,
+    "test_pm5020_worker_lifecycle.py": 0.98,
+    "test_pm5020_panel_ui.py": 0.95,
+    "test_mainwindow_shutdown_lifecycle.py": 0.82,
     "test_matlab_engine_manager.py": 0.82,
     "test_power_monitor_trace_widget.py": 0.80,
+    "test_camera_qt_lifecycle.py": 0.77,
     "test_scan_import.py": 0.70,
-    "test_camera_analysis.py": 0.60,
+    "test_camera_tools_cli.py": 0.59,
+    "test_plot_scan_traces.py": 0.58,
     "test_ct400_supervised_campaign.py": 0.55,
+    "test_plot_histogram_widget.py": 0.55,
     "test_piezo_replacement_ownership.py": 0.51,
+    "test_camera_analysis.py": 0.46,
+    "test_unsaved_prompts_and_leases.py": 0.46,
     "test_ct400_connection_state.py": 0.45,
     "test_mainwindow_concurrent_simulated_acquisition.py": 0.45,
     "test_mainwindow_physical_camera_failures.py": 0.44,
     "test_ct400_safe_state_parity.py": 0.43,
     "test_mainwindow_init_lifecycle.py": 0.43,
+    "test_shg_shutdown_lifecycle.py": 0.40,
+    "test_plot_3d_widget.py": 0.37,
+    "test_pm5020.py": 0.35,
     "test_shg_owner_integration_qt.py": 0.35,
-    "test_pr09_unsaved_and_leases.py": 0.34,
     "test_edfa_panel.py": 0.33,
     "test_plot_scan_output_power.py": 0.32,
     "test_alignment_worker.py": 0.29,
@@ -161,10 +165,12 @@ _MODULE_RUNTIME_WEIGHTS: dict[str, float] = {
     "test_ct400_calibration.py": 0.27,
     "test_ct400_driver.py": 0.27,
     "test_laser_power_safety.py": 0.25,
+    "test_plot_overlays.py": 0.25,
     "test_camera_panel_ui.py": 0.23,
     "test_ui_chrome.py": 0.21,
     "test_control_panel_scan.py": 0.19,
     "test_simulated_synchronized_acquisition.py": 0.17,
+    "test_camera_discovery_dialog.py": 0.16,
     "test_app_settings.py": 0.14,
 }
 
@@ -625,7 +631,7 @@ def check_test_hygiene(root: Path = REPOSITORY_ROOT) -> list[str]:
     for rel_path in modules:
         file_path = root / rel_path
         filename = file_path.name
-        if _PR_NUMBERED_TEST_RE.match(filename) and filename not in ALLOWED_PR_NUMBERED_TEST_FILES:
+        if _PR_NUMBERED_TEST_RE.match(filename):
             violations.append(
                 f"{rel_path}: PR-numbered test module name is disallowed; extend an existing domain test module instead"
             )

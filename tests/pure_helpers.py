@@ -4,23 +4,33 @@ Reusable catalog (import from ``tests.pure_helpers``; keep all imports lazy for 
 - Config & scan fixtures: ``make_in_memory_config``, ``make_sim_camera_config``, ``make_scan_acquisition_settings``,
   ``make_scan_measurement``, ``make_imported_scan``, ``write_scan_csv``, ``mat_bytes_from_dict``, ``save_scan_fixture``.
 - Power monitor fixtures: ``make_pm_acquisition_settings``, ``make_pm_recording``.
-- Hardware doubles: ``FakeFeature``, ``FakeDevice``, ``CountingFeature``, ``CountingDevice``,
-  ``FakeTLPMX``, ``FakeAlignmentPiezo``.
+- Hardware doubles: ``FakeFeature``, ``RecordingFeature``, ``FakeDevice``, ``CountingFeature``, ``CountingDevice``,
+  ``StreamingFakeCamera``, ``FakeTLPMX``, ``FakeAlignmentPiezo``, ``NonSubclassProtocolCT400``.
 - Deterministic sync: ``VirtualClock``, ``make_gate``, ``gated_patch``.
 """
 
 from __future__ import annotations
 
 import io
+import math
 import threading
 from collections.abc import Callable, Iterable, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, override
+from typing import TYPE_CHECKING, Any, Literal, Self, override
 
 import numpy as np
 
-from hardware.ct400_types import CT400ScanResultKind, Detector, LaserInput
+from hardware.ct400_types import (
+    CT400ScanResultKind,
+    Detector,
+    Enable,
+    LaserInput,
+    LaserSource,
+    PowerData,
+    ScanWaitResult,
+)
+from hardware.interfaces import AbstractCT400
 from logic.power_monitor_recording import (
     PowerMonitorAcquisitionSettings,
     PowerMonitorRecording,
@@ -372,6 +382,56 @@ class FakeFeature:
         return self.entries
 
 
+class RecordingFeature(FakeFeature):
+    """FakeFeature recording writes into an optional event log with optional dynamic range / on-set hooks."""
+
+    def __init__(
+        self,
+        name: str,
+        value: Any,
+        events: list[tuple[object, ...]] | None = None,
+        bounds: tuple[Any, Any] | None = None,
+        increment: Any = None,
+        writable: bool = True,
+        readable: bool = True,
+        unit: str | None = None,
+        entries: tuple[Any, ...] = (),
+        *,
+        fail_write: bool = False,
+        on_set: Callable[[str, Any, RecordingFeature], None] | None = None,
+        dynamic_range: Callable[[], tuple[Any, Any]] | None = None,
+    ) -> None:
+        super().__init__(
+            value,
+            bounds=bounds,
+            increment=increment,
+            writable=writable,
+            readable=readable,
+            unit=unit,
+            entries=entries,
+            fail_write=fail_write,
+        )
+        self.name = name
+        self.events: list[tuple[object, ...]] = events if events is not None else []
+        self.values: list[Any] = []
+        self._on_set = on_set
+        self._dynamic_range = dynamic_range
+
+    @override
+    def get_range(self) -> tuple[Any, Any]:
+        if self._dynamic_range is not None:
+            return self._dynamic_range()
+        return super().get_range()
+
+    @override
+    def set(self, value: Any) -> None:
+        self.events.append(("write", self.name, value))
+        if self._on_set is not None:
+            self._on_set(self.name, value, self)
+        super().set(value)
+        self.values.append(self.value)
+
+
 class FakeDevice:
     def __init__(self, features: dict[str, FakeFeature], *, device_id: str = "fake") -> None:
         self.features = features
@@ -453,6 +513,64 @@ class CountingDevice(FakeDevice):
     def get_feature_by_name(self, name: str) -> FakeFeature:
         self._counter[0] += 1
         return super().get_feature_by_name(name)
+
+
+class StreamingFakeCamera(FakeDevice):
+    """Configurable zero-Qt Vimba-like streaming device double for lifecycle and view-mode tests."""
+
+    def __init__(
+        self,
+        features: dict[str, FakeFeature] | None = None,
+        *,
+        device_id: str = "fake-camera",
+        events: list[tuple[object, ...]] | None = None,
+        enter_error: BaseException | None = None,
+        start_error: BaseException | None = None,
+        stop_error: BaseException | None = None,
+        exit_error: BaseException | None = None,
+        stop_event: threading.Event | None = None,
+    ) -> None:
+        super().__init__(features if features is not None else {}, device_id=device_id)
+        self.events = events
+        self.enter_error = enter_error
+        self.start_error = start_error
+        self.stop_error = stop_error
+        self.exit_error = exit_error
+        self.stop_event = stop_event
+        self.enter_calls = 0
+        self.exit_calls = 0
+        self.start_calls = 0
+        self.stop_calls = 0
+        self.stopped = False
+
+    def __enter__(self) -> Self:
+        self.enter_calls += 1
+        if self.enter_error is not None:
+            raise self.enter_error
+        return self
+
+    def __exit__(self, *_args: object) -> bool:
+        self.exit_calls += 1
+        if self.exit_error is not None:
+            raise self.exit_error
+        return False
+
+    def start_streaming(self, *_args: Any, **_kwargs: Any) -> None:
+        self.start_calls += 1
+        if self.events is not None:
+            self.events.append(("start",))
+        if self.start_error is not None:
+            raise self.start_error
+
+    def stop_streaming(self) -> None:
+        self.stop_calls += 1
+        self.stopped = True
+        if self.events is not None:
+            self.events.append(("stop",))
+        if self.stop_event is not None:
+            self.stop_event.set()
+        if self.stop_error is not None:
+            raise self.stop_error
 
 
 class FakeTLPMX:
@@ -564,6 +682,13 @@ class FakeAlignmentPiezo:
         min_voltage: float = -100.0,
         max_voltage: float = 100.0,
         initial_voltage: float = 0.0,
+        x: float | None = None,
+        y: float | None = None,
+        z: float | None = None,
+        volts_per_nm: float | None = None,
+        validate_finite: bool = False,
+        fail_disconnect: bool | BaseException = False,
+        on_disconnect: Callable[[], None] | None = None,
     ) -> None:
         self.port, self._connected = port, connected
         self._min_voltage, self._max_voltage, self._initial_voltage = (
@@ -571,19 +696,54 @@ class FakeAlignmentPiezo:
             float(max_voltage),
             float(initial_voltage),
         )
-        self._voltages: dict[Any, float] = dict.fromkeys(("x", "y", "z"), self._initial_voltage)
+        self._voltages: dict[Any, float] = {
+            "x": float(initial_voltage if x is None else x),
+            "y": float(initial_voltage if y is None else y),
+            "z": float(initial_voltage if z is None else z),
+        }
+        self.v = self._voltages
+        if volts_per_nm is not None:
+            self.VOLTS_PER_NM = float(volts_per_nm)
+        self.volts_per_nm = self.VOLTS_PER_NM
+        self._validate_finite = validate_finite
+        self._fail_disconnect = fail_disconnect
+        self._on_disconnect = on_disconnect
+        self.disconnect_calls = 0
+        self.writes: list[tuple[Any, float]] = []
+
+    @property
+    def connected(self) -> bool:
+        return self._connected
+
+    @connected.setter
+    def connected(self, value: bool) -> None:
+        self._connected = bool(value)
 
     def is_connected(self) -> bool:
         return self._connected
 
     def disconnect(self) -> None:
+        self.disconnect_calls += 1
+        if self._on_disconnect is not None:
+            self._on_disconnect()
+        if self._fail_disconnect:
+            raise (
+                self._fail_disconnect
+                if isinstance(self._fail_disconnect, BaseException)
+                else RuntimeError("fake piezo disconnect failed")
+            )
         self._connected = False
 
     def get_voltage(self, axis: Any) -> float:
         return self._voltages.get(axis, self._initial_voltage)
 
     def set_voltage(self, axis: Any, value: float) -> None:
-        self._voltages[axis] = max(self._min_voltage, min(self._max_voltage, float(value)))
+        numeric = float(value)
+        if self._validate_finite and not math.isfinite(numeric):
+            raise ValueError(f"Non-finite voltage {value!r}")
+        clamped = max(self._min_voltage, min(self._max_voltage, numeric))
+        self._voltages[axis] = clamped
+        self.writes.append((axis, clamped))
 
     def move_nm(self, axis: Any, distance: Any) -> None:
         self.set_voltage(axis, self.get_voltage(axis) + float(distance) * self.VOLTS_PER_NM)
@@ -593,6 +753,165 @@ class FakeAlignmentPiezo:
 
     def get_max_voltage(self, _axis: Any) -> float:
         return self._max_voltage
+
+
+class NonSubclassProtocolCT400(AbstractCT400):
+    """Strict zero-Qt AbstractCT400 test double (NOT a CT400 subclass and NOT DummyCT400)."""
+
+    def __init__(
+        self,
+        *,
+        fail_disable: bool = False,
+        fail_disable_on_call: int | None = None,
+        fail_disable_from_call: int | None = None,
+        disable_error: BaseException | Callable[[], BaseException] | None = None,
+        fail_on: dict[str, BaseException] | None = None,
+        scan_result: ScanWaitResult | None = None,
+        events: list[str] | None = None,
+        simulated: bool = False,
+        connected: bool = True,
+    ) -> None:
+        self.fail_disable = fail_disable
+        self.fail_disable_on_call = fail_disable_on_call
+        self.fail_disable_from_call = fail_disable_from_call
+        self._disable_error = disable_error
+        self.fail_on: dict[str, BaseException] = dict(fail_on or {})
+        self.scan_result = scan_result if scan_result is not None else ScanWaitResult(0, "")
+        self.events: list[str] = events if events is not None else []
+        self._simulated, self._connected = simulated, connected
+        self.disable_attempts = self.stop_scan_calls = self.close_calls = 0
+        self.cmd_laser_calls: list[tuple[LaserInput, Enable, float, float]] = []
+        self.set_detector_array_calls: list[tuple[Enable, Enable, Enable, Enable]] = []
+        self.set_laser_calls: list[dict[str, object]] = []
+
+    def _check_fail_on(self, method: str) -> None:
+        exc = self.fail_on.get(method)
+        if exc is not None:
+            raise exc
+
+    def _raise_disable_error(self, default_message: str) -> None:
+        if self._disable_error is not None:
+            raise self._disable_error() if callable(self._disable_error) else self._disable_error
+        from hardware.ct400 import CT400CommunicationError
+
+        raise CT400CommunicationError(default_message)
+
+    @property
+    @override
+    def is_simulated(self) -> bool:
+        return self._simulated
+
+    @property
+    def connected(self) -> bool:
+        return self._connected
+
+    @connected.setter
+    def connected(self, value: bool) -> None:
+        self._connected = bool(value)
+
+    @override
+    def is_connected(self) -> bool:
+        return self._connected
+
+    @override
+    def set_laser(
+        self,
+        laser_input: LaserInput,
+        enable: Enable,
+        gpib_address: int,
+        laser_type: LaserSource,
+        min_wavelength: float,
+        max_wavelength: float,
+        speed: int,
+    ) -> None:
+        self.events.append("set_laser")
+        self.set_laser_calls.append(
+            {
+                "laser_input": laser_input,
+                "enable": enable,
+                "gpib_address": gpib_address,
+                "laser_type": laser_type,
+                "min_wavelength": min_wavelength,
+                "max_wavelength": max_wavelength,
+                "speed": speed,
+            }
+        )
+        self._check_fail_on("set_laser")
+
+    @override
+    def cmd_laser(self, laser_input: LaserInput, enable: Enable, wavelength: float, power: float) -> None:
+        self.events.append(f"cmd_laser({enable.name})")
+        self.cmd_laser_calls.append((laser_input, enable, wavelength, power))
+        self._check_fail_on("cmd_laser")
+        if enable is Enable.DISABLE:
+            self.disable_attempts += 1
+            if self.fail_disable_on_call is not None:
+                if self.disable_attempts == self.fail_disable_on_call:
+                    self._raise_disable_error("simulated targeted CmdLaser(DISABLE) failure")
+            elif self.fail_disable_from_call is not None:
+                if self.disable_attempts >= self.fail_disable_from_call:
+                    self._raise_disable_error("simulated CmdLaser(DISABLE) failure")
+            elif self.fail_disable:
+                self._raise_disable_error("simulated CmdLaser(DISABLE) failure")
+
+    @override
+    def set_sampling_res(self, resolution_pm: int) -> None:
+        self.events.append("set_sampling_res")
+        self._check_fail_on("set_sampling_res")
+
+    @override
+    def set_detector_array(self, det2: Enable, det3: Enable, det4: Enable, ext: Enable) -> None:
+        self.events.append("set_detector_array")
+        self.set_detector_array_calls.append((det2, det3, det4, ext))
+        self._check_fail_on("set_detector_array")
+
+    @override
+    def set_external_synchronization(self, enable: Enable) -> None:
+        self.events.append(f"set_external_synchronization({enable.name})")
+        self._check_fail_on("set_external_synchronization")
+
+    @override
+    def set_scan(self, laser_power: float, min_wavelength: float, max_wavelength: float) -> None:
+        self.events.append("set_scan")
+        self._check_fail_on("set_scan")
+
+    @override
+    def start_scan(self) -> None:
+        self.events.append("start_scan")
+        self._check_fail_on("start_scan")
+
+    @override
+    def stop_scan(self) -> None:
+        self.events.append("stop_scan")
+        self.stop_scan_calls += 1
+        self._check_fail_on("stop_scan")
+
+    @override
+    def scan_wait_end(self) -> ScanWaitResult:
+        self.events.append("scan_wait_end")
+        self._check_fail_on("scan_wait_end")
+        return self.scan_result
+
+    @override
+    def get_data_points(self, dets_used: list[Detector]) -> tuple[Any, Any]:
+        self.events.append("get_data_points")
+        self._check_fail_on("get_data_points")
+        wl = np.array([1550.0, 1550.5, 1551.0])
+        return wl, np.full((len(dets_used), len(wl)), -25.0)
+
+    @override
+    def get_all_powers(self) -> PowerData:
+        self.events.append("get_all_powers")
+        self._check_fail_on("get_all_powers")
+        return PowerData(
+            -20.0, {Detector.DE_1: -30.0, Detector.DE_2: -40.0, Detector.DE_3: -50.0, Detector.DE_4: -60.0}
+        )
+
+    @override
+    def close(self) -> None:
+        self.events.append("close")
+        self.close_calls += 1
+        self._check_fail_on("close")
 
 
 class VirtualClock:

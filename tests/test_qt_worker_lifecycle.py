@@ -40,6 +40,7 @@ from logic.power_monitor_export_worker import PowerMonitorExportOutcome, PowerMo
 from logic.qt_worker_lifecycle import retire_worker_on_thread_finish
 from logic.scan_export_worker import ScanExportOutcome, ScanExportWorker
 from logic.task_runner import BaseWorker, TaskRunner, TaskWiring
+from tests.qt_helpers import stub_message_boxes
 from ui.assets import ui_icon
 from ui.primitives.forms import (
     DirectoryBrowseRow,
@@ -343,13 +344,10 @@ def test_shutdown_safety_alert_fires_unsuppressed_and_resolves_qmessagebox_dynam
     qtbot.addWidget(parent)
     parent.requested = True
 
-    warnings: list[tuple[object, str, str]] = []
-    criticals: list[tuple[object, str, str]] = []
-    monkeypatch.setattr(QMessageBox, "warning", staticmethod(lambda p, t, m: warnings.append((p, t, m))))
-    monkeypatch.setattr(QMessageBox, "critical", staticmethod(lambda p, t, m: criticals.append((p, t, m))))
+    boxes = stub_message_boxes(monkeypatch)
 
     assert show_modal_unless_shutting_down(parent, "warning", "Routine", "Suppressed") is False
-    assert warnings == []
+    assert boxes.warnings == []
 
     assert (
         show_shutdown_safety_alert(
@@ -361,7 +359,7 @@ def test_shutdown_safety_alert_fires_unsuppressed_and_resolves_qmessagebox_dynam
         )
         is True
     )
-    assert criticals == [(parent, "Laser Shutdown Warning", "Confirm CT400 laser output is OFF.")]
+    assert boxes.criticals == [(parent, "Laser Shutdown Warning", "Confirm CT400 laser output is OFF.")]
 
     deleted_parent = QWidget()
     deleted_parent.deleteLater()
@@ -369,7 +367,7 @@ def test_shutdown_safety_alert_fires_unsuppressed_and_resolves_qmessagebox_dynam
     assert not shiboken6.isValid(deleted_parent)
 
     assert show_shutdown_safety_alert(deleted_parent, "warning", "Deleted Parent", "Still fires") is True
-    assert warnings == [(None, "Deleted Parent", "Still fires")]
+    assert boxes.warnings == [(None, "Deleted Parent", "Still fires")]
 
 
 def test_confirm_guarded_action_enforces_post_exec_validity_and_shutdown_guards(qtbot, monkeypatch, tmp_path) -> None:
@@ -384,7 +382,7 @@ def test_confirm_guarded_action_enforces_post_exec_validity_and_shutdown_guards(
         checks += 1
         return True
 
-    monkeypatch.setattr(QMessageBox, "question", staticmethod(lambda *_a: QMessageBox.StandardButton.Yes))
+    stub_message_boxes(monkeypatch, question_result=QMessageBox.StandardButton.Yes)
     assert confirm_guarded_action(parent, "Confirm", "Proceed?", still_valid=_valid, context="ok") is True
     assert checks == 1
 
@@ -395,7 +393,7 @@ def test_confirm_guarded_action_enforces_post_exec_validity_and_shutdown_guards(
         parent.requested = True
         return QMessageBox.StandardButton.Yes
 
-    monkeypatch.setattr(QMessageBox, "question", staticmethod(_shutdown_during_modal))
+    stub_message_boxes(monkeypatch, question_result=_shutdown_during_modal)
     assert confirm_guarded_action(parent, "Confirm", "Proceed?", still_valid=_valid, context="shutdown_race") is False
     assert checks == 0
 
@@ -408,7 +406,7 @@ def test_confirm_guarded_action_enforces_post_exec_validity_and_shutdown_guards(
         _flush_deferred_deletes()
         return QMessageBox.StandardButton.Yes
 
-    monkeypatch.setattr(QMessageBox, "question", staticmethod(_delete_during_modal))
+    stub_message_boxes(monkeypatch, question_result=_delete_during_modal)
     assert (
         confirm_guarded_action(doomed_parent, "Confirm", "Proceed?", still_valid=_valid, context="delete_race") is False
     )
@@ -422,26 +420,21 @@ def test_confirm_guarded_action_enforces_post_exec_validity_and_shutdown_guards(
 
     existing_path = tmp_path / "existing.csv"
     existing_path.write_text("data\n", encoding="utf-8")
-    monkeypatch.setattr(QMessageBox, "question", staticmethod(lambda *_a: QMessageBox.StandardButton.Yes))
+    stub_message_boxes(monkeypatch, question_result=QMessageBox.StandardButton.Yes)
     assert confirm_overwrite_targets(parent, [existing_path]) == frozenset({existing_path})
 
-    monkeypatch.setattr(QMessageBox, "question", staticmethod(lambda *_a: QMessageBox.StandardButton.No))
+    boxes = stub_message_boxes(monkeypatch, question_result=QMessageBox.StandardButton.No)
     assert confirm_overwrite_targets(parent, [existing_path]) is None
 
-    infos: list[tuple[str, str]] = []
-    warns: list[tuple[str, str]] = []
-    monkeypatch.setattr(QMessageBox, "information", staticmethod(lambda _p, t, m: infos.append((t, m))))
-    monkeypatch.setattr(QMessageBox, "warning", staticmethod(lambda _p, t, m: warns.append((t, m))))
-
     assert show_export_outcome(parent, [existing_path], []) is True
-    assert len(infos) == 1 and infos[0][0] == "Export Complete"
+    assert len(boxes.informations) == 1 and boxes.informations[0][1] == "Export Complete"
     assert show_export_outcome(parent, [existing_path], ["disk full"]) is True
-    assert len(warns) == 1 and warns[0][0] == "Export Issues" and "disk full" in warns[0][1]
+    assert len(boxes.warnings) == 1 and boxes.warnings[0][1] == "Export Issues" and "disk full" in boxes.warnings[0][2]
     assert show_export_outcome(parent, [], []) is False
 
     parent.requested = True
     assert show_export_outcome(parent, [existing_path], ["ignored"]) is False
-    assert len(warns) == 1
+    assert len(boxes.warnings) == 1
 
 
 def _validate_state(validator: QValidator, text: str) -> QValidator.State:

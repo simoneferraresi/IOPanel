@@ -10,7 +10,7 @@ from hardware.ct400_types import Detector, LaserInput
 from logic.scan_import import load_scan
 from logic.scan_settings import ScanSettings
 from tests.pure_helpers import make_scan_measurement, save_scan_fixture
-from tests.qt_helpers import cleanup_module_widget, make_settings, native_window_roots, reset_plot_widget
+from tests.qt_helpers import make_settings, module_widget_scope, reset_plot_widget
 from ui.plot_widgets import PlotWidget
 
 _EQ = np.testing.assert_array_equal
@@ -44,13 +44,9 @@ def _cursor(widget: PlotWidget, wavelength: float, detector_db: float = -30.0) -
 
 @pytest.fixture(scope="module")
 def module_plot_widget(qapp, tmp_path_factory):
-    previous_roots = native_window_roots(qapp)
     ini = tmp_path_factory.mktemp("plot-scan-output-power") / "settings.ini"
-    widget = PlotWidget(ScanSettings(), settings=make_settings(ini))
-    try:
+    with module_widget_scope(qapp, lambda: PlotWidget(ScanSettings(), settings=make_settings(ini))) as widget:
         yield widget
-    finally:
-        cleanup_module_widget(widget, qapp, previous_roots)
 
 
 def _reset_shared(widget: PlotWidget) -> None:

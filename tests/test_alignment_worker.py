@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 import shiboken6
 from PySide6.QtCore import QCoreApplication, QEvent, QThread, QTimer, Signal
-from PySide6.QtWidgets import QMessageBox, QWidget
+from PySide6.QtWidgets import QWidget
 
 from hardware import alignment_worker as aw_mod
 from hardware.alignment_worker import (
@@ -34,38 +34,30 @@ from hardware.ct400_types import Detector, Enable, PowerData
 from hardware.dummy_ct400 import DummyCT400
 from hardware.piezo import PiezoController
 from tests.pure_helpers import FakeAlignmentPiezo, VirtualClock
-from tests.qt_helpers import cleanup_module_widget, native_window_roots
-from ui import alignment_panel as alignment_panel_module
+from tests.qt_helpers import module_widget_scope, stub_message_boxes
 from ui.alignment_panel import AlignmentPanel
 
 
-class _TrackingPiezo(FakeAlignmentPiezo):
-    """In-memory piezo double recording every voltage write with configurable scale."""
-
-    VOLTS_PER_NM = 0.0037
-
-    def __init__(
-        self,
-        port: str = "FAKE",
-        *,
-        x: float = 37.5,
-        y: float = 37.5,
-        z: float = 10.0,
-        min_v: float = 0.0,
-        max_v: float = 75.0,
-        volts_per_nm: float = 0.0037,
-    ) -> None:
-        super().__init__(port, min_voltage=min_v, max_voltage=max_v, initial_voltage=x)
-        self._voltages = {"x": x, "y": y, "z": z}
-        self.v = self._voltages
-        self.volts_per_nm = self.VOLTS_PER_NM = volts_per_nm
-        self.writes: list[tuple[str, float]] = []
-
-    def set_voltage(self, axis: str, value: float) -> None:
-        if not math.isfinite(value):
-            raise ValueError(f"Non-finite voltage {value!r}")
-        super().set_voltage(axis, value)
-        self.writes.append((axis, self._voltages[axis]))
+def _TrackingPiezo(
+    port: str = "FAKE",
+    *,
+    x: float = 37.5,
+    y: float = 37.5,
+    z: float = 10.0,
+    min_v: float = 0.0,
+    max_v: float = 75.0,
+    volts_per_nm: float = 0.0037,
+) -> FakeAlignmentPiezo:
+    return FakeAlignmentPiezo(
+        port,
+        min_voltage=min_v,
+        max_voltage=max_v,
+        x=x,
+        y=y,
+        z=z,
+        volts_per_nm=volts_per_nm,
+        validate_finite=True,
+    )
 
 
 class _ScriptedCT400(DummyCT400):
@@ -511,7 +503,8 @@ def _reset_shared_alignment_panel(panel: AlignmentPanel) -> None:
     panel.set_hardware_ready(False)
     panel._ct400_operation_state = "IDLE"
     panel._active_mode = None
-    panel._stop_requested = panel._shutdown_requested = panel._close_pending = panel._shutdown_complete_emitted = False
+    panel._stop_requested = False
+    panel.reset_shutdown_state()
     panel._last_mapping_progress_percent = -1
     panel._last_progress_log_time = 0.0
     panel._last_progress_log_message = ""
@@ -538,12 +531,8 @@ def _reset_shared_alignment_panel(panel: AlignmentPanel) -> None:
 
 @pytest.fixture(scope="module")
 def _module_alignment_panel(qapp):
-    prev_roots = native_window_roots(qapp)
-    panel = AlignmentPanel(None, None, None)
-    try:
+    with module_widget_scope(qapp, lambda: AlignmentPanel(None, None, None)) as panel:
         yield panel
-    finally:
-        cleanup_module_widget(panel, qapp, prev_roots)
 
 
 @pytest.fixture
@@ -581,30 +570,15 @@ def test_spiral_alignment_summary_true_positions_and_ui_guards(shared_alignment_
     assert init_pos["left_x"] == pytest.approx(20.0) and init_pos["left_z"] == pytest.approx(20.0)
     assert final_pos["left_x"] != pytest.approx(20.0) and final_pos["left_z"] != pytest.approx(20.0)
 
-    dialogs: list[tuple[str, str, str]] = []
-    monkeypatch.setattr(
-        alignment_panel_module.QMessageBox,
-        "information",
-        lambda _p, t, txt: dialogs.append(("info", t, txt)) or QMessageBox.StandardButton.Ok,
-    )
-    monkeypatch.setattr(
-        alignment_panel_module.QMessageBox,
-        "warning",
-        lambda _p, t, txt: dialogs.append(("warn", t, txt)) or QMessageBox.StandardButton.Ok,
-    )
-    monkeypatch.setattr(
-        alignment_panel_module.QMessageBox,
-        "critical",
-        lambda _p, t, txt: dialogs.append(("crit", t, txt)) or QMessageBox.StandardButton.Ok,
-    )
+    boxes = stub_message_boxes(monkeypatch)
 
     panel = shared_alignment_panel
     panel.butt_coupling_cb.setChecked(True)
     panel.on_alignment_finished(status, init_p, final_p, init_pos, final_pos)
-    assert dialogs == [("info", "Alignment Summary", dialogs[0][2])]
+    assert len(boxes.informations) == 1 and boxes.informations[0][1] == "Alignment Summary"
     assert (
-        f"Z={final_pos['left_z']:.2f}" in dialogs[0][2]
-        and f"Δ{final_pos['left_z'] - init_pos['left_z']:+.2f}" in dialogs[0][2]
+        f"Z={final_pos['left_z']:.2f}" in boxes.informations[0][2]
+        and f"Δ{final_pos['left_z'] - init_pos['left_z']:+.2f}" in boxes.informations[0][2]
     )
 
     # Power bar NaN/Inf/clamp & log/progress throttling.
@@ -641,7 +615,7 @@ def test_spiral_alignment_summary_true_positions_and_ui_guards(shared_alignment_
     map_emits, spiral_emits = [], []
     panel.start_mapping_requested.connect(map_emits.append)
     panel.start_spiral_alignment_requested.connect(spiral_emits.append)
-    dialogs.clear()
+    boxes.calls.clear()
     try:
         for x0, x1, y0, y1, xs, ys in (
             (2000, -2000, -1000, 1000, 100, 100),
@@ -662,7 +636,10 @@ def test_spiral_alignment_summary_true_positions_and_ui_guards(shared_alignment_
         panel.spiral_step_spin.setValue(0.1)
         panel.toggle_spiral_alignment()
         assert (
-            map_emits == [] and spiral_emits == [] and len(dialogs) == 4 and f"{MAX_SPIRAL_POINTS:,}" in dialogs[-1][2]
+            map_emits == []
+            and spiral_emits == []
+            and len(boxes.calls) == 4
+            and f"{MAX_SPIRAL_POINTS:,}" in boxes.calls[-1][3]
         )
         panel.on_mapping_finished(np.array([]), np.array([0.0, 0.5]), np.zeros((0, 2)))
         assert "no data" in panel.status_label.text().lower()

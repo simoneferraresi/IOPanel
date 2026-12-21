@@ -16,7 +16,8 @@ from hardware.dummy_ct400 import DummyCT400
 from hardware.dummy_pm5020 import DummyPM5020
 from hardware.edfa_types import EDFAState
 from hardware.pm5020_types import PM5020State
-from tests.qt_helpers import build_test_mainwindow, make_in_memory_config, make_settings
+from logic.shutdown_coordinator import PendingCloseFlag
+from tests.qt_helpers import build_test_mainwindow, make_in_memory_config, make_settings, stub_message_boxes
 from ui import main_window as main_window_module
 
 
@@ -27,9 +28,6 @@ def _make_window(qtbot, monkeypatch, tmp_path, *, name="nav.ini", config=None, s
         config=config or make_in_memory_config(),
         settings=settings,
         settings_path=None if settings is not None else tmp_path / name,
-        stub_histogram=True,
-        stub_log_console=True,
-        stub_monitor_thread=True,
     )
 
 
@@ -43,14 +41,9 @@ def test_fresh_window_navigation_menus_qss_defaults_error_cinema_and_deferred_ta
     assert [w.tab_widget.tabText(i) for i in range(w.tab_widget.count())] == tabs
     assert w.tab_widget.currentIndex() == 0 and w.tab_widget.widget(0) is w.second_tab
     assert all(w.tab_widget.widget(i).objectName() == f"DeferredTab{i}" for i in range(1, 6))
-    deferred = (
-        w._first_tab,
-        w._control_panel,
-        w._plot_widget,
-        w._alignment_tab,
-        w._pm5020_panel,
-        w._edfa_panel,
-        w._shg_tab,
+    deferred = tuple(
+        w.initialized_panel(key)
+        for key in ("first_tab", "control_panel", "plot_widget", "alignment", "pm5020", "edfa", "shg")
     )
     assert all(x is None for x in deferred)
 
@@ -144,26 +137,28 @@ def test_fresh_window_navigation_menus_qss_defaults_error_cinema_and_deferred_ta
     mgr = w.matlab_engine_manager
     assert mgr.parent() is w and w.findChildren(main_window_module.MatlabEngineManager) == [mgr]
     mgr.schedule_prewarm()
-    assert w._plot_widget is None and w._control_panel is None
+    assert w.initialized_panel("plot_widget") is None and w.initialized_panel("control_panel") is None
     w.tab_widget.setCurrentIndex(1)
-    assert w._plot_widget is w.plot_widget and w._control_panel is w.control_panel
+    assert (
+        w.initialized_panel("plot_widget") is w.plot_widget and w.initialized_panel("control_panel") is w.control_panel
+    )
     assert w.plot_widget.matlab_engine_manager is mgr and w.tab_widget.widget(1) is w.first_tab
     assert w.findChildren(main_window_module.MatlabEngineManager) == [mgr]
     scan = w.plot_widget
     w.tab_widget.setCurrentIndex(0)
     w.tab_widget.setCurrentIndex(1)
     assert w.plot_widget is scan and w.findChildren(main_window_module.MatlabEngineManager) == [mgr]
-    for index, attr in ((2, "_alignment_tab"), (3, "_pm5020_panel"), (4, "_edfa_panel"), (5, "_shg_tab")):
-        assert getattr(w, attr) is None
+    for index, key in ((2, "alignment"), (3, "pm5020"), (4, "edfa"), (5, "shg")):
+        assert w.initialized_panel(key) is None
         placeholder = w.tab_widget.widget(index)
         w.tab_widget.setCurrentIndex(index)
-        actual = getattr(w, attr)
+        actual = w.initialized_panel(key)
         assert actual is not None and actual is w.tab_widget.widget(index) and actual is not placeholder
-        if attr == "_pm5020_panel":
-            actual._configuration_timer.setInterval(0)
+        if key == "pm5020":
+            actual.configuration_timer.setInterval(0)
         w.tab_widget.setCurrentIndex(0)
         w.tab_widget.setCurrentIndex(index)
-        assert getattr(w, attr) is actual
+        assert w.initialized_panel(key) is actual
     assert not w.edfa_panel.task.worker_thread.isRunning()
     w.close()
 
@@ -176,9 +171,9 @@ def test_saved_legacy_tab_never_overrides_startup_and_late_scan_replays_state(qt
     w = _make_window(qtbot, monkeypatch, tmp_path, settings=settings)
     assert (
         w.tab_widget.currentIndex() == 0
-        and w._alignment_tab is None
-        and w._plot_widget is None
-        and w._control_panel is None
+        and w.initialized_panel("alignment") is None
+        and w.initialized_panel("plot_widget") is None
+        and w.initialized_panel("control_panel") is None
     )
     mgr = w.matlab_engine_manager
     mgr._set_state(main_window_module.MatlabEngineState.READY)
@@ -198,37 +193,42 @@ def test_saved_legacy_tab_never_overrides_startup_and_late_scan_replays_state(qt
 
 def test_shg_lazily_brings_up_only_pm5020_and_late_views_replay_sync_reservation(qtbot, monkeypatch, tmp_path):
     w = _make_window(qtbot, monkeypatch, tmp_path, name="shg-dependency.ini")
-    assert w._pm5020_panel is None and w._shg_tab is None
+    assert w.initialized_pm5020_panel() is None and w.initialized_panel("shg") is None
     w.tab_widget.setCurrentIndex(5)
-    assert w._shg_tab is w.tab_widget.widget(5) and w._pm5020_panel is w.tab_widget.widget(3)
-    w._pm5020_panel._configuration_timer.setInterval(0)
-    assert w._control_panel is None and w._alignment_tab is None and w._edfa_panel is None
-    assert not w._pm5020_panel.task.worker_thread.isRunning()
+    shg, pm = w.initialized_panel("shg"), w.initialized_pm5020_panel()
+    assert shg is w.tab_widget.widget(5) and pm is w.tab_widget.widget(3)
+    pm.configuration_timer.setInterval(0)
+    assert (
+        w.initialized_panel("control_panel") is None
+        and w.initialized_panel("alignment") is None
+        and w.initialized_panel("edfa") is None
+    )
+    assert not pm.task.worker_thread.isRunning()
 
     protocol = w.synchronized_owner_leases
     req = protocol.reserve(ct400_generation=1, pm5020_generation=1)
-    w._shg_tab._request = req
+    shg._request = req
     try:
         w.tab_widget.setCurrentIndex(1)
         assert w.control_panel.ct400_operation_state == "SYNCHRONIZED"
         w.tab_widget.setCurrentIndex(2)
-        assert w.alignment_tab._ct400_operation_state == "SYNCHRONIZED"
+        assert w.alignment_tab.ct400_operation_state == "SYNCHRONIZED"
     finally:
         protocol.acknowledge_ct400_complete(req, generation=req.ct400_generation)
         protocol.acknowledge_pm_complete(req, generation=req.pm5020_generation)
         protocol.release_after_cleanup(req)
-        w._shg_tab._request = None
+        shg._request = None
         w.close()
 
 
 def test_deferred_panel_import_failure_can_retry(qtbot, monkeypatch, tmp_path):
     w = _make_window(qtbot, monkeypatch, tmp_path, name="retry.ini")
     orig_import = builtins.__import__
-    for index, module_name, attribute in (
-        (2, "ui.alignment_panel", "_alignment_tab"),
-        (3, "ui.pm5020_panel", "_pm5020_panel"),
-        (4, "ui.edfa_panel", "_edfa_panel"),
-        (5, "ui.shg_synchronized_panel", "_shg_tab"),
+    for index, module_name, key in (
+        (2, "ui.alignment_panel", "alignment"),
+        (3, "ui.pm5020_panel", "pm5020"),
+        (4, "ui.edfa_panel", "edfa"),
+        (5, "ui.shg_synchronized_panel", "shg"),
     ):
         placeholder = w.tab_widget.widget(index)
 
@@ -242,24 +242,31 @@ def test_deferred_panel_import_failure_can_retry(qtbot, monkeypatch, tmp_path):
             with pytest.raises(ImportError, match="injected deferred import failure"):
                 w._ensure_lazy_tab(index)
         assert (
-            w.tab_widget.widget(index) is placeholder and getattr(w, attribute) is None and not w._constructing_lazy_tab
+            w.tab_widget.widget(index) is placeholder
+            and w.initialized_panel(key) is None
+            and not w._constructing_lazy_tab
         )
         w._ensure_lazy_tab(index)
-        panel = getattr(w, attribute)
+        panel = w.initialized_panel(key)
         assert panel is not None and panel is w.tab_widget.widget(index)
-        if w._pm5020_panel is not None:
-            w._pm5020_panel._configuration_timer.setInterval(0)
+        pm = w.initialized_pm5020_panel()
+        if pm is not None:
+            pm.configuration_timer.setInterval(0)
         w._ensure_lazy_tab(index)
-        assert getattr(w, attribute) is panel
+        assert w.initialized_panel(key) is panel
     w.close()
 
 
 def test_shutdown_does_not_import_or_construct_unvisited_tabs(qtbot, monkeypatch, tmp_path):
     w = _make_window(qtbot, monkeypatch, tmp_path, name="closed.ini")
     w.matlab_engine_manager.schedule_prewarm()
-    assert w._plot_widget is None
+    assert w.initialized_panel("plot_widget") is None
     w.close()
-    assert w._shutdown_requested and w._plot_widget is None and w._control_panel is None
+    assert (
+        w.is_shutdown_requested()
+        and w.initialized_panel("plot_widget") is None
+        and w.initialized_panel("control_panel") is None
+    )
 
     orig_import = builtins.__import__
     blocked = {"ui.alignment_panel", "ui.pm5020_panel", "ui.edfa_panel", "ui.shg_synchronized_panel"}
@@ -273,16 +280,8 @@ def test_shutdown_does_not_import_or_construct_unvisited_tabs(qtbot, monkeypatch
     for index in range(1, 6):
         w._ensure_lazy_tab(index)
     assert all(
-        getattr(w, a) is None
-        for a in (
-            "_first_tab",
-            "_plot_widget",
-            "_control_panel",
-            "_alignment_tab",
-            "_pm5020_panel",
-            "_edfa_panel",
-            "_shg_tab",
-        )
+        w.initialized_panel(k) is None
+        for k in ("first_tab", "plot_widget", "control_panel", "alignment", "pm5020", "edfa", "shg")
     )
 
 
@@ -335,14 +334,20 @@ def test_failed_scan_construction_retires_partial_widget_graph(qtbot, monkeypatc
                 timeout=1500,
             )
             assert not shiboken6.isValid(partial_container)
-            assert w._control_panel is w._plot_widget is w._first_tab is None
+            assert (
+                w.initialized_panel("control_panel")
+                is w.initialized_panel("plot_widget")
+                is w.initialized_panel("first_tab")
+                is None
+            )
             assert 1 in w._lazy_tab_placeholders and w.tab_widget.widget(1) is placeholder
             assert w.findChildren(main_window_module.MatlabEngineManager) == [manager]
             assert not manager.shutdown_finished and all(i.owner is None for i in w.device_lease_registry.snapshot())
 
         w._ensure_lazy_tab(1)
-        assert w._control_panel is created_controls[-1] and w._plot_widget is not None
-        assert w._first_tab is w.tab_widget.widget(1) and w._plot_widget.matlab_engine_manager is manager
+        plot = w.initialized_panel("plot_widget")
+        assert w.initialized_panel("control_panel") is created_controls[-1] and plot is not None
+        assert w.initialized_panel("first_tab") is w.tab_widget.widget(1) and plot.matlab_engine_manager is manager
         assert w.findChildren(main_window_module.MatlabEngineManager) == [manager]
     finally:
         for obj in (*created_controls, *created_plots):
@@ -354,7 +359,7 @@ def test_failed_scan_construction_retires_partial_widget_graph(qtbot, monkeypatc
 def test_pm5020_and_edfa_menu_lifecycles_failure_recovery_and_deferred_close(qtbot, monkeypatch, tmp_path):
     w = _make_window(qtbot, monkeypatch, tmp_path, name="pm-edfa-lifecycle.ini")
     panel, action, indicator = w.pm5020_panel, w.pm5020_connect_action, w.pm5020_status_label
-    panel._configuration_timer.setInterval(0)
+    panel.configuration_timer.setInterval(0)
     connect_icon, disconnect_icon = _icon_img("icons:connect.svg"), _icon_img("icons:disconnect.svg")
     assert not connect_icon.isNull() and not disconnect_icon.isNull() and connect_icon != disconnect_icon
 
@@ -384,15 +389,17 @@ def test_pm5020_and_edfa_menu_lifecycles_failure_recovery_and_deferred_close(qtb
     w._handle_pm5020_connect_action_triggered()
     assert len(instances) == 1
     release.set()
-    qtbot.waitUntil(lambda: panel._backend_state is PM5020State.IDLE and panel._configuration_applied, timeout=2000)
+    qtbot.waitUntil(
+        lambda: panel.session.backend_state is PM5020State.IDLE and panel.session.configuration_applied, timeout=2000
+    )
     assert action.text() == "Disconnect PM5020" and action.isChecked() and indicator.text() == "PM5020: SIMULATED"
     assert action.icon().pixmap(18, 18).toImage() == disconnect_icon
     backend = panel.worker._backend
-    panel._start()
-    qtbot.waitUntil(lambda: panel._monitor_session, timeout=2000)
+    panel.start_button.click()
+    qtbot.waitUntil(lambda: panel.session.monitor_session, timeout=2000)
     action.trigger()
     assert action.text() == "Disconnecting PM5020…" and not action.isEnabled()
-    qtbot.waitUntil(lambda: panel._backend_state is PM5020State.DISCONNECTED, timeout=2000)
+    qtbot.waitUntil(lambda: panel.session.backend_state is PM5020State.DISCONNECTED, timeout=2000)
     assert action.text() == "Connect PM5020" and not action.isChecked() and panel.worker._backend is backend
     assert action.icon().pixmap(18, 18).toImage() == connect_icon and "Sim (Off)" in indicator.text()
 
@@ -404,18 +411,24 @@ def test_pm5020_and_edfa_menu_lifecycles_failure_recovery_and_deferred_close(qtb
     panel.worker._simulator_factory = FailedMeter
     action.trigger()
     qtbot.waitUntil(lambda: "connection failed" in panel.error_label.text().lower(), timeout=2000)
-    assert panel._backend_state is PM5020State.DISCONNECTED and action.text() == "Connect PM5020" and action.isEnabled()
+    assert (
+        panel.session.backend_state is PM5020State.DISCONNECTED
+        and action.text() == "Connect PM5020"
+        and action.isEnabled()
+    )
 
     panel.worker._backend = None
     panel.worker._simulator_factory = lambda: DummyPM5020(fail_operations={"read_power"})
     action.trigger()
-    qtbot.waitUntil(lambda: panel._backend_state is PM5020State.IDLE and panel._configuration_applied, timeout=2000)
+    qtbot.waitUntil(
+        lambda: panel.session.backend_state is PM5020State.IDLE and panel.session.configuration_applied, timeout=2000
+    )
     err_backend = panel.worker._backend
-    panel._start()
-    qtbot.waitUntil(lambda: panel._backend_state is PM5020State.ERROR, timeout=2000)
+    panel.start_button.click()
+    qtbot.waitUntil(lambda: panel.session.backend_state is PM5020State.ERROR, timeout=2000)
     assert action.text() == "Disconnect PM5020 (Recovery)" and action.isChecked() and action.isEnabled()
     action.trigger()
-    qtbot.waitUntil(lambda: panel._backend_state is PM5020State.DISCONNECTED, timeout=2000)
+    qtbot.waitUntil(lambda: panel.session.backend_state is PM5020State.DISCONNECTED, timeout=2000)
     assert action.text() == "Connect PM5020" and panel.worker._backend is err_backend
 
     # 2) EDFA menu lifecycle & status bar ownership on the same window.
@@ -430,7 +443,7 @@ def test_pm5020_and_edfa_menu_lifecycles_failure_recovery_and_deferred_close(qtb
     )
     e_action.trigger()
     assert e_action.text() == "Connecting EDFA…" and not e_action.isEnabled()
-    qtbot.waitUntil(lambda: e_panel._backend_state is EDFAState.IDLE, timeout=3000)
+    qtbot.waitUntil(lambda: e_panel.backend_state is EDFAState.IDLE, timeout=3000)
     assert e_action.text() == "Disconnect EDFA" and obs.text() == "EDFA [SIM]: Connected — awaiting telemetry"
     assert "SIM" in obs.text() and "SIMULATED" in obs.toolTip() and e_action.isChecked() and e_action.isEnabled()
     assert e_action.icon().pixmap(18, 18).toImage() == disconnect_icon
@@ -440,7 +453,7 @@ def test_pm5020_and_edfa_menu_lifecycles_failure_recovery_and_deferred_close(qtb
     assert obs.text().startswith("EDFA [SIM]:")
     e_action.trigger()
     assert e_action.text() == "Disconnecting EDFA…"
-    qtbot.waitUntil(lambda: e_panel._backend_state is EDFAState.DISCONNECTED, timeout=3000)
+    qtbot.waitUntil(lambda: e_panel.backend_state is EDFAState.DISCONNECTED, timeout=3000)
     assert e_action.text() == "Connect EDFA" and not e_action.isChecked() and obs.text() == "EDFA [SIM]: Disconnected"
 
     # 3) Retire EDFA worker, reconnect PM5020, and verify deferred close waits for PM5020 shutdown.
@@ -449,9 +462,12 @@ def test_pm5020_and_edfa_menu_lifecycles_failure_recovery_and_deferred_close(qtb
     panel.worker._backend = None
     panel.worker._simulator_factory = DummyPM5020
     action.trigger()
-    qtbot.waitUntil(lambda: panel._backend_state is PM5020State.IDLE, timeout=2000)
-    assert not w.close() and w._pending_pm5020_close
-    qtbot.waitUntil(lambda: panel.shutdown_finished and not w._pending_pm5020_close, timeout=2000)
+    qtbot.waitUntil(lambda: panel.session.backend_state is PM5020State.IDLE, timeout=2000)
+    assert not w.close() and w.shutdown_coordinator.is_pending(PendingCloseFlag.PM5020)
+    qtbot.waitUntil(
+        lambda: panel.shutdown_finished and not w.shutdown_coordinator.is_pending(PendingCloseFlag.PM5020),
+        timeout=2000,
+    )
 
 
 def test_physical_pm5020_and_edfa_never_autoconnect_or_fallback_to_simulation(qtbot, monkeypatch, tmp_path):
@@ -465,15 +481,15 @@ def test_physical_pm5020_and_edfa_never_autoconnect_or_fallback_to_simulation(qt
     )
     w = _make_window(qtbot, monkeypatch, tmp_path, name="pm-edfa-physical.ini", config=config)
     pm = w.pm5020_panel
-    pm._configuration_timer.setInterval(0)
-    assert not pm.task.worker_thread.isRunning() and pm._backend_state is PM5020State.DISCONNECTED
+    pm.configuration_timer.setInterval(0)
+    assert not pm.task.worker_thread.isRunning() and pm.session.backend_state is PM5020State.DISCONNECTED
     assert pm.mode_label.text() == "Physical PM5020" and w.pm5020_connect_action.text() == "Connect PM5020"
     w.pm5020_connect_action.trigger()
     qtbot.waitUntil(lambda: "pm5020_wrapper_path" in pm.error_label.text(), timeout=2000)
-    assert pm._backend_state is PM5020State.DISCONNECTED and not isinstance(pm.worker._backend, DummyPM5020)
+    assert pm.session.backend_state is PM5020State.DISCONNECTED and not isinstance(pm.worker._backend, DummyPM5020)
     assert w.pm5020_connect_action.text() == "Connect PM5020"
 
-    monkeypatch.setattr(QMessageBox, "question", lambda *_a, **_kw: QMessageBox.StandardButton.No)
+    stub_message_boxes(monkeypatch, question_result=QMessageBox.StandardButton.No)
     w.edfa_connect_action.trigger()
     assert (
         w.edfa_connect_action.isEnabled()

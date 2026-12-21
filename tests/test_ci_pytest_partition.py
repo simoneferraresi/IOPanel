@@ -47,6 +47,7 @@ def test_repository_modules_partition_across_five_disjoint_groups_exactly_once()
         "tests/test_laser_power.py",
         "tests/test_ct400_driver.py",
         "tests/test_camera_analysis.py",
+        "tests/test_camera_tools_cli.py",
         "tests/test_packaging_contracts.py",
     ):
         assert pure_mod not in modules or pure_mod in groups["pure"]
@@ -55,7 +56,9 @@ def test_repository_modules_partition_across_five_disjoint_groups_exactly_once()
     for mod, expected_group in (
         ("tests/test_alignment_worker.py", "instruments"),
         ("tests/test_laser_power_safety.py", "instruments"),
-        ("tests/test_pm5020_monitor.py", "instruments"),
+        ("tests/test_pm5020_worker_lifecycle.py", "instruments"),
+        ("tests/test_pm5020_panel_ui.py", "instruments"),
+        ("tests/test_shg_shutdown_lifecycle.py", "instruments"),
         ("tests/test_mainwindow_physical_camera_failures.py", "camera"),
         ("tests/test_lazy_alignment_viewer.py", "plot"),
     ):
@@ -206,10 +209,11 @@ def test_parallel_shards_focus_isolation_lpt_packing_and_nodeid_parser(tmp_path:
     tests_dir.mkdir()
     heavy = (
         "test_mainwindow_ct400_shg_lifecycle.py",
-        "test_pm5020_monitor.py",
-        "test_ct400_connection_state.py",
+        "test_pm5020_worker_lifecycle.py",
+        "test_pm5020_panel_ui.py",
+        "test_plot_scan_traces.py",
         "test_piezo_replacement_ownership.py",
-        "test_plot_widgets.py",
+        "test_ct400_connection_state.py",
     )
     focus_sample = min(partitions.NATIVE_WINDOWS_FOCUS_FILES)
     for name in (*heavy, *(f"test_l_{i}_qt.py" for i in range(7)), focus_sample):
@@ -233,6 +237,7 @@ def test_parallel_shards_focus_isolation_lpt_packing_and_nodeid_parser(tmp_path:
 
 
 def test_hygiene_guardrails_pass_repository_and_flag_test_slop(tmp_path: Path) -> None:
+    assert not hasattr(partitions, "ALLOWED_PR_NUMBERED_TEST_FILES")
     assert partitions.check_test_hygiene() == []
 
     tests_dir = tmp_path / "tests"

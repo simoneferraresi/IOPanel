@@ -4,7 +4,7 @@ These rules supplement root `AGENTS.md` and `docs/guides/qt-test-lifecycle-guide
 
 ## 1. Where new tests belong
 
-- **Extend an existing domain module** (`test_scan_import.py`, `test_pm5020_monitor.py`, `test_ct400_safe_state_parity.py`, `test_mainwindow_shutdown_lifecycle.py`, etc.) instead of creating per-PR or single-issue files. New `test_pr<N>_*.py` filenames are rejected by `--verify`.
+- **Extend an existing domain module** (`test_scan_import.py`, `test_pm5020_panel_ui.py`, `test_pm5020_worker_lifecycle.py`, `test_ct400_safe_state_parity.py`, `test_mainwindow_shutdown_lifecycle.py`, etc.) instead of creating per-PR or single-issue files. All `test_pr<N>_*.py` filenames are unconditionally rejected by `--verify`.
 - **Separate pure logic from Qt UI**: keep pure math, protocol, parser, config, and CLI checks free of `PySide6`, `pyqtgraph`, `shiboken6`, `OpenGL`, `ui`, `app`, and `app_settings` so they classify into the `pure` shard (`-p no:pytest-qt`). `tests/conftest.py` fails the `pure` session if any Qt/OpenGL module enters `sys.modules`.
 - **Keep everything running by default**: `@pytest.mark.slow`, `@pytest.mark.skip`, opt-in `@pytest.mark.skipif` (anything other than Windows platform guards `os.name != "nt"` / `sys.platform != "win32"`), and `pytest.skip(...)` are rejected by `--verify` outside `ALLOWED_SKIP_TEST_FILES` (currently only desktop-OpenGL offscreen fallback in `test_lazy_alignment_viewer.py`).
 
@@ -15,12 +15,12 @@ Check these modules before writing any new fake, builder, or reset helper:
 - **`tests/pure_helpers.py` (strictly zero-Qt, lazy heavy imports)**:
   - Config & scans: `make_in_memory_config`, `make_sim_camera_config`, `make_scan_acquisition_settings`, `make_scan_measurement`, `make_imported_scan`, `write_scan_csv`, `mat_bytes_from_dict`, `save_scan_fixture`
   - Power monitor: `make_pm_acquisition_settings`, `make_pm_recording`
-  - Hardware doubles: `FakeFeature`, `FakeDevice`, `CountingFeature`, `CountingDevice`, `FakeTLPMX`, `FakeAlignmentPiezo`
+  - Hardware doubles: `FakeFeature`, `FakeDevice`, `CountingFeature`, `CountingDevice`, `RecordingFeature`, `StreamingFakeCamera`, `FakeTLPMX`, `FakeAlignmentPiezo`, `NonSubclassProtocolCT400`
   - Deterministic sync: `VirtualClock`, `make_gate`, `gated_patch`
 - **`tests/qt_helpers.py`**:
   - Window & settings: `make_settings`, `build_test_mainwindow` (defaults to `stub_histogram=True, stub_log_console=True, stub_monitor_thread=True, show=False` — pass `stub_*=False` only when directly testing those components), `StubHistogramWidget`, `StubLogConsole`, `FastSimulatedCamera`
-  - Module-scoped reuse & cleanup: `reset_mainwindow_for_reuse`, `reset_plot_widget`, `reset_ct400_panel`, `close_and_delete_widget`, `cleanup_module_widget`, `ensure_histogram_worker_stopped`, `qt_thread_stopped`, `runner_stopped`
-  - Doubles & UI hooks: `GatedDummyCT400`, `NonSubclassProtocolCT400`, `fake_physical_ct400`, `FakeFuture`, `ControlledFuture`, `FakeEngine`, `stub_dialog_exec`, `fake_left_click`
+  - Module-scoped reuse & cleanup: `module_widget_scope`, `reset_mainwindow_for_reuse`, `reset_plot_widget`, `reset_ct400_panel`, `close_and_delete_widget`, `cleanup_module_widget`, `ensure_histogram_worker_stopped`, `wait_until`, `qt_thread_stopped`, `runner_stopped`
+  - Doubles & UI hooks: `GatedDummyCT400`, `NonSubclassProtocolCT400`, `fake_physical_ct400`, `FakeFuture`, `ControlledFuture`, `FakeEngine`, `FinishedSignalWorker`, `MemoryClipboard`, `stub_clipboard`, `MessageBoxRecorder`, `stub_message_boxes`, `stub_dialog_exec`, `fake_left_click`
 
 Direct `MainWindow(...)` constructor calls in `tests/test_*.py` are rejected by `--verify` — always construct via `build_test_mainwindow(...)`.
 

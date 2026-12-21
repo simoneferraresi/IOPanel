@@ -6,6 +6,7 @@ import json
 import math
 import sys
 import tempfile
+import tracemalloc
 from pathlib import Path
 
 import numpy as np
@@ -97,6 +98,55 @@ def test_wavelength_lookup_empty_all_nan_and_descending_negation_cache() -> None
     assert nearest_wavelength_index(lookup, 1700.0) == 0
     assert nearest_wavelength_index(lookup, 1400.0) == 2000
     assert nearest_wavelength_index(lookup, 1540.0) == 1000
+
+
+@pytest.mark.parametrize(
+    ("wavelengths", "target", "expected"),
+    [
+        ([1.0, 2.0, 3.0], 2.0, 1),
+        ([1.0, 2.0, 3.0], 2.6, 2),
+        ([1.0, 2.0, 3.0], -2.0, 0),
+        ([1.0, 2.0, 3.0], 9.0, 2),
+        ([3.0, 2.0, 1.0], 2.6, 0),
+        ([2.0], 5.0, 0),
+        ([float("nan"), 2.0, float("inf")], 1.0, 1),
+        ([3.0, 1.0, 2.0], 2.2, 2),
+    ],
+)
+def test_nearest_wavelength_lookup_returns_original_row(wavelengths: list[float], target: float, expected: int) -> None:
+    lookup = build_wavelength_lookup(np.asarray(wavelengths))
+    assert nearest_wavelength_index(lookup, target) == expected
+    assert nearest_wavelength_index(build_wavelength_lookup(np.array([])), target) is None
+
+
+def test_wavelength_lookup_caches_negated_descending_array_and_avoids_hover_allocations() -> None:
+    descending = np.linspace(1640.0, 1440.0, 5_000)
+    descending.setflags(write=False)
+    desc_lookup = build_wavelength_lookup(descending)
+    assert desc_lookup.direction == -1 and desc_lookup.negated_wavelengths is not None
+    assert not desc_lookup.negated_wavelengths.flags.writeable
+    assert desc_lookup.minimum == pytest.approx(1440.0) and desc_lookup.maximum == pytest.approx(1640.0)
+    assert np.shares_memory(desc_lookup.finite_wavelengths, descending)
+    assert nearest_wavelength_index(desc_lookup, 1640.0) == 0
+    assert nearest_wavelength_index(desc_lookup, 1440.0) == 4_999
+    assert nearest_wavelength_index(desc_lookup, 1540.0) == int(np.abs(descending - 1540.0).argmin())
+    assert nearest_wavelength_index(desc_lookup, 1700.0) == 0
+    assert nearest_wavelength_index(desc_lookup, 1400.0) == 4_999
+
+    tracemalloc.start()
+    try:
+        for step in range(25):
+            nearest_wavelength_index(desc_lookup, 1450.0 + step * 5.0)
+        _current, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak_bytes < 32 * 1024
+
+    ascending = np.linspace(1440.0, 1640.0, 500)
+    ascending.setflags(write=False)
+    asc_lookup = build_wavelength_lookup(ascending)
+    assert asc_lookup.direction == 1 and asc_lookup.negated_wavelengths is None
+    assert np.shares_memory(asc_lookup.finite_wavelengths, ascending)
 
 
 def test_nonfinite_x_interpolation_and_plot_masking() -> None:
@@ -215,6 +265,25 @@ def test_matlab_fig_payloads_and_export_targets(tmp_path: Path) -> None:
     empty_meas = make_scan_measurement([], np.empty((1, 0)), (Detector.DE_1,))
     with pytest.raises(ValueError, match="requires wavelength data"):
         build_prepared_matlab_fig_payload(empty_meas)
+
+
+def test_matlab_fig_payloads_preserve_identity_nonfinite_and_readonly_views() -> None:
+    m = make_scan_measurement(
+        [1510.0, 1520.0], [[30.0, float("inf")], [-10.0, float("nan")]], (Detector.DE_3, Detector.DE_1)
+    )
+    payload = json.loads(build_matlab_fig_payload(m))
+    assert payload["wavelengths_nm"] == [1510.0, 1520.0]
+    assert [t["detector_id"] for t in payload["traces"]] == [3, 1]
+    assert [t["label"] for t in payload["traces"]] == ["Det 3", "Det 1"]
+    assert payload["traces"][0]["values"][1] == float("inf") and np.isnan(payload["traces"][1]["values"][1])
+    prep = build_prepared_matlab_fig_payload(m)
+    assert prep.wavelengths_nm is m.wavelengths_nm and not prep.wavelengths_nm.flags.writeable
+    assert [t.label for t in prep.traces] == ["Det 3", "Det 1"]
+    assert prep.traces[0].rgb == pytest.approx((117 / 255, 112 / 255, 179 / 255))
+    assert prep.traces[1].rgb == pytest.approx((27 / 255, 158 / 255, 119 / 255))
+    for i, t in enumerate(prep.traces):
+        assert np.shares_memory(t.values, m.detector_data) and not t.values.flags.writeable
+        np.testing.assert_array_equal(t.values, m.detector_data[i])
 
 
 # =============================================================================

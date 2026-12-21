@@ -16,11 +16,11 @@ from logic import scan_import as scan_import_module
 from logic.scan_export import build_scan_export_v2
 from logic.scan_export_worker import ScanExportWorker, _write_staged_format
 from logic.scan_import import ScanImportError, load_scan
+from logic.shutdown_coordinator import PendingCloseFlag
 from tests.pure_helpers import make_gate, make_in_memory_config, make_scan_measurement, save_scan_fixture
 from tests.qt_helpers import (
     build_test_mainwindow,
-    cleanup_module_widget,
-    native_window_roots,
+    module_widget_scope,
     reset_plot_widget,
     stub_dialog_exec,
     stub_message_boxes,
@@ -31,15 +31,6 @@ from ui.control_panel import ScanSettings
 from ui.plot_widgets import PlotWidget
 from ui.scan_export_dialog import ScanExportDialog, ScanExportRequest
 from ui.unsaved_prompts import suppress_unsaved_prompts
-
-_MW_KW = {
-    "disable_lazy_init": True,
-    "stub_histogram": True,
-    "stub_log_console": True,
-    "stub_monitor_thread": True,
-    "stub_vimba": True,
-    "show": True,
-}
 
 
 def _scan(n: int = 8, detectors=(Detector.DE_3, Detector.DE_1)):
@@ -61,12 +52,12 @@ def _make_mw(owner, settings_path, monkeypatch=None, *, register_qtbot=True):
         config=make_in_memory_config(),
         settings_path=settings_path,
         register_qtbot=register_qtbot,
-        **_MW_KW,
+        show=True,
     )
 
 
 def _reset_window(window: main_window_module.MainWindow) -> main_window_module.MainWindow:
-    if window._ct400_operation_state is not main_window_module.CT400OperationState.IDLE:
+    if window.ct400_connection_snapshot().operation_state_name != "IDLE":
         window._handle_ct400_scan_finished()
     window._scan_import_generation = 0
     window._scan_import_context = None
@@ -84,13 +75,12 @@ def _reset_window(window: main_window_module.MainWindow) -> main_window_module.M
 
 @pytest.fixture(scope="module")
 def shared_scan_io_window(qapp, tmp_path_factory):
-    prev_roots = native_window_roots(qapp)
-    window = _make_mw(qapp, tmp_path_factory.mktemp("scan-io-mod") / "settings.ini", register_qtbot=False)
-    try:
+    with module_widget_scope(
+        qapp,
+        lambda: _make_mw(qapp, tmp_path_factory.mktemp("scan-io-mod") / "settings.ini", register_qtbot=False),
+        before_close=_reset_window,
+    ) as window:
         yield window
-    finally:
-        _reset_window(window)
-        cleanup_module_widget(window, qapp, prev_roots)
 
 
 def _prepare_export_widget(window: main_window_module.MainWindow) -> PlotWidget:
@@ -103,8 +93,7 @@ def _stub_save_dialog(
     monkeypatch, d, base="scan", *, formats=(True, True, False), accepted=True, comment="", silence=False
 ):
     if silence:
-        for m in ("information", "warning"):
-            monkeypatch.setattr(plot_widgets.QMessageBox, m, lambda *_a: None)
+        stub_message_boxes(monkeypatch)
     stub_dialog_exec(
         monkeypatch,
         plot_widgets,
@@ -230,7 +219,7 @@ def test_mainwindow_close_waits_for_file_worker(qtbot, monkeypatch, tmp_path):
         window.plot_widget.save_scan_data()
         qtbot.waitUntil(started.is_set, timeout=3000)
         window.close()
-        assert window.isVisible() and window._pending_scan_export_close
+        assert window.isVisible() and window.shutdown_coordinator.is_pending(PendingCloseFlag.SCAN_EXPORT)
     finally:
         release.set()
     qtbot.waitUntil(lambda: not window.isVisible(), timeout=5000)
@@ -333,9 +322,7 @@ def test_fig_completion_never_marks_schema_v2_data_saved(
 
     widget = _prepare_export_widget(shared_scan_io_window)
     _stub_save_dialog(monkeypatch, tmp_path, formats=("C" in spec, "M" in spec, "F" in spec))
-    reports = []
-    for m in ("information", "warning"):
-        monkeypatch.setattr(plot_widgets.QMessageBox, m, lambda *a: reports.append((a[1], a[2])))
+    boxes = stub_message_boxes(monkeypatch)
     monkeypatch.setattr(plot_widgets, "MATLAB_ENGINE_AVAILABLE", True)
     if fail_csv:
         monkeypatch.setattr(
@@ -351,6 +338,7 @@ def test_fig_completion_never_marks_schema_v2_data_saved(
     assert widget.pending_saves == 1
     widget._handle_matlab_save_finished("fig", fig_ok, str(tmp_path / "scan.fig"))
     assert widget.pending_saves == 0 and widget.has_unsaved_acquisition() is (not expected_saved)
+    reports = [(t, b) for _k, _p, t, b in boxes.calls]
     assert any("scan.fig" in b for _t, b in reports) if fig_ok else not any(t == "Save Successful" for t, _b in reports)
 
 
@@ -387,13 +375,12 @@ def test_late_fig_completion_fig_startup_wait_overwrite_abort_and_settings(
     _stub_save_dialog(monkeypatch, tmp_path, formats=(False, False, True))
     monkeypatch.setattr(widget.matlab_engine_manager, "_available", True)
     monkeypatch.setattr(widget.matlab_engine_manager, "request_engine", lambda: plot_widgets.MatlabEngineState.STARTING)
-    warnings = []
-    monkeypatch.setattr(plot_widgets.QMessageBox, "warning", lambda *a: warnings.append(a[-1]))
+    boxes = stub_message_boxes(monkeypatch)
     _run_save(qtbot, widget)
     assert widget.pending_saves == 1 and widget._pending_matlab_fig is not None
     assert (
         widget.matlab_status_label.text() == "Waiting for MATLAB…"
-        and warnings == []
+        and boxes.warnings == []
         and not widget.save_btn.isEnabled()
     )
 
@@ -411,23 +398,19 @@ def test_late_fig_completion_fig_startup_wait_overwrite_abort_and_settings(
     _aborted(accepted=False)
     assert not list(abort_dir.glob("*.csv")) and widget.settings._settings.value("Paths/scan_export") is None
 
-    conflict, questions, warn_list = abort_dir / "scan.mat", [], []
+    conflict = abort_dir / "scan.mat"
     conflict.write_bytes(b"original")
-    monkeypatch.setattr(
-        plot_widgets.QMessageBox,
-        "question",
-        lambda *a: questions.append(a[2]) or plot_widgets.QMessageBox.StandardButton.No,
-    )
+    boxes2 = stub_message_boxes(monkeypatch, question_result=QMessageBox.StandardButton.No)
     _aborted()
     assert conflict.read_bytes() == b"original" and not (abort_dir / "scan.csv").exists()
-    assert str(conflict) in questions[0] and "scan.fig" not in questions[0]
+    assert str(conflict) in boxes2.questions[0][2] and "scan.fig" not in boxes2.questions[0][2]
 
-    monkeypatch.setattr(plot_widgets.QMessageBox, "warning", lambda *a: warn_list.append(a[-1]))
+    boxes2.warnings.clear()
     monkeypatch.setattr(
         plot_widgets, "build_scan_export_v2", lambda *_a, **_k: (_ for _ in ()).throw(ValueError("bad payload"))
     )
     _aborted(formats=(True, False, False))
-    assert warn_list and "bad payload" in warn_list[0]
+    assert boxes2.warnings and "bad payload" in boxes2.warnings[0][2]
 
     monkeypatch.undo()
     widget = _prepare_export_widget(shared_scan_io_window)
@@ -601,7 +584,7 @@ def test_scan_import_close_waits_without_blocking_and_ignores_late_result(qtbot,
         qtbot.waitUntil(started.is_set, timeout=3000)
         window.close()
         assert (
-            window._pending_scan_import_close
+            window.shutdown_coordinator.is_pending(PendingCloseFlag.SCAN_IMPORT)
             and window.isVisible()
             and window.plot_widget.current_imported_scan is None
         )
