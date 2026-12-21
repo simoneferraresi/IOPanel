@@ -336,8 +336,10 @@ def test_queued_disconnect_and_failure_revoke_authorization_but_keep_cleanup_inp
 
 @pytest.fixture
 def fake_pool(monkeypatch):
+    from ui.shell import ct400_controller as ct400_ctrl_module
+
     pool = _FakePool()
-    monkeypatch.setattr(main_window_module, "QThreadPool", SimpleNamespace(globalInstance=lambda: pool))
+    monkeypatch.setattr(ct400_ctrl_module, "QThreadPool", SimpleNamespace(globalInstance=lambda: pool))
     try:
         yield pool
     finally:
@@ -349,7 +351,7 @@ def test_gui_disconnect_retry_stays_on_captured_input_after_failure(
     qtbot, monkeypatch, ct400_window, fake_pool, retry_succeeds
 ):
     w = ct400_window
-    monkeypatch.setattr(main_window_module, "QMessageBox", SimpleNamespace(warning=lambda *_a: None))
+    monkeypatch.setattr(QMessageBox, "warning", lambda *_a, **_kw: QMessageBox.StandardButton.Ok)
     dev, calls, disconnect_count = fake_physical_ct400(), [], 0
     dev.set_laser = lambda **kw: calls.append(("connect", kw["laser_input"]))
 
@@ -416,7 +418,7 @@ def test_replacement_waits_for_confirmed_disconnect_before_closing_old_device(ct
 
 def test_unknown_configured_input_blocks_reconnect_and_shutdown_guess(monkeypatch, ct400_window):
     w, dev = ct400_window, fake_physical_ct400()
-    monkeypatch.setattr(main_window_module, "QMessageBox", SimpleNamespace(warning=lambda *_a: None))
+    monkeypatch.setattr(QMessageBox, "warning", lambda *_a, **_kw: QMessageBox.StandardButton.Ok)
     w._on_ct400_initialized(dev)
     w._ct400_connection_configured = True
     w._handle_ct400_disconnection_failure("disconnect state unknown")
@@ -744,9 +746,8 @@ def test_ct400_terminal_outcome_is_transferred_at_thread_boundary(physical_ct400
     assert w.ct400_status_label.text() == "CT400: Unavailable"
 
 
-def test_stale_physical_candidate_is_closed_once_but_current_device_is_retained(monkeypatch, physical_ct400_window):
+def test_stale_physical_candidate_is_closed_once_but_current_device_is_retained(physical_ct400_window):
     w = physical_ct400_window
-    monkeypatch.setattr(main_window_module, "CT400", _RetryFakeCT400)
     w._active_ct400_init_attempt_id = 2
     cur, stale = _RetryFakeCT400(), _RetryFakeCT400()
     w.ct400_device = cur
@@ -774,7 +775,6 @@ def test_failed_initialization_can_be_retried_to_disconnected_ready(qtbot, monke
     d = {"handle": 1, "__init__": lambda _s, _p: calls.append("initialize"), "close": lambda _s: calls.append("close")}
     fake_cls = type("FakeCT400", (), d)
     monkeypatch.setattr(ct400_init_worker, "CT400", fake_cls)
-    monkeypatch.setattr(main_window_module, "CT400", fake_cls)
     w._retry_ct400_initialization()
     qtbot.waitUntil(lambda: w.ct400_task is None and w.ct400_status_label.text() == "CT400: Unavailable")
     assert isinstance(w.ct400_device, DummyCT400) and w.ct400_retry_action.isEnabled()

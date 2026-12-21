@@ -152,8 +152,10 @@ def test_mainwindow_starts_offline_with_all_cameras_disabled(qtbot, monkeypatch)
         "_start_vimbasystem",
         lambda _w: (_ for _ in ()).throw(AssertionError("Vimba must not start")),
     )
+    from hardware import camera_init_worker as camera_init_worker_module
+
     monkeypatch.setattr(
-        main_window_module,
+        camera_init_worker_module,
         "CameraInitWorker",
         lambda **_kw: (_ for _ in ()).throw(AssertionError("camera worker must not start")),
     )

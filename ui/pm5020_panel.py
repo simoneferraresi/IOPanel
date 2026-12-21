@@ -284,6 +284,12 @@ class PM5020Panel(QWidget, PM5020CompatAttributesMixin):
         else:
             self.show_error("Enter an update interval between 250 and 5000 ms.")
 
+    def stop_ui_timers(self) -> None:
+        """Stop all panel-owned UI, redraw, and shutdown timers."""
+        self.traces.redraw_timer.stop()
+        self.service_controller.shutdown_timer.stop()
+        self.configuration_timer.stop()
+
     def prepare_shutdown(self) -> None:
         if self._shutdown_requested:
             return

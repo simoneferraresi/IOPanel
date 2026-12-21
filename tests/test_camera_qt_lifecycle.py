@@ -62,9 +62,11 @@ def _build_camera_window(
 
 
 def _vimba_window(qtbot, monkeypatch, system):
-    monkeypatch.setattr(main_window_module, "VIMBA_AVAILABLE", True)
+    from hardware import camera as camera_module
+
+    monkeypatch.setattr(camera_module, "VIMBA_AVAILABLE", True)
     monkeypatch.setattr(
-        main_window_module, "VmbSystem", type("FakeVmbSystem", (), {"get_instance": staticmethod(lambda: system)})
+        camera_module, "VmbSystem", type("FakeVmbSystem", (), {"get_instance": staticmethod(lambda: system)})
     )
     monkeypatch.setattr(main_window_module.MainWindow, "_init_ct400_lazy", lambda _s: None)
     cfg = make_in_memory_config(
@@ -432,7 +434,9 @@ def test_mainwindow_owns_one_recovery_per_camera_and_defers_close(qtbot, monkeyp
         cameras.append(cam)
     window.cameras.extend(cameras)
 
-    monkeypatch.setattr(main_window_module, "TaskRunner", FakeTaskRunner)
+    from ui.shell import camera_controller as camera_ctrl_module
+
+    monkeypatch.setattr(camera_ctrl_module, "TaskRunner", FakeTaskRunner)
     window._request_camera_recovery("first")
     original = window._camera_recovery_tasks["first"]
     window._request_camera_recovery("first")

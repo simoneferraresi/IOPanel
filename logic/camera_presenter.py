@@ -536,6 +536,7 @@ class CameraPanelCompatMixin:
     _recovery_active = RecoveryFlagDescriptor("recovery_active")
     _recovery_failed = RecoveryFlagDescriptor("recovery_failed")
     _auto_op_active = RecoveryFlagDescriptor("auto_op_active")
+    mode_change_active = RecoveryFlagDescriptor("mode_change_active")
     _camera_mode_change_active = RecoveryFlagDescriptor("mode_change_active")
     _panel_closing = RecoveryFlagDescriptor("panel_closing")
 

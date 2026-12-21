@@ -15,7 +15,6 @@ import tempfile
 import time
 from pathlib import Path
 from typing import override
-from unittest.mock import patch
 
 
 def characterize(
@@ -25,6 +24,7 @@ def characterize(
     watchdog_ms: int = 12_000,
     record_paint: bool = True,
     schedule_first_callback: bool = True,
+    deferred_init_delay_ms: int = 100,
 ) -> list[dict[str, object]]:
     """Timestamp startup from the parent's pre-Popen clock and inside the child."""
     started = time.perf_counter()
@@ -33,9 +33,8 @@ def characterize(
     if watchdog_ms < 1:
         raise ValueError("Expected a positive Qt watchdog interval")
 
-    # Production entry point imports PySide6, settings, configuration, UI,
-    # optional VmbPy/MATLAB bindings in this order. Do not pre-import Qt or
-    # ui.main_window: that would distort the import attribution.
+    # Production entry point imports PySide6, settings, configuration, and the
+    # thin MainWindow shell without eager camera/CT400/plot/SDK imports.
     import app as app_module
 
     app_imported = time.perf_counter()
@@ -44,8 +43,8 @@ def characterize(
     from PySide6.QtWidgets import QApplication
 
     from config_model import InstrumentsConfig
-    from hardware.camera import VIMBA_AVAILABLE
-    from ui.plot_widgets import MATLAB_ENGINE_AVAILABLE
+    from logic.matlab_engine_manager import MATLAB_ENGINE_AVAILABLE
+    from ui.shell.app_services import AppServices, UiWidgetFactories
 
     probe_imports_done = time.perf_counter()
 
@@ -55,11 +54,6 @@ def characterize(
     app_module.configure_qt_application(app)
     app_configured = time.perf_counter()
 
-    # The UI is real, but its hardware start hooks must never execute.
-    # Importing an optional Python adapter above does NOT authorize opening it.
-    def forbid_hardware(*_args: object, **_kwargs: object) -> None:
-        raise AssertionError("Startup benchmark must not enter a device or MATLAB startup path")
-
     events: dict[str, float] = {}
     timed_out = False
 
@@ -68,7 +62,7 @@ def characterize(
         if all(key in events for key in required):
             window.close()
 
-    def deferred_init_suppressed(_window: object) -> None:
+    def deferred_init_suppressed() -> None:
         events["deferred_init_callback"] = time.perf_counter()
         maybe_done()
 
@@ -94,20 +88,15 @@ def characterize(
         timed_out = True
         window.close()
 
-    with (
-        tempfile.TemporaryDirectory(prefix="iopanel-startup-") as temporary,
-        patch.object(app_module.MainWindow, "_begin_lazy_init", deferred_init_suppressed),
-        patch.object(app_module.MainWindow, "_init_ct400_lazy", forbid_hardware),
-        patch.object(app_module.MainWindow, "_init_cameras_lazy", forbid_hardware),
-        patch.object(app_module.MainWindow, "_start_vimbasystem", forbid_hardware),
-        patch.object(app_module.MainWindow, "_init_piezos_lazy", forbid_hardware),
-    ):
+    with tempfile.TemporaryDirectory(prefix="iopanel-startup-") as temporary:
         settings = app_module.AppSettings(
             QSettings(str(Path(temporary) / "isolated-settings.ini"), QSettings.Format.IniFormat)
         )
         config = app_module.AppConfig(instruments=InstrumentsConfig(ct400_backend="simulation"), cameras={})
+        factories = UiWidgetFactories(enable_vimba_startup=False, enable_lazy_init_timer=False)
+        services = AppServices.create(config, settings=settings, factories=factories)
         construction_started = time.perf_counter()
-        window = app_module.MainWindow(config, settings=settings)
+        window = app_module.MainWindow(config, settings=settings, services=services)
         window.shutdown_complete.connect(lambda: QTimer.singleShot(0, app.quit))
         constructed = time.perf_counter()
         probe = PaintProbe(window)
@@ -117,6 +106,10 @@ def characterize(
         shown = time.perf_counter()
         if schedule_first_callback:
             QTimer.singleShot(0, first_callback)
+        deferred_timer = QTimer()
+        deferred_timer.setSingleShot(True)
+        deferred_timer.timeout.connect(deferred_init_suppressed)
+        deferred_timer.start(max(0, int(deferred_init_delay_ms)))
         watchdog = QTimer()
         watchdog.setSingleShot(True)
         watchdog.timeout.connect(timeout)
@@ -125,6 +118,7 @@ def characterize(
         try:
             app.exec()
         finally:
+            deferred_timer.stop()
             watchdog.stop()
             window.removeEventFilter(probe)
             retirement = QEventLoop()
@@ -151,6 +145,11 @@ def characterize(
     if events["first_paint_event"] > events["post_paint_callback"]:
         raise AssertionError("Post-paint queued callback preceded paint dispatch")
 
+    # Defer optional hardware.camera capability probe strictly until post-paint & window teardown.
+    from hardware import camera as camera_module
+
+    vimba_available = bool(getattr(camera_module, "VIMBA_AVAILABLE", False))
+
     def since(origin: float, at: float) -> float:
         return at - origin
 
@@ -158,7 +157,7 @@ def characterize(
         "scenario": "main_window_deferred_hardware_suppressed",
         "qt_platform": app.platformName(),
         "window_system": sys.platform,
-        "vmbpy_import_available": VIMBA_AVAILABLE,
+        "vmbpy_import_available": vimba_available,
         "matlab_engine_import_available": MATLAB_ENGINE_AVAILABLE,
         "request_to_child_probe_s": since(parent_started, started),
         "request_to_app_import_complete_s": since(parent_started, app_imported),

@@ -8,10 +8,10 @@ from pathlib import Path
 from typing import Any, override
 
 import numpy as np
-from PySide6 import QtCore, QtGui
-from PySide6.QtCore import QSignalBlocker, Qt, QThreadPool, QTimer, Signal, Slot
-from PySide6.QtGui import QImage, QPixmap
-from PySide6.QtWidgets import QFileDialog, QFrame, QWidget
+from PySide6 import QtCore, QtGui, QtWidgets
+from PySide6.QtCore import QSignalBlocker, QSize, Qt, QThreadPool, QTimer, Signal, Slot
+from PySide6.QtGui import QFont, QImage, QPixmap
+from PySide6.QtWidgets import QFileDialog, QFrame, QLabel, QSizePolicy, QVBoxLayout, QWidget
 
 from app_settings import AppSettings
 from config_model import CameraConfig
@@ -56,8 +56,42 @@ __all__ = [
     "QTimer",
     "ViewModeSignals",
     "ViewModeWorker",
+    "create_camera_error_placeholder",
     "time",
 ]
+
+
+def create_camera_error_placeholder(message: str, parent: QWidget | None = None) -> QWidget:
+    """Create a consistent warning card placeholder for invalid or unconfigured camera entries."""
+    placeholder = QFrame(parent)
+    placeholder.setObjectName("cameraErrorPlaceholder")
+    placeholder.setStyleSheet(
+        "QFrame#cameraErrorPlaceholder { border: 1px solid #ffcdd2; border-radius: 5px; background-color: #ffebee; }"
+        "QLabel { color: #c62828; font-weight: normal; background: transparent; }"
+    )
+    placeholder.setMinimumSize(220, 120)
+    placeholder.setMaximumWidth(350)
+    placeholder.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+    layout = QVBoxLayout(placeholder)
+    layout.setContentsMargins(10, 10, 10, 10)
+    layout.setSpacing(5)
+    icon_label = QLabel()
+    try:
+        std_icon = (parent or placeholder).style().standardIcon(QtWidgets.QStyle.StandardPixmap.SP_MessageBoxWarning)
+        if not std_icon.isNull():
+            icon_label.setPixmap(std_icon.pixmap(QSize(32, 32)))
+    except Exception as exc:  # noqa: BLE001 - best-effort platform icon lookup.
+        logger.warning("Could not load standard warning icon: %s", exc)
+        icon_label.setText("⚠️")
+        icon_label.setFont(QFont("Segoe UI Symbol", 20))
+    icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    text_label = QLabel(message)
+    text_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    text_label.setWordWrap(True)
+    layout.addWidget(icon_label)
+    layout.addWidget(text_label)
+    placeholder.setToolTip(f"Camera Initialization Error: {message.replace('\n', ' ')}")
+    return placeholder
 
 
 class CameraPanel(CameraPanelCompatMixin, QFrame):
@@ -330,10 +364,12 @@ class CameraPanel(CameraPanelCompatMixin, QFrame):
     def _cancel_pending_parameter_updates(self) -> None:
         self._param_debouncer.cancel()
 
-    def _handle_camera_error_message(self, message: str) -> None:
+    def handle_camera_error_message(self, message: str) -> None:
         self.recovery_state.camera_error_active = True
         self.viewport.show_status("warning", message)
         self.status_changed.emit()
+
+    _handle_camera_error_message = handle_camera_error_message
 
     def set_controls_visibility(self, visible: bool) -> None:
         self.controls_visible = bool(visible)

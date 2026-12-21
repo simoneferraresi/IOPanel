@@ -314,6 +314,12 @@ class AlignmentPanel(QWidget):
             self._shutdown_requested = True
             self.refresh_control_availability()
 
+    def reset_shutdown_state(self) -> None:
+        """Reset transient shutdown and active-mode latches for reused test panels."""
+        self._active_mode, self._ct400_operation_state = None, "IDLE"
+        self._shutdown_requested = self._shutdown_complete_emitted = False
+        self._close_guard.clear_close_pending()
+
     def _current_availability(self) -> am.AlignmentAvailabilityState:
         shut = is_widget_shutting_down(self, self._shutdown_requested)
         q, auth, stop = self._safety_quarantined, self._is_start_authorized(), self._stop_requested

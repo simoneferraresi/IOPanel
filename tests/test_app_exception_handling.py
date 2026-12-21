@@ -31,7 +31,6 @@ from logic.scan_settings import ScanSettings
 from logic.task_runner import BaseWorker, TaskRunner
 from tests.qt_helpers import build_test_mainwindow
 from tools.qt_stall_stress_supervisor import _terminate_process_tree
-from ui import main_window as main_window_module
 from ui import plot_widgets as plot_widgets_module
 from ui.camera_widgets import CameraPanel
 from ui.plot_widgets import PlotWidget
@@ -401,7 +400,9 @@ def test_emergency_safe_state_and_live_receiver_bound_init_slots(qtbot, monkeypa
             self.initialization_completed.emit(CT400InitOutcome(DummyCT400(), "SIMULATED", "Simulated CT400 ready"))
             self.finished.emit()
 
-    monkeypatch.setattr(main_window_module, "CT400InitWorker", ControlledCT400InitWorker)
+    from hardware import ct400_init_worker as ct400_init_worker_module
+
+    monkeypatch.setattr(ct400_init_worker_module, "CT400InitWorker", ControlledCT400InitWorker)
     window._ct400_attempt_status.connect(lambda *_a: observed_tids.append(threading.get_ident()))
     window._init_ct400_lazy()
     assert status_emitted.wait(timeout=3.0)
@@ -490,12 +491,16 @@ def test_deleted_mainwindow_and_plotwidget_receiver_bound_slots_auto_disconnect(
 
         start = lambda self: None
 
+    from hardware import camera as camera_module
+    from ui import ct400_init_coordinator as ct400_init_coord_module
+    from ui.shell import camera_controller as camera_ctrl_module
     from ui.shell import piezo_alignment_controller as piezo_ctrl_module
 
-    monkeypatch.setattr(main_window_module, "TaskRunner", FakeTask)
+    monkeypatch.setattr(ct400_init_coord_module, "TaskRunner", FakeTask)
     monkeypatch.setattr(piezo_ctrl_module, "TaskRunner", FakeTask)
-    monkeypatch.setattr(main_window_module, "VIMBA_AVAILABLE", True)
-    monkeypatch.setattr(main_window_module, "VmbSystem", SimpleNamespace(get_instance=lambda: None))
+    monkeypatch.setattr(camera_ctrl_module, "TaskRunner", FakeTask)
+    monkeypatch.setattr(camera_module, "VIMBA_AVAILABLE", True)
+    monkeypatch.setattr(camera_module, "VmbSystem", SimpleNamespace(get_instance=lambda: None))
     monkeypatch.setattr(CameraPanel, "_start_conversion_worker", lambda _p: None)
 
     window = build_test_mainwindow(

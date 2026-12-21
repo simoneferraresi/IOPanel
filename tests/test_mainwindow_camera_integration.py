@@ -153,7 +153,9 @@ def test_mainwindow_closes_each_panel_once_after_stopping_its_camera(qtbot, monk
     window = _start_main_window(qtbot, monkeypatch, tmp_path, camera_count=2, show=False)
     cameras = {c.identifier: c for c in window.cameras}
     observed: list[tuple[str, bool, bool, bool]] = []
-    original_close_event = main_window_module.CameraPanel.closeEvent
+    from ui import camera_widgets as camera_widgets_module
+
+    original_close_event = camera_widgets_module.CameraPanel.closeEvent
 
     def record_close_event(panel, event):
         cam = panel.camera
@@ -168,7 +170,7 @@ def test_mainwindow_closes_each_panel_once_after_stopping_its_camera(qtbot, monk
         )
         original_close_event(panel, event)
 
-    monkeypatch.setattr(main_window_module.CameraPanel, "closeEvent", record_close_event)
+    monkeypatch.setattr(camera_widgets_module.CameraPanel, "closeEvent", record_close_event)
     top, side = window.camera_panels["simulated-top"], window.camera_panels["simulated-bottom"]
     window.close()
     window.close()

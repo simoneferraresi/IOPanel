@@ -163,7 +163,9 @@ def test_create_camera_panel_applies_saved_visibility_with_lightweight_double(tm
         def set_controls_visibility(self, visible):
             self.visibility = visible
 
-    monkeypatch.setattr(main_window_module, "CameraPanel", FakeCameraPanel)
+    from ui import camera_widgets as camera_widgets_module
+
+    monkeypatch.setattr(camera_widgets_module, "CameraPanel", FakeCameraPanel)
     owner = SimpleNamespace(camera_container=object(), settings=settings, toggle_cinema_mode=lambda: None)
     cfg = main_window_module.MainWindow._create_camera_panel(
         owner, None, CameraConfig(identifier="CAM-A", name="Camera A", backend="simulation")
