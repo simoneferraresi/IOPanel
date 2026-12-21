@@ -10,7 +10,7 @@ From a clean Windows x64 checkout at the repository root, install the pinned uv 
 uv sync --locked --no-default-groups --extra dev --extra test
 uv run --no-sync pyinstaller --clean --noconfirm packaging/IOPanel.spec
 Copy-Item packaging/config.simulation.ini dist/IOPanel/config.ini
-uv run --no-sync python tools/smoke_frozen.py dist/IOPanel/IOPanel.exe
+uv run --no-sync python -m tools frozen smoke dist/IOPanel/IOPanel.exe
 ```
 
 Distribute the entire `dist/IOPanel/` folder together and launch `IOPanel.exe` from any working directory. The external `config.ini` beside the EXE is a driver-free example profile. Edit a copy for site use; never substitute the repository's lab-specific `config.ini` into a general distribution. The CI smoke launches this actual executable from a different CWD, verifies Qt resources and simulated device startup, waits for and saves a displayed simulated camera frame, and requires logged graceful shutdown before its 45-second timeout.

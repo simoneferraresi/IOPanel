@@ -11,10 +11,10 @@ import json
 from logic.pm5020_capture_audit import CaptureAuditError, audit_pm5020_burst_run
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Offline PM5020 burst / CT400 sync file quality audit")
     parser.add_argument("run_directory", help="Folder containing raw CSV, sync log, and JSON metadata")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     try:
         report = audit_pm5020_burst_run(args.run_directory)
     except (CaptureAuditError, OSError) as exc:

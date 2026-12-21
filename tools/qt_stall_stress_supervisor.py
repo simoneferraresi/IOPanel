@@ -622,7 +622,7 @@ def supervise(
     return 124 if timed_out else returncode
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--timeout-seconds", type=int, default=300)
@@ -632,7 +632,7 @@ def main() -> int:
     )
     parser.add_argument("--suite-group", choices=GROUPS)
     parser.add_argument("--procdump", type=str)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     return supervise(
         args.output,
         args.timeout_seconds,

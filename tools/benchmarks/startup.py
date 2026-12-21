@@ -8,13 +8,14 @@ dispatch, NOT display-compositor presentation or actual operator response.
 from __future__ import annotations
 
 import argparse
-import json
 import math
 import sys
 import tempfile
 import time
 from pathlib import Path
 from typing import override
+
+from tools._common.json_io import write_json
 
 
 def characterize(
@@ -183,17 +184,18 @@ def characterize(
         "event_loop_enter_to_first_qt_callback_s": since(event_loop_entered, events["first_qt_callback"]),
         "event_loop_enter_to_post_paint_callback_s": since(event_loop_entered, events["post_paint_callback"]),
     }
-    output.write_text(json.dumps([row], indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    write_json(output, [row], indent=2, allow_nan=False)
     return [row]
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--parent-started", type=float, required=True, help="Parent perf_counter before Popen")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     characterize(args.output, parent_started=args.parent_started)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

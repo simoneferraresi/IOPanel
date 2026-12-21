@@ -22,10 +22,10 @@ jobs:
         run: Copy-Item packaging/config.simulation.ini dist/IOPanel/config.ini
         shell: pwsh
       - name: Launch packaged application and verify clean shutdown
-        run: uv run --no-sync python tools/smoke_frozen.py dist/IOPanel/IOPanel.exe --timeout 45
+        run: uv run --no-sync python -m tools frozen smoke dist/IOPanel/IOPanel.exe --timeout 45
       - name: Safely exercise packaged OpenGL first view
         run: >-
-          uv run --no-sync python tools/smoke_frozen_opengl.py
+          uv run --no-sync python -m tools frozen smoke-opengl
           dist/IOPanel/IOPanel.exe --platform windows --timeout 30
           --evidence-dir opengl-smoke-evidence
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

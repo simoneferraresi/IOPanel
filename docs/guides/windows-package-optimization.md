@@ -1,10 +1,14 @@
 # Windows package size baseline and optimization
 
 The one-folder package is built from the locked `uv.lock` with PyInstaller. Its
-manifest can be reproduced with `uv run --no-sync python
-tools/inventory_frozen.py dist/IOPanel --archive <artifact.zip> --output
-<inventory.json>`. The JSON records the revision, lockfile hash, build versions,
-per-file sizes, directory totals, dependency groups, and largest 50 files.
+manifest can be reproduced with `uv run --no-sync python -m tools frozen
+inventory dist/IOPanel --archive <artifact.zip> --output <inventory.json>`
+(pass `--check-budget --max-extracted-mib ... --max-zip-mib ...` to enforce
+size ceilings, forbidden prefixes/globs, required runtime binaries, dynamic
+LGPL Qt6 DLLs, and bundled license notices; the legacy `tools/inventory_frozen.py`
+shim also forwards to the same entrypoint). The JSON records the revision,
+lockfile hash, build versions, per-file sizes, directory totals, dependency
+groups, and largest 50 files.
 
 ## Historical baseline and candidate (October 2026, `397e4eb`)
 

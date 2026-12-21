@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import argparse
-import importlib.metadata
 import json
 import math
 import platform
@@ -21,31 +20,27 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+if __package__ in {None, ""}:
+    _repo_root = str(Path(__file__).resolve().parents[2])
+    if _repo_root not in sys.path:
+        sys.path.insert(0, _repo_root)
 
 from hardware.camera_analysis import frame_timing_metrics
 from hardware.camera_capabilities import FEATURE_ALIASES, inspect_camera, inspect_feature, read_roi, report_value
 from hardware.camera_discovery import DISCOVERY_TIMEOUT_SECONDS, CameraNotFoundError, wait_for_cameras_by_id
+from tools._common.env_meta import git_revision, package_version
+from tools._common.json_io import write_json as _common_write_json
+from tools._common.vmbpy_runtime import import_vmbpy, parse_camera_spec
 
 
 def parse_camera(value: str) -> tuple[str, str]:
-    camera_id, sep, label = value.partition("=")
-    if not camera_id or (sep and not label):
-        raise argparse.ArgumentTypeError("camera must be CAMERA_ID or CAMERA_ID=LABEL")
-    return camera_id, label if sep else camera_id
+    return parse_camera_spec(value)
 
 
 def environment_report() -> dict[str, Any]:
-    from vmbpy import VmbSystem
-
-    def version(name: str) -> str | None:
-        try:
-            return importlib.metadata.version(name)
-        except importlib.metadata.PackageNotFoundError:
-            return None
-
+    vmb_system_cls = import_vmbpy().VmbSystem
     runtime: dict[str, Any] = {}
-    with VmbSystem.get_instance() as system:
+    with vmb_system_cls.get_instance() as system:
         for key, method in (
             ("vimba_x", "get_version"),
             ("vmbc", "get_vmbc_version"),
@@ -68,7 +63,7 @@ def environment_report() -> dict[str, Any]:
         "executable": sys.executable,
         "python": platform.python_version(),
         "architecture": platform.architecture()[0],
-        "vmbpy": version("vmbpy"),
+        "vmbpy": package_version("vmbpy"),
         "runtime": runtime,
     }
 
@@ -78,16 +73,16 @@ def discover_exact(system: Any, camera_ids: list[str], *, timeout: float = DISCO
     started = time.monotonic()
     arrivals: dict[str, float] = {}
     visible_ids: tuple[str, ...] = ()
+    last_visible_ids: tuple[str, ...] = ()
 
-    def record_visible(visible_ids: tuple[str, ...]) -> None:
+    def record_visible(seen: tuple[str, ...]) -> None:
         nonlocal last_visible_ids
-        last_visible_ids = visible_ids
+        last_visible_ids = seen
         elapsed = time.monotonic() - started
         for camera_id in camera_ids:
-            if camera_id in visible_ids:
+            if camera_id in seen:
                 arrivals.setdefault(camera_id, elapsed)
 
-    last_visible_ids: tuple[str, ...] = ()
     try:
         selected = wait_for_cameras_by_id(system, camera_ids, timeout_s=timeout, on_visible=record_visible)
         visible_ids = last_visible_ids
@@ -126,7 +121,7 @@ def _assert_stream_ready(camera: Any) -> None:
 
 def capture_timing(camera: Any, duration_s: float) -> dict[str, Any]:
     """Measure frame timing without retaining images or changing camera features."""
-    from vmbpy import FrameStatus
+    frame_status_enum = import_vmbpy().FrameStatus
 
     timestamps: list[float] = []
     frame_ids: list[int] = []
@@ -138,7 +133,7 @@ def capture_timing(camera: Any, duration_s: float) -> dict[str, Any]:
     def handler(cam: Any, _stream: Any, frame: Any) -> None:
         nonlocal incomplete
         try:
-            if frame.get_status() == FrameStatus.Complete:
+            if frame.get_status() == frame_status_enum.Complete:
                 timestamps.append(time.monotonic())
                 frame_ids.append(int(frame.get_id()))
             else:
@@ -220,8 +215,8 @@ def network_audit() -> dict[str, Any]:
     return result
 
 
-def _write_json(path: Path, data: Any) -> None:
-    path.write_text(json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
+def write_json(path: Path, data: Any) -> None:
+    _common_write_json(path, data, indent=2, ensure_ascii=False, allow_nan=False)
 
 
 def build_summary(report: dict[str, Any]) -> str:
@@ -297,7 +292,7 @@ def run_baseline(
 ) -> tuple[dict[str, Any], int]:
     report: dict[str, Any] = {
         "timestamp": datetime.now().astimezone().isoformat(timespec="seconds"),
-        "repository_sha": _repository_sha(),
+        "repository_sha": git_revision(),
         "requested_cameras": [{"id": camera_id, "label": label} for camera_id, label in cameras],
         "stages": {},
         "resources": {"camera_closes": {}, "vmbsystem_exit": "NOT STARTED"},
@@ -306,7 +301,7 @@ def run_baseline(
     output_dir.mkdir(parents=True, exist_ok=True)
     try:
         report["environment"] = environment_reporter()
-        _write_json(output_dir / "environment.json", report["environment"])
+        write_json(output_dir / "environment.json", report["environment"])
         report["stages"]["environment"] = {"status": "PASS"}
         if require_validated_profile:
             expected = {"python": "3.12.8", "vmbpy": "1.2.2"}
@@ -318,20 +313,18 @@ def run_baseline(
             if mismatches:
                 report["stages"]["environment"] = {"status": "FAIL", "profile_mismatches": mismatches}
                 report["exit_code"] = 2
-                _write_json(output_dir / "summary.json", report)
+                write_json(output_dir / "summary.json", report)
                 (output_dir / "summary.md").write_text(build_summary(report), encoding="utf-8")
                 return report, 2
     except Exception as exc:
         report["stages"]["environment"] = {"status": "FAIL", "reason": str(exc)}
         report["exit_code"] = 2
-        _write_json(output_dir / "summary.json", report)
+        write_json(output_dir / "summary.json", report)
         (output_dir / "summary.md").write_text(build_summary(report), encoding="utf-8")
         return report, 2
 
     if vmb_system_factory is None:
-        from vmbpy import VmbSystem
-
-        vmb_system_factory = VmbSystem.get_instance
+        vmb_system_factory = import_vmbpy().VmbSystem.get_instance
     timing_capture = timing_capture or capture_timing
     dual_capture = dual_capture or _capture_dual
 
@@ -348,7 +341,7 @@ def run_baseline(
         try:
             discovery = discover_exact(system, requested)
             report["discovery"] = {key: value for key, value in discovery.items() if key != "cameras"}
-            _write_json(output_dir / "discovery.json", report["discovery"])
+            write_json(output_dir / "discovery.json", report["discovery"])
             report["stages"]["discovery"] = {
                 "status": discovery["status"],
                 "reason": ", ".join(discovery["missing_ids"]),
@@ -388,7 +381,7 @@ def run_baseline(
                                 result = timing_capture(camera, duration)
                             stream_results[camera_id] = result
                             report["resources"]["camera_closes"][camera_id] = "PASS"
-                            _write_json(output_dir / f"{_safe_name(label)}-timing.json", result)
+                            write_json(output_dir / f"{_safe_name(label)}-timing.json", result)
                             report["stages"][f"single:{camera_id}"] = {"status": result["status"]}
                             if result["status"] == "FAIL":
                                 break
@@ -417,7 +410,7 @@ def run_baseline(
                                 for camera in selected:
                                     _assert_stream_ready(camera)
                                 report["dual_timing"] = dual_capture(selected, duration)
-                            _write_json(output_dir / "dual-timing.json", report["dual_timing"])
+                            write_json(output_dir / "dual-timing.json", report["dual_timing"])
                             report["stages"]["dual_timing"] = {
                                 "status": "FAIL"
                                 if any(v["status"] == "FAIL" for v in report["dual_timing"].values())
@@ -428,7 +421,7 @@ def run_baseline(
                     short_stages = [
                         value["status"]
                         for key, value in report["stages"].items()
-                        if key == "single_timing" or key == "dual_timing"
+                        if key in {"single_timing", "dual_timing"}
                     ]
                     if endurance_duration is not None:
                         if any(status == "FAIL" for status in short_stages):
@@ -437,13 +430,13 @@ def run_baseline(
                                 "reason": "short timing stage failed",
                             }
                         else:
-                            endurance_results = {}
+                            endurance_results: dict[str, Any] = {}
                             for camera_id, label in cameras:
                                 try:
                                     with discovery["cameras"][camera_id] as camera:
                                         _assert_stream_ready(camera)
                                         endurance_results[camera_id] = timing_capture(camera, endurance_duration)
-                                    _write_json(
+                                    write_json(
                                         output_dir / f"{_safe_name(label)}-endurance.json",
                                         endurance_results[camera_id],
                                     )
@@ -481,38 +474,38 @@ def run_baseline(
             report["error"] = str(exc)
         report["exit_code"] = 1
         try:
-            _write_json(output_dir / "summary.json", report)
+            write_json(output_dir / "summary.json", report)
             (output_dir / "summary.md").write_text(build_summary(report), encoding="utf-8")
         except Exception as write_exc:
             print(f"Failed to write error summary: {write_exc}", file=sys.stderr)
         raise
     if audit_network:
         report["network"] = network_audit()
-        _write_json(output_dir / "network.json", report["network"])
+        write_json(output_dir / "network.json", report["network"])
         report["stages"]["network"] = {"status": report["network"]["status"]}
     statuses = [stage["status"] for stage in report["stages"].values()]
     exit_code = 1 if discovery_failed or "FAIL" in statuses else 0
     report["exit_code"] = exit_code
-    _write_json(output_dir / "summary.json", report)
+    write_json(output_dir / "summary.json", report)
     (output_dir / "summary.md").write_text(build_summary(report), encoding="utf-8")
     return report, exit_code
 
 
 def _capture_dual(cameras: list[Any], duration_s: float) -> dict[str, Any]:
-    from vmbpy import FrameStatus
+    frame_status_enum = import_vmbpy().FrameStatus
 
-    states = {
+    states: dict[str, dict[str, Any]] = {
         str(camera.get_id()): {"timestamps": [], "frame_ids": [], "incomplete": 0, "errors": []} for camera in cameras
     }
     started = time.monotonic()
     started_at = started
     done = threading.Event()
 
-    def handler_for(camera_id: str):
+    def handler_for(camera_id: str) -> Any:
         def handler(cam: Any, _stream: Any, frame: Any) -> None:
             state = states[camera_id]
             try:
-                if frame.get_status() == FrameStatus.Complete:
+                if frame.get_status() == frame_status_enum.Complete:
                     state["timestamps"].append(time.monotonic())
                     state["frame_ids"].append(int(frame.get_id()))
                 else:
@@ -531,7 +524,7 @@ def _capture_dual(cameras: list[Any], duration_s: float) -> dict[str, Any]:
 
         return handler
 
-    started_cameras = []
+    started_cameras: list[Any] = []
     try:
         for camera in cameras:
             camera.start_streaming(handler_for(str(camera.get_id())), buffer_count=5)
@@ -546,7 +539,7 @@ def _capture_dual(cameras: list[Any], duration_s: float) -> dict[str, Any]:
             except Exception as exc:
                 states[str(camera.get_id())]["errors"].append(f"stream stop failed: {exc}")
     ended_at = time.monotonic()
-    result = {}
+    result: dict[str, Any] = {}
     camera_by_id = {str(camera.get_id()): camera for camera in cameras}
     for camera_id, state in states.items():
         timing = frame_timing_metrics(state["timestamps"], state["frame_ids"])
@@ -584,18 +577,11 @@ def _capture_dual(cameras: list[Any], duration_s: float) -> dict[str, Any]:
     return result
 
 
-def _repository_sha() -> str | None:
-    try:
-        return subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
-    except Exception:
-        return None
-
-
 def _safe_name(value: str) -> str:
     return "".join(char if char.isalnum() or char in "-_" else "_" for char in value)
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--camera",
@@ -629,7 +615,7 @@ def main() -> int:
     parser.add_argument("--gain-values")
     parser.add_argument("--exposure-values-us")
     parser.add_argument("--frames", type=int, default=200, help="Frames per characterization operating point")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if (
         not math.isfinite(args.duration)
         or args.duration <= 0
@@ -659,7 +645,7 @@ def main() -> int:
         camera_id = args.camera[0][0]
         characterize = [
             sys.executable,
-            str(Path(__file__).with_name("camera_characterize.py")),
+            str(Path(__file__).with_name("characterize.py")),
             "--camera-id",
             camera_id,
             "--authorize-settings-changes",
@@ -684,7 +670,7 @@ def main() -> int:
         code = 0 if completed.returncode == 0 else 3 if completed.returncode == 3 else 1
         report = {
             "timestamp": datetime.now().astimezone().isoformat(timespec="seconds"),
-            "repository_sha": _repository_sha(),
+            "repository_sha": git_revision(),
             "requested_cameras": [{"id": camera_id, "label": label} for camera_id, label in args.camera],
             "settings_modified": True,
             "settings_change_authorized": True,
@@ -692,7 +678,7 @@ def main() -> int:
             "stages": {"characterization": {"status": "PASS" if code == 0 else "FAIL", "exit_code": code}},
             "exit_code": code,
         }
-        _write_json(args.output_dir / "summary.json", report)
+        write_json(args.output_dir / "summary.json", report)
         (args.output_dir / "summary.md").write_text(build_summary(report), encoding="utf-8")
         return code
     try:

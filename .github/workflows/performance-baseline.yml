@@ -8,11 +8,10 @@ on:
     branches: [main]
     paths:
       - ".github/workflows/performance-baseline.yml"
+      - "tools/__main__.py"
+      - "tools/_common/**"
+      - "tools/benchmarks/**"
       - "tools/performance_baseline.py"
-      - "tools/benchmark_scan_overlays.py"
-      - "tools/benchmark_scan_io.py"
-      - "tools/benchmark_scan_gui.py"
-      - "tools/benchmark_startup.py"
       - "logic/scan_import.py"
       - "logic/scan_export_worker.py"
       - "logic/power_monitor_export_worker.py"
@@ -38,7 +37,7 @@ jobs:
         run: uv sync --locked --no-default-groups --extra test
       - name: Capture synthetic Qt offscreen scan-overlay profile
         run: >-
-          uv run --no-sync python -m tools.performance_baseline capture
+          uv run --no-sync python -m tools perf baseline capture
           --qt-platform offscreen
           --points 10000 50000
           --detectors 1 4
@@ -65,7 +64,7 @@ jobs:
         run: uv sync --locked --no-default-groups --extra test
       - name: Capture synthetic scan CSV/MAT I/O and Qt pending-callback latency
         run: >-
-          uv run --no-sync python -m tools.performance_baseline capture-io
+          uv run --no-sync python -m tools perf baseline capture-io
           --qt-platform offscreen
           --points 10000 50000
           --detectors 1 4
@@ -91,7 +90,7 @@ jobs:
         run: uv sync --locked --no-default-groups --extra test
       - name: Capture MainWindow/PlotWidget synchronous scan I/O callbacks
         run: >-
-          uv run --no-sync python -m tools.performance_baseline capture-gui
+          uv run --no-sync python -m tools perf baseline capture-gui
           --qt-platform offscreen
           --points 10000 50000
           --detectors 1 4
@@ -117,7 +116,7 @@ jobs:
         run: uv sync --locked --no-default-groups --extra test
       - name: Capture first-responsive MainWindow startup without device initialization
         run: >-
-          uv run --no-sync python -m tools.performance_baseline capture-startup
+          uv run --no-sync python -m tools perf baseline capture-startup
           --qt-platform offscreen
           --repetitions 5
           --warmups 0

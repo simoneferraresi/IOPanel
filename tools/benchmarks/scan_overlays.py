@@ -8,14 +8,13 @@ constructs or connects laboratory hardware.
 from __future__ import annotations
 
 import argparse
-import ctypes
 import json
 import sys
 import tempfile
 import time
 from collections import defaultdict
-from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any, cast
 
 import numpy as np
 import pyqtgraph as pg
@@ -23,11 +22,14 @@ from PySide6 import QtCore, QtWidgets
 from PySide6.QtTest import QTest
 from scipy.io import savemat
 
-from hardware.ct400_types import CT400ScanResultKind, Detector, LaserInput
+from hardware.ct400_types import Detector
 from logic.scan_export import build_scan_export_v2
 from logic.scan_import import MAX_SCAN_FILE_BYTES, ImportedScan, load_scan
-from logic.scan_measurement import ScanAcquisitionSettings, ScanMeasurement
-from ui.control_panel import ScanSettings
+from logic.scan_settings import ScanSettings
+from tools._common.json_io import write_json
+from tools._common.qt_cli import ensure_qapplication
+from tools._common.synthetic_scans import build_synthetic_overlay_scan
+from tools._common.win32_mem import working_set_mb
 from ui.plot_widgets import MAX_OVERLAY_SCANS, PlotWidget
 from ui.typography import install_application_fonts
 
@@ -39,67 +41,25 @@ _LEGACY_OVERLAY_LINE_STYLES = (
 )
 
 
-def _synthetic_measurement(
-    points: int,
-    detectors: tuple[Detector, ...],
-    phase: float,
-    nonfinite_pattern: str,
-) -> ScanMeasurement:
-    start_nm = 1500.0 + phase * 0.17
-    stop_nm = 1600.0 - phase * 0.11
-    wavelengths = np.linspace(start_nm, stop_nm, points, dtype=np.float64)
-    center = 1548.271 + phase * 0.13
-    resonance = -12.0 * np.exp(-(((wavelengths - center) / 0.006) ** 2))
-    rows = np.vstack(
-        [
-            -22.0 + row * 1.5 + 1.4 * np.sin(wavelengths * 0.19 + phase * 0.7 + row) + resonance * (1.0 - 0.08 * row)
-            for row in range(len(detectors))
-        ]
-    )
-    if nonfinite_pattern in {"nan", "mixed"}:
-        for row in range(len(detectors)):
-            rows[row, (row + 101) :: 20_003] = np.nan
-    if nonfinite_pattern in {"inf", "mixed"}:
-        for row in range(len(detectors)):
-            rows[row, (row + 509) :: 37_001] = np.inf
-    if nonfinite_pattern == "interval":
-        gap_start = max(2, points // 3)
-        rows[:, gap_start : min(points - 2, gap_start + max(10, points // 20))] = np.nan
-    settings = ScanAcquisitionSettings(
-        start_nm,
-        stop_nm,
-        1,
-        "1",
-        "5",
-        "mW",
-        5.0,
-        LaserInput.LI_2,
-        detectors,
-    )
-    return ScanMeasurement(
-        settings,
-        wavelengths,
-        rows,
-        detectors,
-        None,
-        CT400ScanResultKind.SUCCESS,
-        0,
-        "synthetic performance fixture",
-        "hardware.dummy_ct400.DummyCT400",
-        True,
-        datetime.now(UTC),
-    )
+def _view_box(widget: PlotWidget) -> pg.ViewBox:
+    plot_item = widget.plot_widget.getPlotItem()
+    if plot_item is None:
+        raise RuntimeError("PlotWidget does not have an active PlotItem")
+    view_box = plot_item.getViewBox()
+    if view_box is None:
+        raise RuntimeError("PlotItem does not have an active ViewBox")
+    return view_box
 
 
 def _write_fixtures(
     root: Path, points: int, detectors: tuple[Detector, ...], nonfinite_pattern: str
 ) -> tuple[list[ImportedScan], dict[str, float]]:
     measurements = [
-        _synthetic_measurement(
+        build_synthetic_overlay_scan(
             points,
             detectors if index == 0 or len(detectors) == 1 or index % 2 == 0 else detectors[:-1],
-            float(index),
-            nonfinite_pattern,
+            phase=float(index),
+            nonfinite_pattern=nonfinite_pattern,
         )
         for index in range(MAX_OVERLAY_SCANS + 1)
     ]
@@ -107,6 +67,8 @@ def _write_fixtures(
     parse_times: dict[str, float] = {}
     for index in range(MAX_OVERLAY_SCANS + 1):
         payload = build_scan_export_v2(measurements[index], comment="deterministic overlay performance profile")
+        if payload.csv_data is None:
+            raise AssertionError("build_scan_export_v2 did not produce CSV data")
         stem = root / f"scan-{points}-{len(detectors)}det-{index}"
         csv_path = stem.with_suffix(".csv")
         np.savetxt(csv_path, payload.csv_data, delimiter=",", header=payload.csv_header, comments="", fmt="%.9g")
@@ -134,7 +96,7 @@ def _write_fixtures(
 def _timed_class_method(target: type, method_name: str, totals: dict[str, float], label: str) -> None:
     original = getattr(target, method_name)
 
-    def measured(*args, **kwargs):
+    def measured(*args: Any, **kwargs: Any) -> Any:
         start = time.perf_counter()
         try:
             return original(*args, **kwargs)
@@ -142,37 +104,6 @@ def _timed_class_method(target: type, method_name: str, totals: dict[str, float]
             totals[label] += time.perf_counter() - start
 
     setattr(target, method_name, measured)
-
-
-def _working_set_mb() -> float | None:
-    if sys.platform != "win32":
-        return None
-
-    class ProcessMemoryCounters(ctypes.Structure):
-        _fields_ = [
-            ("cb", ctypes.c_ulong),
-            ("PageFaultCount", ctypes.c_ulong),
-            ("PeakWorkingSetSize", ctypes.c_size_t),
-            ("WorkingSetSize", ctypes.c_size_t),
-            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
-            ("QuotaPagedPoolUsage", ctypes.c_size_t),
-            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
-            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
-            ("PagefileUsage", ctypes.c_size_t),
-            ("PeakPagefileUsage", ctypes.c_size_t),
-        ]
-
-    counters = ProcessMemoryCounters()
-    counters.cb = ctypes.sizeof(counters)
-    kernel32 = ctypes.windll.kernel32
-    psapi = ctypes.windll.psapi
-    kernel32.GetCurrentProcess.restype = ctypes.c_void_p
-    psapi.GetProcessMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.POINTER(ProcessMemoryCounters), ctypes.c_ulong]
-    psapi.GetProcessMemoryInfo.restype = ctypes.c_int
-    process = kernel32.GetCurrentProcess()
-    if not psapi.GetProcessMemoryInfo(process, ctypes.byref(counters), counters.cb):
-        return None
-    return float(counters.WorkingSetSize / (1024 * 1024))
 
 
 def _profile_plot(
@@ -194,7 +125,7 @@ def _profile_plot(
     timings: defaultdict[str, float] = defaultdict(float)
     cpu_start = time.process_time()
     wall_start = time.perf_counter()
-    saved_methods = {
+    saved_methods: dict[tuple[type, str], Any] = {
         (pg.PlotDataItem, "setData"): pg.PlotDataItem.setData,
         (pg.LegendItem, "addItem"): pg.LegendItem.addItem,
         (pg.ViewBox, "autoRange"): pg.ViewBox.autoRange,
@@ -231,10 +162,10 @@ def _profile_plot(
                 original_scan = scan
                 original_method = widget.add_imported_overlay
 
-                def add_solid(scan_to_add=original_scan, add_method=original_method):
+                def add_solid(scan_to_add: ImportedScan = original_scan, add_method: Any = original_method) -> Any:
                     original_plot = widget.plot_widget.plot
 
-                    def solid_plot(*args, **kwargs):
+                    def solid_plot(*args: Any, **kwargs: Any) -> Any:
                         pen = kwargs.get("pen")
                         if pen is not None:
                             kwargs["pen"] = pg.mkPen(
@@ -242,11 +173,12 @@ def _profile_plot(
                             )
                         return original_plot(*args, **kwargs)
 
-                    widget.plot_widget.plot = solid_plot
+                    plot_any = cast(Any, widget.plot_widget)
+                    plot_any.plot = solid_plot
                     try:
                         return add_method(scan_to_add)
                     finally:
-                        widget.plot_widget.plot = original_plot
+                        plot_any.plot = original_plot
 
                 add_solid()
         else:
@@ -310,10 +242,11 @@ def _profile_plot(
             sum(len(item.curve.xData) for item in visible if item.curve.xData is not None)
         )
         current = scans[0]
-        mouse_pos = widget.plot_widget.plotItem.vb.mapViewToScene(
+        view_box = _view_box(widget)
+        mouse_pos = view_box.mapViewToScene(
             QtCore.QPointF(float(current.wavelengths_nm[len(current.wavelengths_nm) // 2]), -20.0)
         )
-        crosshair_samples = []
+        crosshair_samples: list[float] = []
         for _ in range(60):
             start = time.perf_counter()
             widget._on_mouse_moved(mouse_pos if crosshair else QtCore.QPointF(-100.0, -100.0))
@@ -324,17 +257,17 @@ def _profile_plot(
         start = time.perf_counter()
         widget.grab()
         timings["grab_repaint_s"] = time.perf_counter() - start
-        repaint_samples = []
+        repaint_samples: list[float] = []
         for _ in range(12):
             start = time.perf_counter()
             widget.grab()
             repaint_samples.append(time.perf_counter() - start)
         timings["repaint_p50_ms"] = float(np.percentile(repaint_samples, 50) * 1000)
         timings["repaint_p95_ms"] = float(np.percentile(repaint_samples, 95) * 1000)
-        pan_zoom = []
+        pan_zoom: list[float] = []
         for index in range(10):
             start = time.perf_counter()
-            widget.plot_widget.plotItem.vb.setRange(xRange=[1540 + index * 0.2, 1550 + index * 0.2])
+            view_box.setRange(xRange=[1540 + index * 0.2, 1550 + index * 0.2])
             QtWidgets.QApplication.processEvents()
             pan_zoom.append(time.perf_counter() - start)
         timings["pan_zoom_p50_ms"] = float(np.percentile(pan_zoom, 50) * 1000)
@@ -368,13 +301,13 @@ def _profile_plot(
             processed_positions: list[QtCore.QPointF] = []
             original_handler = widget._on_mouse_moved
             if not crosshair:
-                widget.plot_widget.scene().sigMouseMoved.disconnect(widget._queue_mouse_moved)
+                cast(Any, widget.plot_widget.scene()).sigMouseMoved.disconnect(widget._queue_mouse_moved)
 
-            def capture_handler(position):
+            def capture_handler(position: QtCore.QPointF) -> Any:
                 processed_positions.append(QtCore.QPointF(position))
                 return original_handler(position)
 
-            widget._on_mouse_moved = capture_handler
+            cast(Any, widget)._on_mouse_moved = capture_handler
             viewport = widget.plot_widget.viewport()
             start = time.perf_counter()
             for x_pos in range(120, 620, 5):
@@ -399,14 +332,14 @@ def _profile_plot(
                 ("overview", [1500.0, 1600.0]),
                 ("resonance-zoom", [1548.1, 1549.0]),
             ):
-                widget.plot_widget.plotItem.vb.setRange(xRange=wavelength_range, padding=0.02)
+                view_box.setRange(xRange=wavelength_range, padding=0.02)
                 QtWidgets.QApplication.processEvents()
                 widget.grab().save(str(screenshot_dir / f"{overlay_count}-overlays-{zoom}.png"))
         widget.close()
         QtWidgets.QApplication.processEvents()
         timings["cpu_time_s"] = time.process_time() - cpu_start
         timings["cpu_utilization_percent"] = timings["cpu_time_s"] / (time.perf_counter() - wall_start) * 100
-        memory_mb = _working_set_mb()
+        memory_mb = working_set_mb()
         if memory_mb is not None:
             timings["working_set_mb"] = memory_mb
     finally:
@@ -415,7 +348,7 @@ def _profile_plot(
     return dict(timings)
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--points", type=int, nargs="+", default=[10_000, 50_000, 100_000])
     parser.add_argument("--detectors", type=int, nargs="+", default=[1, 4])
@@ -435,8 +368,8 @@ def main() -> None:
     parser.set_defaults(cosmetic=True)
     parser.add_argument("--antialias", action="store_true")
     parser.add_argument("--screenshots-dir", type=Path)
-    args = parser.parse_args()
-    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    args = parser.parse_args(argv)
+    app = ensure_qapplication()
     install_application_fonts(app)
     report: list[dict[str, object]] = []
     with tempfile.TemporaryDirectory(prefix="iopanel-overlay-profile-") as temp:
@@ -477,11 +410,11 @@ def main() -> None:
                             ),
                         }
                     )
-    encoded = json.dumps(report, indent=2)
-    print(encoded)
+    print(json.dumps(report, indent=2))
     if args.output:
-        args.output.write_text(encoded + "\n", encoding="utf-8")
+        write_json(args.output, report, indent=2)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

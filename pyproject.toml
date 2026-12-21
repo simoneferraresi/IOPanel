@@ -117,25 +117,13 @@ include = [
     "cameras_info.py",
     "config_model.py",
     "find_piezos.py",
-    # 100% of production packages (directory-level so new modules cannot escape)
+    # 100% of production packages & maintained tools (directory-level so new modules cannot escape)
     "hardware",
     "logic",
     "ui",
-    # CI, diagnostics, benchmark, and packaging tools
-    "tools/audit_pm5020_sync_run.py",
-    "tools/benchmark_startup.py",
-    "tools/check_environment.py",
-    "tools/ci_pytest_partition.py",
-    "tools/edfa_readonly_probe.py",
-    "tools/inventory_frozen.py",
-    "tools/measure_frozen_startup.py",
-    "tools/performance_baseline.py",
-    "tools/qt_reliability_campaign.py",
-    "tools/qt_stall_stress_child.py",
-    "tools/qt_stall_stress_supervisor.py",
-    "tools/smoke_frozen.py",
-    "tools/smoke_frozen_opengl.py",
+    "tools",
 ]
+exclude = ["tools/icons"]
 pythonVersion = "3.12"
 pythonPlatform = "Windows"
 typeCheckingMode = "basic"

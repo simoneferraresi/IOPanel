@@ -40,7 +40,7 @@ def test_lab_dependency_group_and_locked_pyside6_essentials() -> None:
 
 
 def test_inventory_frozen_classification_and_build_inventory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from tools import inventory_frozen
+    from tools.packaging import inventory
 
     for rel_path, expected in (
         ("_internal/encodings/utf_8.pyc", "Python standard library"),
@@ -56,9 +56,9 @@ def test_inventory_frozen_classification_and_build_inventory(tmp_path: Path, mon
         ("IOPanel.exe", "Other native binaries"),
         ("README.txt", "Other files"),
     ):
-        assert inventory_frozen.classify(Path(rel_path)) == expected
+        assert inventory.classify(Path(rel_path)) == expected
 
-    monkeypatch.setattr(inventory_frozen, "git_revision", lambda _root: None)
+    monkeypatch.setattr(inventory, "git_revision", lambda _root: None)
     dist = tmp_path / "dist" / "IOPanel"
     for rel, payload in (
         ("_internal/encodings/utf_8.pyc", b"0123456789"),
@@ -67,13 +67,270 @@ def test_inventory_frozen_classification_and_build_inventory(tmp_path: Path, mon
         target = dist / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(payload)
-    report = inventory_frozen.build_inventory(dist)
+    report = inventory.build_inventory(dist)
     assert report["file_count"] == 2 and report["extracted_bytes"] == 25
     assert report["categories_bytes"] == {"Python standard library": 10, "Qt/PySide6": 15}
 
 
+def _build_compliant_test_bundle(root: Path, *, payload_bytes: bytes = b"") -> Path:
+    from tools.packaging import inventory
+
+    dist = root / "dist" / "IOPanel"
+    license_payloads = {
+        "LICENSE": "MIT License\nCopyright 2026 IOPanel Contributors\n",
+        "THIRD_PARTY_NOTICES.md": "PySide6 LGPL-3.0 OpenCV SciPy Geist\n",
+        "licenses/OFL.txt": "SIL OPEN FONT LICENSE Version 1.1\n",
+        "licenses/LGPL-3.0.txt": "GNU LESSER GENERAL PUBLIC LICENSE Version 3\n",
+        "licenses/GPL-3.0.txt": "GNU GENERAL PUBLIC LICENSE Version 3\n",
+    }
+    for rel, text in license_payloads.items():
+        target = dist / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+
+    runtime_paths = (
+        "_internal/PySide6/opengl32sw.dll",
+        "_internal/PySide6/Qt6Core.dll",
+        "_internal/PySide6/Qt6Gui.dll",
+        "_internal/PySide6/Qt6Widgets.dll",
+        "_internal/PySide6/Qt6Svg.dll",
+        "_internal/PySide6/Qt6OpenGLWidgets.dll",
+        "_internal/PySide6/plugins/platforms/qwindows.dll",
+        "_internal/PySide6/plugins/platforms/qoffscreen.dll",
+        "_internal/PySide6/plugins/imageformats/qsvg.dll",
+    )
+    assert {Path(p).name for p in runtime_paths} == {
+        *inventory.REQUIRED_RUNTIME_BINARIES,
+        *inventory.REQUIRED_DYNAMIC_QT6_DLLS,
+    }
+    for rel in runtime_paths:
+        target = dist / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"DLL-STUB")
+
+    if payload_bytes:
+        extra = dist / "_internal" / "payload.bin"
+        extra.parent.mkdir(parents=True, exist_ok=True)
+        extra.write_bytes(payload_bytes)
+    return dist
+
+
+def test_inventory_check_budget_sizes_zip_forbidden_and_compliance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import hashlib
+    import zipfile
+
+    from tools.packaging import inventory, smoke
+
+    monkeypatch.setattr(inventory, "git_revision", lambda _root: None)
+
+    # Deterministic incompressible payload (~64 KiB) for reliable deflated ZIP sizing.
+    incompressible = b"".join(hashlib.sha256(f"chunk-{i}".encode()).digest() for i in range(2048))
+    dist = _build_compliant_test_bundle(tmp_path / "ok", payload_bytes=incompressible)
+    out_json = tmp_path / "inventory.json"
+
+    # 1. Compliant bundle within extracted and computed-ZIP budgets exits 0 and writes full schema.
+    computed_zip = inventory.compute_deflated_zip_bytes(dist)
+    assert computed_zip == inventory.compute_deflated_zip_bytes(dist)
+    assert computed_zip > 50_000
+    assert (
+        inventory.main(
+            [
+                str(dist),
+                "--output",
+                str(out_json),
+                "--check-budget",
+                "--max-extracted-mib",
+                "1.0",
+                "--max-zip-mib",
+                "1.0",
+            ]
+        )
+        == 0
+    )
+    saved = json.loads(out_json.read_text(encoding="utf-8"))
+    for key in (
+        "git_revision",
+        "python",
+        "platform",
+        "pyinstaller",
+        "uv_lock_sha256",
+        "distribution",
+        "extracted_bytes",
+        "archive_bytes",
+        "file_count",
+        "categories_bytes",
+        "directories_bytes",
+        "largest_files",
+        "files",
+    ):
+        assert key in saved
+    assert saved["archive_bytes"] is None
+
+    # 2. Extracted size over budget fails with exit 1 and clear stderr summary.
+    capsys.readouterr()
+    assert (
+        inventory.main(
+            [
+                str(dist),
+                "--output",
+                str(out_json),
+                "--check-budget",
+                "--max-extracted-mib",
+                "0.01",
+            ]
+        )
+        == 1
+    )
+    err = capsys.readouterr().err
+    assert "PACKAGE_BUDGET_FAILED" in err and "--max-extracted-mib" in err
+
+    # 3. Computed deflated ZIP over budget fails when --archive is omitted; explicit --archive also checked.
+    assert (
+        inventory.main(
+            [
+                str(dist),
+                "--output",
+                str(out_json),
+                "--check-budget",
+                "--max-zip-mib",
+                "0.01",
+            ]
+        )
+        == 1
+    )
+    err = capsys.readouterr().err
+    assert "PACKAGE_BUDGET_FAILED" in err and "computed ZIP_DEFLATED" in err and "--max-zip-mib" in err
+
+    archive_path = tmp_path / "bundle.zip"
+    with zipfile.ZipFile(archive_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for file_path in sorted(p for p in dist.rglob("*") if p.is_file()):
+            zf.write(file_path, arcname=file_path.relative_to(dist).as_posix())
+    assert archive_path.stat().st_size == computed_zip
+    assert (
+        inventory.main(
+            [
+                str(dist),
+                "--archive",
+                str(archive_path),
+                "--output",
+                str(out_json),
+                "--check-budget",
+                "--max-zip-mib",
+                "1.0",
+            ]
+        )
+        == 0
+    )
+    assert (
+        inventory.main(
+            [
+                str(dist),
+                "--archive",
+                str(archive_path),
+                "--output",
+                str(out_json),
+                "--check-budget",
+                "--max-zip-mib",
+                "0.01",
+            ]
+        )
+        == 1
+    )
+    assert "bundle.zip" in capsys.readouterr().err
+
+    # 4. Forbidden prefixes (both raw and _internal-stripped) and globs fail cleanly.
+    bad_blas = dist / "_internal" / "scipy.libs" / "libscipy_openblas.dll"
+    bad_blas.parent.mkdir(parents=True, exist_ok=True)
+    bad_blas.write_bytes(b"BLAS")
+    bad_fmm = dist / "_internal" / "scipy" / "io" / "_fast_matrix_market" / "_fmm_core.cp312-win_amd64.pyd"
+    bad_fmm.parent.mkdir(parents=True, exist_ok=True)
+    bad_fmm.write_bytes(b"FMM")
+
+    for prefix in ("scipy.libs", "_internal/scipy.libs"):
+        assert (
+            inventory.main(
+                [
+                    str(dist),
+                    "--output",
+                    str(out_json),
+                    "--check-budget",
+                    "--forbid-prefix",
+                    prefix,
+                ]
+            )
+            == 1
+        )
+        assert prefix in capsys.readouterr().err
+
+    for pattern in ("*_fmm_core*", "scipy/io/*/*.pyd"):
+        assert (
+            inventory.main(
+                [
+                    str(dist),
+                    "--output",
+                    str(out_json),
+                    "--check-budget",
+                    "--forbid-glob",
+                    pattern,
+                ]
+            )
+            == 1
+        )
+        assert pattern in capsys.readouterr().err
+
+    # 5. Missing required runtime/LGPL binary or any of the 5 compliance license files fails --check-budget.
+    clean_dist = _build_compliant_test_bundle(tmp_path / "compliance")
+    for rel_to_remove, expected_token in (
+        ("_internal/PySide6/opengl32sw.dll", "opengl32sw.dll"),
+        ("_internal/PySide6/plugins/platforms/qwindows.dll", "qwindows.dll"),
+        ("_internal/PySide6/plugins/platforms/qoffscreen.dll", "qoffscreen.dll"),
+        ("_internal/PySide6/plugins/imageformats/qsvg.dll", "qsvg.dll"),
+        ("_internal/PySide6/Qt6Svg.dll", "Qt6Svg.dll"),
+        ("_internal/PySide6/Qt6OpenGLWidgets.dll", "Qt6OpenGLWidgets.dll"),
+        ("_internal/PySide6/Qt6Core.dll", "Qt6Core.dll"),
+        *((lic_rel, lic_rel) for lic_rel, _tokens in smoke.REQUIRED_BUNDLE_LICENSE_FILES),
+    ):
+        target = clean_dist / rel_to_remove
+        backup = target.read_bytes()
+        target.unlink()
+        try:
+            assert inventory.main([str(clean_dist), "--output", str(out_json), "--check-budget"]) == 1
+            err_msg = capsys.readouterr().err
+            assert "PACKAGE_BUDGET_FAILED" in err_msg and expected_token in err_msg
+        finally:
+            target.write_bytes(backup)
+
+    # 6. Budget flags without --check-budget fail argument parsing (exit 2).
+    with pytest.raises(SystemExit) as exc:
+        inventory.main([str(clean_dist), "--max-extracted-mib", "240"])
+    assert exc.value.code == 2
+
+
+def test_legacy_cli_forwarding_shims_match_canonical_modules() -> None:
+    from tools import (
+        inventory_frozen,
+        measure_frozen_startup,
+        performance_baseline,
+        smoke_frozen,
+        smoke_frozen_opengl,
+    )
+    from tools.benchmarks import baseline
+    from tools.packaging import inventory, measure_startup, smoke, smoke_opengl
+
+    assert smoke_frozen.run_smoke is smoke.run_smoke
+    assert smoke_frozen.verify_bundled_licenses is smoke.verify_bundled_licenses
+    assert smoke_frozen_opengl.run_smoke is smoke_opengl.run_smoke
+    assert inventory_frozen.build_inventory is inventory.build_inventory
+    assert inventory_frozen.check_budget is inventory.check_budget
+    assert measure_frozen_startup.measure is measure_startup.measure
+    assert performance_baseline.capture is baseline.capture
+    assert performance_baseline.compare_reports is baseline.compare_reports
+
+
 def test_measure_frozen_startup_guards_and_timeouts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from tools import measure_frozen_startup
+    from tools.packaging import measure_startup as measure_frozen_startup
 
     fake_exe = tmp_path / "IOPanel.exe"
     fake_exe.write_bytes(b"")
@@ -295,7 +552,7 @@ def test_pyinstaller_spec_contract_tomllib_deps_and_pruning_budget(
 
     # 4. Compliance files (including packaging/licenses/OFL.txt) copied to top-level dist/IOPanel/.
     dist_root = dist_base / "IOPanel"
-    from tools import smoke_frozen
+    from tools.packaging import smoke as smoke_frozen
 
     smoke_frozen.verify_bundled_licenses(dist_root)
 
@@ -354,7 +611,8 @@ def test_pyinstaller_spec_contract_tomllib_deps_and_pruning_budget(
 def test_smoke_frozen_license_guard_and_opengl_require_rendered_flag(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from tools import smoke_frozen, smoke_frozen_opengl
+    from tools.packaging import smoke as smoke_frozen
+    from tools.packaging import smoke_opengl as smoke_frozen_opengl
 
     assert "SMOKE_PYVISA_OK modules=pyvisa.ctwrapper,pyvisa.resources.gpib" in smoke_frozen.REQUIRED_LOG_MARKERS
     assert "SMOKE_DIAGNOSTICS_OK" in smoke_frozen.REQUIRED_LOG_MARKERS

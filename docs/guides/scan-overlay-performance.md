@@ -2,7 +2,7 @@
 
 ## Method
 
-`tools/benchmark_scan_overlays.py` creates deterministic schema-v2 CSV and
+`tools/benchmarks/scan_overlays.py` (`python -m tools perf overlays`) creates deterministic schema-v2 CSV and
 MAT files, imports them through `logic.scan_import.load_scan`, and exercises the
 real `PlotWidget` without initializing a driver or instrument. The files contain
 1500–1600 nm wavelength sweeps, smooth transfer functions, narrow resonances,
@@ -179,10 +179,10 @@ offscreen timings.
 Example commands:
 
 ```powershell
-uv run --no-sync python -m tools.benchmark_scan_overlays --output overlay-profile.json
-uv run --no-sync python -m tools.benchmark_scan_overlays --points 100000 --detectors 4 --mouse-events --output overlay-events.json
-uv run --no-sync python -m tools.benchmark_scan_overlays --points 100000 --detectors 4 --no-crosshair --mouse-events --output overlay-no-crosshair.json
-uv run --no-sync python -m tools.benchmark_scan_overlays --points 100000 --detectors 4 --no-downsampling --no-legend --output overlay-no-downsampling.json
-uv run --no-sync python -m tools.benchmark_scan_overlays --points 100000 --detectors 4 --overlay-counts 2 4 --finite-mode current --pen-width 1.4 --non-cosmetic --output overlay-before.json
-uv run --no-sync python -m tools.benchmark_scan_overlays --points 100000 --detectors 4 --overlay-counts 2 4 --screenshots-dir docs/screenshots --output overlay-after.json
+uv run --no-sync python -m tools perf overlays --output overlay-profile.json
+uv run --no-sync python -m tools perf overlays --points 100000 --detectors 4 --mouse-events --output overlay-events.json
+uv run --no-sync python -m tools perf overlays --points 100000 --detectors 4 --no-crosshair --mouse-events --output overlay-no-crosshair.json
+uv run --no-sync python -m tools perf overlays --points 100000 --detectors 4 --no-downsampling --no-legend --output overlay-no-downsampling.json
+uv run --no-sync python -m tools perf overlays --points 100000 --detectors 4 --overlay-counts 2 4 --finite-mode current --pen-width 1.4 --non-cosmetic --output overlay-before.json
+uv run --no-sync python -m tools perf overlays --points 100000 --detectors 4 --overlay-counts 2 4 --screenshots-dir docs/screenshots --output overlay-after.json
 ```

@@ -16,13 +16,10 @@ import pytest
 from hardware.camera_capabilities import ROI, apply_roi, read_roi
 from hardware.camera_discovery import CameraNotFoundError
 from tests.pure_helpers import FakeDevice, FakeFeature, StreamingFakeCamera
-from tools import _vimba_stream_diagnostic as stream_diagnostic
-from tools import camera_characterize as characterize
-from tools import camera_lab_validate
-from tools import vimba_b2_top_stream as vimba_top
-from tools import vimba_b3_side_stream as vimba_side
-from tools import vimba_b4_postrun_settings as vimba_postrun
-from tools.camera_lab_validate import build_summary, run_baseline
+from tools.camera import capabilities as camera_capabilities
+from tools.camera import characterize, lab_validate
+from tools.camera import stream as camera_stream
+from tools.camera.lab_validate import build_summary, run_baseline
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 
@@ -142,8 +139,9 @@ def _bind_char_cam(monkeypatch, cam: _CharCamera) -> _CharCamera:
 
 
 def test_no_private_lab_camera_ids_are_hardcoded_in_vimba_tools():
-    assert vimba_top.APPROVED_CAMERA_ID is None and vimba_side.APPROVED_CAMERA_ID is None
-    for module in (vimba_top, vimba_side, vimba_postrun, characterize, camera_lab_validate):
+    assert camera_stream.APPROVED_CAMERA_IDS == {"top": None, "side": None}
+    for module in (camera_stream, camera_capabilities, characterize, lab_validate):
+        assert module.__file__ is not None
         assert "DEV_000F" not in Path(module.__file__).read_text(encoding="utf-8")
 
 
@@ -159,11 +157,11 @@ def test_centered_roi_sub_roi_dynamic_offsets_and_nonzero_minimum():
         if with_max:
             feats["WidthMax"], feats["HeightMax"] = _CharFeature(1292), _CharFeature(964)
         cam = FakeDevice(feats)
-        roi = characterize._centered_roi(cam, ROI(640, 480, 100, 50), 1292, 480)
+        roi = characterize.centered_roi(cam, ROI(640, 480, 100, 50), 1292, 480)
         if with_max:
             assert roi == ROI(1292, 480, 0, 242)
             with pytest.raises(ValueError, match="exceeds sensor width"):
-                characterize._centered_roi(cam, ROI(640, 480, 100, 50), 2000, 480)
+                characterize.centered_roi(cam, ROI(640, 480, 100, 50), 2000, 480)
         else:
             assert roi.offset_x >= 0 and roi.offset_y >= 0
 
@@ -171,12 +169,12 @@ def test_centered_roi_sub_roi_dynamic_offsets_and_nonzero_minimum():
     cam_full = _CharCamera(with_roi=True, width_max=1292, height_max=964, increment=2)
     assert cam_full.features["OffsetX"].get_range() == (0, 0) and cam_full.features["OffsetY"].get_range() == (0, 0)
     for target, expected in ((ROI(1292, 480, 0, 242), ROI(1292, 480, 0, 242)),):
-        roi_strip = characterize._centered_roi(cam_full, read_roi(cam_full), target.width, target.height)
+        roi_strip = characterize.centered_roi(cam_full, read_roi(cam_full), target.width, target.height)
         assert roi_strip == expected
         apply_roi(cam_full, roi_strip)
         assert read_roi(cam_full) == expected
     apply_roi(cam_full, ROI(1292, 964, 0, 0))
-    roi_center = characterize._centered_roi(cam_full, read_roi(cam_full), 640, 480)
+    roi_center = characterize.centered_roi(cam_full, read_roi(cam_full), 640, 480)
     assert roi_center == ROI(640, 480, 326, 242)
     apply_roi(cam_full, roi_center)
     assert read_roi(cam_full) == roi_center
@@ -185,13 +183,13 @@ def test_centered_roi_sub_roi_dynamic_offsets_and_nonzero_minimum():
         with_roi=True, width_max=1292, height_max=964, width=1292, height=720, offset_y=122, increment=2
     )
     assert cam_partial.features["OffsetY"].get_range() == (0, 244)
-    roi_narrow = characterize._centered_roi(cam_partial, read_roi(cam_partial), 1292, 240)
+    roi_narrow = characterize.centered_roi(cam_partial, read_roi(cam_partial), 1292, 240)
     assert roi_narrow == ROI(1292, 240, 0, 362)
     apply_roi(cam_partial, roi_narrow)
     assert read_roi(cam_partial) == roi_narrow
 
     cam_min = _CharCamera(with_roi=True, width_max=100, height_max=100, increment=2, offset_min=4)
-    assert characterize._centered_roi(cam_min, read_roi(cam_min), 48, 48) == ROI(48, 48, 26, 26)
+    assert characterize.centered_roi(cam_min, read_roi(cam_min), 48, 48) == ROI(48, 48, 26, 26)
 
 
 def test_auto_once_disables_auto_before_manual_restore_and_simultaneous_stop_resilience(monkeypatch):
@@ -366,7 +364,7 @@ def test_lab_validate_summary_and_vmbsystem_exit_truthfulness(tmp_path: Path, mo
     out1 = tmp_path / "fail_exit"
     out1.mkdir()
     monkeypatch.setattr(
-        camera_lab_validate,
+        lab_validate,
         "wait_for_cameras_by_id",
         lambda *_a, **_k: (_ for _ in ()).throw(CameraNotFoundError(("MISSING_CAM",), 0.0, ())),
     )
@@ -397,9 +395,9 @@ def test_lab_validate_summary_and_vmbsystem_exit_truthfulness(tmp_path: Path, mo
 
     out2, healthy = tmp_path / "body_err", _HealthyExitSys()
     out2.mkdir()
-    real_write = camera_lab_validate._write_json
+    real_write = lab_validate.write_json
     monkeypatch.setattr(
-        camera_lab_validate,
+        lab_validate,
         "discover_exact",
         lambda _s, req: {
             "status": "FAIL",
@@ -412,8 +410,8 @@ def test_lab_validate_summary_and_vmbsystem_exit_truthfulness(tmp_path: Path, mo
         },
     )
     monkeypatch.setattr(
-        camera_lab_validate,
-        "_write_json",
+        lab_validate,
+        "write_json",
         lambda p, d: (
             (_ for _ in ()).throw(OSError("simulated discovery.json write failure"))
             if p.name == "discovery.json"
@@ -542,50 +540,49 @@ def _install_diag_sdk(monkeypatch, cam: _DiagCamera | None) -> _DiagSystem:
     sdk.FrameStatus = SimpleNamespace(Complete="Complete")  # type: ignore[attr-defined]
     sdk.VmbSystem = SimpleNamespace(get_instance=lambda: system)  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "vmbpy", sdk)
-    monkeypatch.setattr(stream_diagnostic, "version", lambda _n: "fake-vmbpy")
+    monkeypatch.setattr(camera_stream, "version", lambda _n: "fake-vmbpy")
     ticks = count()
     monkeypatch.setattr(
-        stream_diagnostic, "time", SimpleNamespace(monotonic=lambda: next(ticks) / 1000, sleep=lambda _s: None)
+        camera_stream, "time", SimpleNamespace(monotonic=lambda: next(ticks) / 1000, sleep=lambda _s: None)
     )
     return system
 
 
 def test_vimba_stream_diagnostics_approved_id_nonpassive_failures_deadline_and_postrun(monkeypatch, capsys):
-    def _run(launcher, cid: str) -> int:
-        monkeypatch.setattr(sys, "argv", ["camera-diagnostic", "--camera-id", cid])
-        return launcher.main()
+    def _run_stream(role: str, cid: str) -> int:
+        return camera_stream.main(["--camera", role, "--camera-id", cid])
 
     # 1. Approved camera streams cleanly; wrong ID fails with exit 2 before importing vmbpy; SDK mismatch/missing fail cleanly.
-    for launcher, cid, label, wrong in (
-        (vimba_top, _SYNTHETIC_TOP_ID, "Top", _SYNTHETIC_SIDE_ID),
-        (vimba_side, _SYNTHETIC_SIDE_ID, "Side", _SYNTHETIC_TOP_ID),
+    for role, cid, label, wrong in (
+        ("top", _SYNTHETIC_TOP_ID, "Top", _SYNTHETIC_SIDE_ID),
+        ("side", _SYNTHETIC_SIDE_ID, "Side", _SYNTHETIC_TOP_ID),
     ):
-        monkeypatch.setattr(launcher, "APPROVED_CAMERA_ID", cid)
+        monkeypatch.setitem(camera_stream.APPROVED_CAMERA_IDS, role, cid)
         cam = _DiagCamera(cid)
         sys_ok = _install_diag_sdk(monkeypatch, cam)
-        assert _run(launcher, cid) == 0 and sys_ok.requested_ids == [cid]
+        assert _run_stream(role, cid) == 0 and sys_ok.requested_ids == [cid]
         assert sys_ok.entered and sys_ok.exited and cam.entered and cam.exited
         assert cam.start_calls == 1 and cam.stop_calls == 1
-        assert cam.buffer_counts == [stream_diagnostic.FRAME_BUFFER_COUNT]
-        assert cam.requeued == list(range(stream_diagnostic.TARGET_COMPLETE_FRAMES))
+        assert cam.buffer_counts == [camera_stream.FRAME_BUFFER_COUNT]
+        assert cam.requeued == list(range(camera_stream.TARGET_COMPLETE_FRAMES))
         assert f"RESULT: PASS — {label} camera streaming path only" in capsys.readouterr().out
 
         monkeypatch.delitem(sys.modules, "vmbpy", raising=False)
         with pytest.raises(SystemExit) as err:
-            _run(launcher, wrong)
+            _run_stream(role, wrong)
         assert err.value.code == 2 and "vmbpy" not in sys.modules
 
         bad_cam = _DiagCamera("different-sdk-camera-id")
         sys_mis = _install_diag_sdk(monkeypatch, bad_cam)
-        assert _run(launcher, cid) == 1 and sys_mis.exited and not bad_cam.entered and bad_cam.start_calls == 0
+        assert _run_stream(role, cid) == 1 and sys_mis.exited and not bad_cam.entered and bad_cam.start_calls == 0
         sys_none = _install_diag_sdk(monkeypatch, None)
-        assert _run(launcher, cid) == 1 and sys_none.requested_ids == [cid] and sys_none.exited
+        assert _run_stream(role, cid) == 1 and sys_none.requested_ids == [cid] and sys_none.exited
 
     # 2. Non-passive settings refuse streaming (exit 2); start/callback/requeue/close errors & deadline stop cleanly.
     for mode, trigger in (("SingleFrame", "Off"), ("Continuous", "On")):
         cam = _DiagCamera(_SYNTHETIC_TOP_ID, mode=mode, trigger=trigger)
         sys_np = _install_diag_sdk(monkeypatch, cam)
-        assert _run(vimba_top, _SYNTHETIC_TOP_ID) == 2 and sys_np.exited and cam.exited and cam.start_calls == 0
+        assert _run_stream("top", _SYNTHETIC_TOP_ID) == 2 and sys_np.exited and cam.exited and cam.start_calls == 0
         assert "RESULT: NOT RUN" in capsys.readouterr().out
 
     for failure in ("start", "callback", "requeue", "close"):
@@ -597,15 +594,15 @@ def test_vimba_stream_diagnostics_approved_id_nonpassive_failures_deadline_and_p
             fail_exit=failure == "close",
         )
         sys_f = _install_diag_sdk(monkeypatch, cam)
-        assert _run(vimba_top, _SYNTHETIC_TOP_ID) == 1 and sys_f.exited and cam.exited and cam.stop_calls == 1
+        assert _run_stream("top", _SYNTHETIC_TOP_ID) == 1 and sys_f.exited and cam.exited and cam.stop_calls == 1
         assert "RESULT: FAIL" in capsys.readouterr().out
 
     cam_empty = _DiagCamera(_SYNTHETIC_SIDE_ID, frame_count=0)
     sys_dl = _install_diag_sdk(monkeypatch, cam_empty)
     with monkeypatch.context() as mp:
-        mp.setattr(stream_diagnostic, "MAX_ACQUISITION_SECONDS", 0.0)
+        mp.setattr(camera_stream, "MAX_ACQUISITION_SECONDS", 0.0)
         assert (
-            _run(vimba_side, _SYNTHETIC_SIDE_ID) == 1
+            _run_stream("side", _SYNTHETIC_SIDE_ID) == 1
             and cam_empty.stop_calls == 1
             and cam_empty.exited
             and sys_dl.exited
@@ -613,12 +610,12 @@ def test_vimba_stream_diagnostics_approved_id_nonpassive_failures_deadline_and_p
 
     with monkeypatch.context() as mp:
         mp.delitem(sys.modules, "vmbpy", raising=False)
-        mp.setattr(stream_diagnostic, "MAX_ACQUISITION_SECONDS", float("nan"))
+        mp.setattr(camera_stream, "MAX_ACQUISITION_SECONDS", float("nan"))
         with pytest.raises(ValueError, match="MAX_ACQUISITION_SECONDS"):
-            _run(vimba_top, _SYNTHETIC_TOP_ID)
+            _run_stream("top", _SYNTHETIC_TOP_ID)
         assert "vmbpy" not in sys.modules
 
-    # 3. b4 postrun runs read-only with fake SDK and prints MATCH comparison.
+    # 3. Consolidated --postrun-check runs read-only with fake SDK and prints MATCH comparison.
     post_cam = _DiagCamera(
         _SYNTHETIC_TOP_ID,
         postrun_features={
@@ -636,31 +633,36 @@ def test_vimba_stream_diagnostics_approved_id_nonpassive_failures_deadline_and_p
         },
     )
     post_sys = _install_diag_sdk(monkeypatch, post_cam)
-    monkeypatch.setattr(vimba_postrun, "version", lambda _n: "fake-vmbpy")
-    monkeypatch.setattr(vimba_postrun.time, "sleep", lambda _s: None)
-    assert vimba_postrun.main(["--camera-id", f"{_SYNTHETIC_TOP_ID}=Top", "--discovery-wait", "0"]) == 0
+    assert (
+        camera_stream.main(["--postrun-check", "--camera-id", f"{_SYNTHETIC_TOP_ID}=Top", "--discovery-wait", "0"]) == 0
+    )
     out = capsys.readouterr().out
     assert f"Top ({_SYNTHETIC_TOP_ID})" in out and "comparison=MATCH" in out
     assert post_sys.entered and post_sys.exited and post_cam.entered and post_cam.exited
 
+    # 4. Mutually incompatible flags and duplicate postrun IDs fail with exit 2 before importing vmbpy.
+    monkeypatch.delitem(sys.modules, "vmbpy", raising=False)
+    for bad_argv in (
+        ["--camera", "top", "--postrun-check", "--camera-id", _SYNTHETIC_TOP_ID],
+        ["--postrun-check", "--camera-id", f"{_SYNTHETIC_TOP_ID}=Top", f"{_SYNTHETIC_TOP_ID}=Side"],
+        ["--camera", "top", "--camera-id", _SYNTHETIC_TOP_ID, _SYNTHETIC_SIDE_ID],
+    ):
+        with pytest.raises(SystemExit) as err:
+            camera_stream.main(bad_argv)
+        assert err.value.code == 2 and "vmbpy" not in sys.modules
+
 
 def test_cli_launchers_and_vmbpy_adapter_import_boundaries_in_single_batched_subprocess() -> None:
-    """Single pure subprocess checking CLI launcher import/--help guards AND hardware.camera VmbPy adapter boundaries."""
+    """Single pure subprocess checking unified CLI / camera import & --help guards AND hardware.camera VmbPy boundaries."""
     script = textwrap.dedent(
         """
         import contextlib, importlib, importlib.abc, importlib.util, io, runpy, sys, types
         from pathlib import Path
 
-        # Phase 1: CLI launchers must not import vmbpy or numpy on import / --help / missing --camera-id.
-        import tools.vimba_b2_top_stream
-        import tools.vimba_b3_side_stream
-        import tools.vimba_b4_postrun_settings
-        import tools._vimba_stream_diagnostic
-        assert "vmbpy" not in sys.modules and "numpy" not in sys.modules
-
-        tools_dir = Path("tools").resolve()
-        if str(tools_dir) not in sys.path:
-            sys.path.insert(0, str(tools_dir))
+        # Phase 1: unified CLI & pure camera launchers must not import vmbpy, numpy, or PySide6 on import / --help.
+        import tools.__main__ as tools_cli
+        import tools.camera.stream
+        assert "vmbpy" not in sys.modules and "numpy" not in sys.modules and "PySide6" not in sys.modules
 
         def run_cli(fn, argv):
             out, err, old = io.StringIO(), io.StringIO(), sys.argv[:]
@@ -668,32 +670,54 @@ def test_cli_launchers_and_vmbpy_adapter_import_boundaries_in_single_batched_sub
             try:
                 with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                     try:
-                        fn()
+                        rc = fn()
+                        return rc, out.getvalue(), err.getvalue()
                     except SystemExit as exc:
                         return exc.code, out.getvalue(), err.getvalue()
             finally:
                 sys.argv = old
-            raise AssertionError(f"Expected SystemExit for {argv!r}")
 
-        b4 = str(tools_dir / "vimba_b4_postrun_settings.py")
-        code, _o, err = run_cli(lambda: runpy.run_path(b4, run_name="__main__"), [b4])
+        # Unified python -m tools router --help checks must stay zero-Qt and zero-vmbpy.
+        for cli_args, expected_token in (
+            (["--help"], "camera"),
+            (["ci", "--help"], "partition"),
+            (["perf", "--help"], "baseline"),
+            (["frozen", "--help"], "inventory"),
+            (["camera", "--help"], "stream"),
+            (["discover", "--help"], "cameras"),
+            (["env", "--help"], "--json"),
+            (["edfa", "--help"], "--connect-readonly"),
+            (["sync", "--help"], "run_directory"),
+            (["matlab", "--help"], "--matlab-root"),
+            (["camera", "stream", "--help"], "--postrun-check"),
+            (["camera", "capabilities", "--help"], "--camera-id"),
+            (["camera", "characterize", "--help"], "--camera-id"),
+            (["camera", "lab-validate", "--help"], "--camera"),
+            (["frozen", "inventory", "--help"], "--check-budget"),
+        ):
+            code, out, err = run_cli(lambda a=cli_args: tools_cli.main(a), ["tools", *cli_args])
+            assert code == 0 and expected_token in out, (cli_args, code, out, err)
+        assert "PySide6" not in sys.modules and "vmbpy" not in sys.modules
+
+        # Missing --camera-id on tools/camera/stream.py fails with exit 2 before importing vmbpy.
+        stream_script = str((Path("tools") / "camera" / "stream.py").resolve())
+        code, _o, err = run_cli(lambda: runpy.run_path(stream_script, run_name="__main__"), [stream_script])
         assert code == 2 and "--camera-id" in err, (code, err)
 
-        for mod_name, flag in (
-            ("tools.vimba_b2_top_stream", "--camera-id"),
-            ("tools.vimba_b3_side_stream", "--camera-id"),
-            ("tools.vimba_b4_postrun_settings", "--camera-id"),
-            ("tools.camera_characterize", "--camera-id"),
-            ("tools.camera_lab_validate", "--camera"),
+        for mod_name, rel_path, flag in (
+            ("tools.camera.stream", "tools/camera/stream.py", "--postrun-check"),
+            ("tools.camera.capabilities", "tools/camera/capabilities.py", "--camera-id"),
+            ("tools.camera.characterize", "tools/camera/characterize.py", "--camera-id"),
+            ("tools.camera.lab_validate", "tools/camera/lab_validate.py", "--camera"),
         ):
-            sp = str(tools_dir / f"{mod_name.split('.', 1)[1]}.py")
+            sp = str(Path(rel_path).resolve())
             for mode_fn, arg0 in (
                 (lambda p=sp: runpy.run_path(p, run_name="__main__"), sp),
                 (lambda m=mod_name: runpy.run_module(m, run_name="__main__"), mod_name),
             ):
                 code, out, _e = run_cli(mode_fn, [arg0, "--help"])
                 assert code == 0 and flag in out, (mod_name, code, out)
-        assert "vmbpy" not in sys.modules
+        assert "PySide6" not in sys.modules and "vmbpy" not in sys.modules
 
         # Phase 2: hardware.camera VmbPy adapter import boundaries (present / VmbSystemError / ImportError / unexpected).
         base_meta = list(sys.meta_path)
@@ -745,3 +769,49 @@ def test_cli_launchers_and_vmbpy_adapter_import_boundaries_in_single_batched_sub
         [sys.executable, "-c", script], cwd=REPOSITORY_ROOT, capture_output=True, text=True, timeout=30, check=False
     )
     assert result.returncode == 0, f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+
+
+def test_tools_cli_dispatch_inspects_signature_and_never_swallows_internal_type_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tools.__main__ as tools_cli
+
+    orig_argv = sys.argv[:]
+    argv_calls: list[list[str] | None] = []
+    failing_mod = ModuleType("synthetic_tools_failing_target")
+
+    def failing_main(argv: list[str] | None = None) -> int:
+        argv_calls.append(argv)
+        raise TypeError("internal tool TypeError")
+
+    monkeypatch.setattr(failing_mod, "main", failing_main, raising=False)
+    monkeypatch.setitem(sys.modules, "synthetic_tools_failing_target", failing_mod)
+    monkeypatch.setitem(
+        tools_cli.LEAF_TARGETS,
+        "synthetic-fail",
+        tools_cli.CommandTarget("synthetic_tools_failing_target", "Synthetic failing target"),
+    )
+
+    with pytest.raises(TypeError, match="internal tool TypeError"):
+        tools_cli.main(["synthetic-fail", "--flag", "value"])
+    assert argv_calls == [["--flag", "value"]]
+    assert sys.argv == orig_argv
+
+    zero_arg_seen: list[list[str]] = []
+    zero_arg_mod = ModuleType("synthetic_tools_zero_arg_target")
+
+    def zero_arg_main() -> int:
+        zero_arg_seen.append(sys.argv[:])
+        return 7
+
+    monkeypatch.setattr(zero_arg_mod, "main", zero_arg_main, raising=False)
+    monkeypatch.setitem(sys.modules, "synthetic_tools_zero_arg_target", zero_arg_mod)
+    monkeypatch.setitem(
+        tools_cli.LEAF_TARGETS,
+        "synthetic-zero",
+        tools_cli.CommandTarget("synthetic_tools_zero_arg_target", "Synthetic zero-arg target"),
+    )
+
+    assert tools_cli.main(["synthetic-zero", "--dry-run"]) == 7
+    assert zero_arg_seen == [["python -m tools synthetic-zero", "--dry-run"]]
+    assert sys.argv == orig_argv
