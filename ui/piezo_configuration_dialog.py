@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from config_model import InstrumentsConfig
-from hardware.piezo_ports import enumerate_piezo_ports, unique_usb_serials
+from hardware.piezo_ports import enumerate_piezo_ports, format_piezo_usb_bindings_ini, unique_usb_serials
 
 
 class PiezoConfigurationDialog(QDialog):
@@ -117,17 +117,23 @@ class PiezoConfigurationDialog(QDialog):
         self._update_copy_enabled()
 
     def _update_copy_enabled(self) -> None:
-        left = self.left_combo.currentData() or ""
-        right = self.right_combo.currentData() or ""
+        left = str(self.left_combo.currentData() or "").strip()
+        right = str(self.right_combo.currentData() or "").strip()
         distinct = not (left and right and left.casefold() == right.casefold())
         self.copy_button.setEnabled(self.verified.isChecked() and distinct)
 
     def _copy_bindings(self) -> None:
-        left = self.left_combo.currentData() or ""
-        right = self.right_combo.currentData() or ""
+        raw_left = str(self.left_combo.currentData() or "")
+        raw_right = str(self.right_combo.currentData() or "")
+        left = raw_left.strip()
+        right = raw_right.strip()
         if left and right and left.casefold() == right.casefold():
             QMessageBox.warning(self, "Duplicate identity", "Left and Right cannot use the same USB serial.")
             return
-        lines = f"piezo_left_usb_serial = {left}\npiezo_right_usb_serial = {right}"
+        try:
+            lines = format_piezo_usb_bindings_ini(left_usb_serial=raw_left, right_usb_serial=raw_right)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Invalid USB serial", str(exc))
+            return
         QApplication.clipboard().setText(lines)
         self.copy_button.setText("Copied to clipboard")

@@ -7,7 +7,8 @@ import math
 import threading
 from datetime import UTC, datetime
 from threading import Event
-from typing import override
+from types import TracebackType
+from typing import Self, override
 
 from hardware.interfaces import AbstractPM5020
 from hardware.pm5020 import PM5020AcquisitionError, PM5020Cancelled, PM5020CommunicationError, PM5020StateError
@@ -19,9 +20,26 @@ from hardware.pm5020_types import (
     PowerChannel,
     PowerReading,
     coerce_power_channel,
+    resolve_burst_capacity,
+    validate_burst_max_samples_arg,
 )
 
 logger = logging.getLogger("LabApp.DummyPM5020")
+
+
+def _validate_resource_name(resource_name: str | None) -> str | None:
+    if resource_name is None:
+        return None
+    if not isinstance(resource_name, str) or not resource_name.strip():
+        raise ValueError("A non-empty USB/VISA resource name is required")
+    normalized = resource_name.strip()
+    if "\0" in normalized:
+        raise ValueError("resource_name cannot contain a NUL character")
+    try:
+        normalized.encode("ascii")
+    except UnicodeEncodeError as exc:
+        raise ValueError("VISA resource names must contain only ASCII characters") from exc
+    return normalized
 
 
 class DummyPM5020(AbstractPM5020):
@@ -54,6 +72,7 @@ class DummyPM5020(AbstractPM5020):
         self._state = PM5020State.DISCONNECTED
         self._channel_configs: dict[PowerChannel, ChannelConfig] = {}
         self._burst_config: BurstAcquisitionConfig | None = None
+        self.resource_name: str | None = None
         self._state_lock = threading.Lock()
         self._io_lock = threading.Lock()
 
@@ -100,8 +119,7 @@ class DummyPM5020(AbstractPM5020):
 
     @override
     def connect(self, resource_name: str | None = None) -> None:
-        if resource_name is not None and (not resource_name.strip() or "\0" in resource_name):
-            raise ValueError("resource_name must be non-empty and cannot contain NUL")
+        normalized = _validate_resource_name(resource_name)
         with self._io_lock:
             if self._connected:
                 raise PM5020StateError("PM5020 simulator is already connected")
@@ -111,6 +129,7 @@ class DummyPM5020(AbstractPM5020):
             self._channel_configs.clear()
             self._burst_config = None
             self._received_trigger_count = None
+            self.resource_name = normalized
             logger.info("Connected to deterministic PM5020 simulator")
 
     @override
@@ -179,6 +198,41 @@ class DummyPM5020(AbstractPM5020):
             self._received_trigger_count = None
             self._set_state(PM5020State.ARMED)
 
+    def _resolve_burst_sample_count(self, effective_capacity: int) -> int:
+        if self._received_trigger_count is not None:
+            sample_count = self._received_trigger_count
+        elif self._require_external_triggers:
+            sample_count = 0
+        else:
+            sample_count = self._burst_sample_count
+        if sample_count == 0:
+            raise PM5020AcquisitionError("PM5020 simulator has zero burst samples")
+        if sample_count > effective_capacity:
+            raise PM5020AcquisitionError(
+                f"PM5020 simulator has {sample_count} samples, exceeding capacity {effective_capacity}"
+            )
+        return sample_count
+
+    def _synthesize_burst_data(
+        self,
+        sample_count: int,
+        chunk_size: int,
+        cancel_event: Event | None,
+    ) -> BurstPowerData:
+        timestamps: list[int] = []
+        ch1: list[float] = []
+        ch2: list[float] = []
+        for start in range(0, sample_count, chunk_size):
+            if cancel_event is not None and cancel_event.is_set():
+                raise PM5020Cancelled(f"PM5020 simulator retrieval cancelled after {len(timestamps)} samples")
+            end = min(start + chunk_size, sample_count)
+            for index in range(start, end):
+                timestamps.append(index * 1000)
+                modulation = 1.0 + 0.02 * math.sin(index / 13.0)
+                ch1.append(self._power_levels[PowerChannel.CH1] * modulation)
+                ch2.append(self._power_levels[PowerChannel.CH2] * (2.0 - modulation))
+        return BurstPowerData(tuple(timestamps), tuple(ch1), tuple(ch2))
+
     @override
     def retrieve_burst(
         self,
@@ -186,55 +240,22 @@ class DummyPM5020(AbstractPM5020):
         max_samples: int | None = None,
         cancel_event: Event | None = None,
     ) -> BurstPowerData:
-        if max_samples is not None and (
-            not isinstance(max_samples, int) or isinstance(max_samples, bool) or not 1 <= max_samples <= 15_000
-        ):
-            raise ValueError("max_samples must be between 1 and 15000")
+        validated_max = validate_burst_max_samples_arg(max_samples)
         with self._io_lock:
             if not self._connected:
                 raise PM5020StateError("PM5020 simulator is not connected")
             if self.state is not PM5020State.ARMED or self._burst_config is None:
                 raise PM5020StateError("PM5020 simulator burst acquisition is not armed")
             config = self._burst_config
-            effective_capacity = config.max_samples if max_samples is None else max_samples
-            if effective_capacity > config.max_samples:
-                raise ValueError("max_samples cannot exceed the configured burst capacity")
+            effective_capacity = resolve_burst_capacity(config, validated_max)
             self._set_state(PM5020State.RETRIEVING)
             try:
                 self._maybe_fail("retrieve_burst")
                 if cancel_event is not None and cancel_event.is_set():
                     raise PM5020Cancelled("PM5020 simulator burst retrieval cancelled")
-                if self._received_trigger_count is not None:
-                    sample_count = self._received_trigger_count
-                elif self._require_external_triggers:
-                    sample_count = 0
-                else:
-                    sample_count = self._burst_sample_count
-                if sample_count == 0:
-                    raise PM5020AcquisitionError("PM5020 simulator has zero burst samples")
-                if sample_count > effective_capacity:
-                    raise PM5020AcquisitionError(
-                        f"PM5020 simulator has {sample_count} samples, exceeding capacity {effective_capacity}"
-                    )
-
-                timestamps: list[int] = []
-                ch1: list[float] = []
-                ch2: list[float] = []
-                for start in range(0, sample_count, config.chunk_size):
-                    if cancel_event is not None and cancel_event.is_set():
-                        raise PM5020Cancelled(f"PM5020 simulator retrieval cancelled after {len(timestamps)} samples")
-                    end = min(start + config.chunk_size, sample_count)
-                    for index in range(start, end):
-                        timestamps.append(index * 1000)
-                        modulation = 1.0 + 0.02 * math.sin(index / 13.0)
-                        ch1.append(self._power_levels[PowerChannel.CH1] * modulation)
-                        ch2.append(self._power_levels[PowerChannel.CH2] * (2.0 - modulation))
-                result = BurstPowerData(tuple(timestamps), tuple(ch1), tuple(ch2))
-            except (PM5020AcquisitionError, PM5020Cancelled):
-                self._received_trigger_count = None
-                self._set_state(PM5020State.ERROR)
-                raise
-            except PM5020CommunicationError:
+                sample_count = self._resolve_burst_sample_count(effective_capacity)
+                result = self._synthesize_burst_data(sample_count, config.chunk_size, cancel_event)
+            except (PM5020AcquisitionError, PM5020Cancelled, PM5020CommunicationError):
                 self._received_trigger_count = None
                 self._set_state(PM5020State.ERROR)
                 raise
@@ -250,6 +271,32 @@ class DummyPM5020(AbstractPM5020):
             self._burst_config = None
             self._received_trigger_count = None
             self._channel_configs.clear()
+            self.resource_name = None
+
+    def discard_after_operator_recovery(self, *, operator_confirmed: bool = False) -> None:
+        """Release a simulated handle ONLY after explicit operator recovery confirmation."""
+        if operator_confirmed is not True:
+            raise PM5020StateError("Explicit operator recovery confirmation is required to discard an unclosed handle")
+        with self._io_lock:
+            self._connected = False
+            self._set_state(PM5020State.DISCONNECTED)
+            self._burst_config = None
+            self._received_trigger_count = None
+            self._channel_configs.clear()
+            self.resource_name = None
+
+    def __enter__(self) -> Self:
+        if not self.is_connected():
+            raise PM5020StateError("Connect PM5020 simulator before entering its context manager")
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.close()
 
     def _require_idle(self) -> None:
         if not self._connected:

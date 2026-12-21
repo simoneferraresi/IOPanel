@@ -11,12 +11,28 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum, auto
 
+from hardware._validation import require_finite_real
+
 # Bounded photodiode dark-offset tolerance for linear optical-power readbacks
 # (INP? in mW, SOUR:POW? in W). Replies strictly below these floors remain
 # protocol errors; replies within [floor, 0) are clamped to 0.0 while retaining
 # raw_negative_offset so small dark-noise offsets never latch EDFAState.ERROR.
 LINEAR_DARK_OFFSET_FLOOR_W = -0.05
 LINEAR_DARK_OFFSET_FLOOR_MW = -0.05
+
+# Shared status-register bitmasks checked for mid-snapshot consistency.
+TELEMETRY_CONSISTENCY_BITS = (1 << 18) | (1 << 21) | (1 << 22)
+CONFIGURATION_CONSISTENCY_BITS = TELEMETRY_CONSISTENCY_BITS | (1 << 0) | (1 << 9) | (1 << 16) | (1 << 20)
+
+
+def _require_edfa_real(value: object, name: str, *, min_value: float | None = None) -> float:
+    return require_finite_real(value, name, min_value=min_value)
+
+
+def _require_edfa_optional_real(value: object, name: str) -> float | None:
+    if value is None:
+        return None
+    return require_finite_real(value, name)
 
 
 class EDFAState(Enum):
@@ -239,19 +255,10 @@ class EDFAConfiguration:
         if self.acquired_at_utc.tzinfo is None or self.acquired_at_utc.utcoffset() is None:
             raise ValueError("acquired_at_utc must be timezone-aware")
         object.__setattr__(self, "acquired_at_utc", self.acquired_at_utc.astimezone(UTC))
-        for name in ("diode_current_setpoint_a", "diode_current_limit_a"):
-            value = getattr(self, name)
-            if type(value) is bool or not isinstance(value, (int, float)):
-                raise TypeError(f"{name} must be a real number")
-            if not math.isfinite(value) or value < 0:
-                raise ValueError(f"{name} must be finite and non-negative")
-        for name in ("gain_setpoint_db", "gain_limit_db"):
-            value = getattr(self, name)
-            if value is not None:
-                if type(value) is bool or not isinstance(value, (int, float)):
-                    raise TypeError(f"{name} must be a real number")
-                if not math.isfinite(value):
-                    raise ValueError(f"{name} must be finite when present")
+        _require_edfa_real(self.diode_current_setpoint_a, "diode_current_setpoint_a", min_value=0.0)
+        _require_edfa_real(self.diode_current_limit_a, "diode_current_limit_a", min_value=0.0)
+        _require_edfa_optional_real(self.gain_setpoint_db, "gain_setpoint_db")
+        _require_edfa_optional_real(self.gain_limit_db, "gain_limit_db")
         if (self.gain_setpoint_db is None) != (self.gain_limit_db is None):
             raise ValueError("gain setpoint and limit must both be available or both absent")
         if not self.status.agc_available and self.gain_setpoint_db is not None:

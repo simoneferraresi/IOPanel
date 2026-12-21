@@ -49,12 +49,16 @@ class FeatureCapability:
     error: str | None = None
 
 
-def _safe_call(obj: Any, method: str, default: Any = None) -> Any:
+def safe_call(obj: Any, method: str, default: Any = None) -> Any:
+    """Invoke a zero-arg callable attribute on *obj*, returning *default* on absence or error."""
     try:
         fn = getattr(obj, method, None)
         return fn() if callable(fn) else default
     except Exception:  # noqa: BLE001 - vendor feature APIs expose different read errors.
         return default
+
+
+_safe_call = safe_call
 
 
 def report_value(value: Any) -> Any:
@@ -104,52 +108,64 @@ def find_feature(device: Any, aliases: tuple[str, ...] | list[str]) -> tuple[str
     return None, None
 
 
+def _infer_feature_value_type(value: Any, values: tuple[str, ...]) -> str | None:
+    if values:
+        return "enum"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, int):
+        return "integer"
+    if isinstance(value, float):
+        return "float"
+    if value is not None:
+        return type(value).__name__
+    return None
+
+
+def _read_feature_entries(feature: Any) -> tuple[str, ...]:
+    entries = safe_call(feature, "get_available_entries")
+    if entries is None:
+        entries = safe_call(feature, "get_available_values")
+    return tuple(str(report_value(entry)) for entry in (entries or ()))
+
+
+def _read_feature_bounds(feature: Any, *, readable: bool, value: Any) -> tuple[Any, Any, list[str]]:
+    errors: list[str] = []
+    is_numeric = isinstance(value, (int, float)) and not isinstance(value, bool)
+    bounds: Any = None
+    if readable:
+        try:
+            bounds = feature.get_range()
+        except Exception as exc:  # noqa: BLE001 - numeric ranges vary across GenICam feature types.
+            if is_numeric:
+                errors.append(f"range unreadable: {exc}")
+    minimum, maximum = bounds if isinstance(bounds, (tuple, list)) and len(bounds) == 2 else (None, None)
+    if readable and value is None:
+        errors.append("value unreadable")
+    if readable and is_numeric and bounds is None and not errors:
+        errors.append("numeric range unavailable")
+    return minimum, maximum, errors
+
+
 def inspect_feature(device: Any, aliases: tuple[str, ...] | list[str]) -> FeatureCapability:
     """Inspect one feature without letting optional-feature errors escape."""
     name, feature = find_feature(device, aliases)
     if feature is None or name is None:
         return FeatureCapability(name=aliases[0], available=False, readable=False, writable=False)
 
-    readable = bool(_safe_call(feature, "is_readable", True))
-    writable = bool(_safe_call(feature, "is_writeable", False))
-    value = _safe_call(feature, "get") if readable else None
-    errors = []
-    bounds = None
-    if readable:
-        try:
-            bounds = feature.get_range()
-        except Exception as exc:  # noqa: BLE001 - numeric ranges vary across GenICam feature types.
-            if isinstance(value, (int, float)) and not isinstance(value, bool):
-                errors.append(f"range unreadable: {exc}")
-    minimum, maximum = bounds if isinstance(bounds, (tuple, list)) and len(bounds) == 2 else (None, None)
-    increment = _safe_call(feature, "get_increment")
-    unit = _safe_call(feature, "get_unit")
-    entries = _safe_call(feature, "get_available_entries")
-    if entries is None:
-        entries = _safe_call(feature, "get_available_values")
-    values = tuple(str(report_value(entry)) for entry in (entries or ()))
-    if readable and value is None:
-        errors.append("value unreadable")
-    if readable and isinstance(value, (int, float)) and not isinstance(value, bool) and bounds is None and not errors:
-        errors.append("numeric range unavailable")
+    readable = bool(safe_call(feature, "is_readable", True))
+    writable = bool(safe_call(feature, "is_writeable", False))
+    value = safe_call(feature, "get") if readable else None
+    minimum, maximum, errors = _read_feature_bounds(feature, readable=readable, value=value)
+    increment = safe_call(feature, "get_increment")
+    unit = safe_call(feature, "get_unit")
+    values = _read_feature_entries(feature)
     return FeatureCapability(
         name=name,
         available=True,
         readable=readable and value is not None,
         writable=writable,
-        value_type=(
-            "enum"
-            if values
-            else "boolean"
-            if isinstance(value, bool)
-            else "integer"
-            if isinstance(value, int)
-            else "float"
-            if isinstance(value, float)
-            else type(value).__name__
-            if value is not None
-            else None
-        ),
+        value_type=_infer_feature_value_type(value, values),
         value=value,
         minimum=minimum,
         maximum=maximum,
@@ -165,15 +181,15 @@ def inspect_camera(device: Any) -> dict[str, Any]:
     features = {
         key: feature_capability_to_report(inspect_feature(device, aliases)) for key, aliases in FEATURE_ALIASES.items()
     }
-    pixel_formats = _safe_call(device, "get_pixel_formats", ()) or ()
+    pixel_formats = safe_call(device, "get_pixel_formats", ()) or ()
     report: dict[str, Any] = {
         "identity": {
-            "id": report_value(_safe_call(device, "get_id")),
-            "name": report_value(_safe_call(device, "get_name")),
-            "model": report_value(_safe_call(device, "get_model")),
-            "serial": report_value(_safe_call(device, "get_serial")),
-            "interface_id": report_value(_safe_call(device, "get_interface_id")),
-            "transport_layer": report_value(_safe_call(device, "get_transport_layer", None)),
+            "id": report_value(safe_call(device, "get_id")),
+            "name": report_value(safe_call(device, "get_name")),
+            "model": report_value(safe_call(device, "get_model")),
+            "serial": report_value(safe_call(device, "get_serial")),
+            "interface_id": report_value(safe_call(device, "get_interface_id")),
+            "transport_layer": report_value(safe_call(device, "get_transport_layer", None)),
         },
         "features": features,
         "supported_pixel_formats": [report_value(fmt) for fmt in pixel_formats],
@@ -225,17 +241,17 @@ def inspect_view_mode_geometry(device: Any) -> dict[str, dict[str, Any]]:
     geometry: dict[str, dict[str, Any]] = {}
     for key in ("width_max", "height_max"):
         _, feature = find_feature(device, FEATURE_ALIASES[key])
-        value = _safe_call(feature, "get") if feature is not None else None
+        value = safe_call(feature, "get") if feature is not None else None
         geometry[key] = {"value": report_value(value)}
     for key in ("offset_x", "offset_y"):
         _, feature = find_feature(device, FEATURE_ALIASES[key])
         minimum = None
         increment = None
         if feature is not None:
-            bounds = _safe_call(feature, "get_range")
+            bounds = safe_call(feature, "get_range")
             if isinstance(bounds, (tuple, list)) and len(bounds) == 2:
                 minimum = report_value(bounds[0])
-            increment = report_value(_safe_call(feature, "get_increment"))
+            increment = report_value(safe_call(feature, "get_increment"))
         geometry[key] = {"minimum": minimum, "increment": increment}
     return geometry
 
@@ -244,9 +260,9 @@ def read_roi(device: Any) -> ROI:
     values = []
     for field in ("width", "height", "offset_x", "offset_y"):
         name, feature = find_feature(device, FEATURE_ALIASES[field])
-        if feature is None or name is None or not bool(_safe_call(feature, "is_readable", True)):
+        if feature is None or name is None or not bool(safe_call(feature, "is_readable", True)):
             raise RuntimeError(f"Cannot read ROI feature {name or FEATURE_ALIASES[field][0]}")
-        value = _safe_call(feature, "get")
+        value = safe_call(feature, "get")
         if value is None:
             raise RuntimeError(f"Cannot read ROI feature {name}")
         values.append(int(value))

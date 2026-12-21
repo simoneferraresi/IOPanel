@@ -11,7 +11,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from hardware.dummy_pm5020 import DummyPM5020
-from hardware.interfaces import AbstractPM5020
+from hardware.interfaces import AbstractPM5020, SupportsPM5020OperatorRecovery
 from hardware.pm5020_types import (
     BurstAcquisitionConfig,
     BurstPowerData,
@@ -249,29 +249,28 @@ def close_and_reconcile_monitor_backend(
     return remaining_lease, close_err
 
 
-def _close_or_discard_connected_physical(backend: AbstractPM5020 | None, physical_cls: type[object]) -> None:
+def _close_or_discard_connected_backend(backend: AbstractPM5020 | None) -> None:
     if backend is None or not backend.is_connected():
         return
+    needs_discard = False
     try:
         backend.close()
+        needs_discard = backend.is_connected()
     except Exception as exc:  # noqa: BLE001 - operator confirmed recovery of an uncloseable handle.
+        needs_discard = True
         logger.warning("PM5020 close retry failed during operator-confirmed recovery; discarding handle: %s", exc)
-        if isinstance(backend, physical_cls):
-            discard = getattr(backend, "discard_after_operator_recovery", None)
-            if callable(discard):
-                discard(operator_confirmed=True)
+    if needs_discard and isinstance(backend, SupportsPM5020OperatorRecovery):
+        backend.discard_after_operator_recovery(operator_confirmed=True)
 
 
 def execute_operator_recovery(
     backend: AbstractPM5020 | None,
     lease: DeviceLease,
     registry: DeviceLeaseRegistry,
-    *,
-    physical_cls: type[object],
 ) -> str | None:
     """Close/discard connected backend and confirm lease recovery; returns error message or ``None``."""
     try:
-        _close_or_discard_connected_physical(backend, physical_cls)
+        _close_or_discard_connected_backend(backend)
         registry.confirm_recovery(lease, operator_confirmed=True)
     except Exception as exc:
         logger.exception("PM5020 operator recovery confirmation failed")
@@ -359,13 +358,11 @@ def _close_or_discard_backend(backend: AbstractPM5020) -> None:
     except Exception:
         needs_discard = True
         logger.exception("PM5020 close failed during operator-confirmed synchronized recovery")
-    if needs_discard:
-        discard = getattr(backend, "discard_after_operator_recovery", None)
-        if callable(discard):
-            try:
-                discard(operator_confirmed=True)
-            except Exception:
-                logger.exception("PM5020 discard_after_operator_recovery failed during synchronized recovery")
+    if needs_discard and isinstance(backend, SupportsPM5020OperatorRecovery):
+        try:
+            backend.discard_after_operator_recovery(operator_confirmed=True)
+        except Exception:
+            logger.exception("PM5020 discard_after_operator_recovery failed during synchronized recovery")
 
 
 class PM5020SyncHandoff:
