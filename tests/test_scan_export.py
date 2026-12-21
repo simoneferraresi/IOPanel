@@ -23,6 +23,7 @@ from logic.export_file_io import derive_export_targets, write_csv_chunks, write_
 from logic.io.atomic_io import (
     StreamingSha256Writer,
     atomic_write_bytes,
+    staged_external_file,
     strip_recognized_suffixes,
     validate_windows_export_filename,
 )
@@ -523,3 +524,73 @@ def test_perf_a7_chunked_csv_parity_sha256_memory_compression_and_d6_headers(tmp
         )
     assert len(closed_fds) == 1
     assert not target.exists() and not list(tmp_path.glob("*.tmp"))
+
+
+def test_staged_external_file_closes_fd_fsyncs_publishes_and_cleans_up_on_errors(tmp_path: Path) -> None:
+    """Pure contract for staged_external_file used by external Qt/MATLAB writers."""
+    events: list[str] = []
+    real_close = os.close
+    real_fsync = os.fsync
+    real_replace = os.replace
+    real_rename = os.rename
+    real_link = os.link
+
+    def tracked_os():
+        return SimpleNamespace(
+            name=os.name,
+            close=lambda fd: (events.append("close"), real_close(fd)),
+            fsync=lambda fd: (events.append("fsync"), real_fsync(fd)),
+            replace=lambda s, d: (events.append("replace"), real_replace(s, d)),
+            rename=lambda s, d: (events.append("rename"), real_rename(s, d)),
+            link=lambda s, d: (events.append("link"), real_link(s, d)),
+        )
+
+    dest = tmp_path / "capture.png"
+    with staged_external_file(dest, prefix=".iopanel-ext-", os_module=tracked_os()) as stage:
+        assert events == ["close"]
+        assert stage.parent == tmp_path and stage.name.startswith(".iopanel-ext-") and stage.suffix == ".png"
+        assert stage != dest
+        stage.write_bytes(b"PNG-DATA")
+    assert events == ["close", "fsync", "replace"]
+    assert dest.read_bytes() == b"PNG-DATA"
+    assert not list(tmp_path.glob(".iopanel-ext-*"))
+
+    # Empty output fails when require_non_empty=True and preserves existing destination.
+    with (
+        pytest.raises(OSError, match="empty output"),
+        staged_external_file(dest, prefix=".iopanel-ext-", require_non_empty=True) as stage,
+    ):
+        assert stage.is_file()
+    assert dest.read_bytes() == b"PNG-DATA" and not list(tmp_path.glob(".iopanel-ext-*"))
+
+    # Unlinked stage file fails and preserves existing destination.
+    with (
+        pytest.raises(OSError, match="did not create"),
+        staged_external_file(dest, prefix=".iopanel-ext-") as stage,
+    ):
+        stage.unlink()
+    assert dest.read_bytes() == b"PNG-DATA" and not list(tmp_path.glob(".iopanel-ext-*"))
+
+    # require_non_empty=False allows intentional empty external outputs.
+    empty_dest = tmp_path / "empty.bin"
+    with staged_external_file(empty_dest, prefix=".iopanel-ext-", suffix=".dat", require_non_empty=False) as stage:
+        assert stage.suffix == ".dat"
+    assert empty_dest.is_file() and empty_dest.stat().st_size == 0
+
+    # Exception inside block cleans up stage and preserves destination.
+    def _crash_writer() -> None:
+        with staged_external_file(dest, prefix=".iopanel-ext-") as stage:
+            stage.write_bytes(b"partial")
+            raise RuntimeError("writer crashed")
+
+    with pytest.raises(RuntimeError, match="writer crashed"):
+        _crash_writer()
+    assert dest.read_bytes() == b"PNG-DATA" and not list(tmp_path.glob(".iopanel-ext-*"))
+
+    # overwrite_confirmed=False refuses to clobber an existing file.
+    with (
+        pytest.raises(FileExistsError),
+        staged_external_file(dest, prefix=".iopanel-ext-", overwrite_confirmed=False) as stage,
+    ):
+        stage.write_bytes(b"clobber")
+    assert dest.read_bytes() == b"PNG-DATA" and not list(tmp_path.glob(".iopanel-ext-*"))

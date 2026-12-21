@@ -257,13 +257,18 @@ def test_completed_zero_sample_zero_detector_and_ndarray_rebind_contracts(shared
     assert t.elapsed_values == [0.25, 0.63] and t.detector_values[Detector.DE_3] == [5.0, 6.0]
     assert np.isnan(t.detector_values[Detector.DE_1][1])
 
-    # W2-10: appending after a completed ndarray-backed recording converts to lists and rebinds display_history.
+    # W2-10 + R-12: appending after a completed ndarray-backed recording switches to owned mutable float64 buffers.
     t.show()
     t.append_sample(PowerMonitorRecordingSample(0.9, 0.0, settings.detectors, (3.0, 7.0)))
-    assert isinstance(t._elapsed_source, list) and isinstance(t._detector_sources[Detector.DE_1], list)
-    assert isinstance(t._detector_sources[Detector.DE_3], list) and t.display_history is not None
-    assert t.display_history._values[0] is t._detector_sources[Detector.DE_1]
-    assert t.display_history._values[1] is t._detector_sources[Detector.DE_3]
+    elapsed_src, det_srcs = t._elapsed_source, t._detector_sources
+    assert isinstance(elapsed_src, np.ndarray) and elapsed_src.flags.writeable and len(elapsed_src) == 3
+    assert not np.shares_memory(elapsed_src, rec.elapsed_s)
+    assert isinstance(det_srcs[Detector.DE_1], np.ndarray) and len(det_srcs[Detector.DE_1]) == 3
+    assert isinstance(det_srcs[Detector.DE_3], np.ndarray) and len(det_srcs[Detector.DE_3]) == 3
+    assert t.display_history is not None
+    bound_values = t.display_history._values
+    assert len(bound_values[0]) == 3 and np.shares_memory(bound_values[0][:], det_srcs[Detector.DE_1])
+    assert len(bound_values[1]) == 3 and np.shares_memory(bound_values[1][:], det_srcs[Detector.DE_3])
     x_data, y_data = t.curve_items[Detector.DE_3].getData()
     np.testing.assert_allclose(x_data, [0.25, 0.63, 0.9])
     np.testing.assert_allclose(y_data, [5.0, 6.0, 7.0])

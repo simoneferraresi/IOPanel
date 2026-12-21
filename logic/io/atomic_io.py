@@ -6,6 +6,8 @@ import hashlib
 import hmac
 import os
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -110,6 +112,37 @@ def atomic_write_bytes(
         return digest
     finally:
         stage.unlink(missing_ok=True)
+
+
+@contextmanager
+def staged_external_file(
+    destination: Path | str,
+    *,
+    prefix: str = ".iopanel-stage-",
+    suffix: str | None = None,
+    overwrite_confirmed: bool = True,
+    require_non_empty: bool = True,
+    os_module: Any = os,
+) -> Iterator[Path]:
+    """Yield a closed sibling temp path for external writers, then fsync and atomically publish it."""
+    dest = Path(destination)
+    resolved_suffix = suffix if suffix is not None else (dest.suffix or ".tmp")
+    fd, staged_name = tempfile.mkstemp(prefix=prefix, suffix=resolved_suffix, dir=dest.parent)
+    stage_path = Path(staged_name)
+    try:
+        close_fd = getattr(os_module, "close", os.close)
+        close_fd(fd)
+        yield stage_path
+        if not stage_path.is_file():
+            raise OSError(f"Staged external writer did not create '{dest.name}'.")
+        if require_non_empty and stage_path.stat().st_size == 0:
+            raise OSError(f"Staged external writer produced empty output for '{dest.name}'.")
+        with stage_path.open("r+b") as handle:
+            handle.flush()
+            os_module.fsync(handle.fileno())
+        publish_staged_file(stage_path, dest, overwrite_confirmed=overwrite_confirmed, os_module=os_module)
+    finally:
+        stage_path.unlink(missing_ok=True)
 
 
 def _validate_max_bytes(max_bytes: int) -> int:

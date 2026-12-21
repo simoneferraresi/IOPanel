@@ -23,7 +23,7 @@ import sys
 import threading
 import time
 import weakref
-from typing import TYPE_CHECKING, cast, override
+from typing import TYPE_CHECKING, Any, cast, override
 
 import shiboken6
 from PySide6 import QtGui, QtWidgets
@@ -82,7 +82,7 @@ from logic.device_lease_registry import (
     LeaseState,
 )
 from logic.laser_power import resolve_safe_disable_parameters
-from logic.matlab_engine_manager import MatlabEngineManager, MatlabEngineState
+from logic.matlab_engine_manager import MatlabEngineManager, MatlabEngineState  # noqa: F401 - compatibility re-export.
 from logic.power_monitor_recording import (
     PowerMonitorAcquisitionSettings,
     PowerMonitorRecording,
@@ -126,7 +126,7 @@ from ui.global_status import (
     format_pm5020_status,
 )
 from ui.log_console import LogConsole
-from ui.plot_widgets import HistogramWidget, PlotWidget, PowerMonitorTraceWidget
+from ui.plots.histogram_widget import HistogramWidget
 from ui.unsaved_prompts import confirm_discard_unsaved_acquisition
 
 if TYPE_CHECKING:
@@ -134,6 +134,8 @@ if TYPE_CHECKING:
     from ui.ct400_calibration_campaign import CT400SupervisedCampaignDialog
     from ui.discovery_dialog import CameraDiscoveryDialog
     from ui.edfa_panel import EDFAReadOnlyPanel
+    from ui.plots.power_monitor_trace import PowerMonitorTraceWidget
+    from ui.plots.scan_plot_widget import PlotWidget
     from ui.pm5020_panel import PM5020Panel
     from ui.shg_synchronized_panel import SimulatedSHGPanel
 
@@ -332,16 +334,9 @@ class MainWindow(QMainWindow):
         self._control_panel: CT400ControlPanel | None = None
         self._plot_widget: PlotWidget | None = None
         self._first_tab: QWidget | None = None
-        # Read the current module capability at runtime (also honored by test
-        # doubles) rather than freezing it during main_window import.
-        from ui import plot_widgets as scan_plot_module
+        from ui.plots.matlab_fig_export import create_matlab_engine_manager
 
-        matlab_available = scan_plot_module.MATLAB_ENGINE_AVAILABLE
-        self.matlab_engine_manager = MatlabEngineManager(
-            available=matlab_available,
-            start_engine=scan_plot_module._start_matlab_for_plot if matlab_available else None,
-            parent=self,
-        )
+        self.matlab_engine_manager = create_matlab_engine_manager(self)
         self.matlab_engine_manager.state_changed.connect(self._refresh_global_status)
         self.matlab_engine_manager.shutdown_failed.connect(self._report_matlab_shutdown_failure)
         self._pm5020_panel: PM5020Panel | None = None
@@ -1893,12 +1888,8 @@ class MainWindow(QMainWindow):
                 panel = container
                 layout = QHBoxLayout(container)
                 scan_panel = CT400ControlPanel(self.shared_scan_settings, None, self.config, parent=container)
-                scan_plot = PlotWidget(
-                    self.shared_scan_settings,
-                    parent=container,
-                    settings=self.settings,
-                    matlab_engine_manager=self.matlab_engine_manager,
-                )
+                plot_cls = cast(Any, sys.modules[__name__]).PlotWidget
+                scan_plot = plot_cls(self.shared_scan_settings, container, self.settings, self.matlab_engine_manager)
                 layout.addWidget(scan_panel, stretch=0)
                 layout.addWidget(scan_plot, stretch=1)
             elif index == 2:
@@ -3635,7 +3626,9 @@ class MainWindow(QMainWindow):
         try:
             trace_widget = self.power_monitor_trace_widget
             if trace_widget is None:
-                trace_widget = PowerMonitorTraceWidget(settings=self.settings, parent=self.histogram_plot_container)
+                trace_widget = cast(Any, sys.modules[__name__]).PowerMonitorTraceWidget(
+                    settings=self.settings, parent=self.histogram_plot_container
+                )
                 trace_widget.export_idle.connect(
                     self._resume_close_after_power_monitor_export, Qt.ConnectionType.QueuedConnection
                 )
@@ -4353,3 +4346,10 @@ class MainWindow(QMainWindow):
             self.alignment_tab.alignment_safety_uncertain.connect(self._handle_ct400_scan_safety_uncertain)
             self.alignment_tab.operation_started.connect(self._handle_alignment_operation_started)
             self.alignment_tab.operation_finished.connect(self._handle_alignment_operation_finished)
+
+
+def __getattr__(name: str):
+    if name in ("PlotWidget", "PowerMonitorTraceWidget"):
+        mod = "ui.plots.scan_plot_widget" if name == "PlotWidget" else "ui.plots.power_monitor_trace"
+        return getattr(__import__(mod, fromlist=(name,)), name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

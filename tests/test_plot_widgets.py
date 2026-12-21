@@ -412,9 +412,12 @@ def test_plot3d_surface_colors_follow_same_xy_orientation(shared_plot3d, monkeyp
     shared_plot3d.update_plot(np.array([10, 20]), np.array([1, 2, 3]), z)
     surface = shared_plot3d.surface_plot
     assert isinstance(surface, _FakeSurfaceItem)
-    assert np.asarray(surface.init_kwargs["z"]).shape == np.asarray(surface.init_kwargs["colors"]).shape[:2] == z.shape
-    _EQ(np.asarray(surface.init_kwargs["colors"])[..., 0], (z - z.min()) / (z.max() - z.min()))
-    _EQ(np.asarray(surface.init_kwargs["colors"])[..., 1], np.asarray(surface.init_kwargs["colors"])[..., 0] + 10)
+    colors = np.asarray(surface.init_kwargs["colors"])
+    assert colors.dtype == np.float32
+    assert np.asarray(surface.init_kwargs["z"]).shape == colors.shape[:2] == z.shape
+    expected_norm = (z - z.min()) / (z.max() - z.min())
+    np.testing.assert_allclose(colors[..., 0], expected_norm, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(colors[..., 1], colors[..., 0] + 10, rtol=1e-6, atol=1e-6)
 
 
 def test_plot3d_clears_stale_surface_on_empty_mismatch_and_nonfinite_inputs(shared_plot3d):
@@ -661,6 +664,122 @@ def test_histogram_omits_disabled_nonfinite_and_bool_detectors_without_zero_sent
         assert np.isnan(w.current_values[i]) and np.isneginf(w.max_values[i]) and not w.current_texts[i].isVisible()
     assert w.current_values[3] == pytest.approx(-15.5) and w.max_values[3] == pytest.approx(-15.5)
     assert w.current_texts[3].isVisible()
+
+
+def test_perf_a5_histogram_idle_zero_hz_single_shot_and_dirty_check(qtbot, shared_histogram4, monkeypatch):
+    """PERF-A5 / D10: visible idle HistogramWidget has 0 timer wakeups over 300 ms and arms single-shot on demand."""
+    hist = shared_histogram4
+    hist.resize(640, 360)
+    hist.show()
+    qtbot.waitExposed(hist)
+    QCoreApplication.processEvents()
+    assert not hist.update_timer_active
+
+    redraw_calls = 0
+    assert hist.bars is not None
+    orig_set_opts = hist.bars.setOpts
+
+    def counted_set_opts(*args: Any, **kwargs: Any) -> Any:
+        nonlocal redraw_calls
+        redraw_calls += 1
+        return orig_set_opts(*args, **kwargs)
+
+    monkeypatch.setattr(hist.bars, "setOpts", counted_set_opts)
+
+    idle_done: list[bool] = []
+    QTimer.singleShot(300, lambda: idle_done.append(True))
+    qtbot.waitUntil(lambda: bool(idle_done), timeout=1500)
+    assert not hist.update_timer_active and redraw_calls == 0
+
+    hist.schedule_update({"pout": 0.0, "detectors": {"Det 1": -20.0}})
+    assert hist.update_timer_active
+    qtbot.waitUntil(lambda: not hist.update_timer_active, timeout=1500)
+    assert redraw_calls == 1 and hist.current_values[0] == pytest.approx(-20.0)
+
+    # Identical payload skips redundant redraw via dirty-check; reset_maxima invalidates snapshot.
+    hist.schedule_update({"pout": 0.0, "detectors": {"Det 1": -20.0}})
+    assert hist.update_timer_active
+    qtbot.waitUntil(lambda: not hist.update_timer_active, timeout=1500)
+    assert redraw_calls == 1
+
+    hist.reset_maxima()
+    assert redraw_calls == 2 and not hist.update_timer_active
+
+
+def test_pm5020_channel_trace_view_and_lazy_3d_host_public_contracts(qtbot):
+    """Verify R-15 PM5020ChannelTraceWidget and R-16 LazyPlot3DHost public contracts with zero private pokes."""
+    from hardware.pm5020_types import PowerChannel
+    from ui.alignment_3d_host import LazyPlot3DHost
+    from ui.plots.pm5020_trace_view import PM5020ChannelTraceWidget
+
+    trace = PM5020ChannelTraceWidget(PowerChannel.CH1, default_unit="mW", color="#1976d2", max_points=4)
+    qtbot.addWidget(trace)
+    assert trace.sizePolicy().verticalPolicy() == QSizePolicy.Policy.Ignored and trace.minimumHeight() == 0
+    assert trace.rendered_unit == "mW" and trace.point_count == 0 and not trace.dirty
+
+    extra_btn = QToolButton()
+    trace.add_action_widget(extra_btn, index=1)
+    assert extra_btn.parentWidget() is trace.plot_actions
+
+    trace.append_point(0.0, 1e-3)
+    trace.append_point(1.0, 0.0)
+    trace.append_point(2.0, 1e-320)
+    trace.append_point(3.0, 1e-2)
+    assert trace.point_count == 4 and trace.dirty
+    assert trace.redraw(3.0, 10.0, unit="dBm") is True
+    assert trace.rendered_unit == "dBm" and not trace.dirty
+    prev_x_range = trace.plot.viewRange()[0]
+    _xs, ys = trace.curve.getData()
+    assert ys is not None and np.isfinite(ys[0]) and np.isnan(ys[1]) and np.isnan(ys[2]) and np.isfinite(ys[3])
+    assert trace.redraw(3.0, 10.0) is False
+    # Window advance updates X-range even when points did not change (PyQtGraph default X padding preserved).
+    assert trace.redraw(20.0, 10.0) is True
+    next_x_range = trace.plot.viewRange()[0]
+    assert next_x_range[0] > prev_x_range[0] and next_x_range[1] > prev_x_range[1]
+    assert next_x_range[0] <= 10.0 and next_x_range[1] >= 20.0
+
+    trace.replace_rows([(0.5, 2e-3), (1.5, 4e-3)])
+    assert trace.rows_snapshot() == [(0.5, 2e-3), (1.5, 4e-3)]
+    trace.clear()
+    assert trace.point_count == 0 and trace.dirty
+
+    cb = ColorBarWidget()
+    qtbot.addWidget(cb)
+    created: list[Any] = []
+    cleanup_calls = 0
+
+    class _Stub3D(QWidget):
+        def __init__(self, parent: QWidget | None = None) -> None:
+            super().__init__(parent)
+            self.title_label = pg.QtWidgets.QLabel("", self)
+            self.updates: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+            self.colormap_updated = trace.clear_button.clicked  # dummy connectable signal
+
+        def update_plot(self, x: np.ndarray, y: np.ndarray, z: np.ndarray) -> None:
+            self.updates.append((x, y, z))
+
+        def cleanup(self) -> None:
+            nonlocal cleanup_calls
+            cleanup_calls += 1
+
+    host = LazyPlot3DHost(
+        colorbar_widget=cb,
+        viewer_factory=lambda parent: (created.append(_Stub3D(parent)), created[-1])[1],
+    )
+    qtbot.addWidget(host)
+    assert host.placeholder.parent() is host and host.viewer is None and not host.is_initializing
+    x_arr, y_arr, z_arr = np.array([0.0, 1.0]), np.array([0.0, 1.0]), np.ones((2, 2))
+    assert host.set_mapping_result(x_arr, y_arr, z_arr, title="Custom Map") is True
+    assert host.viewer is None and host.pending_mapping is not None and host.pending_mapping[0] is not x_arr
+    viewer = host.ensure_viewer()
+    assert viewer is created[0] and host.viewer is viewer and host.pending_mapping is None
+    assert viewer.title_label.text() == "Custom Map"
+    host.cleanup()
+    assert cleanup_calls == 1 and host.viewer is viewer
+    host.cleanup()
+    assert cleanup_calls == 2 and host.viewer is viewer
+    host.reset_for_reuse()
+    assert host.viewer is None and host.pending_mapping is None and host.placeholder.parent() is host
 
 
 def test_histogram_layout_none_guard_dedup_y_scale_and_singular_viewbox(shared_histogram4, shared_plot, monkeypatch):
