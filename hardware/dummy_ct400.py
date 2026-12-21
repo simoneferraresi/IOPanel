@@ -14,9 +14,9 @@ from hardware.ct400_types import (
     LaserSource,
     PowerData,
     ScanWaitResult,
+    predicted_sample_count,
 )
 from hardware.interfaces import AbstractCT400
-from logic.ct400_calibration import predicted_sample_count
 
 logger = logging.getLogger("LabApp.DummyCT400")
 

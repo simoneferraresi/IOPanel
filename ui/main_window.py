@@ -23,8 +23,6 @@ import sys
 import threading
 import time
 import weakref
-from dataclasses import dataclass
-from enum import Enum, auto
 from typing import TYPE_CHECKING, cast, override
 
 import shiboken6
@@ -70,6 +68,11 @@ from hardware.piezo_init_worker import PiezoInitWorker
 from hardware.pm5020_types import PM5020State
 from hardware.simulated_camera import SimulatedCamera
 from hardware.vimba_system_init_worker import VimbaSystemInitOutcome, VimbaSystemInitWorker
+from logic.ct400_state_machine import (
+    CT400ConnectionSnapshot,
+    CT400OperationState,
+    CT400Status,
+)
 from logic.device_lease_registry import (
     DeviceLease,
     DeviceLeaseError,
@@ -234,47 +237,6 @@ class PiezoConnectionWorker(QRunnable):
         except Exception as e:
             logger.exception(f"Piezo {self.side} operation failed")
             self.signals.connection_failed.emit(self.side, str(e))
-
-
-class CT400Status(Enum):
-    """Defines the possible connection states for the CT400 device."""
-
-    CONNECTED = auto()
-    DISCONNECTED = auto()
-    CONNECTING = auto()
-    DISCONNECTING = auto()
-    ERROR = auto()
-    DISCONNECT_UNCONFIRMED = auto()
-    SCAN_STATE_UNCERTAIN = auto()
-    RECOVERY_CONFIRMATION_REQUIRED = auto()
-    UNAVAILABLE = auto()
-    UNKNOWN = auto()
-
-
-class CT400OperationState(Enum):
-    """Exclusive application owner of the shared CT400 handle."""
-
-    IDLE = auto()
-    CONNECTING = auto()
-    DISCONNECTING = auto()
-    SCANNING = auto()
-    MONITORING = auto()
-    ALIGNMENT = auto()
-
-
-@dataclass(frozen=True)
-class CT400ConnectionSnapshot:
-    """Read-only facade snapshot of MainWindow's CT400 connection and ownership state."""
-
-    device: AbstractCT400 | None
-    operation_state_name: str
-    connection_configured: bool
-    scan_state_uncertain: bool
-    recovery_disconnect_completed: bool
-    connected_laser_input: LaserInput | None
-    cleanup_laser_input: LaserInput | None
-    connected_speed_nm_s: int | None
-    next_connect_speed_nm_s: int
 
 
 _LEGACY_SHUTDOWN_FLAG_NAMES: tuple[str, ...] = (

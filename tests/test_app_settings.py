@@ -320,3 +320,44 @@ def test_string_serialized_bools_and_floats_parse_cleanly_and_reject_garbage(tmp
         assert AppSettings._finite_number(bad, 1.0, 100000.0) is None
     for bad_bool in ("yes", "no", "1", "0", 1, 0, "bad", "", "nan", None):
         assert AppSettings._as_bool(bad_bool) is None
+
+
+def test_scan_import_directory_typed_persistence_and_frozen_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D14: typed scan_import_directory persists independently and delegates frozen defaults to app_paths."""
+    ini_path = tmp_path / "scan-import.ini"
+    settings = make_settings(ini_path)
+    assert settings.scan_import_directory() == Path.cwd()
+
+    import_dir = tmp_path / "imports"
+    export_dir = tmp_path / "exports"
+    import_dir.mkdir()
+    export_dir.mkdir()
+    settings.set_scan_import_directory(import_dir)
+    settings.set_scan_export_directory(export_dir)
+    settings.set_scan_import_directory(tmp_path / "does-not-exist")
+    settings.sync()
+
+    cold_copy = tmp_path / "scan-import-cold.ini"
+    cold_copy.write_bytes(ini_path.read_bytes())
+    reloaded = AppSettings(QSettings(str(cold_copy), QSettings.Format.IniFormat))
+    assert reloaded.scan_import_directory() == import_dir.resolve()
+    assert reloaded.scan_export_directory() == export_dir.resolve()
+
+    import_dir.rmdir()
+    assert reloaded.scan_import_directory() == Path.cwd()
+
+    # Frozen default delegates to logic.app_paths.frozen_output_dir across Windows and POSIX.
+    monkeypatch.setattr("app_settings.sys.frozen", True, raising=False)
+    monkeypatch.setattr("app_settings.sys.platform", "win32")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "LocalAppData"))
+    win_default = reloaded.scan_import_directory()
+    assert win_default == tmp_path / "LocalAppData" / "IOPanel" / "output"
+    assert win_default.is_dir()
+
+    monkeypatch.setattr("app_settings.sys.platform", "linux")
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "XdgState"))
+    posix_default = reloaded.scan_import_directory()
+    assert posix_default == tmp_path / "XdgState" / "IOPanel" / "output"
+    assert posix_default.is_dir()

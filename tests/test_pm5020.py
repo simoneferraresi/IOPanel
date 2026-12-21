@@ -904,3 +904,86 @@ def test_perf_a3_pm5020_trace_buffer_250k_capacity_memory_and_export_parity() ->
     assert len(full_buf) == 2 and full_buf.dropped_count == 0
     full_snap = full_buf.snapshot_columns()
     assert full_snap.elapsed_s.tolist() == [0.0, 0.25]
+
+
+def test_perf_a3_part2_pm5020_units_masked_dbm_subnormal_overflow_and_250k_parity() -> None:
+    """PERF-A3 Part 2 / S-MAJOR-1: masked NaN-preserving vectorized dBm & exact scalar<->array parity."""
+    import math
+    import time
+    import warnings
+
+    import numpy as np
+
+    from logic.pm5020_units import (
+        DISPLAY_UNITS,
+        MIN_NORMAL_WATTS,
+        ConfigurationRequest,
+        convert_power,
+        convert_power_array,
+        format_power,
+    )
+
+    assert DISPLAY_UNITS == ("W", "mW", "µW", "nW", "dBm")
+    assert MIN_NORMAL_WATTS == float(np.finfo(np.float64).tiny)
+    req = ConfigurationRequest(1, 2, 3, ((PowerChannel.CH1, ChannelConfig()),))
+    assert req.generation == 1 and req.request_id == 2 and req.settings_revision == 3
+
+    edge_values = [
+        -1.0,
+        -0.0,
+        0.0,
+        5e-324,  # IEEE-754 positive subnormal: MUST mask to None/NaN in dBm (never -3203.06 dBm!).
+        MIN_NORMAL_WATTS * 0.5,  # Largest subnormal below tiny.
+        MIN_NORMAL_WATTS,  # Smallest normal float64: valid finite dBm.
+        1e-12,
+        1e-9,
+        1e-6,
+        1e-3,
+        1.0,
+        1e3,
+        1e305,  # Overflows in nW (1e305 * 1e9 = inf) -> must mask to None/NaN.
+        math.nan,
+        math.inf,
+        -math.inf,
+    ]
+    raw = np.array(edge_values, dtype=np.float64)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        for unit in (*DISPLAY_UNITS, "invalid_unit"):
+            vec = convert_power_array(raw, unit)
+            assert vec.dtype == np.float64 and vec.shape == raw.shape
+            for idx, val in enumerate(edge_values):
+                scalar = convert_power(val, unit)
+                elem = float(vec[idx])
+                if scalar is None:
+                    assert math.isnan(elem), (unit, val, scalar, elem)
+                else:
+                    assert elem == pytest.approx(scalar, rel=1e-12, abs=0.0), (unit, val, scalar, elem)
+    assert not caught, f"Unexpected warnings during vectorized unit conversion: {[str(w.message) for w in caught]}"
+
+    # Explicit edge assertions for subnormal dBm, linear nW overflow, bool/string scalar rejection, and formatting.
+    assert convert_power(5e-324, "dBm") is None
+    assert convert_power(-0.0, "dBm") is None
+    assert convert_power(0.0, "dBm") is None
+    assert convert_power(MIN_NORMAL_WATTS, "dBm") == pytest.approx(10.0 * math.log10(MIN_NORMAL_WATTS) + 30.0)
+    assert convert_power(1e305, "nW") is None
+    assert convert_power(1e305, "W") == 1e305
+    assert convert_power(True, "mW") is None  # type: ignore[arg-type]
+    assert convert_power("not-a-number", "mW") is None  # type: ignore[arg-type]
+    assert format_power(1e-3, "dBm") == "0.000 dBm"
+    assert format_power(5e-324, "dBm") == "—"
+    assert format_power(1e305, "nW") == "—"
+    assert format_power(1.25e-3, "mW") == "1.25 mW"
+
+    # 250k vectorized throughput check (zero warnings, bounded wall time, exact NaN preservation).
+    bulk = np.linspace(-1e-6, 1e-2, 250_000, dtype=np.float64)
+    bulk[0] = 5e-324
+    bulk[1] = np.nan
+    bulk[2] = np.inf
+    t0 = time.perf_counter()
+    dbm_bulk = convert_power_array(bulk, "dBm")
+    elapsed_s = time.perf_counter() - t0
+    assert dbm_bulk.shape == (250_000,) and elapsed_s < 2.0
+    assert np.isnan(dbm_bulk[0]) and np.isnan(dbm_bulk[1]) and np.isnan(dbm_bulk[2])
+    assert float(dbm_bulk[-1]) == pytest.approx(10.0)

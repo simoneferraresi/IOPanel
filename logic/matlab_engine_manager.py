@@ -4,24 +4,16 @@ import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from enum import Enum, auto
 from threading import Event, Thread
 from typing import Any
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
+from logic.matlab_types import MatlabEngineState
+
 logger = logging.getLogger("LabApp.matlab_engine")
 
-
-class MatlabEngineState(Enum):
-    UNAVAILABLE = auto()
-    IDLE = auto()
-    STARTING = auto()
-    READY = auto()
-    FAILED = auto()
-    SHUTTING_DOWN = auto()
-    SHUT_DOWN = auto()
-    SHUTDOWN_FAILED = auto()
+__all__ = ["MatlabEngineManager", "MatlabEngineState"]
 
 
 @dataclass
@@ -219,6 +211,24 @@ class MatlabEngineManager(QObject):
         if self._poll_timer is not None:
             self._poll_timer.start()
 
+    def _retire_future_reference(self, future: Any, *, engine: Any = None) -> Event:
+        """Hand a completed startup future (and optional engine) to a background disposal thread.
+
+        Returns an unsignalled ``Event`` so callers drop their own local references
+        before waking the disposal worker, ensuring native finalizers run off the GUI thread.
+        """
+        future_handoff = Event()
+        job = _EngineDisposal(
+            future=future,
+            engine=engine,
+            release_future_only=True,
+            future_handoff=future_handoff,
+        )
+        future = None
+        engine = None
+        self._start_disposal(job)
+        return future_handoff
+
     def _poll_startup(self) -> None:
         future = self._future
         if future is None or self._state is not MatlabEngineState.STARTING:
@@ -239,11 +249,11 @@ class MatlabEngineManager(QObject):
             if self._poll_timer is not None:
                 self._poll_timer.stop()
             self._future = None
-            future_handoff = Event()
-            job = _EngineDisposal(future=future, release_future_only=True, future_handoff=future_handoff)
-            self._start_disposal(job)
-            future = None
-            future_handoff.set()
+            handoff = self._retire_future_reference(future)
+            try:
+                future = None
+            finally:
+                handoff.set()
             if self._shutdown:
                 return
             self._fail_startup(message)
@@ -253,20 +263,21 @@ class MatlabEngineManager(QObject):
             self._poll_timer.stop()
         self._future = None
         if self._shutdown or self._state is MatlabEngineState.SHUTTING_DOWN:
-            future_handoff = Event()
-            job = _EngineDisposal(future=future, engine=engine, release_future_only=True, future_handoff=future_handoff)
-            self._start_disposal(job)
-            future = None
-            future_handoff.set()
+            handoff = self._retire_future_reference(future, engine=engine)
+            try:
+                future = None
+                engine = None
+            finally:
+                handoff.set()
             return
 
         # FutureResult destruction enters MATLAB's native API too. Retire its
         # final reference on a tracked worker instead of the GUI completion path.
-        future_handoff = Event()
-        job = _EngineDisposal(future=future, release_future_only=True, future_handoff=future_handoff)
-        self._start_disposal(job)
-        future = None
-        future_handoff.set()
+        handoff = self._retire_future_reference(future)
+        try:
+            future = None
+        finally:
+            handoff.set()
         self._engine = engine
         elapsed = time.perf_counter() - (self._started_at or time.perf_counter())
         logger.info("MATLAB READY after %.2f s.", elapsed)

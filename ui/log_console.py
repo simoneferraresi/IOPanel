@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import logging
-import threading
-import time
 from collections import deque
-from dataclasses import dataclass
+from collections.abc import Sequence
 from pathlib import Path
 from typing import ClassVar, override
 
@@ -39,189 +37,48 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from logic.log_buffer import (
+    ALLOWED_LOG_OPEN_SUFFIXES,
+    LEVEL_COLORS,
+    LEVEL_THRESHOLDS,
+    MAX_LOG_RECORDS,
+    BoundedLogHandler,
+    LogEntry,
+    LogFilterBuffer,
+    trim_cli_diagnostics_report,
+    validate_openable_log_path,
+)
+from logic.log_buffer import install_log_handler as _install_log_handler
 from ui.typography import make_font
 
-MAX_LOG_RECORDS = 5000
-_handler_lock = threading.Lock()
-_handlers: dict[str, BoundedLogHandler] = {}
+__all__ = [
+    "ALLOWED_LOG_OPEN_SUFFIXES",
+    "LEVEL_COLORS",
+    "LEVEL_THRESHOLDS",
+    "MAX_LOG_RECORDS",
+    "BoundedLogHandler",
+    "DiagnosticsHighlighter",
+    "LogConsole",
+    "LogEntry",
+    "LogFilterBuffer",
+    "LogHighlighter",
+    "install_log_handler",
+    "trim_cli_diagnostics_report",
+    "validate_openable_log_path",
+]
 
-LEVEL_COLORS = {
-    "DEBUG": "#64748b",
-    "INFO": "#1d4ed8",
-    "WARNING": "#a34f08",
-    "ERROR": "#b42318",
-    "CRITICAL": "#7f1d1d",
-}
-LEVEL_THRESHOLDS = {
-    "INFO+": logging.INFO,
-    "WARNING+": logging.WARNING,
-    "ERROR+": logging.ERROR,
-    "CRITICAL": logging.CRITICAL,
-}
-_CLI_REPORT_TITLE = "IOPanel environment diagnostics"
-_CLI_REPORT_DISCLAIMER = "Static diagnostics do not qualify physical hardware."
-ALLOWED_LOG_OPEN_SUFFIXES: frozenset[str] = frozenset({".log", ".txt"})
+_validate_openable_log_path = validate_openable_log_path
+_gui_diagnostics_report = trim_cli_diagnostics_report
 
 
-def _validate_openable_log_path(raw_path: str | Path) -> Path:
-    """Validate that a configured log path resolves to a safe plain-text log file."""
-    if not isinstance(raw_path, (str, Path)):
-        raise TypeError("Log file path must be a valid filesystem path.")
-    raw_text = str(raw_path).strip()
-    if not raw_text:
-        raise ValueError("Log file path is empty.")
-    if "\x00" in raw_text:
-        raise ValueError("Log file path contains an invalid NUL character.")
-    candidate = Path(raw_text)
-    if ":" in candidate.name:
-        raise ValueError("Refusing to open log file path with an alternate data stream suffix.")
-    allowed_display = ", ".join(sorted(ALLOWED_LOG_OPEN_SUFFIXES))
-    if candidate.suffix.casefold() not in ALLOWED_LOG_OPEN_SUFFIXES:
-        raise ValueError(
-            f"Refusing to open '{candidate.name}': only plain-text log files ({allowed_display}) may be opened."
-        )
-    resolved = candidate.expanduser().resolve()
-    if ":" in resolved.name or resolved.suffix.casefold() not in ALLOWED_LOG_OPEN_SUFFIXES:
-        raise ValueError(
-            f"Refusing to open resolved target '{resolved.name}': "
-            f"only plain-text log files ({allowed_display}) may be opened."
-        )
-    return resolved
-
-
-def _gui_diagnostics_report(report: str) -> str:
-    """Hide only the CLI report's exact framing lines in the in-app view."""
-    lines = report.splitlines()
-    while lines and not lines[0].strip():
-        lines.pop(0)
-    if lines and lines[0].strip() == _CLI_REPORT_TITLE:
-        lines.pop(0)
-    while lines and not lines[0].strip():
-        lines.pop(0)
-    while lines and not lines[-1].strip():
-        lines.pop()
-    if lines and lines[-1].strip() == _CLI_REPORT_DISCLAIMER:
-        lines.pop()
-    while lines and not lines[-1].strip():
-        lines.pop()
-    return "\n".join(lines).strip()
-
-
-@dataclass(frozen=True)
-class LogEntry:
-    """Structured immutable copy of a logging record for the viewer ring."""
-
-    sequence: int
-    timestamp: str
-    levelno: int
-    levelname: str
-    logger_name: str
-    message: str
-    exception_text: str = ""
-    stack_text: str = ""
-
-    @property
-    def formatted_text(self) -> str:
-        message_lines = self.message.splitlines() or [""]
-        first_message_line = message_lines[0].replace("\t", "\\t")
-        header = f"{self.timestamp}\t\t{self.levelname}\t{first_message_line}"
-        continuation = [line.replace("\t", "\\t") for line in message_lines[1:]]
-        extra = self.exception_text or self.stack_text
-        if self.exception_text and self.stack_text:
-            extra = f"{self.exception_text}\n{self.stack_text}"
-        if extra:
-            continuation.extend(f"    {line}" for line in extra.splitlines())
-        continuation = [line.replace("\t", "\\t") for line in continuation]
-        if continuation:
-            header += "\n" + "\n".join(f"\t\t\t{line}" for line in continuation)
-        return header
-
-    @property
-    def text(self) -> str:
-        """Compatibility alias for callers that display the plain-text entry."""
-        return self.formatted_text
-
-
-class BoundedLogHandler(logging.Handler):
-    """Store structured records in a bounded, thread-safe ring."""
-
-    def __init__(self, capacity: int = MAX_LOG_RECORDS) -> None:
-        super().__init__(logging.DEBUG)
-        self.capacity = capacity
-        self._entries: deque[LogEntry] = deque(maxlen=capacity)
-        self._sequence = 0
-        self._data_lock = threading.Lock()
-        self._formatter = logging.Formatter()
-
-    @override
-    def emit(self, record: logging.LogRecord) -> None:
-        try:
-            message = record.getMessage()
-            exception_text = self._formatter.formatException(record.exc_info) if record.exc_info else ""
-            stack_text = self._formatter.formatStack(record.stack_info) if record.stack_info else ""
-            timestamp = time.strftime("%H:%M:%S", time.localtime(record.created))
-            with self._data_lock:
-                self._sequence += 1
-                self._entries.append(
-                    LogEntry(
-                        sequence=self._sequence,
-                        timestamp=timestamp,
-                        levelno=record.levelno,
-                        levelname=record.levelname,
-                        logger_name=record.name,
-                        message=message,
-                        exception_text=exception_text,
-                        stack_text=stack_text,
-                    )
-                )
-        except Exception:  # noqa: BLE001
-            self.handleError(record)
-
-    @property
-    def latest_sequence(self) -> int:
-        with self._data_lock:
-            return self._sequence
-
-    def snapshot(self) -> tuple[list[LogEntry], int]:
-        with self._data_lock:
-            return list(self._entries), self._sequence
-
-    def snapshot_since(self, cursor: int) -> tuple[list[LogEntry], int, int]:
-        """Return only entries newer than ``cursor`` without copying unchanged history."""
-        with self._data_lock:
-            latest = self._sequence
-            if latest <= cursor:
-                return [], 0, latest
-            entries = self._entries
-            if not entries:
-                return [], 0, latest
-            first_available = entries[0].sequence
-            dropped = max(0, first_available - cursor - 1)
-            if dropped > 0 or cursor < first_available:
-                return list(entries), dropped, latest
-            count_new = latest - cursor
-            start_index = max(0, len(entries) - count_new)
-            new_entries = [
-                entries[index] for index in range(start_index, len(entries)) if entries[index].sequence > cursor
-            ]
-            return new_entries, 0, latest
-
-
-def install_log_handler(logger: logging.Logger | None = None) -> BoundedLogHandler:
-    """Install one retained bridge on LabApp without replacing its handlers."""
-    target = logger or logging.getLogger("LabApp")
-    with _handler_lock:
-        existing = _handlers.get(target.name)
-        if existing is not None:
-            return existing
-        for handler in target.handlers:
-            if isinstance(handler, BoundedLogHandler):
-                _handlers[target.name] = handler
-                return handler
-        handler = BoundedLogHandler()
-        target.addHandler(handler)
-        _handlers[target.name] = handler
-        return handler
+def install_log_handler(
+    logger: logging.Logger | None = None,
+    *,
+    max_records: int | None = None,
+) -> BoundedLogHandler:
+    """Install one retained bridge on LabApp sharing ``logic.log_buffer``'s registry."""
+    resolved_capacity = MAX_LOG_RECORDS if max_records is None else max_records
+    return _install_log_handler(logger, max_records=resolved_capacity)
 
 
 class LogHighlighter(QSyntaxHighlighter):
@@ -299,15 +156,16 @@ class LogConsole(QWidget):
 
     def __init__(self, logger: logging.Logger | None = None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        capacity = MAX_LOG_RECORDS
         self.logger = logger or logging.getLogger("LabApp")
-        self.handler = install_log_handler(self.logger)
+        self.handler = install_log_handler(self.logger, max_records=capacity)
         self.log_file: Path = Path("lab_app.log")
         self.config_path: Path | None = None
         self._cursor = 0
         self._paused = False
         self._updates_stopped = False
-        self._visible_entries: deque[LogEntry] = deque(maxlen=MAX_LOG_RECORDS)
-        self._dropped_records = 0
+        self._filter_buffer = LogFilterBuffer(max_records=capacity)
+        self._visible_entries: deque[LogEntry] = self._filter_buffer.entries
         self._icon_pause = QIcon("icons:pause.svg")
         self._icon_play = QIcon("icons:play.svg")
 
@@ -350,7 +208,7 @@ class LogConsole(QWidget):
         self.text = QPlainTextEdit(self.log_page)
         self.text.setReadOnly(True)
         self.text.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
-        self.text.setMaximumBlockCount(MAX_LOG_RECORDS)
+        self.text.setMaximumBlockCount(capacity)
         self.text.document().setDocumentMargin(10)
         self.text.setStyleSheet(
             "QPlainTextEdit { background: #ffffff; color: #1f2937; border: 1px solid #e2e8f0; "
@@ -450,21 +308,21 @@ class LogConsole(QWidget):
         button.setToolTip(accessible_name)
         return button
 
+    @property
+    def _dropped_records(self) -> int:
+        return self._filter_buffer.dropped_records
+
+    @_dropped_records.setter
+    def _dropped_records(self, value: int) -> None:
+        if value == 0 and not self._visible_entries:
+            self._filter_buffer.clear()
+            return
+        raise ValueError("_dropped_records may only be reset to 0 after clearing displayed entries.")
+
     def _matches(self, entry: LogEntry, *, level: str | None = None, query: str | None = None) -> bool:
         active_level = self.level_filter.currentText() if level is None else level
-        if active_level == "CRITICAL":
-            if entry.levelno != logging.CRITICAL:
-                return False
-        elif active_level in LEVEL_THRESHOLDS and entry.levelno < LEVEL_THRESHOLDS[active_level]:
-            return False
-        active_query = self.search.text().casefold() if query is None else query
-        if not active_query:
-            return True
-        searchable = (
-            f"{entry.timestamp} {entry.levelname} {entry.logger_name} {entry.message} "
-            f"{entry.exception_text} {entry.stack_text}"
-        ).casefold()
-        return active_query in searchable
+        active_query = self.search.text() if query is None else query
+        return LogFilterBuffer.matches(entry, level=active_level, query=active_query)
 
     def _append_lines(self, chunk: str) -> None:
         if not chunk:
@@ -481,35 +339,15 @@ class LogConsole(QWidget):
 
     def _update_display(
         self,
-        new_entries: list[LogEntry],
+        entries: Sequence[LogEntry],
         *,
         rebuild: bool,
         at_bottom: bool,
-        level: str | None = None,
-        query: str | None = None,
     ) -> None:
-        active_level = self.level_filter.currentText() if level is None else level
-        active_query = self.search.text().casefold() if query is None else query
-        unfiltered = active_level == "All" and not active_query
         if rebuild:
-            matches = (
-                list(self._visible_entries)
-                if unfiltered
-                else [
-                    entry
-                    for entry in self._visible_entries
-                    if self._matches(entry, level=active_level, query=active_query)
-                ]
-            )
-            self.text.setPlainText("\n".join(entry.formatted_text for entry in matches))
-        else:
-            matches = (
-                new_entries
-                if unfiltered
-                else [entry for entry in new_entries if self._matches(entry, level=active_level, query=active_query)]
-            )
-            if matches:
-                self._append_lines("\n".join(entry.formatted_text for entry in matches))
+            self.text.setPlainText("\n".join(entry.formatted_text for entry in entries))
+        elif entries:
+            self._append_lines("\n".join(entry.formatted_text for entry in entries))
         if at_bottom:
             self.text.moveCursor(QTextCursor.MoveOperation.End)
 
@@ -520,49 +358,33 @@ class LogConsole(QWidget):
             return
         new_entries, dropped, latest = self.handler.snapshot_since(self._cursor)
         self._cursor = max(self._cursor, latest)
-        if dropped:
-            self._dropped_records += dropped
-        if not new_entries:
-            if dropped:
-                self._show_overflow_notice()
-            return
-        at_bottom = self.text.verticalScrollBar().value() >= self.text.verticalScrollBar().maximum() - 1
         active_level = self.level_filter.currentText()
-        active_query = self.search.text().casefold()
-        filter_active = active_level != "All" or bool(active_query)
-        overflowed = False
-        evicted_visible_match = False
-        had_prior_entries = bool(self._visible_entries)
-        for entry in new_entries:
-            if len(self._visible_entries) == MAX_LOG_RECORDS:
-                overflowed = True
-                self._dropped_records += 1
-                if (
-                    filter_active
-                    and not evicted_visible_match
-                    and self._matches(self._visible_entries[0], level=active_level, query=active_query)
-                ):
-                    evicted_visible_match = True
-            self._visible_entries.append(entry)
-        needs_rebuild = evicted_visible_match or (dropped > 0 and had_prior_entries)
-        self._update_display(
+        active_query = self.search.text()
+        update = self._filter_buffer.ingest(
             new_entries,
-            rebuild=needs_rebuild,
-            at_bottom=at_bottom,
+            dropped=dropped,
             level=active_level,
             query=active_query,
         )
-        if dropped or overflowed:
+        if not new_entries:
+            if update.overflowed:
+                self._show_overflow_notice()
+            return
+        at_bottom = self.text.verticalScrollBar().value() >= self.text.verticalScrollBar().maximum() - 1
+        self._update_display(update.entries, rebuild=update.rebuild, at_bottom=at_bottom)
+        if update.overflowed:
             self._show_overflow_notice()
 
     def _show_overflow_notice(self) -> None:
-        self.overflow_notice.setText(
-            f"Viewer buffer full: older records were dropped ({self._dropped_records:,}); file logging is unaffected."
-        )
+        self.overflow_notice.setText(self._filter_buffer.overflow_notice_text())
         self.overflow_notice.show()
 
     def _filter_changed(self, *_args) -> None:
-        self._update_display([], rebuild=True, at_bottom=True)
+        matches = self._filter_buffer.filter_entries(
+            level=self.level_filter.currentText(),
+            query=self.search.text(),
+        )
+        self._update_display(matches, rebuild=True, at_bottom=True)
 
     def _toggle_pause(self) -> None:
         self._paused = not self._paused
@@ -577,9 +399,8 @@ class LogConsole(QWidget):
                 self._timer.start()
 
     def clear_display(self) -> None:
-        self._visible_entries.clear()
+        self._filter_buffer.clear()
         self._cursor = self.handler.latest_sequence
-        self._dropped_records = 0
         self.overflow_notice.clear()
         self.overflow_notice.hide()
         self.text.clear()
