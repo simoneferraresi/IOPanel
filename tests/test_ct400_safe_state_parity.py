@@ -37,7 +37,7 @@ from tests.qt_helpers import (
     reset_mainwindow_for_reuse,
 )
 from ui.alignment_panel import AlignmentPanel
-from ui.control_panel import CT400ControlPanel, HistogramControlPanel, PowerFetchWorker, ScanWorker
+from ui.control_panel import CT400ControlPanel, HistogramControlPanel, PowerFetchWorker, ScanRequest, ScanWorker
 from ui.main_window import CT400OperationState, CT400Status, MainWindow
 
 
@@ -377,7 +377,7 @@ def test_scan_worker_safety_issue_uses_non_simulated_capability_not_ct400_subcla
         and is_non_simulated_ct400(non_ct400)
         and not is_simulated_ct400(non_ct400)
     )
-    w = ScanWorker(non_ct400, 1550.0, 1551.0, 10, 1.0, LaserInput.LI_1)
+    w = ScanWorker(non_ct400, ScanRequest(1550.0, 1551.0, 10, 1.0, LaserInput.LI_1))
     w.do_scan()
     iss = w.safety_issue()
     assert (
@@ -394,7 +394,7 @@ def test_scan_worker_safety_issue_uses_non_simulated_capability_not_ct400_subcla
         and not is_non_simulated_ct400(sim_double)
         and is_simulated_ct400(DummyCT400(scan_duration=0.0))
     )
-    sim_w = ScanWorker(sim_double, 1550.0, 1551.0, 10, 1.0, LaserInput.LI_1)
+    sim_w = ScanWorker(sim_double, ScanRequest(1550.0, 1551.0, 10, 1.0, LaserInput.LI_1))
     sim_w.do_scan()
     assert sim_w.recovery_required and sim_w.safety_issue() is None
 

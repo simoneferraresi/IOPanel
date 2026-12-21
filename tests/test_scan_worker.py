@@ -15,7 +15,7 @@ from hardware.ct400_types import CT400ScanResultKind, Detector, Enable, LaserInp
 from hardware.dummy_ct400 import DummyCT400
 from tests.pure_helpers import VirtualClock, make_scan_acquisition_settings
 from ui import control_panel as control_panel_module
-from ui.control_panel import ScanWorker
+from ui.control_panel import ScanRequest, ScanWorker
 
 
 def _connect_worker(worker: ScanWorker, *, direct: bool = False):
@@ -39,7 +39,7 @@ def _make_worker(
 ):
     monkeypatch.setattr(ScanWorker, "_LASER_COMMAND_DELAY_MS", 0)
     dev = DummyCT400(scan_duration=0) if device is None else device
-    w = ScanWorker(dev, 1500.0, 1501.0, 100, power_mw, laser_input, **worker_kwargs)
+    w = ScanWorker(dev, ScanRequest(1500.0, 1501.0, 100, power_mw, laser_input, **worker_kwargs))
     return w, dev, *_connect_worker(w, direct=direct)
 
 
@@ -101,7 +101,16 @@ def timed_worker(monkeypatch):
         laser_input=LaserInput.LI_1,
     )
     worker = ScanWorker(
-        device, 1500.0, 1501.0, 100, 1.0, LaserInput.LI_1, acquisition_settings=settings, configured_speed_nm_s=10
+        device,
+        ScanRequest(
+            1500.0,
+            1501.0,
+            100,
+            1.0,
+            LaserInput.LI_1,
+            acquisition_settings=settings,
+            configured_speed_nm_s=10,
+        ),
     )
     measurements, errors, _finished, _warnings = _connect_worker(worker)
     return worker, device, clock, events, measurements, errors, command_count

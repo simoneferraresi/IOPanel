@@ -32,8 +32,10 @@ EXPLICIT_QT_BACKEND_MODULES = frozenset(
         "hardware.piezo_init_worker",
         "hardware.simulated_camera",
         "hardware.vimba_system_init_worker",
-        # logic (10)
+        # logic (12)
         "logic.csv_mat_export_worker",
+        "logic.ct400_scan_worker",
+        "logic.ct400_workers",
         "logic.edfa_monitor",
         "logic.export_task_lifecycle",
         "logic.matlab_engine_manager",
@@ -113,12 +115,11 @@ STDLIB_PRIVATE_RECEIVERS = frozenset(
     }
 )
 
-# Monotonic <= ratchet: 63 production cross-object private pokes across 9 files (0 for unlisted).
+# Monotonic <= ratchet: 60 production cross-object private pokes across 8 files (0 for unlisted).
 LEGACY_PROD_PRIVATE_POKE_ALLOWLIST: dict[str, int] = {
     "hardware/piezo.py": 1,
     "ui/alignment_panel.py": 3,
     "ui/camera_widgets.py": 2,
-    "ui/control_panel.py": 3,
     "ui/discovery_dialog.py": 2,
     "ui/edfa_panel.py": 1,
     "ui/main_window.py": 39,
@@ -189,7 +190,7 @@ LEGACY_TEST_PRIVATE_POKE_ALLOWLIST: dict[str, int] = {
     "tests/test_windows_packaging.py": 10,
 }
 
-# Monotonic <= ratchet: default production file LOC <= 600; 12 legacy monoliths allowlisted (0 in logic/).
+# Monotonic <= ratchet: default production file LOC <= 600; 11 legacy monoliths allowlisted (0 in logic/).
 DEFAULT_MAX_PROD_FILE_LOC = 600
 LEGACY_LARGE_FILE_ALLOWLIST: dict[str, int] = {
     "hardware/alignment_worker.py": 1006,
@@ -198,7 +199,6 @@ LEGACY_LARGE_FILE_ALLOWLIST: dict[str, int] = {
     "hardware/pm5020.py": 610,
     "ui/alignment_panel.py": 1299,
     "ui/camera_widgets.py": 2029,
-    "ui/control_panel.py": 2790,
     "ui/ct400_calibration_campaign.py": 715,
     "ui/edfa_panel.py": 672,
     "ui/main_window.py": 4355,
@@ -245,12 +245,6 @@ LEGACY_COMPLEX_FUNC_ALLOWLIST: dict[str, tuple[int, int, int, int]] = {
     "ui/camera_widgets.py::CameraPanel.take_screenshot": (27, 29, 3, 0),
     "ui/camera_widgets.py::ImageConversionWorker.process_frame": (25, 41, 4, 1),
     "ui/camera_widgets.py::ParameterControl.__init__": (6, 4, 1, 7),
-    "ui/control_panel.py::CT400ControlPanel._scan_thread_finished": (25, 25, 2, 0),
-    "ui/control_panel.py::CT400ControlPanel._start_scan": (38, 36, 3, 0),
-    "ui/control_panel.py::HistogramControlPanel._apply_monitoring_settings": (16, 14, 2, 0),
-    "ui/control_panel.py::HistogramControlPanel._detector_selection_changed": (18, 17, 3, 0),
-    "ui/control_panel.py::HistogramControlPanel._start_recording": (17, 11, 2, 0),
-    "ui/control_panel.py::ScanWorker.__init__": (16, 11, 1, 12),
     "ui/ct400_calibration_campaign.py::CT400SupervisedCampaignDialog._dispatch_next": (17, 16, 2, 0),
     "ui/ct400_calibration_campaign.py::CT400SupervisedCampaignDialog._finalize_active_run": (19, 23, 2, 0),
     "ui/ct400_calibration_campaign.py::CT400SupervisedCampaignDialog._physical_ready": (20, 10, 1, 1),
