@@ -62,24 +62,42 @@ class SimulatedCamera(VimbaCam):
     @override
     def open(self) -> bool:
         """Start deterministic frame delivery without loading the Vimba SDK."""
-        with QMutexLocker(self.lock):
-            if self.is_streaming:
-                return True
-        self._stop_event.clear()
-        self._frame_count = 0
+        with self._stream_transition_lock:
+            with QMutexLocker(self.lock):
+                if self.is_streaming:
+                    return True
+            prior_thread = self._frame_thread
+            if prior_thread is not None and prior_thread is not threading.current_thread():
+                self._stop_event.set()
+                prior_thread.join(timeout=max(1.0, self.frame_interval * 2))
+                if prior_thread.is_alive():
+                    logger.error("Previous simulated camera frame thread did not stop before reopen")
+                    return False
+                self._frame_thread = None
+
+            stop_event = threading.Event()
+            self._stop_event = stop_event
+            self._frame_count = 0
+            self.frame_monitor.reset()
+            self.frame_buffer.clear()
+            with self._frame_callback_condition:
+                self._is_closing = False
+                self._stream_accepting_frames = True
+            with QMutexLocker(self.lock):
+                self.is_mono = self.pixel_format in {"Mono8", "Mono8_3D", "Mono16"}
+                self.is_streaming = True
+                self._is_open = True
+            self._frame_thread = threading.Thread(
+                target=self._deliver_frames,
+                args=(stop_event,),
+                name=f"SimulatedCamera-{self.identifier}",
+                daemon=True,
+            )
+            self._frame_thread.start()
+
         with self._frame_callback_condition:
-            self._is_closing = False
-            self._stream_accepting_frames = True
-        with QMutexLocker(self.lock):
-            self.is_mono = self.pixel_format in {"Mono8", "Mono8_3D", "Mono16"}
-            self.is_streaming = True
-            self._is_open = True
-        self._frame_thread = threading.Thread(
-            target=self._deliver_frames,
-            name=f"SimulatedCamera-{self.identifier}",
-            daemon=True,
-        )
-        self._frame_thread.start()
+            if self._is_closing:
+                return False
         self.connected.emit()
         return True
 
@@ -112,17 +130,26 @@ class SimulatedCamera(VimbaCam):
             frame = np.fliplr(frame).copy()
         return frame
 
-    def _deliver_frames(self) -> None:
-        while not self._stop_event.wait(self.frame_interval):
+    def _deliver_frames(self, stop_event: threading.Event | None = None) -> None:
+        event = self._stop_event if stop_event is None else stop_event
+        while not event.wait(self.frame_interval):
             frame = self._make_frame(self._frame_count)
+            if event.is_set():
+                return
             self._frame_count += 1
             self.new_frame.emit(frame)
+            if event.is_set():
+                return
             fps = self.frame_monitor.update()
+            if event.is_set():
+                return
             if fps is not None:
                 self.fps_updated.emit(fps)
             if self.fail_after_frames is not None and self._frame_count >= self.fail_after_frames:
                 with QMutexLocker(self.lock):
                     self.is_streaming = False
+                if event.is_set():
+                    return
                 self.error.emit("Simulated camera acquisition failure")
                 return
 
@@ -132,19 +159,28 @@ class SimulatedCamera(VimbaCam):
         with self._frame_callback_condition:
             self._is_closing = True
             self._stream_accepting_frames = False
-        with QMutexLocker(self.lock):
-            was_open = self._is_open
-            self._is_open = False
-        self._stop_event.set()
-        thread = self._frame_thread
-        if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=max(1.0, self.frame_interval * 2))
-            if thread.is_alive():
-                logger.error("Simulated camera frame thread did not stop within its timeout")
-        self._frame_thread = None
-        with QMutexLocker(self.lock):
-            self.is_streaming = False
-            self.is_mono = None
-        self.frame_buffer.clear()
-        if was_open:
-            self.disconnected.emit()
+            self._stop_event.set()
+
+        was_open = False
+        try:
+            with self._stream_transition_lock:
+                with self._frame_callback_condition:
+                    self._is_closing = True
+                    self._stream_accepting_frames = False
+                self._stop_event.set()
+                with QMutexLocker(self.lock):
+                    was_open = self._is_open
+                    self._is_open = False
+                thread = self._frame_thread
+                if thread is not None and thread is not threading.current_thread():
+                    thread.join(timeout=max(1.0, self.frame_interval * 2))
+                    if thread.is_alive():
+                        logger.error("Simulated camera frame thread did not stop within its timeout")
+                self._frame_thread = None
+                with QMutexLocker(self.lock):
+                    self.is_streaming = False
+                    self.is_mono = None
+        finally:
+            self.frame_buffer.clear()
+            if was_open:
+                self.disconnected.emit()

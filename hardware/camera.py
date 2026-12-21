@@ -129,6 +129,39 @@ def _format_name(fmt: Any) -> str:
     return str(getattr(fmt, "name", fmt)).lower()
 
 
+def _write_view_mode_rate(device: Any, value: float) -> float:
+    cap = inspect_feature(device, FEATURE_ALIASES["frame_rate"])
+    if not cap.available or not cap.writable or cap.minimum is None or cap.maximum is None:
+        raise RuntimeError("Acquisition frame-rate feature is unavailable or read-only")
+    value = min(float(cap.maximum), max(float(cap.minimum), value))
+    if cap.increment:
+        value = float(cap.minimum) + float(
+            np.floor((value - float(cap.minimum)) / float(cap.increment) + 1e-9)
+        ) * float(cap.increment)
+    _, feature = find_feature(device, FEATURE_ALIASES["frame_rate"])
+    if feature is None:
+        raise RuntimeError("Acquisition frame-rate feature disappeared")
+    feature.set(value)
+    actual = float(feature.get())
+    if not np.isclose(actual, value, rtol=1e-5, atol=1e-5):
+        raise RuntimeError(f"Frame-rate readback {actual:g} does not match requested {value:g}")
+    return actual
+
+
+def _set_view_mode_rate_enable(device: Any, enabled: bool) -> None:
+    if not isinstance(enabled, bool):
+        raise TypeError(f"Frame-rate enable value must be bool, got {enabled!r}")
+    cap = inspect_feature(device, FEATURE_ALIASES["frame_rate_enable"])
+    if not cap.available or not cap.readable or _frame_rate_enable_is_enabled(cap.value) is enabled:
+        return
+    _, feature = find_feature(device, FEATURE_ALIASES["frame_rate_enable"])
+    if feature is None or not cap.writable:
+        raise RuntimeError("Frame-rate control is disabled and cannot be enabled")
+    values = {str(v).lower(): v for v in cap.values}
+    candidate = values.get("on", True) if enabled else values.get("off", False)
+    feature.set(candidate)
+
+
 # --- NEW: Type Alias for Clarity ---
 type CameraInfoDict = dict[str, Any]
 type FeatureRange = tuple[Any, Any] | None
@@ -275,9 +308,10 @@ class VimbaCam(QObject):
 
         self.device: Any = None
         self.lock = QMutex()
+        self._stream_transition_lock = threading.Lock()
         self._frame_callback_condition = threading.Condition()
         self._active_frame_callbacks = 0
-        self._stream_accepting_frames: bool = True
+        self._stream_accepting_frames: bool = False
         self.is_mono: bool | None = None
         self.is_streaming: bool = False
         self._is_closing: bool = False
@@ -428,6 +462,75 @@ class VimbaCam(QObject):
                         self._frame_callback_condition.notify_all()
 
     # --- Open/Close and Configuration ---
+    def _is_closing_locked(self) -> bool:
+        with self._frame_callback_condition:
+            return self._is_closing
+
+    def _stop_streaming_locked_transition(self, device: Any, was_streaming: bool) -> None:
+        """Stop streaming and drain active callbacks while holding only L1."""
+        with self._frame_callback_condition:
+            self._stream_accepting_frames = False
+        try:
+            device.stop_streaming()
+        except BaseException:
+            with QMutexLocker(self.lock):
+                self.is_streaming = was_streaming
+            with self._frame_callback_condition:
+                if not self._is_closing:
+                    self._stream_accepting_frames = True
+            raise
+        with self._frame_callback_condition:
+            self._frame_callback_condition.wait_for(lambda: self._active_frame_callbacks == 0)
+
+    def _start_streaming_locked_transition(self, device: Any) -> bool:
+        """Start streaming with strict lock ordering (L1 held only) and pre-start monitor reset."""
+        with QMutexLocker(self.lock), self._frame_callback_condition:
+            if self.device is not device or self._is_closing:
+                return False
+
+        with self._frame_callback_condition:
+            self._stream_accepting_frames = False
+            self._frame_callback_condition.wait_for(lambda: self._active_frame_callbacks == 0)
+            if self._is_closing:
+                return False
+
+        self.frame_monitor.reset()
+        self.frame_buffer.clear()
+
+        with self._frame_callback_condition:
+            if self._is_closing:
+                return False
+            self._stream_accepting_frames = True
+
+        try:
+            device.start_streaming(self._frame_handler, buffer_count=self._DEFAULT_STREAM_BUFFER_COUNT)
+        except BaseException:
+            with self._frame_callback_condition:
+                self._stream_accepting_frames = False
+                self._frame_callback_condition.wait_for(lambda: self._active_frame_callbacks == 0)
+            with QMutexLocker(self.lock):
+                self.is_streaming = False
+            raise
+
+        with QMutexLocker(self.lock):
+            with self._frame_callback_condition:
+                aborted = self._is_closing or self.device is not device
+                if aborted:
+                    self._stream_accepting_frames = False
+            if not aborted:
+                self.is_streaming = True
+                return True
+            self.is_streaming = False
+
+        try:
+            device.stop_streaming()
+        except Exception as exc:  # noqa: BLE001 - unwind must still drain callbacks before device.__exit__.
+            logger.error("Error stopping Vimba streaming during close unwind for %s: %s", self.camera_name, exc)
+        finally:
+            with self._frame_callback_condition:
+                self._frame_callback_condition.wait_for(lambda: self._active_frame_callbacks == 0)
+        return False
+
     def open(self) -> bool:
         """Opens the camera and starts streaming."""
         logger.info(f"Attempting to open camera: {self.camera_name} (ID: {self.identifier})")
@@ -437,34 +540,30 @@ class VimbaCam(QObject):
             self.error.emit(message)
             return False
 
-        with QMutexLocker(self.lock):
-            already_open = self.device is not None
-        if already_open:
-            logger.warning(f"Camera {self.camera_name} already open.")
-            return True
-
-        with self._frame_callback_condition:
-            self._is_closing = False
-            self._stream_accepting_frames = False
+        with self._stream_transition_lock:
+            with QMutexLocker(self.lock):
+                already_open = self.device is not None
+            if already_open:
+                logger.warning(f"Camera {self.camera_name} already open.")
+                return True
+            with self._frame_callback_condition:
+                self._is_closing = False
+                self._stream_accepting_frames = False
 
         try:
             if not self._open_device_internal():
                 return False
 
-            with QMutexLocker(self.lock):
-                device = self.device
+            with self._stream_transition_lock:
+                with QMutexLocker(self.lock):
+                    device = self.device
                 if device is None:
                     return False
-                with self._frame_callback_condition:
-                    if self._is_closing:
-                        return False
-                    self._stream_accepting_frames = True
-                device.start_streaming(self._frame_handler, buffer_count=self._DEFAULT_STREAM_BUFFER_COUNT)
-                self.is_streaming = True
-
-            with self._frame_callback_condition:
-                if self._is_closing:
+                if not self._start_streaming_locked_transition(device):
                     return False
+
+            if self._is_closing_locked():
+                return False
             logger.info(f"Camera {self.camera_name} opened and streaming started.")
             self.connected.emit()
             return True
@@ -484,15 +583,11 @@ class VimbaCam(QObject):
             self.close()
             return False
 
-    def close(self):
-        """Stops streaming and closes the camera device connection cleanly."""
+    def _close_locked(self, exited: list[bool]) -> None:
+        """Stop streaming, drain callbacks, clear device state, and exit device while holding L1."""
         with self._frame_callback_condition:
-            if self._is_closing:
-                return
             self._is_closing = True
             self._stream_accepting_frames = False
-
-        logger.info(f"Initiating close sequence for camera: {self.camera_name}")
 
         with QMutexLocker(self.lock):
             device = self.device
@@ -518,16 +613,35 @@ class VimbaCam(QObject):
             self._invalidate_capability_caches()
 
         if device:
+            exited[0] = True
             try:
                 device.__exit__(None, None, None)
                 logger.info(f"Camera device {self.camera_name} closed successfully.")
             except VmbCameraError as e:
                 logger.error(f"Vimba error closing device: {e}")
-            finally:
-                self.disconnected.emit()
 
-        self.frame_buffer.clear()
-        logger.info(f"Close sequence finished for camera: {self.camera_name}")
+    def close(self):
+        """Stops streaming and closes the camera device connection cleanly."""
+        with self._frame_callback_condition:
+            first_close = not self._is_closing
+            self._is_closing = True
+            self._stream_accepting_frames = False
+
+        if first_close:
+            logger.info(f"Initiating close sequence for camera: {self.camera_name}")
+        else:
+            logger.debug("Waiting for in-progress close sequence for camera: %s", self.camera_name)
+
+        exited = [False]
+        try:
+            with self._stream_transition_lock:
+                self._close_locked(exited)
+        finally:
+            self.frame_buffer.clear()
+            if exited[0]:
+                self.disconnected.emit()
+        if first_close:
+            logger.info(f"Close sequence finished for camera: {self.camera_name}")
 
     def recover_once(self) -> bool:
         """Blocking close/reopen primitive for a dedicated recovery worker."""
@@ -560,9 +674,29 @@ class VimbaCam(QObject):
         """Allow an owning initialization worker to cancel a pending open."""
         self._discovery_cancel_event = event
 
+    def _release_failed_open_device(self, entered_camera: Any, *, published_device: bool) -> None:
+        """Atomically claim and exit a partially opened camera under L1 -> L2 to prevent double __exit__."""
+        with self._stream_transition_lock:
+            device_to_exit = None
+            with QMutexLocker(self.lock):
+                owns_device = not published_device or self.device is entered_camera
+                if owns_device:
+                    device_to_exit = entered_camera
+                    self.device = None
+                    self.is_streaming = False
+                    self.is_mono = None
+                    self._invalidate_capability_caches()
+            if device_to_exit is None:
+                return
+            try:
+                device_to_exit.__exit__(None, None, None)
+            except Exception:
+                logger.exception(f"Failed to release partially opened camera {self.camera_name}")
+
     def _open_device_internal(self) -> bool:
         """Internal: Opens device. Assumes VimbaSystem is ACTIVE."""
         entered_camera = None
+        published_device = False
         try:
             if VmbSystem is None:
                 raise VmbCameraError("Vimba system is unavailable.")
@@ -580,12 +714,12 @@ class VimbaCam(QObject):
             cam_opened.__enter__()
             entered_camera = cam_opened
             with QMutexLocker(self.lock):
-                with self._frame_callback_condition:
-                    closing = self._is_closing
-                if not closing:
+                closing = self._is_closing_locked()
+                if not closing and self.device is None:
                     self.device = cam_opened
+                    published_device = True
                     self._invalidate_capability_caches()
-            if closing:
+            if not published_device:
                 try:
                     cam_opened.__exit__(None, None, None)
                 except Exception:
@@ -606,16 +740,7 @@ class VimbaCam(QObject):
         except VmbCameraError as e:
             error_msg = f"Failed to open camera {self.camera_name}: {e}"
             logger.error(error_msg)
-            if entered_camera is not None:
-                try:
-                    entered_camera.__exit__(None, None, None)
-                except Exception:
-                    logger.exception(f"Failed to release partially opened camera {self.camera_name}")
-            with QMutexLocker(self.lock):
-                self.device = None
-                self.is_streaming = False
-                self.is_mono = None
-                self._invalidate_capability_caches()
+            self._release_failed_open_device(entered_camera, published_device=published_device)
             self.error.emit(error_msg)
             return False
 
@@ -1018,231 +1143,207 @@ class VimbaCam(QObject):
                 self.error.emit(f"ROI error: {exc}")
                 return False
 
-    def apply_view_mode(self, width: int, height: int, maximize_rate: bool = True) -> dict[str, Any]:
-        """Stop, configure a centered ROI and legal rate, then restart acquisition.
-
-        Streaming is stopped and restarted outside ``self.lock`` and active frame
-        callbacks are drained before modifying camera geometry.
-        """
-        with QMutexLocker(self.lock):
-            if not self.device or not self.is_streaming:
-                raise RuntimeError("View mode changes require an open, streaming physical camera")
-            device = self.device
-            was_streaming = self.is_streaming
-            previous_roi = read_roi(device)
-            previous_rate = inspect_feature(device, FEATURE_ALIASES["frame_rate"])
-            previous_enable = inspect_feature(device, FEATURE_ALIASES["frame_rate_enable"])
-            if previous_rate.readable is False or previous_rate.value is None:
-                raise RuntimeError("Cannot read current acquisition frame rate for transactional view mode change")
-            self.is_streaming = False
-
-        with self._frame_callback_condition:
-            self._stream_accepting_frames = False
-        try:
-            device.stop_streaming()
-        except Exception:
-            with self._frame_callback_condition:
-                if not self._is_closing:
-                    self._stream_accepting_frames = True
-            with QMutexLocker(self.lock):
-                self.is_streaming = was_streaming
-            raise
-
-        with self._frame_callback_condition:
-            self._frame_callback_condition.wait_for(lambda: self._active_frame_callbacks == 0)
-
-        def write_rate(value: float) -> float:
-            cap = inspect_feature(device, FEATURE_ALIASES["frame_rate"])
-            if not cap.available or not cap.writable or cap.minimum is None or cap.maximum is None:
-                raise RuntimeError("Acquisition frame-rate feature is unavailable or read-only")
-            value = min(float(cap.maximum), max(float(cap.minimum), value))
-            if cap.increment:
-                value = float(cap.minimum) + float(
-                    np.floor((value - float(cap.minimum)) / float(cap.increment) + 1e-9)
-                ) * float(cap.increment)
-            _, feature = find_feature(device, FEATURE_ALIASES["frame_rate"])
-            if feature is None:
-                raise RuntimeError("Acquisition frame-rate feature disappeared")
-            feature.set(value)
-            actual = float(feature.get())
-            if not np.isclose(actual, value, rtol=1e-5, atol=1e-5):
-                raise RuntimeError(f"Frame-rate readback {actual:g} does not match requested {value:g}")
-            return actual
-
-        def set_enable(enabled: bool) -> None:
-            if not isinstance(enabled, bool):
-                raise TypeError(f"Frame-rate enable value must be bool, got {enabled!r}")
-            cap = inspect_feature(device, FEATURE_ALIASES["frame_rate_enable"])
-            if not cap.available or not cap.readable or _frame_rate_enable_is_enabled(cap.value) is enabled:
-                return
-            _, feature = find_feature(device, FEATURE_ALIASES["frame_rate_enable"])
-            if feature is None or not cap.writable:
-                raise RuntimeError("Frame-rate control is disabled and cannot be enabled")
-            values = {str(v).lower(): v for v in cap.values}
-            candidate = values.get("on", True) if enabled else values.get("off", False)
-            feature.set(candidate)
-
+    def _rollback_view_mode_locked(
+        self,
+        device: Any,
+        was_streaming: bool,
+        previous_roi: ROI,
+        previous_rate: Any,
+        previous_enable: Any,
+    ) -> tuple[bool, list[str]]:
+        """Restore previous ROI/rate and restart streaming while holding L1 unless closing."""
+        rollback_errors: list[str] = []
+        if self._is_closing_locked():
+            return False, rollback_errors
         try:
             with QMutexLocker(self.lock):
-                if not self.device:
-                    raise RuntimeError("Camera closed during view mode change")
-                rate_cap = inspect_feature(device, FEATURE_ALIASES["frame_rate"])
-                enable_cap = inspect_feature(device, FEATURE_ALIASES["frame_rate_enable"])
-                enabled_before = _frame_rate_enable_is_enabled(enable_cap.value) if enable_cap.readable else None
-                if enable_cap.available and enabled_before is False:
-                    set_enable(True)
-                sensor_width = int(inspect_feature(device, FEATURE_ALIASES["width_max"]).value or previous_roi.width)
-                sensor_height = int(inspect_feature(device, FEATURE_ALIASES["height_max"]).value or previous_roi.height)
-                offset_x_cap = inspect_feature(device, FEATURE_ALIASES["offset_x"])
-                offset_y_cap = inspect_feature(device, FEATURE_ALIASES["offset_y"])
-                target = type(previous_roi)(
-                    width,
-                    height,
-                    centered_offset(offset_x_cap, sensor_width, width),
-                    centered_offset(offset_y_cap, sensor_height, height),
-                )
-                if width > previous_roi.width or height > previous_roi.height:
-                    # The feature minimum is the conservative legal rate before
-                    # enlargement; the old ROI's maximum says nothing about the
-                    # larger geometry's legal ceiling.
-                    minimum = rate_cap.minimum
-                    if minimum is not None and float(previous_rate.value) > float(minimum):
-                        write_rate(float(minimum))
-                apply_roi(device, target)
-                actual_roi = read_roi(device)
-                if actual_roi != target:
-                    raise RuntimeError(f"ROI readback {actual_roi} does not match requested {target}")
-                self._cached_roi = actual_roi
+                if self._is_closing_locked():
+                    return False, rollback_errors
+                if self.device is not device:
+                    raise RuntimeError("camera is no longer open")
+                _lower_rate_before_roi_change(device, float(previous_rate.value))
+                apply_roi(device, previous_roi)
+                self._cached_roi = previous_roi
                 self._cached_roi_device = device
                 self._cached_capabilities = None
                 self._cached_capabilities_device = None
-                refreshed = inspect_feature(device, FEATURE_ALIASES["frame_rate"])
-                roi_cap = float(refreshed.maximum) if refreshed.maximum is not None else None
-                if maximize_rate:
-                    if roi_cap is None:
-                        raise RuntimeError("Could not query frame-rate maximum after applying ROI")
-                    final_rate = write_rate(roi_cap)
-                else:
-                    final_rate = write_rate(float(previous_rate.value))
-                if enabled_before is False:
-                    set_enable(False)
-            with self._frame_callback_condition:
-                if self._is_closing:
-                    raise RuntimeError("Camera closed during view mode change")
-                self._stream_accepting_frames = True
-            device.start_streaming(self._frame_handler, buffer_count=self._DEFAULT_STREAM_BUFFER_COUNT)
+                _write_view_mode_rate(device, float(previous_rate.value))
+                if previous_enable.readable:
+                    desired = _frame_rate_enable_is_enabled(previous_enable.value)
+                    if desired is not None:
+                        _set_view_mode_rate_enable(device, desired)
+        except Exception as rollback_error:  # noqa: BLE001 - retain original failure and report rollback failures.
+            rollback_errors.append(f"rollback: {rollback_error}")
+
+        if not was_streaming or self._is_closing_locked():
+            return False, rollback_errors
+        try:
+            return self._start_streaming_locked_transition(device), rollback_errors
+        except Exception as restart_error:  # noqa: BLE001 - report failure to resume acquisition.
+            rollback_errors.append(f"restart: {restart_error}")
+            return False, rollback_errors
+
+    def apply_view_mode(self, width: int, height: int, maximize_rate: bool = True) -> dict[str, Any]:
+        """Stop, configure a centered ROI and legal rate, then restart acquisition.
+
+        Streaming is stopped and restarted outside ``self.lock`` while serialized by
+        ``_stream_transition_lock`` and active frame callbacks are drained before
+        modifying camera geometry.
+        """
+        result: dict[str, Any] | None = None
+        emit_zero_fps = False
+        failure: tuple[Exception, list[str]] | None = None
+        with self._stream_transition_lock:
             with QMutexLocker(self.lock):
-                self.is_streaming = True
-            self.frame_monitor.reset()
-            self.frame_buffer.clear()
-            self.fps_updated.emit(0.0)
-            return {
-                "roi": actual_roi,
-                "aspect_ratio": actual_roi.width / actual_roi.height,
-                "roi_cap_fps": roi_cap,
-                "frame_rate_fps": final_rate,
-            }
-        except Exception as original:
-            rollback_errors: list[str] = []
+                if self._is_closing_locked() or not self.device or not self.is_streaming:
+                    raise RuntimeError("View mode changes require an open, streaming physical camera")
+                device = self.device
+                was_streaming = self.is_streaming
+                previous_roi = read_roi(device)
+                previous_rate = inspect_feature(device, FEATURE_ALIASES["frame_rate"])
+                previous_enable = inspect_feature(device, FEATURE_ALIASES["frame_rate_enable"])
+                if previous_rate.readable is False or previous_rate.value is None:
+                    raise RuntimeError("Cannot read current acquisition frame rate for transactional view mode change")
+                self.is_streaming = False
+
+            self._stop_streaming_locked_transition(device, was_streaming)
+
             try:
                 with QMutexLocker(self.lock):
-                    if not self.device:
-                        raise RuntimeError("camera is no longer open")
-                    _lower_rate_before_roi_change(device, float(previous_rate.value))
-                    apply_roi(device, previous_roi)
-                    self._cached_roi = previous_roi
+                    if self._is_closing_locked() or self.device is not device:
+                        raise RuntimeError("Camera closed during view mode change")
+                    rate_cap = inspect_feature(device, FEATURE_ALIASES["frame_rate"])
+                    enable_cap = inspect_feature(device, FEATURE_ALIASES["frame_rate_enable"])
+                    enabled_before = _frame_rate_enable_is_enabled(enable_cap.value) if enable_cap.readable else None
+                    if enable_cap.available and enabled_before is False:
+                        _set_view_mode_rate_enable(device, True)
+                    sensor_width = int(
+                        inspect_feature(device, FEATURE_ALIASES["width_max"]).value or previous_roi.width
+                    )
+                    sensor_height = int(
+                        inspect_feature(device, FEATURE_ALIASES["height_max"]).value or previous_roi.height
+                    )
+                    offset_x_cap = inspect_feature(device, FEATURE_ALIASES["offset_x"])
+                    offset_y_cap = inspect_feature(device, FEATURE_ALIASES["offset_y"])
+                    target = type(previous_roi)(
+                        width,
+                        height,
+                        centered_offset(offset_x_cap, sensor_width, width),
+                        centered_offset(offset_y_cap, sensor_height, height),
+                    )
+                    enlarging = width > previous_roi.width or height > previous_roi.height
+                    if (
+                        enlarging
+                        and rate_cap.minimum is not None
+                        and float(previous_rate.value) > float(rate_cap.minimum)
+                    ):
+                        # The feature minimum is the conservative legal rate before
+                        # enlargement; the old ROI's maximum says nothing about the
+                        # larger geometry's legal ceiling.
+                        _write_view_mode_rate(device, float(rate_cap.minimum))
+                    apply_roi(device, target)
+                    actual_roi = read_roi(device)
+                    if actual_roi != target:
+                        raise RuntimeError(f"ROI readback {actual_roi} does not match requested {target}")
+                    self._cached_roi = actual_roi
                     self._cached_roi_device = device
                     self._cached_capabilities = None
                     self._cached_capabilities_device = None
-                    write_rate(float(previous_rate.value))
-                    if previous_enable.readable:
-                        desired = _frame_rate_enable_is_enabled(previous_enable.value)
-                        if desired is not None:
-                            set_enable(desired)
-            except Exception as rollback_error:  # noqa: BLE001 - retain original failure and report rollback failures.
-                rollback_errors.append(f"rollback: {rollback_error}")
-            try:
-                with self._frame_callback_condition:
-                    can_restart = not self._is_closing
-                    if can_restart and was_streaming and self.device:
-                        self._stream_accepting_frames = True
-                if can_restart and was_streaming and self.device:
-                    device.start_streaming(self._frame_handler, buffer_count=self._DEFAULT_STREAM_BUFFER_COUNT)
-                    with QMutexLocker(self.lock):
-                        self.is_streaming = True
-                    self.frame_monitor.reset()
-                    self.frame_buffer.clear()
-                    self.fps_updated.emit(0.0)
-            except Exception as restart_error:  # noqa: BLE001 - report failure to resume acquisition.
-                with self._frame_callback_condition:
-                    self._stream_accepting_frames = False
-                with QMutexLocker(self.lock):
-                    self.is_streaming = False
-                rollback_errors.append(f"restart: {restart_error}")
+                    refreshed = inspect_feature(device, FEATURE_ALIASES["frame_rate"])
+                    roi_cap = float(refreshed.maximum) if refreshed.maximum is not None else None
+                    if maximize_rate and roi_cap is None:
+                        raise RuntimeError("Could not query frame-rate maximum after applying ROI")
+                    if maximize_rate:
+                        assert roi_cap is not None
+                        final_rate = _write_view_mode_rate(device, roi_cap)
+                    else:
+                        final_rate = _write_view_mode_rate(device, float(previous_rate.value))
+                    if enabled_before is False:
+                        _set_view_mode_rate_enable(device, False)
+                if not self._start_streaming_locked_transition(device):
+                    raise RuntimeError("Camera closed during view mode change")
+                emit_zero_fps = True
+                result = {
+                    "roi": actual_roi,
+                    "aspect_ratio": actual_roi.width / actual_roi.height,
+                    "roi_cap_fps": roi_cap,
+                    "frame_rate_fps": final_rate,
+                }
+            except Exception as original:  # noqa: BLE001 - rollback runs under L1, then error is re-raised after releasing L1.
+                emit_zero_fps, rollback_errors = self._rollback_view_mode_locked(
+                    device, was_streaming, previous_roi, previous_rate, previous_enable
+                )
+                failure = (original, rollback_errors)
+
+        if emit_zero_fps:
+            self.fps_updated.emit(0.0)
+        if failure is not None:
+            original, rollback_errors = failure
             detail = f"View mode change failed: {original}"
             if rollback_errors:
                 detail += "; " + "; ".join(rollback_errors)
             raise RuntimeError(detail) from original
+        assert result is not None
+        return result
+
+    def _write_baseline_features_locked(self, device: Any, baseline: dict[str, Any]) -> None:
+        """Apply saved ROI, frame-rate, and enable baseline features under L1 -> L2."""
+        with QMutexLocker(self.lock):
+            if self._is_closing_locked() or self.device is not device:
+                return
+            original_rate = float(baseline["rate"])
+            if not _is_finite_number(original_rate):
+                raise ValueError(f"Non-finite baseline frame rate: {baseline['rate']!r}")
+            _lower_rate_before_roi_change(device, original_rate)
+            apply_roi(device, baseline["roi"])
+            self._cached_roi = baseline["roi"]
+            self._cached_roi_device = device
+            self._cached_capabilities = None
+            self._cached_capabilities_device = None
+            refreshed = inspect_feature(device, FEATURE_ALIASES["frame_rate"])
+            if refreshed.available and refreshed.writable:
+                restored_rate = original_rate
+                if refreshed.minimum is not None:
+                    restored_rate = max(float(refreshed.minimum), restored_rate)
+                if refreshed.maximum is not None:
+                    restored_rate = min(float(refreshed.maximum), restored_rate)
+                _, rate_feature = find_feature(device, FEATURE_ALIASES["frame_rate"])
+                if rate_feature is not None:
+                    rate_feature.set(restored_rate)
+            enable = baseline.get("enable")
+            if enable is not None and all(
+                (enable.available, enable.readable, enable.writable, enable.value is not None)
+            ):
+                _, enable_feature = find_feature(device, FEATURE_ALIASES["frame_rate_enable"])
+                if enable_feature is not None:
+                    enable_feature.set(enable.value)
 
     def restore_view_mode_baseline(self, baseline: dict[str, Any], *, restart_streaming: bool = False) -> None:
         """Best-effort normal-shutdown restoration of ROI/rate state only."""
-        with self._frame_callback_condition:
-            if self._is_closing:
+        with self._stream_transition_lock:
+            if self._is_closing_locked():
                 return
-        with QMutexLocker(self.lock):
-            device = self.device
-            if not device:
-                return
-            was_streaming = self.is_streaming
-            self.is_streaming = False
-
-        if was_streaming:
-            with self._frame_callback_condition:
-                self._stream_accepting_frames = False
-            device.stop_streaming()
-            with self._frame_callback_condition:
-                self._frame_callback_condition.wait_for(lambda: self._active_frame_callbacks == 0)
-
-        try:
             with QMutexLocker(self.lock):
-                if self.device is not device:
+                device = self.device
+                if not device:
                     return
-                original_rate = float(baseline["rate"])
-                if not _is_finite_number(original_rate):
-                    raise ValueError(f"Non-finite baseline frame rate: {baseline['rate']!r}")
-                _lower_rate_before_roi_change(device, original_rate)
-                apply_roi(device, baseline["roi"])
-                self._cached_roi = baseline["roi"]
-                self._cached_roi_device = device
-                self._cached_capabilities = None
-                self._cached_capabilities_device = None
-                refreshed = inspect_feature(device, FEATURE_ALIASES["frame_rate"])
-                if refreshed.available and refreshed.writable:
-                    restored_rate = original_rate
-                    if refreshed.minimum is not None:
-                        restored_rate = max(float(refreshed.minimum), restored_rate)
-                    if refreshed.maximum is not None:
-                        restored_rate = min(float(refreshed.maximum), restored_rate)
-                    _, rate_feature = find_feature(device, FEATURE_ALIASES["frame_rate"])
-                    if rate_feature is not None:
-                        rate_feature.set(restored_rate)
-                enable = baseline.get("enable")
-                if enable is not None and enable.available and enable.readable and enable.value is not None:
-                    _, enable_feature = find_feature(device, FEATURE_ALIASES["frame_rate_enable"])
-                    if enable_feature is not None and enable.writable:
-                        enable_feature.set(enable.value)
-        finally:
-            if restart_streaming and was_streaming:
-                with self._frame_callback_condition:
-                    can_restart = not self._is_closing
-                    if can_restart:
-                        self._stream_accepting_frames = True
-                if can_restart and self.device is device:
-                    device.start_streaming(self._frame_handler, buffer_count=self._DEFAULT_STREAM_BUFFER_COUNT)
-                    with QMutexLocker(self.lock):
-                        self.is_streaming = True
-            self.frame_monitor.reset()
-            self.frame_buffer.clear()
+                was_streaming = self.is_streaming
+                self.is_streaming = False
+
+            if was_streaming:
+                self._stop_streaming_locked_transition(device, was_streaming)
+
+            restarted = False
+            try:
+                self._write_baseline_features_locked(device, baseline)
+            finally:
+                if restart_streaming and was_streaming:
+                    restarted = self._start_streaming_locked_transition(device)
+                if not restarted:
+                    with self._frame_callback_condition:
+                        self._frame_callback_condition.wait_for(lambda: self._active_frame_callbacks == 0)
+                    self.frame_monitor.reset()
+                    self.frame_buffer.clear()
 
     def get_frame_rate_capability(self) -> dict[str, Any] | None:
         """Refresh the frame-rate feature/range from the current ROI state."""
