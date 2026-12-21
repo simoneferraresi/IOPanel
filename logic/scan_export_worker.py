@@ -10,21 +10,24 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import override
 
-from PySide6.QtCore import Signal, Slot
-
-from logic.export_file_io import export_selected_formats, write_staged_csv_mat
+from logic.csv_mat_export_worker import (
+    CsvMatExportJob,
+    CsvMatExportOutcome,
+    CsvMatExportPolicy,
+    CsvMatExportWorker,
+)
+from logic.export_file_io import write_staged_csv_mat
 from logic.scan_export import ScanExportPayload
-from logic.task_runner import BaseWorker
 
 logger = logging.getLogger("LabApp.scan_export_worker")
 
+__all__ = ["ScanExportOutcome", "ScanExportWorker"]
 
-@dataclass(frozen=True)
-class ScanExportOutcome:
-    saved: tuple[Path, ...]
-    errors: tuple[str, ...]
+
+@dataclass(frozen=True, slots=True)
+class ScanExportOutcome(CsvMatExportOutcome):
+    """Schema-v2 scan export outcome preserving the nominal scan outcome type."""
 
 
 def _write_staged_format(
@@ -41,10 +44,24 @@ def _write_staged_format(
     )
 
 
-class ScanExportWorker(BaseWorker):
-    """Build (when deferred) and write the immutable scan export payload off the GUI thread."""
+def _dispatch_scan_format(
+    name: str, destination: Path, payload: ScanExportPayload, *, overwrite_confirmed: bool
+) -> None:
+    """Resolve ``_write_staged_format`` dynamically so monkeypatches remain effective."""
+    _write_staged_format(name, destination, payload, overwrite_confirmed=overwrite_confirmed)
 
-    outcome = Signal(object)
+
+_SCAN_EXPORT_POLICY = CsvMatExportPolicy[ScanExportPayload, ScanExportOutcome](
+    write_format=_dispatch_scan_format,
+    outcome_factory=ScanExportOutcome,
+    logger=logger,
+    error_log_template="%s scan export failed: %s",
+    build_error_label="Scan export",
+)
+
+
+class ScanExportWorker(CsvMatExportWorker[ScanExportPayload, ScanExportOutcome]):
+    """Build (when deferred) and write the immutable scan export payload off the GUI thread."""
 
     def __init__(
         self,
@@ -54,38 +71,14 @@ class ScanExportWorker(BaseWorker):
         *,
         payload_builder: Callable[[], ScanExportPayload] | None = None,
     ) -> None:
-        super().__init__()
         if payload is None and payload_builder is None:
             raise ValueError("ScanExportWorker requires either payload or payload_builder.")
-        self._payload = payload
-        self._payload_builder = payload_builder
-        self._targets = dict(targets)
-        self._confirmed_overwrites = confirmed_overwrites
-
-    @override
-    @Slot()
-    def run(self) -> None:
-        try:
-            payload = self._payload
-            if payload is None:
-                assert self._payload_builder is not None
-                try:
-                    payload = self._payload_builder()
-                except Exception as exc:  # noqa: BLE001  # Report payload validation/build errors cleanly to the GUI.
-                    logger.warning("Scan export payload build failed: %s", exc)
-                    self.outcome.emit(ScanExportOutcome((), (str(exc),)))
-                    return
-
-            def write_format(name: str, path: Path, overwrite_confirmed: bool) -> None:
-                _write_staged_format(name, path, payload, overwrite_confirmed=overwrite_confirmed)
-
-            saved, errors = export_selected_formats(
-                self._targets,
-                self._confirmed_overwrites,
-                write_format,
-                logger=logger,
-                error_log_template="%s scan export failed: %s",
-            )
-            self.outcome.emit(ScanExportOutcome(saved, errors))
-        finally:
-            self.finished.emit()
+        super().__init__(
+            CsvMatExportJob(
+                targets=targets,
+                confirmed_overwrites=confirmed_overwrites,
+                payload=payload,
+                payload_builder=payload_builder,
+            ),
+            _SCAN_EXPORT_POLICY,
+        )

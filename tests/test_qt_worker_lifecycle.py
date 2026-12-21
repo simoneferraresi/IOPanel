@@ -1,17 +1,45 @@
-"""Real-Qt lifecycle, modal safety, validator, styling, and form tests for ``ui/primitives/*``."""
+"""Real-Qt lifecycle, TaskRunner, export worker, modal safety, validator, styling, and form tests."""
 
 from __future__ import annotations
 
+import functools
+import logging
 import threading
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
 from typing import cast, override
 
+import numpy as np
 import pytest
 import shiboken6
-from PySide6.QtCore import QCoreApplication, QEvent, QRunnable, Qt, QThread, QThreadPool, Signal, Slot
+from PySide6.QtCore import (
+    QCoreApplication,
+    QEvent,
+    QMetaObject,
+    QObject,
+    QRunnable,
+    Qt,
+    QThread,
+    QThreadPool,
+    Signal,
+    Slot,
+)
 from PySide6.QtGui import QCloseEvent, QDoubleValidator, QIcon, QValidator
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox, QPushButton, QWidget
 
-from logic.task_runner import BaseWorker
+from logic.csv_mat_export_worker import (
+    CsvMatExportJob,
+    CsvMatExportOutcome,
+    CsvMatExportPolicy,
+    CsvMatExportWorker,
+)
+from logic.export_file_io import CsvMatPayload, write_staged_csv_mat
+from logic.export_task_lifecycle import ExportTaskLifecycle, OneShotTaskLifecycle
+from logic.power_monitor_export_worker import PowerMonitorExportOutcome, PowerMonitorExportWorker
+from logic.qt_worker_lifecycle import retire_worker_on_thread_finish
+from logic.scan_export_worker import ScanExportOutcome, ScanExportWorker
+from logic.task_runner import BaseWorker, TaskRunner, TaskWiring
 from ui.assets import ui_icon
 from ui.primitives.forms import (
     DirectoryBrowseRow,
@@ -541,3 +569,642 @@ def test_styling_and_forms_primitives_smoke_with_zero_app_stylesheet(qtbot, monk
         make_icon_tool_button(legacy_uri, "Legacy")
 
     assert app.styleSheet() == ""
+
+
+# --- Hardened TaskRunner, OneShotTaskLifecycle, and CsvMatExportWorker regressions ---
+
+
+class _GatedOneShotWorker(BaseWorker):
+    """One-shot worker that pauses inside run() until released."""
+
+    def __init__(self, entered: threading.Event, release: threading.Event) -> None:
+        super().__init__()
+        self.entered = entered
+        self.release = release
+
+    @override
+    @Slot()
+    def run(self) -> None:
+        self.entered.set()
+        self.release.wait(timeout=5.0)
+        self.finished.emit()
+
+
+class _CustomWiredWorker(QObject):
+    """Non-BaseWorker QObject using custom entry slot and signal names."""
+
+    done = Signal()
+    fault = Signal(str)
+    executed = Signal(object, str)
+
+    @Slot()
+    def execute(self) -> None:
+        current = QThread.currentThread()
+        self.executed.emit(current, current.objectName())
+        self.fault.emit("custom-err")
+        self.done.emit()
+
+
+class _NoAutoQuitWorker(QObject):
+    """Custom worker with signals disabled in TaskWiring."""
+
+    done = Signal()
+    fault = Signal(str)
+    pinged = Signal()
+
+    @Slot()
+    def ping(self) -> None:
+        self.done.emit()
+        self.fault.emit("ignored-err")
+        self.pinged.emit()
+
+
+class _PlainMethodWorker(QObject):
+    """Worker whose entry method is missing @Slot() registration."""
+
+    finished = Signal()
+    error = Signal(str)
+    not_a_signal = 42
+
+    def plain_entry(self) -> None:
+        self.finished.emit()
+
+
+class _NamedThreadOutcomeWorker(BaseWorker):
+    """One-shot worker reporting its execution thread and objectName."""
+
+    outcome = Signal(object)
+
+    def __init__(self, value: str, observed_threads: list[tuple[QThread, str]]) -> None:
+        super().__init__()
+        self.value = value
+        self.observed_threads = observed_threads
+
+    @override
+    @Slot()
+    def run(self) -> None:
+        current = QThread.currentThread()
+        self.observed_threads.append((current, current.objectName()))
+        self.outcome.emit(self.value)
+        self.finished.emit()
+
+
+class _GuiLifecycleReceiver(QObject):
+    """GUI-thread QObject receiver exercising OneShotTaskLifecycle 3-gate semantics."""
+
+    def __init__(self, lifecycle: OneShotTaskLifecycle[str], gui_thread: QThread, parent: QObject) -> None:
+        super().__init__(parent)
+        self.lifecycle = lifecycle
+        self.gui_thread = gui_thread
+        self.outcome_events: list[tuple[object, bool]] = []
+        self.finished_on_gui: list[bool] = []
+        self.ready_results: list[str] = []
+        self.idle_count = 0
+
+    @Slot(object)
+    def on_outcome(self, value: object) -> None:
+        self.outcome_events.append((value, QThread.currentThread() is self.gui_thread))
+        self.lifecycle.set_outcome(cast(str, value))
+        self.collect_ready()
+
+    @Slot()
+    def on_thread_finished(self) -> None:
+        self.finished_on_gui.append(QThread.currentThread() is self.gui_thread)
+        self.lifecycle.set_thread_finished()
+        self.collect_ready()
+
+    def on_destroyed(self, task_id: int) -> None:
+        self.lifecycle.release_destroyed(task_id)
+        if self.lifecycle.take_idle_notification():
+            self.idle_count += 1
+
+    def collect_ready(self) -> None:
+        result = self.lifecycle.take_ready_result()
+        if result is not None:
+            self.ready_results.append(result)
+        if self.lifecycle.take_idle_notification():
+            self.idle_count += 1
+
+
+class _ForeignThreadReceiver(QObject):
+    """QObject moved onto a non-GUI thread to verify affinity rejection."""
+
+    @Slot(object)
+    def on_outcome(self, _value: object) -> None:
+        pass
+
+    @Slot()
+    def on_thread_finished(self) -> None:
+        pass
+
+
+class _NonQObjectHandler:
+    """Plain Python receiver whose bound methods do not carry QObject thread affinity."""
+
+    def on_outcome(self, _value: object) -> None:
+        pass
+
+    def on_thread_finished(self) -> None:
+        pass
+
+
+@dataclass(frozen=True, slots=True)
+class _SampleCsvMatPayload:
+    csv_data: np.ndarray | None
+    csv_header: str
+    mat_data: dict[str, object]
+
+
+def test_task_runner_unstarted_parent_reparents_before_start_and_survives_early_owner_destroy(qapp, qtbot) -> None:
+    _flush_deferred_deletes()
+    before = set(qapp.findChildren(TaskRunner))
+
+    # 1. Unstarted runner owned by unstarted_parent dies cleanly with owner without leaking onto qapp.
+    owner = QObject()
+    worker = BaseWorker()
+    runner = TaskRunner(worker, auto_start_run=False, unstarted_parent=owner, thread_name="UnstartedOwned")
+    assert runner.parent() is owner
+    assert runner not in qapp.findChildren(TaskRunner)
+    assert runner.worker_thread.objectName() == "UnstartedOwned"
+
+    owner.deleteLater()
+    _flush_deferred_deletes()
+    qtbot.waitUntil(
+        lambda: not shiboken6.isValid(owner) and not shiboken6.isValid(runner) and not shiboken6.isValid(worker),
+        timeout=3000,
+    )
+    assert set(qapp.findChildren(TaskRunner)) == before
+
+    # 2. Started runner automatically reparents to qapp before start and survives early owner destruction.
+    owner2 = QObject()
+    entered, release = threading.Event(), threading.Event()
+    gated_worker = _GatedOneShotWorker(entered, release)
+    started_runner = TaskRunner(gated_worker, unstarted_parent=owner2, thread_name="ReparentedStarted")
+    assert started_runner.parent() is owner2
+    assert started_runner not in qapp.findChildren(TaskRunner)
+    stopped: list[bool] = []
+    started_runner.stopped.connect(lambda: stopped.append(True))
+
+    try:
+        started_runner.start()
+        assert started_runner.parent() is qapp
+        assert entered.wait(timeout=3.0)
+        owner2.deleteLater()
+        _flush_deferred_deletes()
+        qtbot.waitUntil(lambda: not shiboken6.isValid(owner2), timeout=3000)
+        assert shiboken6.isValid(started_runner)
+        assert started_runner.worker_thread.isRunning()
+    finally:
+        release.set()
+
+    qtbot.waitUntil(lambda: stopped == [True] and not shiboken6.isValid(started_runner), timeout=5000)
+    _flush_deferred_deletes()
+    assert not shiboken6.isValid(gated_worker)
+    assert set(qapp.findChildren(TaskRunner)) == before
+
+    # 3. Invalid worker or unstarted_parent fails before super().__init__ with zero qapp leak.
+    with pytest.raises(TypeError, match="QObject"):
+        TaskRunner(cast(BaseWorker, object()))
+
+    dead_owner = QObject()
+    dead_owner.deleteLater()
+    _flush_deferred_deletes()
+    assert not shiboken6.isValid(dead_owner)
+    dead_parent_worker = BaseWorker()
+    with pytest.raises(RuntimeError, match="destroyed"):
+        TaskRunner(dead_parent_worker, unstarted_parent=dead_owner)
+    dead_parent_worker.deleteLater()
+
+    bg_thread = QThread()
+    foreign_owner = QObject()
+    foreign_owner.moveToThread(bg_thread)
+    foreign_worker = BaseWorker()
+    foreign_worker.moveToThread(bg_thread)
+    retire_worker_on_thread_finish(bg_thread, foreign_owner)
+    retire_worker_on_thread_finish(bg_thread, foreign_worker)
+    bg_thread.finished.connect(bg_thread.deleteLater)
+    bg_thread.start()
+    try:
+        assert foreign_owner.thread() is bg_thread
+        assert foreign_worker.thread() is bg_thread
+        wrong_thread_worker = BaseWorker()
+        with pytest.raises(RuntimeError, match="GUI thread"):
+            TaskRunner(wrong_thread_worker, unstarted_parent=foreign_owner)
+        wrong_thread_worker.deleteLater()
+        with pytest.raises(RuntimeError, match="application thread"):
+            TaskRunner(foreign_worker)
+        assert set(qapp.findChildren(TaskRunner)) == before
+    finally:
+        bg_thread.quit()
+        assert bg_thread.wait(3000)
+
+    qtbot.waitUntil(
+        lambda: (
+            not shiboken6.isValid(foreign_owner)
+            and not shiboken6.isValid(foreign_worker)
+            and not shiboken6.isValid(bg_thread)
+        ),
+        timeout=3000,
+    )
+    _flush_deferred_deletes()
+    assert set(qapp.findChildren(TaskRunner)) == before
+
+
+def test_task_runner_custom_wiring_entry_slot_signals_and_validation(qapp, qtbot) -> None:
+    _flush_deferred_deletes()
+    before = set(qapp.findChildren(TaskRunner))
+    gui_thread = qapp.thread()
+
+    # 1. Non-BaseWorker QObject with custom entry slot, auto_quit_signal, error_signal, and thread_name.
+    custom_worker = _CustomWiredWorker()
+    executed_info: list[tuple[QThread, str]] = []
+    errors: list[str] = []
+    stopped: list[bool] = []
+    custom_worker.executed.connect(lambda thread_obj, name: executed_info.append((thread_obj, name)))
+
+    runner = TaskRunner(
+        custom_worker,
+        thread_name="CustomWired",
+        wiring=TaskWiring(entry_slot="execute", auto_quit_signal="done", error_signal="fault"),
+    )
+    runner.error_occurred.connect(errors.append)
+    runner.stopped.connect(lambda: stopped.append(True))
+    runner.start()
+
+    qtbot.waitUntil(lambda: stopped == [True] and not shiboken6.isValid(runner), timeout=5000)
+    _flush_deferred_deletes()
+    assert len(executed_info) == 1
+    assert executed_info[0][0] is not gui_thread and executed_info[0][1] == "CustomWired"
+    assert errors == ["custom-err"]
+    assert set(qapp.findChildren(TaskRunner)) == before
+
+    # 2. TaskWiring(auto_quit_signal=None, error_signal=None) ignores worker signals until explicit stop().
+    no_quit_worker = _NoAutoQuitWorker()
+    pinged: list[bool] = []
+    no_quit_errors: list[str] = []
+    no_quit_stopped: list[bool] = []
+    no_quit_worker.pinged.connect(lambda: pinged.append(True))
+
+    no_quit_runner = TaskRunner(
+        no_quit_worker,
+        auto_start_run=False,
+        wiring=TaskWiring(auto_quit_signal=None, error_signal=None),
+    )
+    no_quit_runner.error_occurred.connect(no_quit_errors.append)
+    no_quit_runner.stopped.connect(lambda: no_quit_stopped.append(True))
+    no_quit_runner.start()
+    try:
+        assert QMetaObject.invokeMethod(no_quit_worker, "ping", Qt.ConnectionType.QueuedConnection)
+        qtbot.waitUntil(lambda: pinged == [True], timeout=3000)
+        QCoreApplication.processEvents()
+        assert no_quit_runner.worker_thread.isRunning()
+        assert no_quit_stopped == []
+        assert no_quit_errors == []
+    finally:
+        no_quit_runner.stop()
+
+    qtbot.waitUntil(lambda: no_quit_stopped == [True] and not shiboken6.isValid(no_quit_runner), timeout=5000)
+    _flush_deferred_deletes()
+    assert set(qapp.findChildren(TaskRunner)) == before
+
+    # 3. Invalid signal names, missing/non-@Slot entry_slot, and retire_delete=False fail fast with zero leak.
+    plain_worker = _PlainMethodWorker()
+    for bad_wiring in (
+        TaskWiring(auto_quit_signal="missing_done"),
+        TaskWiring(error_signal="missing_fault"),
+        TaskWiring(auto_quit_signal=""),
+        TaskWiring(auto_quit_signal="not_a_signal"),
+    ):
+        with pytest.raises(TypeError):
+            TaskRunner(plain_worker, auto_start_run=False, wiring=bad_wiring)
+
+    for bad_slot_wiring in (
+        TaskWiring(entry_slot="missing_slot"),
+        TaskWiring(entry_slot="plain_entry"),
+        TaskWiring(entry_slot=""),
+    ):
+        with pytest.raises(ValueError):
+            TaskRunner(plain_worker, auto_start_run=True, wiring=bad_slot_wiring)
+
+    retire_delete_worker = BaseWorker()
+    with pytest.raises(TypeError, match="retire_delete"):
+        cast(Callable[..., TaskRunner], TaskRunner)(retire_delete_worker, retire_delete=False)
+    retire_delete_worker.deleteLater()
+
+    plain_worker.deleteLater()
+    _flush_deferred_deletes()
+    assert set(qapp.findChildren(TaskRunner)) == before
+
+
+def test_one_shot_task_lifecycle_enforces_gui_qobject_receivers_and_marshals_to_gui(qapp, qtbot) -> None:
+    _flush_deferred_deletes()
+    before = set(qapp.findChildren(TaskRunner))
+    gui_thread = qapp.thread()
+    assert ExportTaskLifecycle is OneShotTaskLifecycle
+
+    owner = QWidget()
+    qtbot.addWidget(owner)
+    lifecycle = OneShotTaskLifecycle[str](owner, task_label="import")
+    receiver = _GuiLifecycleReceiver(lifecycle, gui_thread, owner)
+    plain_handler = _NonQObjectHandler()
+
+    def _plain_outcome(_value: str) -> None:
+        pass
+
+    def _plain_finished() -> None:
+        pass
+
+    def _noop_destroyed(_task_id: int) -> None:
+        pass
+
+    invalid_type_pairs: list[tuple[Callable[[str], None], Callable[[], None]]] = [
+        (_plain_outcome, receiver.on_thread_finished),
+        (receiver.on_outcome, _plain_finished),
+        (lambda _v: None, receiver.on_thread_finished),
+        (receiver.on_outcome, lambda: None),
+        (functools.partial(receiver.on_outcome), receiver.on_thread_finished),
+        (receiver.on_outcome, functools.partial(receiver.on_thread_finished)),
+        (plain_handler.on_outcome, receiver.on_thread_finished),
+        (receiver.on_outcome, plain_handler.on_thread_finished),
+    ]
+    for bad_outcome, bad_finished in invalid_type_pairs:
+        candidate = _NamedThreadOutcomeWorker("rejected", [])
+        with pytest.raises(TypeError):
+            lifecycle.start(
+                candidate,
+                on_outcome=bad_outcome,
+                on_thread_finished=bad_finished,
+                on_destroyed=_noop_destroyed,
+            )
+        candidate.deleteLater()
+        assert not lifecycle.busy
+
+    dead_receiver = _ForeignThreadReceiver()
+    dead_receiver.deleteLater()
+    _flush_deferred_deletes()
+    assert not shiboken6.isValid(dead_receiver)
+    for bad_outcome, bad_finished in (
+        (dead_receiver.on_outcome, receiver.on_thread_finished),
+        (receiver.on_outcome, dead_receiver.on_thread_finished),
+    ):
+        candidate = _NamedThreadOutcomeWorker("dead-recv", [])
+        with pytest.raises(RuntimeError, match="destroyed"):
+            lifecycle.start(
+                candidate,
+                on_outcome=bad_outcome,
+                on_thread_finished=bad_finished,
+                on_destroyed=_noop_destroyed,
+            )
+        candidate.deleteLater()
+        assert not lifecycle.busy
+
+    bg_thread = QThread()
+    foreign_receiver = _ForeignThreadReceiver()
+    foreign_receiver.moveToThread(bg_thread)
+    retire_worker_on_thread_finish(bg_thread, foreign_receiver)
+    bg_thread.finished.connect(bg_thread.deleteLater)
+    bg_thread.start()
+    try:
+        for bad_outcome, bad_finished in (
+            (foreign_receiver.on_outcome, receiver.on_thread_finished),
+            (receiver.on_outcome, foreign_receiver.on_thread_finished),
+        ):
+            candidate = _NamedThreadOutcomeWorker("foreign-recv", [])
+            with pytest.raises(RuntimeError, match="owner's Qt thread"):
+                lifecycle.start(
+                    candidate,
+                    on_outcome=bad_outcome,
+                    on_thread_finished=bad_finished,
+                    on_destroyed=_noop_destroyed,
+                )
+            candidate.deleteLater()
+            assert not lifecycle.busy
+    finally:
+        bg_thread.quit()
+        assert bg_thread.wait(3000)
+
+    missing_signal_worker = BaseWorker()
+    with pytest.raises(TypeError, match="outcome"):
+        lifecycle.start(
+            missing_signal_worker,
+            on_outcome=receiver.on_outcome,
+            on_thread_finished=receiver.on_thread_finished,
+            on_destroyed=_noop_destroyed,
+        )
+    missing_signal_worker.deleteLater()
+    assert not lifecycle.busy
+
+    qtbot.waitUntil(
+        lambda: not shiboken6.isValid(foreign_receiver) and not shiboken6.isValid(bg_thread),
+        timeout=3000,
+    )
+    _flush_deferred_deletes()
+    assert set(qapp.findChildren(TaskRunner)) == before
+
+    # Valid GUI-thread QObject @Slot receivers run on GUI thread with custom thread_name and 3-gate semantics.
+    observed_threads: list[tuple[QThread, str]] = []
+    worker = _NamedThreadOutcomeWorker("loaded-ok", observed_threads)
+    lifecycle.start(
+        worker,
+        on_outcome=receiver.on_outcome,
+        on_thread_finished=receiver.on_thread_finished,
+        on_destroyed=receiver.on_destroyed,
+        thread_name="OneShotImportThread",
+    )
+    assert lifecycle.busy is True
+
+    duplicate_worker = _NamedThreadOutcomeWorker("dup", [])
+    with pytest.raises(RuntimeError, match="Cannot start another import while a native import thread is owned."):
+        lifecycle.start(
+            duplicate_worker,
+            on_outcome=receiver.on_outcome,
+            on_thread_finished=receiver.on_thread_finished,
+            on_destroyed=receiver.on_destroyed,
+        )
+    duplicate_worker.deleteLater()
+
+    qtbot.waitUntil(lambda: receiver.idle_count == 1 and not lifecycle.busy, timeout=5000)
+    _flush_deferred_deletes()
+
+    assert len(observed_threads) == 1
+    assert observed_threads[0][0] is not gui_thread and observed_threads[0][1] == "OneShotImportThread"
+    assert receiver.outcome_events == [("loaded-ok", True)]
+    assert receiver.finished_on_gui == [True]
+    assert receiver.ready_results == ["loaded-ok"]
+    assert receiver.idle_count == 1
+    assert set(qapp.findChildren(TaskRunner)) == before
+
+
+def test_one_shot_task_lifecycle_recovers_when_task_start_raises(qapp, qtbot, monkeypatch) -> None:
+    _flush_deferred_deletes()
+    before = set(qapp.findChildren(TaskRunner))
+    gui_thread = qapp.thread()
+
+    owner = QWidget()
+    qtbot.addWidget(owner)
+    lifecycle = OneShotTaskLifecycle[str](owner, task_label="export")
+    receiver = _GuiLifecycleReceiver(lifecycle, gui_thread, owner)
+
+    # 1. Failure after thread launch (QMetaObject.invokeMethod returns False) clears active_task and unblocks busy.
+    with monkeypatch.context() as mp:
+        mp.setattr(QMetaObject, "invokeMethod", staticmethod(lambda *_a, **_kw: False))
+        invoke_fail_worker = _NamedThreadOutcomeWorker("never-invoked", [])
+        with pytest.raises(RuntimeError, match="Failed to invoke worker entry slot"):
+            lifecycle.start(
+                invoke_fail_worker,
+                on_outcome=receiver.on_outcome,
+                on_thread_finished=receiver.on_thread_finished,
+                on_destroyed=receiver.on_destroyed,
+            )
+    assert lifecycle.active_task is None
+    qtbot.waitUntil(lambda: not lifecycle.busy and receiver.idle_count == 1, timeout=5000)
+    _flush_deferred_deletes()
+    assert receiver.outcome_events == []
+    assert set(qapp.findChildren(TaskRunner)) == before
+
+    # 2. Failure before thread launch clears active_task and disposes unstarted TaskRunner + QThread.
+    with monkeypatch.context() as mp:
+
+        def _fail_before_launch(_self: TaskRunner) -> None:
+            raise RuntimeError("pre-start launch failure")
+
+        mp.setattr(TaskRunner, "start", _fail_before_launch)
+        pre_fail_worker = _NamedThreadOutcomeWorker("never-launched", [])
+        with pytest.raises(RuntimeError, match="pre-start launch failure"):
+            lifecycle.start(
+                pre_fail_worker,
+                on_outcome=receiver.on_outcome,
+                on_thread_finished=receiver.on_thread_finished,
+                on_destroyed=receiver.on_destroyed,
+            )
+    assert lifecycle.active_task is None
+    qtbot.waitUntil(lambda: not lifecycle.busy and receiver.idle_count == 2, timeout=5000)
+    _flush_deferred_deletes()
+    assert receiver.outcome_events == []
+    assert set(qapp.findChildren(TaskRunner)) == before
+
+    # 3. Lifecycle is completely healthy for a subsequent real run after both start failures.
+    observed: list[tuple[QThread, str]] = []
+    lifecycle.start(
+        _NamedThreadOutcomeWorker("recovered-ok", observed),
+        on_outcome=receiver.on_outcome,
+        on_thread_finished=receiver.on_thread_finished,
+        on_destroyed=receiver.on_destroyed,
+        thread_name="RecoveredExportThread",
+    )
+    qtbot.waitUntil(lambda: not lifecycle.busy and receiver.idle_count == 3, timeout=5000)
+    _flush_deferred_deletes()
+    assert receiver.ready_results == ["recovered-ok"]
+    assert len(observed) == 1 and observed[0][0] is not gui_thread and observed[0][1] == "RecoveredExportThread"
+    assert set(qapp.findChildren(TaskRunner)) == before
+
+
+def test_csv_mat_export_worker_direct_builder_error_and_async_export_runner_affinity(qapp, qtbot, tmp_path) -> None:
+    _flush_deferred_deletes()
+    before = set(qapp.findChildren(TaskRunner))
+    gui_thread = qapp.thread()
+
+    assert issubclass(ScanExportWorker, CsvMatExportWorker)
+    assert issubclass(PowerMonitorExportWorker, CsvMatExportWorker)
+    assert issubclass(ScanExportOutcome, CsvMatExportOutcome)
+    assert issubclass(PowerMonitorExportOutcome, CsvMatExportOutcome)
+
+    with pytest.raises(ValueError, match="requires either payload or payload_builder"):
+        CsvMatExportJob[CsvMatPayload](targets={"CSV": tmp_path / "none.csv"}, confirmed_overwrites=frozenset())
+
+    sample_payload = _SampleCsvMatPayload(
+        csv_data=np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float64),
+        csv_header="x,y",
+        mat_data={"x": np.array([1.0, 3.0], dtype=np.float64)},
+    )
+
+    def _write_test_format(
+        name: str, destination: Path, payload: CsvMatPayload, *, overwrite_confirmed: bool
+    ) -> str | None:
+        return write_staged_csv_mat(
+            name,
+            destination,
+            payload,
+            overwrite_confirmed=overwrite_confirmed,
+            temp_prefix=".iopanel-test-",
+            error_context="test",
+        )
+
+    policy = CsvMatExportPolicy[CsvMatPayload, CsvMatExportOutcome](
+        write_format=_write_test_format,
+        outcome_factory=CsvMatExportOutcome,
+        logger=logging.getLogger("LabApp.test_csv_mat_export_worker"),
+        error_log_template="Test %s export failed: %s",
+        build_error_label="Test export",
+    )
+
+    owner = QWidget()
+    qtbot.addWidget(owner)
+    runner = AsyncExportRunner[CsvMatExportOutcome](owner)
+    completed: list[tuple[CsvMatExportOutcome, bool]] = []
+    idle_on_gui: list[bool] = []
+    runner.completed.connect(
+        lambda result: completed.append((cast(CsvMatExportOutcome, result), QThread.currentThread() is gui_thread))
+    )
+    runner.became_idle.connect(lambda: idle_on_gui.append(QThread.currentThread() is gui_thread))
+
+    def _run_export(job: CsvMatExportJob[CsvMatPayload]) -> CsvMatExportOutcome:
+        expected_count = len(idle_on_gui) + 1
+        runner.start(CsvMatExportWorker(job, policy))
+        qtbot.waitUntil(lambda: len(idle_on_gui) == expected_count and not runner.busy, timeout=5000)
+        outcome, on_gui = completed[-1]
+        assert on_gui is True and idle_on_gui[-1] is True
+        return outcome
+
+    # 1. Direct payload export via AsyncExportRunner delivers on GUI thread and leaves no staged .tmp files.
+    direct_csv = tmp_path / "direct.csv"
+    direct_outcome = _run_export(
+        CsvMatExportJob(targets={"CSV": direct_csv}, confirmed_overwrites=frozenset(), payload=sample_payload)
+    )
+    assert direct_outcome == CsvMatExportOutcome((direct_csv,), ())
+    assert direct_csv.is_file() and "x,y" in direct_csv.read_text(encoding="utf-8")
+    assert not list(tmp_path.glob("*.tmp")) and not list(tmp_path.glob(".iopanel-test-*"))
+
+    # 2. Deferred payload_builder succeeds off the GUI thread.
+    builder_calls: list[bool] = []
+    built_csv = tmp_path / "built.csv"
+    built_outcome = _run_export(
+        CsvMatExportJob(
+            targets={"CSV": built_csv},
+            confirmed_overwrites=frozenset(),
+            payload_builder=lambda: (builder_calls.append(True), sample_payload)[1],
+        )
+    )
+    assert builder_calls == [True]
+    assert built_outcome == CsvMatExportOutcome((built_csv,), ())
+    assert built_csv.is_file()
+
+    # 3. Deferred payload_builder exception produces clean outcome without writing files.
+    boom_csv = tmp_path / "boom.csv"
+    boom_outcome = _run_export(
+        CsvMatExportJob(
+            targets={"CSV": boom_csv},
+            confirmed_overwrites=frozenset(),
+            payload_builder=lambda: (_ for _ in ()).throw(ValueError("boom")),
+        )
+    )
+    assert boom_outcome == CsvMatExportOutcome((), ("boom",))
+    assert not boom_csv.exists()
+
+    # 4. Partial-format error isolation saves healthy formats while reporting failing ones.
+    partial_csv = tmp_path / "partial.csv"
+    bad_target = tmp_path / "partial.bad"
+    partial_outcome = _run_export(
+        CsvMatExportJob(
+            targets={"CSV": partial_csv, "BAD": bad_target},
+            confirmed_overwrites=frozenset(),
+            payload=sample_payload,
+        )
+    )
+    assert partial_outcome.saved == (partial_csv,)
+    assert len(partial_outcome.errors) == 1 and "Unsupported test export format: BAD" in partial_outcome.errors[0]
+    assert partial_csv.is_file() and not bad_target.exists()
+    assert not list(tmp_path.glob("*.tmp")) and not list(tmp_path.glob(".iopanel-test-*"))
+
+    _flush_deferred_deletes()
+    assert set(qapp.findChildren(TaskRunner)) == before
