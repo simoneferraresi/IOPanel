@@ -25,7 +25,7 @@ Do not treat an Engine `quit()` return, a GUI close, or the end of the Python pr
 | `eng.quit()` was invoked | An Engine cleanup command was attempted | The external MATLAB process definitively exited |
 | MATLAB child PID no longer exists, correlated to the owned startup | Observed process absence at the measurement time | Safety or status of an unrelated MATLAB process |
 
-The driver-free `tests/test_matlab_startup_process_lifetime.py` launches a **fresh Python interpreter** in two controlled fake-future cases:
+The driver-free `tests/test_matlab_engine_manager.py` launches a **fresh Python interpreter** in two controlled fake-future cases:
 
 - **resolved**: shutdown returns promptly; the fake cancellation unblocks, the disposer calls `engine.quit()`, and the subprocess finishes after disposal was observed.
 - **blocked**: shutdown returns, the fake future's cancellation remains blocked in the daemon, and the Python interpreter nevertheless exits. No `engine.quit()` event occurred before interpreter exit.

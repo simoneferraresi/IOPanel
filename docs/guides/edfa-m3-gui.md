@@ -84,5 +84,5 @@ experiments.
 
 ## M3.1 extension
 
-See [M3.1 extended readback and supervised qualification](edfa-m3-1-readback.md)
+See [M3.1 extended readback and supervised qualification](../qualification/edfa-m3-1-readback.md)
 for the strictly on-demand settings/limits dashboard and firmware-qualification requirements.

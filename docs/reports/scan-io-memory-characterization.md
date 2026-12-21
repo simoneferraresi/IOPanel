@@ -1,6 +1,6 @@
 # Batch 2 scan I/O memory characterization
 
-The raw versioned report is [`performance-evidence/scan-io-batch2.json`](performance-evidence/scan-io-batch2.json). It records the source commit `4c9855f94eb628eee9710d22cee884df7020ac34`, Python/dependency lock, Windows/Qt context, all raw samples and median/p95/min/max distributions. The 10k/50k/100k point × one/four detector matrix ran with one warmup and three fresh measured subprocesses per matrix point after PR #175 merged.
+The raw versioned report is [`performance-evidence/scan-io-batch2.json`](../performance-evidence/scan-io-batch2.json). It records the source commit `4c9855f94eb628eee9710d22cee884df7020ac34`, Python/dependency lock, Windows/Qt context, all raw samples and median/p95/min/max distributions. The 10k/50k/100k point × one/four detector matrix ran with one warmup and three fresh measured subprocesses per matrix point after PR #175 merged.
 
 The fixtures carry a 91.8 KB multiline comment and include NaN/Inf detector values. CSV and MAT round trips verify detector ordering, dimensions, comment text and numeric samples. A separate malformed CSV row is rejected by the production importer. The real staged writer is used for CSV/MAT output; it includes staging, flush/fsync and atomic publication. Thus the benchmark measures the current CSV streaming path, not an additional `StringIO` copy. The post-#173 streaming importer was measured without redesign.
 

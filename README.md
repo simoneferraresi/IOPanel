@@ -87,8 +87,8 @@ for **Vimba X 2026-2 / VmbPy 1.2.2** and **MATLAB R2024b / MATLAB Engine
 24.2.2**. The CT400 requires its vendor DLL, and other physical instruments
 require their own configured connections and SDKs. Check your local
 `config.ini` and complete supervised hardware validation before operating
-devices. See the [full installation and configuration guide](docs/technical-guide.md)
-and [hardware validation protocol](docs/laboratory-hardware-validation.md).
+devices. See the [full installation and configuration guide](docs/guides/technical-guide.md)
+and [hardware validation protocol](docs/qualification/laboratory-hardware-validation.md).
 
 ## Usage
 
@@ -97,7 +97,7 @@ instrument-specific panels. Use **File → Open Scan…** to inspect supported
 saved measurements, or add overlays for comparison. **View → Log Console**
 (or **F12**) exposes runtime logs and read-only environment diagnostics.
 
-See the [technical guide](docs/technical-guide.md) for configuration,
+See the [technical guide](docs/guides/technical-guide.md) for configuration,
 command-line options, data handling, runtime diagnostics, and operator
 workflows.
 
@@ -108,12 +108,12 @@ existing technical and validation material.
 
 | Guide | What it covers |
 | --- | --- |
-| [Technical guide](docs/technical-guide.md) | Detailed installation, configuration, operation, and development |
-| [Hardware validation](docs/laboratory-hardware-validation.md) | Operator-supervised physical-device checks and limitations |
-| [Camera compatibility](docs/vmbpy-compatibility.md) | Validated Vimba X profiles and rollback context |
-| [Power meter](docs/pm5020-backend.md) | PM5020 backend and connection behavior |
-| [Windows packaging](docs/windows-packaging.md) | Reproducible one-folder, simulation-oriented packaging |
-| [Scan overlays](docs/scan-overlay-performance.md) | Saved-scan comparison and performance evidence |
+| [Technical guide](docs/guides/technical-guide.md) | Detailed installation, configuration, operation, and development |
+| [Hardware validation](docs/qualification/laboratory-hardware-validation.md) | Operator-supervised physical-device checks and limitations |
+| [Camera compatibility](docs/qualification/vmbpy-compatibility.md) | Validated Vimba X profiles and rollback context |
+| [Power meter](docs/qualification/pm5020-backend.md) | PM5020 backend and connection behavior |
+| [Windows packaging](docs/guides/windows-packaging.md) | Reproducible one-folder, simulation-oriented packaging |
+| [Scan overlays](docs/guides/scan-overlay-performance.md) | Saved-scan comparison and performance evidence |
 
 **Automated CI and simulation do not prove that physical devices work.**
 Hardware compatibility claims are scoped to the individual validation reports;
@@ -128,7 +128,7 @@ to simulation backends with physical cameras disabled; copy it to a git-ignored
 verified instrument IDs before connecting physical hardware.
 For driver-free exploration with a simulated camera, use `packaging/config.simulation.ini`.
 
-See [configuration instructions](docs/technical-guide.md#configuration).
+See [configuration instructions](docs/guides/technical-guide.md#configuration).
 
 ## Development
 
@@ -144,7 +144,7 @@ uv run --no-default-groups --no-sync pyright
 
 For scoped PRs, test expectations, and handling physical hardware safely,
 see [CONTRIBUTING.md](CONTRIBUTING.md). For the detailed development
-reference, see the [technical guide](docs/technical-guide.md#development).
+reference, see the [technical guide](docs/guides/technical-guide.md#development).
 
 ## Contributing
 

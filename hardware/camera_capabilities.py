@@ -324,8 +324,3 @@ def centered_offset(cap: FeatureCapability, sensor_extent: int, roi_extent: int)
     inc = max(1, int(cap.increment or 1))
     raw = max(minimum, (sensor_extent - roi_extent) // 2)
     return minimum + round((raw - minimum) / inc) * inc
-
-
-def capability_dict(device: Any) -> dict[str, Any]:
-    """Alias retained for diagnostic callers."""
-    return inspect_camera(device)

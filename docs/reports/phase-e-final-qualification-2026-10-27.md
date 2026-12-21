@@ -27,7 +27,7 @@ uv run --no-sync python tools/qt_reliability_campaign.py --output output\phase-e
 | Camera | 215 passed × 2 | 0 / 0 | 25 existing warnings per run; simulated/fake camera only |
 | Plot | 318 passed × 2 | 0 / 0 | 23 existing warnings per run |
 
-Campaign collection and supervisor returned 0; `complete=true`. Warnings were existing NumPy 2.5 / pyqtgraph shape-assignment deprecations. Detailed child evidence is in [campaign.json](../output/phase-e-final-qualification-4de5211/campaign.json) and sibling run directories.
+Campaign collection and supervisor returned 0; `complete=true`. Warnings were existing NumPy 2.5 / pyqtgraph shape-assignment deprecations. Detailed child evidence is in local untracked `output/phase-e-final-qualification-4de5211/campaign.json` and sibling run directories.
 
 The exact-source checks also passed: Ruff check across the repository, Ruff format check across 288 files, Pyright with 0 errors/warnings/information, and exact test collection 1,617. The focused manager/cooperative-shutdown suite passed 32 tests with 3 existing deprecation warnings.
 
@@ -41,7 +41,7 @@ The locked environment was synchronized with `uv sync --locked --no-default-grou
 uv run --no-sync pyinstaller --clean --noconfirm --distpath output\phase-e-package-4de5211\dist --workpath output\phase-e-package-4de5211\build packaging\IOPanel.spec
 ```
 
-It produced [IOPanel.exe](../output/phase-e-package-4de5211/dist/IOPanel/IOPanel.exe), `_internal`, and the simulation sidecar config: 449 files, 339,454,633 bytes. The sidecar hash matches `packaging/config.simulation.ini` (`5EDDB16D1DFCF67BF86AC116E738B15D1DC69B5C2B2900C5BB0BB68D15E6402D`). Optional dependency warnings covered unused Jupyter/scipy/tzdata components, absent macOS serial frameworks, and optional OpenGL runtimes. MATLAB Engine was absent and VmbPy was excluded as intended.
+It produced local untracked `output/phase-e-package-4de5211/dist/IOPanel/IOPanel.exe`, `_internal`, and the simulation sidecar config: 449 files, 339,454,633 bytes. The sidecar hash matches `packaging/config.simulation.ini` (`5EDDB16D1DFCF67BF86AC116E738B15D1DC69B5C2B2900C5BB0BB68D15E6402D`). Optional dependency warnings covered unused Jupyter/scipy/tzdata components, absent macOS serial frameworks, and optional OpenGL runtimes. MATLAB Engine was absent and VmbPy was excluded as intended.
 
 Commands and results:
 

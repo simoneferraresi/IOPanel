@@ -5,7 +5,7 @@ permissions:
 
 on:
   push:
-    branches: [main, "feat/windows-onefolder-package"]
+    branches: [main]
   pull_request:
     branches: [main]
 

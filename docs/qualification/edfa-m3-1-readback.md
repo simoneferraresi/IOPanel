@@ -154,7 +154,7 @@ not stored in Git.
 
 An operator-supervised **baseline-only** read-only probe succeeded using
 `uv run --locked python -m tools.edfa_readonly_probe --config config.ini --connect-readonly --operator-confirmed`
-on the laboratory PC `C:\Users\bellanca\Desktop\IOPanel`, resource
+on the laboratory PC `<repo-root>`, resource
 `GPIB0::12::INSTR`. Identity: `IPG EAD-2K-C, Rev 1.1.175`;
 status `3145729` (APC; bits 20 and 21 set);
 `SOUR:POW?` returned `Off`, input monitor 0.08 mW, reported input
@@ -164,7 +164,7 @@ The observed input below its reported minimum with no low-input alarm does
 not prove safe seed or emission conditions. Do not enable emission.
 
 The earlier 2026-10-20 baseline observation remains recorded in
-`docs/edfa-gpib-readonly-transport.md`.
+`docs/qualification/edfa-gpib-readonly-transport.md`.
 
 ## Operator-gated M3.1 qualification (laboratory PC only)
 

@@ -16,6 +16,9 @@ on:
       - "logic/scan_import.py"
       - "logic/scan_export_worker.py"
       - "logic/power_monitor_export_worker.py"
+      - "ui/plot_widgets.py"
+      - "ui/main_window.py"
+      - "app.py"
   push:
     branches: [main]
     paths:

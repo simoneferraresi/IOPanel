@@ -712,10 +712,10 @@ def test_ci_supply_chain_uv_policy_ruff_dependabot_and_docs_sync() -> None:
 
     link_re = re.compile(r"\[[^\]]+\]\(([^)#]+)(?:#[^)]*)?\)")
     for doc_rel in (
-        "docs/windows-package-optimization.md",
-        "docs/technical-guide.md",
-        "docs/performance-baselines.md",
-        "docs/typecheck-phase-d-baseline.md",
+        "docs/guides/windows-package-optimization.md",
+        "docs/guides/technical-guide.md",
+        "docs/guides/performance-baselines.md",
+        "docs/reports/typecheck-phase-d-baseline.md",
     ):
         doc_path = repo / doc_rel
         doc_text = doc_path.read_text(encoding="utf-8")
@@ -725,13 +725,13 @@ def test_ci_supply_chain_uv_policy_ruff_dependabot_and_docs_sync() -> None:
             resolved = (doc_path.parent / target).resolve()
             assert resolved.exists(), f"Broken local link {target!r} in {doc_rel}"
 
-    tech_guide = (repo / "docs" / "technical-guide.md").read_text(encoding="utf-8")
+    tech_guide = (repo / "docs" / "guides" / "technical-guide.md").read_text(encoding="utf-8")
     assert "config.template.ini" not in tech_guide
     assert "Instruments > Discover Cameras" not in tech_guide
     assert "does not currently define an executable packaging configuration" not in tech_guide
     assert "Cameras > Discover Cameras..." in tech_guide
 
-    perf_doc = (repo / "docs" / "performance-baselines.md").read_text(encoding="utf-8")
+    perf_doc = (repo / "docs" / "guides" / "performance-baselines.md").read_text(encoding="utf-8")
     assert 'fmt="%.6f"' not in perf_doc and 'fmt="%.17g"' in perf_doc
 
 
@@ -804,21 +804,6 @@ def test_pyright_covers_all_production_modules_and_uses_active_venv() -> None:
     assert not bare_ignores, f"Bare # pyright: ignore directives without bracketed rule codes: {bare_ignores}"
 
 
-# Temporary R-01 allowlist for pre-existing be74c5d doc defects (cleared in R-02).
-TEMPORARY_DOC_BROKEN_LINK_ALLOWLIST: dict[str, frozenset[str]] = {
-    "docs/phase-e-final-qualification-2026-10-27.md": frozenset(
-        {
-            "../output/phase-e-final-qualification-4de5211/campaign.json",
-            "../output/phase-e-package-4de5211/dist/IOPanel/IOPanel.exe",
-        }
-    ),
-}
-TEMPORARY_DOC_PRIVACY_ALLOWLIST: dict[str, int] = {
-    "docs/edfa-m3-1-readback.md": 1,
-    "docs/matlab-fig-native-acceptance-stage1-2026-10-23.md": 1,
-    "docs/phase-e-lab-validation-2026-10-26.md": 1,
-}
-
 _MD_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
 _HTML_IMG_SRC_RE = re.compile(r"""<img\b[^>]*\bsrc=["']([^"']+)["']""", re.IGNORECASE)
 _INLINE_CODE_RE = re.compile(r"`[^`]+`")
@@ -870,21 +855,15 @@ def test_all_markdown_relative_links_and_windows_user_path_privacy(tmp_path: Pat
     """Scan all repository Markdown files for broken local links (<img src> & [...](...)) and user-path leaks."""
     broken_links, privacy_hits = _scan_markdown_relative_links_and_privacy(partitions.REPOSITORY_ROOT)
 
-    unexpected_links = [
-        f"{rel}:{line_no} -> {target}"
-        for rel, line_no, target in broken_links
-        if target not in TEMPORARY_DOC_BROKEN_LINK_ALLOWLIST.get(rel, frozenset())
-    ]
+    unexpected_links = [f"{rel}:{line_no} -> {target}" for rel, line_no, target in broken_links]
     assert not unexpected_links, "Broken local Markdown/HTML link(s):\n  - " + "\n  - ".join(unexpected_links)
 
     privacy_by_file: dict[str, list[tuple[int, str]]] = {}
     for rel, line_no, token in privacy_hits:
         privacy_by_file.setdefault(rel, []).append((line_no, token))
     unexpected_privacy = [
-        f"{rel}: {len(hits)} Windows user path leak(s) > ceiling {TEMPORARY_DOC_PRIVACY_ALLOWLIST.get(rel, 0)} "
-        f"({', '.join(f'L{ln}:{tok}' for ln, tok in hits)})"
+        f"{rel}: {len(hits)} Windows user path leak(s) ({', '.join(f'L{ln}:{tok}' for ln, tok in hits)})"
         for rel, hits in sorted(privacy_by_file.items())
-        if len(hits) > TEMPORARY_DOC_PRIVACY_ALLOWLIST.get(rel, 0)
     ]
     assert not unexpected_privacy, "Windows personal user-path leak(s) in docs:\n  - " + "\n  - ".join(
         unexpected_privacy

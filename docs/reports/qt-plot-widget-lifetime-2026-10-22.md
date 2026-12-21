@@ -222,7 +222,7 @@ python -m tools.qt_reliability_campaign --output <new-folder>
 ```
 
 Both complete reference campaigns passed, sequentially on the shared desktop.
-The [sanitized process ledger](performance-evidence/qt-plot-widget-lifetime-2026-10-22.json)
+The [sanitized process ledger](../performance-evidence/qt-plot-widget-lifetime-2026-10-22.json)
 records every principal child/supervisor exit, per-process summary, skip,
 warning category, timeout, source state, before/after matrix and frozen result.
 Raw local artifacts, diagnostic scripts, stdout/stderr, images and all failed

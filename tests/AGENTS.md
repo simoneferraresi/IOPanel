@@ -1,6 +1,6 @@
 # Test suite conventions and anti-slop rules — `tests/`
 
-These rules supplement root `AGENTS.md` and `docs/qt-test-lifecycle-guidelines.md` whenever adding or editing tests. Most structural rules are enforced automatically by `ruff check .`, `tools/ci_pytest_partition.py --verify`, and `tests/conftest.py`.
+These rules supplement root `AGENTS.md` and `docs/guides/qt-test-lifecycle-guidelines.md` whenever adding or editing tests. Most structural rules are enforced automatically by `ruff check .`, `tools/ci_pytest_partition.py --verify`, and `tests/conftest.py`.
 
 ## 1. Where new tests belong
 

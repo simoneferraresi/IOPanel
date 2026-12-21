@@ -98,7 +98,7 @@ except ImportError:
         file=sys.stderr,
     )
 
-from hardware.camera import VIMBA_AVAILABLE, VimbaCam, VmbCameraError, VmbSystem, VmbSystemError  # pyright: ignore[reportAttributeAccessIssue] - optional VmbPy exports.
+from hardware.camera import VIMBA_AVAILABLE, VimbaCam, VmbSystem, VmbSystemError  # pyright: ignore[reportAttributeAccessIssue] - optional VmbPy exports.
 from hardware.camera_init_worker import CameraInitWorker
 from hardware.camera_recovery_worker import CameraRecoveryWorker
 from hardware.ct400 import CT400  # noqa: F401  # Compatibility export for tests patching main_window.CT400.
@@ -122,7 +122,6 @@ from ui.camera_widgets import CameraPanel
 from ui.constants import (
     ID_CT400_STATUS_LABEL,
     MSG_CAMERA_CONNECTING,
-    MSG_CAMERA_FAILED,
     MSG_CAMERA_WAITING,
     PROP_STATUS,
 )
@@ -3666,38 +3665,6 @@ class MainWindow(QMainWindow):
             self.camera_layout.addWidget(placeholder)
             return False
         return True
-
-    def _create_and_open_camera(self, cam_config: CameraConfig) -> VimbaCam | None:
-        """Creates a VimbaCam instance and attempts to open it. Returns instance or None."""
-        try:
-            cam_instance = VimbaCam(
-                identifier=cam_config.identifier,
-                camera_name=cam_config.name,
-                flip_horizontal=cam_config.flip_horizontal,
-                parent=self,
-            )
-            if not cam_instance.open():
-                logger.error(f"Failed to open camera {cam_config.name} (ID: {cam_config.identifier}).")
-                error_msg = MSG_CAMERA_FAILED.format(cam_config.name)
-                placeholder = self._create_camera_error_placeholder(error_msg)
-                self.camera_layout.addWidget(placeholder)
-                cam_instance.close()  # Clean up the failed instance
-                return None
-            return cam_instance
-        except VmbCameraError as e:
-            logger.error(f"Vimba Error initializing camera {cam_config.name} (ID: {cam_config.identifier}): {e}")
-            error_msg = f"{cam_config.name}\n(Vimba Error)"
-            placeholder = self._create_camera_error_placeholder(error_msg)
-            self.camera_layout.addWidget(placeholder)
-            return None
-        except Exception:
-            logger.exception(
-                f"Unexpected error creating camera instance {cam_config.name}",
-            )
-            error_msg = f"{cam_config.name}\n(Init Error)"
-            placeholder = self._create_camera_error_placeholder(error_msg)
-            self.camera_layout.addWidget(placeholder)
-            return None
 
     def _create_camera_panel(self, cam_instance: VimbaCam | None, cam_config: CameraConfig) -> CameraPanel:
         title = f"{cam_config.name} [SIMULATED]" if cam_config.backend == "simulation" else cam_config.name

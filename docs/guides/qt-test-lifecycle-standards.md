@@ -1,10 +1,10 @@
 # Qt/PySide6 lifecycle and test reliability standards
 
-This is a **detailed validation reference**, supplementary to the [primary lifecycle guidelines](qt-test-lifecycle-guidelines.md) and the enforced [repository agent rules](../AGENTS.md), both merged through PR #237. In case of differing wording, follow the primary guidelines and the executable CI checks.
+This is a **detailed validation reference**, supplementary to the [primary lifecycle guidelines](qt-test-lifecycle-guidelines.md) and the enforced [repository agent rules](../../AGENTS.md), both merged through PR #237. In case of differing wording, follow the primary guidelines and the executable CI checks.
 
 **Status:** repository development policy following [PR #236](https://github.com/simoneferraresi/IOPanel/pull/236) (2026-10-22). **Scope:** all new or changed pytest, Qt widget/worker, diagnostic, simulated camera/plotting, packaging, and native-GL code. This is a prevention policy, not a claim that historical issue [#89](https://github.com/simoneferraresi/IOPanel/issues/89), [#216](https://github.com/simoneferraresi/IOPanel/issues/216), or every physical-device exit has been definitively solved.
 
-The [engineering investigation](qt-lifecycle-corrections-2026-10-22.md) is the evidence and implementation reference. It captured an actual Qt connection-mutex / Python GIL inversion, unsafe native-widget finalization, and a distinct Python 3.12.8 tracemalloc/thread-state race. Its conclusions are narrower than "all GUI crashes are fixed."
+The [engineering investigation](../reports/qt-lifecycle-corrections-2026-10-22.md) is the evidence and implementation reference. It captured an actual Qt connection-mutex / Python GIL inversion, unsafe native-widget finalization, and a distinct Python 3.12.8 tracemalloc/thread-state race. Its conclusions are narrower than "all GUI crashes are fixed."
 
 ## Test fixture and widget ownership
 
@@ -40,13 +40,13 @@ uv run --no-sync pyright
 uv run --no-sync python -m tools.ci_pytest_partition --verify
 ```
 
-The `tests.yml` workflow runs all three independently supervised Windows groups (`core`, `camera`, `plot`) after exact node-ID collection. Newly added tests are discovered by filename and must be in **exactly one** partition. Core is the fallback; if a new module exercises camera state, native plotting or GUI teardown interactions, extend and test its group mapping in `tools/ci_pytest_partition.py`. Never silently filter a test out of one or all groups.
+The `tests.yml` workflow runs all five independently supervised Windows groups (`pure`, `core`, `instruments`, `camera`, `plot`) after exact node-ID collection (`pure` runs with `-p no:pytest-qt` and fails if Qt/OpenGL is imported). Newly added tests are discovered by filename and must be in **exactly one** partition. Zero-Qt modules classify into `pure` automatically, and `core` is the fallback for Qt modules; if a new Qt module exercises instruments, camera state, native plotting or GUI teardown interactions, extend and test its group mapping in `tools/ci_pytest_partition.py`. Never silently filter a test out of one or all groups.
 
 Do not use the raw pytest success count alone as a pass: the **actual child and supervisor process exit codes**, timeout state, and manifest matter. Native process crashes *after* pytest's summary fail CI. Preserve standalone fresh-process execution and the signed ProcDump / real-interpreter PID identity safety. A failure's manifest and local dumps must not be overwritten by a clean retry; only sanitized text/JSON may enter public CI artifacts.
 
 ## Higher-risk Qt lifecycle changes (pre-merge native gate)
 
-For a PR that modifies `tests/conftest.py`, widget/worker ownership, QThread retirement, startup/shutdown, native pyqtgraph creation, camera conversion, tracing around workers, or native GL, require additional evidence beyond a single green CI run. On Windows with a native Qt desktop and a clean driver-free environment, use the repository's `tools.qt_reliability_campaign` plus targeted deterministic before/after regressions. The reference campaign is **3 core / 30 camera / 20 plot independent processes plus 100 full MainWindow simulated startup/shutdown cycles** (defaults in the tool). For targeted changes, justify any reduced selection; a change to shared fixture or worker-retirement infrastructure should use the full gate. Record the exact source commit, `QT_QPA_PLATFORM=windows`, Python/PySide/Qt versions, skips, native process identities, actual exit codes and manifests. Run cross-version Qt 6.12 qualification in a separately isolated environment if affecting its compatibility; keep the production lockfile at Qt 6.11.2.
+For a PR that modifies `tests/conftest.py`, widget/worker ownership, QThread retirement, startup/shutdown, native pyqtgraph creation, camera conversion, tracing around workers, or native GL, require additional evidence beyond a single green CI run. On Windows with a native Qt desktop and a clean driver-free environment, use the repository's `tools.qt_reliability_campaign` plus targeted deterministic before/after regressions. The reference campaign is **3 core / 30 camera / 20 plot independent processes plus 100 full MainWindow simulated startup/shutdown cycles** (defaults in the tool). For targeted changes, justify any reduced selection; a change to shared fixture or worker-retirement infrastructure should use the full gate. Record the exact source commit, `QT_QPA_PLATFORM=windows`, Python/PySide/Qt versions, skips, native process identities, actual exit codes and manifests. Preserve the PySide6/Qt 6.12.0 baseline established by merged PR #232; run independent compatibility qualification in a separately isolated environment before any future Qt upgrade.
 
 Example full native campaign:
 
@@ -61,7 +61,7 @@ For packaging/GL changes, separately qualify frozen simulation smoke and **real*
 
 Record in the PR:
 - [ ] Exact tested commit SHA, Windows/Python/PySide/Qt versions, Qt platform, driver-free profile and changed scope
-- [ ] Ruff, formatting, Pyright, exact collection and all three partition results, including **skips and supervisor/child exit codes**
+- [ ] Ruff, formatting, Pyright, exact collection and all five partition results, including **skips and supervisor/child exit codes**
 - [ ] Lifecycle ownership/affinity and accepted close/native destruction boundaries for new GUI objects
 - [ ] Deterministic regressions of success, cancellation, errors, late callbacks and shutdown where applicable
 - [ ] Repeated native process evidence and frozen GL qualification **when applicable**
