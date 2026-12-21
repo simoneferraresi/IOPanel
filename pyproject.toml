@@ -73,9 +73,7 @@ Homepage = "https://github.com/simoneferraresi/IOPanel"
 target-version = "py312"
 line-length = 120
 
-# Exclude the auto-generated resources_rc.py file from linting.
 exclude = [
-    "resources/resources_rc.py",
     ".venv",
 ]
 

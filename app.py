@@ -36,9 +36,10 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 
 from app_settings import AppSettings
 from config_model import AppConfig, ConfigSemanticError
+from ui.assets import register_asset_search_paths
 from ui.log_console import install_log_handler
 from ui.main_window import MainWindow
-from ui.typography import install_application_fonts
+from ui.typography import install_application_fonts, loaded_font_families
 
 # Application Metadata
 APP_NAME = "IOPanel"
@@ -117,11 +118,9 @@ class ConfigLoadError(Exception):
 
 
 def configure_qt_application(app: QApplication, app_name: str = APP_NAME) -> None:
-    """Set application metadata and use Qt's native Fusion widget style.
+    """Configure Qt metadata, Fusion style, asset search paths, and fonts.
 
-    Keep ``applicationName`` stable (``APP_NAME``) so ``QSettings`` storage
-    keys remain invariant when ``app_name`` is edited in ``config.ini``, while
-    honoring ``app_name`` via ``applicationDisplayName`` when supported.
+    Keep ``applicationName`` fixed to ``APP_NAME`` for stable ``QSettings`` keys.
     """
     app.setOrganizationName("IOPLab")
     app.setApplicationName(APP_NAME)
@@ -131,6 +130,7 @@ def configure_qt_application(app: QApplication, app_name: str = APP_NAME) -> Non
         set_display_name(display_name)
     app.setApplicationVersion(APP_VERSION)
     app.setStyle("Fusion")
+    register_asset_search_paths()
     if isinstance(app, QApplication):
         install_application_fonts(app)
         if QThread.currentThread() == app.thread():
@@ -613,13 +613,13 @@ def main() -> int:
 
             from tools.check_environment import Status, collect_diagnostics
             from ui.application_icons import application_icon
-            from ui.typography import _FONT_FAMILIES
 
             icon = application_icon("optical_burst")
-            if icon.isNull() or not _FONT_FAMILIES["sans"] or not _FONT_FAMILIES["mono"]:
+            sans_font, mono_font = loaded_font_families()
+            if icon.isNull() or not sans_font or not mono_font:
                 logger.error("Smoke resource verification failed: bundled icon or fonts unavailable.")
                 return 3
-            logger.info("SMOKE_RESOURCES_OK icon=optical_burst fonts=%s,%s", *_FONT_FAMILIES.values())
+            logger.info("SMOKE_RESOURCES_OK icon=optical_burst fonts=%s,%s", sans_font, mono_font)
 
             try:
                 importlib.import_module("pyvisa.ctwrapper")

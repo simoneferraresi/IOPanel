@@ -308,8 +308,8 @@ class LogConsole(QWidget):
         self._updates_stopped = False
         self._visible_entries: deque[LogEntry] = deque(maxlen=MAX_LOG_RECORDS)
         self._dropped_records = 0
-        self._icon_pause = QIcon(":/icons/pause.svg")
-        self._icon_play = QIcon(":/icons/play.svg")
+        self._icon_pause = QIcon("icons:pause.svg")
+        self._icon_play = QIcon("icons:play.svg")
 
         font = make_font("sans", 10)
         self.setFont(font)
@@ -324,9 +324,9 @@ class LogConsole(QWidget):
         self.search.setPlaceholderText("Search logs…")
         self.search.setClearButtonEnabled(True)
         self.pause_button = self._icon_button(self._icon_pause, "Pause logging display")
-        self.clear_button = self._icon_button(":/icons/eraser.svg", "Clear displayed logs (file unaffected)")
-        self.copy_button = self._icon_button(":/icons/copy.svg", "Copy visible logs")
-        self.open_button = self._icon_button(":/icons/folder-open.svg", "Open application log file")
+        self.clear_button = self._icon_button("icons:eraser.svg", "Clear displayed logs (file unaffected)")
+        self.copy_button = self._icon_button("icons:copy.svg", "Copy visible logs")
+        self.open_button = self._icon_button("icons:folder-open.svg", "Open application log file")
 
         self.tabs = QTabWidget(self)
         self.log_page = QWidget(self.tabs)
@@ -374,7 +374,7 @@ class LogConsole(QWidget):
         self.run_diagnostics_button.setAccessibleName("Run environment diagnostics")
         diagnostics_toolbar.addWidget(self.run_diagnostics_button)
         diagnostics_toolbar.addStretch(1)
-        self.copy_diagnostics_button = self._icon_button(":/icons/copy.svg", "Copy diagnostics report")
+        self.copy_diagnostics_button = self._icon_button("icons:copy.svg", "Copy diagnostics report")
         self.copy_diagnostics_button.setParent(self.diagnostics_page)
         diagnostics_toolbar.addWidget(self.copy_diagnostics_button)
         diagnostics_layout.addLayout(diagnostics_toolbar)

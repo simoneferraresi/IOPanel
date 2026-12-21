@@ -6,7 +6,7 @@ from PySide6.QtCore import QSize
 from PySide6.QtGui import QIcon
 
 from application_icon_registry import APPLICATION_ICON_IDS, APPLICATION_ICONS, DEFAULT_APPLICATION_ICON_ID
-from resources import resources_rc  # noqa: F401  # Register the compiled Qt resources.
+from ui.assets import ensure_asset_search_paths, icon_uri, ui_icon
 
 APPLICATION_ICON_SIZES = (16, 24, 32, 48, 64, 128, 256)
 _ICON_CACHE: dict[str, QIcon] = {}
@@ -25,12 +25,13 @@ def application_icon(icon_id: str) -> QIcon:
     if cached is not None:
         return cached
 
+    ensure_asset_search_paths()
     icon = QIcon()
     for size in APPLICATION_ICON_SIZES:
-        icon.addFile(f":/icons/app/{icon_id}/{size}.png", QSize(size, size))
+        icon.addFile(icon_uri(f"app/{icon_id}/{size}.png"), QSize(size, size))
     available = {(size.width(), size.height()) for size in icon.availableSizes()}
     expected = {(size, size) for size in APPLICATION_ICON_SIZES}
     if icon.isNull() or not expected <= available:
-        icon = QIcon(":/icons/laser.svg")
+        icon = ui_icon("laser.svg")
     _ICON_CACHE[icon_id] = icon
     return icon

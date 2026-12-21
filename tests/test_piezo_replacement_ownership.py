@@ -299,7 +299,7 @@ def test_piezo_menu_icons_and_checkmarks_track_independent_real_connection_state
     w = piezo_window
     left, right = w.piezo_connect_left_action, w.piezo_connect_right_action
     img = lambda path: QIcon(path).pixmap(18, 18).toImage()
-    c_icon, d_icon, s_icon = img(":/icons/connect.svg"), img(":/icons/disconnect.svg"), img(":/icons/spinner.svg")
+    c_icon, d_icon, s_icon = img("icons:connect.svg"), img("icons:disconnect.svg"), img("icons:spinner.svg")
     assert c_icon != d_icon and left.isCheckable() and right.isCheckable()
     assert left.objectName() == "connectLeftPiezoAction" and right.objectName() == "connectRightPiezoAction"
     assert not left.isChecked() and not right.isChecked()

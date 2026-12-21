@@ -20,8 +20,8 @@ the current completed scan's CT400 output-power trace (provisionally dBm).
 The secondary ViewBox and curve are created lazily on the first operator
 activation, so ordinary MainWindow startup does not add extra graphics objects.
 
-The control reuses the existing `:/icons/laser.svg` resource; no new
-compiled Qt resources or external dependencies are required.
+The control reuses the existing `icons:laser.svg` asset (`resources/icons/laser.svg`); no new
+runtime assets or external dependencies are required.
 
 Tests are hardware-independent Qt tests. The reference power's physical
 measurement plane and assumed dBm units still require lab verification.

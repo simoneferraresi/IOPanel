@@ -159,10 +159,10 @@ class EDFAReadOnlyPanel(QWidget):
         actions.setSpacing(6)
         self.start_button = QPushButton("Start")
         self.start_button.setObjectName("edfaStartButton")
-        self.start_button.setIcon(QIcon(":/icons/play.svg"))
+        self.start_button.setIcon(QIcon("icons:play.svg"))
         self.stop_button = QPushButton("Stop")
         self.stop_button.setObjectName("edfaStopButton")
-        self.stop_button.setIcon(QIcon(":/icons/stop.svg"))
+        self.stop_button.setIcon(QIcon("icons:stop.svg"))
         self.start_button.setStyleSheet(
             "QPushButton#edfaStartButton { background-color: #1976d2; color: white; }"
             "QPushButton#edfaStartButton:disabled { background-color: #e0e0e0; color: #888888; }"

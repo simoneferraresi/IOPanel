@@ -29,7 +29,6 @@ from PySide6.QtCore import (
     Signal,
     Slot,
 )
-from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QFileDialog,
     QHBoxLayout,
@@ -67,6 +66,7 @@ from logic.scan_measurement import ScanMeasurement
 from logic.scan_settings import ScanSettings
 from logic.task_runner import TaskRunner
 from ui.alignment_colorbar import ColorBarWidget  # noqa: F401 - Public compatibility re-export.
+from ui.assets import ui_icon
 from ui.power_monitor_export_dialog import PowerMonitorExportDialog
 from ui.scan_export_dialog import ScanExportDialog
 from ui.typography import make_font, pyqtgraph_title_style
@@ -473,7 +473,7 @@ class PowerMonitorTraceWidget(QWidget):
         self.status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.status_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.save_recording_button = QToolButton()
-        self.save_recording_button.setIcon(QIcon(":/icons/save.svg"))
+        self.save_recording_button.setIcon(ui_icon("save.svg"))
         self.save_recording_button.setToolTip("Save Power Monitor recording")
         self.save_recording_button.setAccessibleName("Save Power Monitor recording")
         self.save_recording_button.setObjectName("powerMonitorTraceSaveButton")
@@ -1198,7 +1198,7 @@ class HistogramWidget(QtWidgets.QWidget):
         controls_layout = QHBoxLayout(self.overlay_controls)
         controls_layout.setContentsMargins(4, 4, 4, 4)
         self.reset_btn = QToolButton()
-        self.reset_btn.setIcon(QIcon(":/icons/eraser.svg"))
+        self.reset_btn.setIcon(ui_icon("eraser.svg"))
         self.reset_btn.setToolTip("Reset current and maximum values")
         self.reset_btn.setAccessibleName("Reset Power Monitor values")
         self.reset_btn.setObjectName("powerMonitorResetButton")
@@ -1697,7 +1697,7 @@ class PlotWidget(QWidget):
         self.plot_data_item.setZValue(10)  # Ensure live data is always on top
 
         self.clear_btn = QToolButton()
-        self.clear_btn.setIcon(QIcon(":/icons/eraser.svg"))
+        self.clear_btn.setIcon(ui_icon("eraser.svg"))
         self.clear_btn.setToolTip("Clear all live and frozen traces")
         self.clear_btn.setAccessibleName("Clear wavelength scan plot")
         self.clear_btn.setObjectName("scanPlotClearButton")
@@ -1706,7 +1706,7 @@ class PlotWidget(QWidget):
         self.clear_btn.clicked.connect(self._on_clear_plot_clicked)
 
         self.freeze_btn = QToolButton()
-        self.freeze_btn.setIcon(QIcon(":/icons/snowflake.svg"))
+        self.freeze_btn.setIcon(ui_icon("snowflake.svg"))
         self.freeze_btn.setToolTip("Snapshot the current trace to the background for comparison")
         self.freeze_btn.setAccessibleName("Freeze wavelength scan trace")
         self.freeze_btn.setObjectName("scanPlotFreezeButton")
@@ -1716,7 +1716,7 @@ class PlotWidget(QWidget):
         self.freeze_btn.setEnabled(False)
 
         self.output_power_btn = QToolButton()
-        self.output_power_btn.setIcon(QIcon(":/icons/laser.svg"))
+        self.output_power_btn.setIcon(ui_icon("laser.svg"))
         self.output_power_btn.setToolTip("Show CT400 laser output power (dBm) on the right axis")
         self.output_power_btn.setAccessibleName("Show CT400 laser output power trace")
         self.output_power_btn.setObjectName("scanPlotOutputPowerButton")
@@ -1727,7 +1727,7 @@ class PlotWidget(QWidget):
         self.output_power_btn.toggled.connect(self._refresh_output_power_display)
 
         self.load_btn = QToolButton()
-        self.load_btn.setIcon(QIcon(":/icons/folder-open.svg"))
+        self.load_btn.setIcon(ui_icon("folder-open.svg"))
         self.load_btn.setToolTip("Open saved scan (CSV/MAT)")
         self.load_btn.setAccessibleName("Open wavelength scan data")
         self.load_btn.setObjectName("scanPlotLoadButton")
@@ -1782,7 +1782,7 @@ class PlotWidget(QWidget):
         # ----------------------------
 
         self.save_btn = QToolButton()
-        self.save_btn.setIcon(QtGui.QIcon(":/icons/save.svg"))
+        self.save_btn.setIcon(ui_icon("save.svg"))
         self.save_btn.setToolTip("Save scan data")
         self.save_btn.setAccessibleName("Save wavelength scan data")
         self.save_btn.setObjectName("scanPlotSaveButton")
@@ -1802,7 +1802,7 @@ class PlotWidget(QWidget):
         self._status_clear_timer.timeout.connect(self._clear_matlab_status)
 
         self.screenshot_btn = QToolButton()
-        self.screenshot_btn.setIcon(QIcon(":/icons/camera.svg"))
+        self.screenshot_btn.setIcon(ui_icon("camera.svg"))
         self.screenshot_btn.setToolTip("Export plot image")
         self.screenshot_btn.setAccessibleName("Export wavelength scan plot image")
         self.screenshot_btn.setObjectName("scanPlotExportImageButton")
