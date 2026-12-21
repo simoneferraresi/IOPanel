@@ -8,7 +8,7 @@ import pytest
 from PySide6.QtCore import QCoreApplication
 from PySide6.QtWidgets import QApplication
 
-from tests.qt_helpers import close_and_delete_widget
+from tests.qt_helpers import module_widget_scope, stub_clipboard, stub_message_boxes
 from ui import log_console as log_console_module
 from ui.log_console import (
     MAX_LOG_RECORDS,
@@ -41,15 +41,15 @@ def _reset_log_console(console: LogConsole) -> None:
 
 @pytest.fixture(scope="module")
 def module_log_console(qapp):
-    logger = logging.Logger(f"LabApp.test.shared_console.{next(_LOGGER_SEQ)}")  # noqa: LOG001
-    logger.setLevel(logging.DEBUG)
-    console = LogConsole(logger)
-    console._timer.setInterval(5)
-    try:
+    def _build():
+        logger = logging.Logger(f"LabApp.test.shared_console.{next(_LOGGER_SEQ)}")  # noqa: LOG001
+        logger.setLevel(logging.DEBUG)
+        console = LogConsole(logger)
+        console._timer.setInterval(5)
+        return console
+
+    with module_widget_scope(qapp, _build, before_close=lambda c: c.stop_updates()) as console:
         yield console
-    finally:
-        console.stop_updates()
-        close_and_delete_widget(console, qapp)
 
 
 @pytest.fixture
@@ -108,20 +108,8 @@ def test_concurrent_delivery_and_gui_filter_search_pause_clear(qtbot, shared_con
     assert "paused error" in c.text.toPlainText()
 
 
-class _MemoryClipboard:
-    def __init__(self) -> None:
-        self._text = ""
-
-    def setText(self, text: str) -> None:
-        self._text = text
-
-    def text(self) -> str:
-        return self._text
-
-
 def test_copy_visible_uses_qt_clipboard(shared_console, monkeypatch):
-    clipboard = _MemoryClipboard()
-    monkeypatch.setattr(QApplication, "clipboard", staticmethod(lambda: clipboard))
+    clipboard = stub_clipboard(monkeypatch)
     shared_console.text.setPlainText("first visible line\nsecond visible line")
     shared_console.copy_visible()
     assert clipboard.text() == "first visible line\nsecond visible line"
@@ -135,8 +123,7 @@ def test_copy_visible_uses_qt_clipboard(shared_console, monkeypatch):
 def test_diagnostics_action_uses_api_and_displays_report(qtbot, shared_console, monkeypatch, tmp_path):
     from logic import environment_diagnostics
 
-    clipboard = _MemoryClipboard()
-    monkeypatch.setattr(QApplication, "clipboard", staticmethod(lambda: clipboard))
+    clipboard = stub_clipboard(monkeypatch)
     calls, received_configs, c = [], [], shared_console
     active_config = tmp_path / "active-session.ini"
     c.config_path = active_config
@@ -181,17 +168,13 @@ def test_diagnostics_failure_is_visible_and_logged(shared_console, monkeypatch):
 
 def test_open_log_file_validates_suffix_and_resolved_target_before_open_url(shared_console, monkeypatch, tmp_path):
     from PySide6.QtGui import QDesktopServices
-    from PySide6.QtWidgets import QMessageBox
 
     opened_urls: list[str] = []
-    warnings: list[tuple[str, str]] = []
-    infos: list[tuple[str, str]] = []
+    boxes = stub_message_boxes(monkeypatch)
 
     monkeypatch.setattr(
         QDesktopServices, "openUrl", staticmethod(lambda url: (opened_urls.append(url.toLocalFile()), True)[1])
     )
-    monkeypatch.setattr(QMessageBox, "warning", staticmethod(lambda _p, title, text: warnings.append((title, text))))
-    monkeypatch.setattr(QMessageBox, "information", staticmethod(lambda _p, title, text: infos.append((title, text))))
 
     # Valid .log and .txt files open cleanly.
     for name in ("session.log", "notes.TXT"):
@@ -200,13 +183,13 @@ def test_open_log_file_validates_suffix_and_resolved_target_before_open_url(shar
         shared_console.log_file = valid
         shared_console.open_log_file()
     assert [Path(p).name for p in opened_urls] == ["session.log", "notes.TXT"]
-    assert not warnings and not infos
+    assert not boxes.warnings and not boxes.informations
 
     # Missing .log file reports info without invoking openUrl.
     opened_urls.clear()
     shared_console.log_file = tmp_path / "missing.log"
     shared_console.open_log_file()
-    assert not opened_urls and len(infos) == 1 and not warnings
+    assert not opened_urls and len(boxes.informations) == 1 and not boxes.warnings
 
     # Dangerous / non-text extensions and ADS names are rejected before QDesktopServices.openUrl.
     for bad_name in (
@@ -225,11 +208,11 @@ def test_open_log_file_validates_suffix_and_resolved_target_before_open_url(shar
         shared_console.log_file = candidate
         shared_console.open_log_file()
     assert not opened_urls
-    assert len(warnings) == 8
-    assert all(title == "Could Not Open Log File" for title, _ in warnings)
+    assert len(boxes.warnings) == 8
+    assert all(title == "Could Not Open Log File" for _p, title, _m in boxes.warnings)
 
     # A .log path resolving to an executable suffix (e.g. symlink target) is also rejected.
-    warnings.clear()
+    boxes.warnings.clear()
     deceptive = tmp_path / "looks_safe.log"
     deceptive.write_text("hi\n", encoding="utf-8")
     evil_target = tmp_path / "target.bat"
@@ -242,7 +225,7 @@ def test_open_log_file_validates_suffix_and_resolved_target_before_open_url(shar
     )
     shared_console.log_file = deceptive
     shared_console.open_log_file()
-    assert not opened_urls and len(warnings) == 1 and "resolved target" in warnings[0][1]
+    assert not opened_urls and len(boxes.warnings) == 1 and "resolved target" in boxes.warnings[0][2]
 
 
 def test_hidden_console_pauses_timer_and_flushes_queued_entries_on_show(qtbot):

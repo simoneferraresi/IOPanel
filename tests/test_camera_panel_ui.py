@@ -20,7 +20,7 @@ from hardware.camera import VimbaCam
 from hardware.camera_capabilities import ROI, FeatureCapability
 from hardware.simulated_camera import SimulatedCamera
 from tests.pure_helpers import CountingDevice, CountingFeature, FakeDevice, FakeFeature
-from tests.qt_helpers import FastSimulatedCamera, cleanup_module_widget, make_settings, native_window_roots
+from tests.qt_helpers import FastSimulatedCamera, make_settings, module_widget_scope
 from ui import camera_widgets
 from ui.camera_widgets import (
     VIEW_MODES,
@@ -35,21 +35,16 @@ from ui.camera_widgets import (
 
 
 def _reset_panel_flags(panel: CameraPanel) -> None:
-    for attr in (
-        "_camera_shutdown_prepared",
-        "_panel_closing",
-        "_recovery_active",
-        "_recovery_failed",
-        "_auto_op_active",
-        "_camera_mode_change_active",
-    ):
-        setattr(panel, attr, False)
+    panel._camera_shutdown_prepared = False
+    rs = panel.recovery_state
+    rs.panel_closing = rs.recovery_active = rs.recovery_failed = False
+    rs.auto_op_active = rs.mode_change_active = False
     panel._controls_available_state = None
 
 
 def _reset_display_panel(panel: CameraPanel) -> CameraPanel:
     panel.hide()
-    for timer in (panel._resize_timer, panel._parameter_update_timer, panel.watchdog_timer):
+    for timer in (panel._resize_timer, panel.controls_container.param_debouncer.timer, panel.watchdog_timer):
         timer.stop()
     for state in list(panel._button_flash_states.values()):
         state[0].stop()
@@ -65,10 +60,14 @@ def _reset_display_panel(panel: CameraPanel) -> CameraPanel:
     panel._panel_title = "Display"
     panel.config = CameraConfig(identifier="display", name="Display", backend="simulation")
     _reset_panel_flags(panel)
-    panel._latest_pixmap = panel._latest_qimage = panel.video_label._aspect_ratio = panel._last_pixmap_size = None
-    panel._display_notification_pending = panel._camera_error_active = False
+    panel.display_bridge.set_compat_pixmap(None)
+    panel.display_bridge.latest_qimage = None
+    panel.display_bridge.last_frame_size = None
+    panel.display_bridge.notification_pending = False
+    panel.recovery_state.camera_error_active = False
+    panel.video_label._aspect_ratio = None
     panel.coalesced_images = panel.max_pending_images = 0
-    panel._current_fps = 0.0
+    panel.viewport.set_fps(0.0)
     panel.video_label.setPixmap(QPixmap())
     panel.video_label.setText("")
     panel.video_label.setStyleSheet("background-color: transparent; color: grey;")
@@ -84,28 +83,25 @@ def _reset_display_panel(panel: CameraPanel) -> CameraPanel:
 
 @pytest.fixture(scope="module")
 def shared_display_panel(qapp, tmp_path_factory):
-    prev_roots = native_window_roots(qapp)
-    panel = CameraPanel(
-        None,
-        "Display",
-        CameraConfig(identifier="display", name="Display", backend="simulation"),
-        settings=make_settings(tmp_path_factory.mktemp("cam-panel-display") / "settings.ini"),
-    )
-    try:
+    with module_widget_scope(
+        qapp,
+        lambda: CameraPanel(
+            None,
+            "Display",
+            CameraConfig(identifier="display", name="Display", backend="simulation"),
+            settings=make_settings(tmp_path_factory.mktemp("cam-panel-display") / "settings.ini"),
+        ),
+        before_close=_reset_display_panel,
+    ) as panel:
         yield panel
-    finally:
-        _reset_display_panel(panel)
-        cleanup_module_widget(panel, qapp, prev_roots)
 
 
 def _module_panel(qapp, title: str, cfg: CameraConfig):
-    prev_roots = native_window_roots(qapp)
-    panel = CameraPanel(None, title, cfg)
-    try:
-        yield panel
-    finally:
+    def _detach(panel: CameraPanel) -> None:
         panel.camera = None
-        cleanup_module_widget(panel, qapp, prev_roots)
+
+    with module_widget_scope(qapp, lambda: CameraPanel(None, title, cfg), before_close=_detach) as panel:
+        yield panel
 
 
 @pytest.fixture(scope="module")
@@ -236,17 +232,16 @@ def test_display_pixmap_orientation_style_once_fast_scaling_and_aspect_ratio(mon
     for _ in range(3):
         panel._display_converted_image(img)
     assert style_updates == ["background-color: transparent;"]
-    assert panel._latest_pixmap is not None and (panel._latest_pixmap.width(), panel._latest_pixmap.height()) == (
-        32,
-        16,
-    )
-    pix_img = panel._latest_pixmap.toImage()
+    latest_pm = panel.display_bridge.get_compat_pixmap()
+    assert latest_pm is not None and (latest_pm.width(), latest_pm.height()) == (32, 16)
+    pix_img = latest_pm.toImage()
     assert pix_img.pixelColor(0, 0).red() > 200 and pix_img.pixelColor(31, 15).blue() > 200
 
     roi_img = QImage(32, 12, QImage.Format.Format_Grayscale8)
     roi_img.fill(127)
     panel._display_converted_image(roi_img)
-    assert (panel._latest_pixmap.width(), panel._latest_pixmap.height()) == (32, 12)
+    roi_pm = panel.display_bridge.get_compat_pixmap()
+    assert roi_pm is not None and (roi_pm.width(), roi_pm.height()) == (32, 12)
 
     panel.resize(640, 480)
     panel.show()
@@ -295,14 +290,16 @@ def test_screenshots_native_roi_atomic_tag_failure_and_recovery_snapshot(monkeyp
     orig_bytes = dest.read_bytes()
 
     # 2. Failed pixmap.save preserves existing destination and cleans temp sibling.
-    panel._latest_pixmap = type("_FailPm", (), {"isNull": lambda _s: False, "save": lambda _s, _p: False})()  # type: ignore[assignment]
+    panel.display_bridge.set_compat_pixmap(
+        type("_FailPm", (), {"isNull": lambda _s: False, "save": lambda _s, _p: False})()  # type: ignore[arg-type]
+    )
     panel.take_screenshot()
     assert dest.read_bytes() == orig_bytes and not list(tmp_path.glob(".iopanel-shot-*"))
 
-    # 3. Pre-dialog pixmap snapshot survives recovery clearing _latest_pixmap while modal dialog is open.
+    # 3. Pre-dialog pixmap snapshot survives recovery clearing latest pixmap while modal dialog is open.
     pm = QPixmap(10, 10)
     pm.fill(QColor("crimson"))
-    panel._latest_pixmap = pm
+    panel.display_bridge.set_compat_pixmap(pm)
     rec_dest = tmp_path / "snapshot_survives_recovery.png"
     monkeypatch.setattr(
         camera_widgets.QFileDialog,
@@ -310,7 +307,7 @@ def test_screenshots_native_roi_atomic_tag_failure_and_recovery_snapshot(monkeyp
         lambda *_a: (panel.recovery_started(), (str(rec_dest), "PNG"))[1],
     )
     panel.take_screenshot()
-    assert panel._latest_pixmap is None and rec_dest.is_file()
+    assert not panel.has_rendered_frame() and rec_dest.is_file()
     rec_img = QImage(str(rec_dest))
     assert (rec_img.width(), rec_img.height()) == (10, 10) and rec_img.pixelColor(5, 5).red() > 150
 
@@ -339,7 +336,7 @@ def test_camera_take_screenshot_guards_closing_and_window_shutdown_before_and_af
     QVBoxLayout(host).addWidget(panel)
     pm = QPixmap(8, 8)
     pm.fill(QColor("steelblue"))
-    panel._latest_pixmap = pm
+    panel.display_bridge.set_compat_pixmap(pm)
     dest, calls = tmp_path / "should_not_exist.png", [0]
 
     monkeypatch.setattr(
@@ -347,18 +344,18 @@ def test_camera_take_screenshot_guards_closing_and_window_shutdown_before_and_af
         "getSaveFileName",
         lambda *_a: (calls.__setitem__(0, calls[0] + 1), (str(dest), "PNG"))[1],
     )
-    panel._panel_closing = True
+    panel.recovery_state.panel_closing = True
     panel.take_screenshot()
-    panel._panel_closing, host.shutdown_requested = False, True
+    panel.recovery_state.panel_closing, host.shutdown_requested = False, True
     panel.take_screenshot()
     assert calls[0] == 0
 
     host.shutdown_requested = False
     for post_action in (
-        lambda: setattr(panel, "_panel_closing", True),
+        lambda: setattr(panel.recovery_state, "panel_closing", True),
         lambda: setattr(host, "shutdown_requested", True),
     ):
-        panel._panel_closing = host.shutdown_requested = False
+        panel.recovery_state.panel_closing = host.shutdown_requested = False
         monkeypatch.setattr(
             camera_widgets.QFileDialog,
             "getSaveFileName",
@@ -378,14 +375,19 @@ def test_panel_shutdown_and_simulated_stream_mailbox_bounds(qtbot):
     worker, thread = panel.conversion_worker, panel.conversion_thread
     assert cam.open()
     try:
-        qtbot.waitUntil(lambda: cam._frame_count >= 4 and panel._latest_pixmap is not None, timeout=2000)
+        qtbot.waitUntil(lambda: cam._frame_count >= 4 and panel.has_rendered_frame(), timeout=2000)
         assert worker.max_pending_frames <= 1 and panel.max_pending_images <= 1
     finally:
         cam.close()
     worker.submit_frame(np.zeros((12, 16), dtype=np.uint8))
     panel.close()
-    qtbot.waitUntil(lambda: panel._conversion_shutdown_complete)
-    assert thread is not None and not thread.isRunning() and worker._latest_frame is None and panel._panel_closing
+    qtbot.waitUntil(lambda: panel.is_conversion_shutdown_complete)
+    assert (
+        thread is not None
+        and not thread.isRunning()
+        and worker._latest_frame is None
+        and panel.recovery_state.panel_closing
+    )
 
 
 # =============================================================================
@@ -411,8 +413,8 @@ def _attach_gain_device(panel: CameraPanel, device: FakeDevice) -> tuple[VimbaCa
             panel.camera.disconnected.disconnect(panel._cancel_pending_parameter_updates)
         except (TypeError, RuntimeError):
             pass
-    panel._parameter_update_timer.stop()
-    panel._pending_parameter_updates.clear()
+    panel.controls_container.param_debouncer.timer.stop()
+    panel.controls_container.param_debouncer.pending_updates.clear()
     _reset_panel_flags(panel)
     cam = VimbaCam("fake-camera", camera_name="Fake")
     cam.device = device
@@ -476,7 +478,8 @@ def test_manual_gain_coalescing_readback_unsupported_and_lifecycle_cancellation(
         t_cam, panel = _attach_gain_device(shared_gain_panel, t_dev)
         panel.gain_control.slider.setSliderDown(True)
         panel.gain_control.slider.setValue(650)
-        assert panel._pending_parameter_updates
+        debouncer = panel.controls_container.param_debouncer
+        assert debouncer.pending_updates
         if trigger == "shutdown":
             panel.prepare_camera_shutdown()
         elif trigger == "recovery":
@@ -489,7 +492,7 @@ def test_manual_gain_coalescing_readback_unsupported_and_lifecycle_cancellation(
             rep.device = _gain_device()
             panel.camera = rep
             panel.gain_control.slider.setSliderDown(False)
-        assert not panel._pending_parameter_updates and not panel._parameter_update_timer.isActive()
+        assert not debouncer.pending_updates and not debouncer.timer.isActive()
         panel._flush_pending_parameter_updates()
         assert t_dev.features["Gain"].set_calls == 0
 
@@ -509,7 +512,7 @@ def test_two_panels_keep_dragged_gain_updates_isolated(qtbot):
         slider.setValue(pos)
     p1.gain_control.slider.setSliderDown(False)
     assert first_dev.features["Gain"].set_calls == 1 and second_dev.features["Gain"].set_calls == 0
-    assert p2._pending_parameter_updates
+    assert p2.controls_container.param_debouncer.pending_updates
     p2.gain_control.slider.setSliderDown(False)
     assert (
         second_dev.features["Gain"].set_calls == 1
@@ -561,7 +564,7 @@ class _FakePhysicalViewCamera:
 def _attach_physical_camera(panel: CameraPanel, cam: _FakePhysicalViewCamera) -> CameraPanel:
     panel.hide()
     panel.set_controls_visibility(False)
-    panel._view_mode_baseline, panel._view_mode_changed = None, False
+    panel.view_mode_state.baseline, panel.view_mode_state.changed = None, False
     _reset_panel_flags(panel)
     panel.camera = cam
     panel._refresh_view_mode_from_camera()
@@ -648,7 +651,7 @@ def test_pending_selection_has_zero_camera_io_and_apply_is_explicit(qtbot):
 
     panel.view_mode_buttons[240].click()
     assert panel.view_mode_button_group.checkedId() == 240 and panel.view_mode_apply.isEnabled()
-    assert cam.calls == before and cam.apply_calls == [] and not panel._camera_mode_change_active
+    assert cam.calls == before and cam.apply_calls == [] and not panel.recovery_state.mode_change_active
     assert not hasattr(panel, "_active_view_mode_worker")
     panel.view_mode_buttons[964].click()
     assert (
@@ -659,23 +662,24 @@ def test_pending_selection_has_zero_camera_io_and_apply_is_explicit(qtbot):
 
     panel.view_mode_buttons[240].click()
     panel.view_mode_apply.click()
-    qtbot.waitUntil(lambda: not panel._camera_mode_change_active, timeout=3000)
+    qtbot.waitUntil(lambda: not panel.recovery_state.mode_change_active, timeout=3000)
     assert cam.apply_calls == [(1292, 240, True)] and panel.view_mode_button_group.checkedId() == 240
-    assert cam.roi == ROI(1292, 240, 0, 362) and panel._current_roi == cam.roi and not panel.view_mode_apply.isEnabled()
+    assert cam.roi == ROI(1292, 240, 0, 362) and panel.view_mode_state.current_roi == cam.roi
+    assert not panel.view_mode_apply.isEnabled()
     panel.close()
     assert len(cam.restore_calls) == 1
 
 
 def test_view_mode_shutdown_missing_rate_recovery_order_and_closing_guards(monkeypatch, shared_physical_panel):
-    """QT-009 / NEW-005: Baseline restored once, missing rate aborts, recovery_started precedes emit, _panel_closing guards."""
+    """QT-009 / NEW-005: Baseline restored once, missing rate aborts, recovery_started precedes emit, closing guards."""
     # 1. Baseline restore idempotent on repeated prepare_camera_shutdown().
     cam1 = _FakePhysicalViewCamera(ROI(1292, 964, 0, 0))
     pp = _attach_physical_camera(shared_physical_panel, cam1)
     pp.view_mode_buttons[480].click()
-    pp._view_mode_baseline, pp._view_mode_changed = {"roi": cam1.roi, "rate": 30.0}, True
+    pp.view_mode_state.baseline, pp.view_mode_state.changed = {"roi": cam1.roi, "rate": 30.0}, True
     pp.prepare_camera_shutdown()
     pp.prepare_camera_shutdown()
-    assert len(cam1.restore_calls) == 1 and pp._panel_closing
+    assert len(cam1.restore_calls) == 1 and pp.recovery_state.panel_closing
 
     # 2. Missing frame-rate capability refuses to start mode worker.
     cam2 = _FakePhysicalViewCamera(ROI(1292, 964, 0, 0))
@@ -685,39 +689,45 @@ def test_view_mode_shutdown_missing_rate_recovery_order_and_closing_guards(monke
     feedback: list[str] = []
     monkeypatch.setattr(pp, "_show_view_mode_feedback", feedback.append)
     pp._apply_selected_view_mode()
-    assert feedback == ["Cannot read frame-rate baseline"] and pp._view_mode_baseline is None
-    assert not pp._camera_mode_change_active and not pp._view_mode_changed
+    assert feedback == ["Cannot read frame-rate baseline"] and pp.view_mode_state.baseline is None
+    assert not pp.recovery_state.mode_change_active and not pp.view_mode_state.changed
 
     # 3. Failure calls recovery_started() BEFORE emitting recovery_requested & clears worker; stray frame cannot clear failure.
     cam3 = _FakePhysicalViewCamera(ROI(1292, 964, 0, 0))
     cam3.is_streaming = False
     pp = _attach_physical_camera(shared_physical_panel, cam3)
-    pp._camera_mode_change_active, pp._active_view_mode_worker = True, object()
+    pp.recovery_state.mode_change_active, pp._active_view_mode_worker = True, object()
     observed: list[tuple[bool, bool, object]] = []
-    cb = lambda _cid: observed.append((pp._recovery_active, pp._recovery_failed, pp._active_view_mode_worker))
+    cb = lambda _cid: observed.append(
+        (pp.recovery_state.recovery_active, pp.recovery_state.recovery_failed, pp._active_view_mode_worker)
+    )
     pp.recovery_requested.connect(cb)
     try:
         pp._finish_view_mode_change(None, "Stream restart failed")
-        assert pp._active_view_mode_worker is None and observed == [(True, False, None)] and pp._recovery_active
-        pp._recovery_failed = True
+        assert (
+            pp._active_view_mode_worker is None
+            and observed == [(True, False, None)]
+            and pp.recovery_state.recovery_active
+        )
+        pp.recovery_state.recovery_failed = True
         pp.process_new_frame_data(np.zeros((8, 8), dtype=np.uint8))
-        assert pp._recovery_failed is True
+        assert pp.recovery_state.recovery_failed is True
     finally:
         pp.recovery_requested.disconnect(cb)
 
-    # 4. _panel_closing suppresses recovery/watchdog side effects while still emitting auto_operation_finished.
+    # 4. panel_closing suppresses recovery/watchdog side effects while still emitting auto_operation_finished.
     pp = _attach_physical_camera(shared_physical_panel, cam3)
-    pp._camera_mode_change_active, pp._active_view_mode_worker = True, object()
-    pp._auto_op_active, pp._panel_closing = True, True
+    pp.recovery_state.mode_change_active, pp._active_view_mode_worker = True, object()
+    pp.recovery_state.auto_op_active = pp.recovery_state.panel_closing = True
     pp.watchdog_timer.stop()
     rec_spy, auto_spy = QSignalSpy(pp.recovery_requested), QSignalSpy(pp.auto_operation_finished)
     pp._finish_view_mode_change(None, "Stream failed during close")
-    assert pp._active_view_mode_worker is None and not pp._camera_mode_change_active and rec_spy.count() == 0
+    assert pp._active_view_mode_worker is None and not pp.recovery_state.mode_change_active and rec_spy.count() == 0
     assert not pp.watchdog_timer.isActive() and auto_spy.count() == 1
     pp.handle_auto_result("auto_exposure", 1234.0)
     pp.handle_auto_error("auto_exposure", "closing error")
     pp.handle_auto_finished("auto_exposure")
-    assert not pp._auto_op_active and not pp.watchdog_timer.isActive() and auto_spy.count() == 2
+    assert not pp.auto_operation_active and not pp.watchdog_timer.isActive() and auto_spy.count() == 2
 
 
 def test_camera_panel_gamma_range_before_value_none_gain_flash_and_zero_sdk_storm(
@@ -841,7 +851,7 @@ def test_auto_op_worker_deleted_panel_and_prestart_conversion_teardown(qtbot):
     panel = CameraPanel(None, "Deleted", CameraConfig(identifier="deleted-panel", name="Deleted", backend="simulation"))
     worker = AutoOpWorker(cam, "auto_exposure", panel)
     panel.close()
-    qtbot.waitUntil(lambda: panel._conversion_shutdown_complete, timeout=2000)
+    qtbot.waitUntil(lambda: panel.is_conversion_shutdown_complete, timeout=2000)
     shiboken6.delete(panel)
     assert not shiboken6.isValid(panel)
     worker.run()
@@ -861,16 +871,16 @@ def test_auto_op_worker_deleted_panel_and_prestart_conversion_teardown(qtbot):
     qtbot.addWidget(p2)
     fake_t = _PreStartThread()
     p2.conversion_thread = fake_t  # type: ignore[assignment]
-    p2._conversion_thread_started, p2._conversion_thread_finished = True, False
+    p2.conversion_pipeline.thread_started, p2.conversion_pipeline.thread_finished = True, False
     fake_t.started.connect(p2._on_conversion_thread_started)
     fake_t.finished.connect(p2._finish_conversion_shutdown)
 
-    p2._teardown_conversion_pipeline()
-    assert not p2._conversion_shutdown_complete and fake_t.quit_calls == 1
+    p2.teardown_conversion_pipeline()
+    assert not p2.is_conversion_shutdown_complete and fake_t.quit_calls == 1
     fake_t.started.emit()
-    assert fake_t.quit_calls == 2 and not p2._conversion_shutdown_complete
+    assert fake_t.quit_calls == 2 and not p2.is_conversion_shutdown_complete
     fake_t.finished.emit()
-    assert p2._conversion_shutdown_complete
+    assert p2.is_conversion_shutdown_complete
     p2.close()
 
 

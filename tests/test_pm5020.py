@@ -987,3 +987,22 @@ def test_perf_a3_part2_pm5020_units_masked_dbm_subnormal_overflow_and_250k_parit
     assert dbm_bulk.shape == (250_000,) and elapsed_s < 2.0
     assert np.isnan(dbm_bulk[0]) and np.isnan(dbm_bulk[1]) and np.isnan(dbm_bulk[2])
     assert float(dbm_bulk[-1]) == pytest.approx(10.0)
+
+
+def test_convert_power_formatting_and_invalid_units() -> None:
+    from logic.pm5020_units import convert_power, format_power
+
+    for power_w, unit, expected in (
+        (1.0, "W", 1.0),
+        (1e-3, "mW", 1.0),
+        (1e-6, "µW", 1.0),
+        (1e-9, "nW", 1.0),
+        (1e-3, "dBm", 0.0),
+        (1e-6, "dBm", -30.0),
+        (1e-15, "nW", 1e-6),
+        (1e100, "mW", 1e103),
+    ):
+        assert convert_power(power_w, unit) == pytest.approx(expected)
+    for bad in (0.0, -1.0, float("nan"), float("inf"), "invalid"):
+        assert convert_power(bad, "dBm") is None and format_power(bad, "dBm") == "—"  # type: ignore[arg-type]
+    assert convert_power(1.0, "mW-ish") is None

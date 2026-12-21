@@ -19,11 +19,11 @@ from logic.laser_power import DEFAULT_MIN_LASER_POWER_MW, validate_laser_power_m
 from logic.synchronized_owner_leases import SynchronizedOwnerLeases
 from tests.qt_helpers import (
     build_test_mainwindow,
-    cleanup_module_widget,
     fake_physical_ct400,
     make_in_memory_config,
     make_settings,
-    native_window_roots,
+    module_widget_scope,
+    stub_message_boxes,
 )
 from ui.ct400_calibration_campaign import CT400SupervisedCampaignDialog
 from ui.ct400_calibration_dialog import CT400CalibrationDialog
@@ -62,7 +62,7 @@ def _campaign_config():
 def _reset_campaign_window(w) -> None:
     w._ct400_error_reset_timer.stop()
     w._lazy_init_timer.stop()
-    w._shutdown_requested = False
+    w.shutdown_coordinator.shutdown_requested = False
     w.config = _campaign_config()
     w.device_lease_registry = DeviceLeaseRegistry()
     w.synchronized_owner_leases = SynchronizedOwnerLeases(w.device_lease_registry)
@@ -100,16 +100,14 @@ def _reset_campaign_window(w) -> None:
 
 @pytest.fixture(scope="module")
 def shared_campaign_window(qapp, tmp_path_factory):
-    prev = native_window_roots(qapp)
-    kw = {"config": _campaign_config(), "settings": make_settings(tmp_path_factory.mktemp("mod-camp") / "p.ini")}
-    w = build_test_mainwindow(
-        qapp, stub_histogram=True, stub_log_console=True, stub_monitor_thread=True, register_qtbot=False, **kw
-    )
-    _reset_campaign_window(w)
-    try:
+    def _build():
+        kw = {"config": _campaign_config(), "settings": make_settings(tmp_path_factory.mktemp("mod-camp") / "p.ini")}
+        w = build_test_mainwindow(qapp, register_qtbot=False, **kw)
+        _reset_campaign_window(w)
+        return w
+
+    with module_widget_scope(qapp, _build) as w:
         yield w
-    finally:
-        cleanup_module_widget(w, qapp, prev)
 
 
 @pytest.fixture
@@ -123,9 +121,7 @@ def campaign_window(shared_campaign_window):
 
 def _fresh_campaign_window(qtbot, monkeypatch, tmp_path):
     kw = {"config": _campaign_config(), "settings_path": tmp_path / "p.ini"}
-    w = build_test_mainwindow(
-        qtbot, monkeypatch, stub_histogram=True, stub_log_console=True, stub_monitor_thread=True, show=True, **kw
-    )
+    w = build_test_mainwindow(qtbot, monkeypatch, show=True, **kw)
     _reset_campaign_window(w)
     return w
 
@@ -136,7 +132,7 @@ def _prepare_dialog(qtbot, monkeypatch, w, tmp_path, *, subdir: str = "calibrati
     qtbot.addWidget(d)
     d.export_directory.setText(str(tmp_path / subdir))
     d.confirm_safe.setChecked(True)
-    monkeypatch.setattr(QMessageBox, "question", lambda *_a, **_kw: QMessageBox.StandardButton.Yes)
+    stub_message_boxes(monkeypatch, question_result=QMessageBox.StandardButton.Yes)
     return d
 
 
@@ -186,7 +182,7 @@ def test_connect_speed_preflight_guards_power_cap_and_restore_fields(qtbot, monk
     # Connect speed capture & clear.
     w._ct400_connection_operation_token, w._ct400_pending_connect_speed = 41, (41, 10)
     w._handle_ct400_connection_success("Connected at 10", LaserInput.LI_1, 41, dev)
-    assert (w._ct400_connected_speed_nm_s, w.control_panel.connected_speed_nm_s) == (10, 10)
+    assert (w.ct400_connection_snapshot().connected_speed_nm_s, w.control_panel.connected_speed_nm_s) == (10, 10)
     w.config.scan_defaults.speed_nm_s = 5
     assert w.control_panel.connected_speed_nm_s == 10
     w._handle_ct400_disconnection_success("Disconnected", 41, dev)
@@ -388,7 +384,7 @@ def test_stale_timing_approval_withdrawal_and_pre_worker_dispatch_failure(
         "run_calibration_scan",
         lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("pre-worker dispatch failure")),
     )
-    monkeypatch.setattr(QMessageBox, "question", lambda *_a, **_kw: QMessageBox.StandardButton.Yes)
+    stub_message_boxes(monkeypatch, question_result=QMessageBox.StandardButton.Yes)
     w._show_ct400_supervised_campaign()
     d3 = w._ct400_campaign_dialog
     assert isinstance(d3, CT400SupervisedCampaignDialog)
@@ -409,7 +405,7 @@ def test_stale_timing_approval_withdrawal_and_pre_worker_dispatch_failure(
 def test_worker_backed_scan_esc_abort_single_instance_and_speed_override(qtbot, monkeypatch, tmp_path, campaign_window):
     """IOP-003 / IOP-056 / ARCH-009: worker-backed scan, Esc abort, single-instance deleteLater, non-mutating speed override."""
     w = campaign_window
-    monkeypatch.setattr(QMessageBox, "question", lambda *_a, **_kw: QMessageBox.StandardButton.Yes)
+    stub_message_boxes(monkeypatch, question_result=QMessageBox.StandardButton.Yes)
 
     # 1. Idle single-instance & Esc deleteLater.
     w._show_ct400_supervised_campaign()
@@ -497,11 +493,16 @@ def test_worker_backed_scan_esc_abort_single_instance_and_speed_override(qtbot, 
         assert w.config.scan_defaults.speed_nm_s == 10 and w.effective_ct400_next_connect_speed_nm_s() == 5
         w._handle_ct400_connect_action_triggered(True)
         qtbot.waitUntil(
-            lambda: w._ct400_connection_configured and w._ct400_operation_state is CT400OperationState.IDLE,
+            lambda: (
+                w.ct400_connection_snapshot().connection_configured
+                and w.ct400_connection_snapshot().operation_state_name == "IDLE"
+            ),
             timeout=5000,
         )
         assert (
-            set_laser_speeds == [5] and w._ct400_connected_speed_nm_s == 5 and w.config.scan_defaults.speed_nm_s == 10
+            set_laser_speeds == [5]
+            and w.ct400_connection_snapshot().connected_speed_nm_s == 5
+            and w.config.scan_defaults.speed_nm_s == 10
         )
 
         d2.confirm_safe.setChecked(True)
@@ -545,8 +546,9 @@ def test_post_modal_shutdown_closed_handle_and_checkpoint_blocks_dispatch(
         assert d1._physical_ready(10.0) is False
         w.ct400_device.handle = saved_handle
 
-        monkeypatch.setattr(
-            QMessageBox, "question", lambda *_a, **_kw: (d1.request_shutdown(), QMessageBox.StandardButton.Yes)[1]
+        stub_message_boxes(
+            monkeypatch,
+            question_result=lambda *_a: (d1.request_shutdown(), QMessageBox.StandardButton.Yes)[1],
         )
         d1._start()
         assert (
@@ -565,19 +567,19 @@ def test_post_modal_shutdown_closed_handle_and_checkpoint_blocks_dispatch(
         d2.export_directory.setText(str(tmp_path / "post_modal_2"))
         d2.confirm_safe.setChecked(True)
 
-        def _win_shut(*_a, **_kw):
-            w._shutdown_requested = True
+        def _win_shut(*_a):
+            w.shutdown_coordinator.shutdown_requested = True
             w.ct400_device.handle = None
             return QMessageBox.StandardButton.Yes
 
-        monkeypatch.setattr(QMessageBox, "question", _win_shut)
+        stub_message_boxes(monkeypatch, question_result=_win_shut)
         d2._start()
         assert d2.state == "ready" and not d2._owns_panel and dispatched == [] and not d2._physical_ready(10.0)
         d2.close()
         qtbot.waitUntil(lambda: w._ct400_campaign_dialog is None, timeout=3000)
 
         # Post-modal shutdown during speed checkpoint & destroyed dialog cancels singleshot cleanly.
-        w._shutdown_requested = False
+        w.shutdown_coordinator.shutdown_requested = False
         w.ct400_device.handle = saved_handle
         w._show_ct400_supervised_campaign()
         d3 = w._ct400_campaign_dialog
@@ -586,8 +588,9 @@ def test_post_modal_shutdown_closed_handle_and_checkpoint_blocks_dispatch(
         d3.confirm_safe.setChecked(True)
         d3.state, d3.next_index = "checkpoint", 15
         w._ct400_connected_speed_nm_s = w.config.scan_defaults.speed_nm_s = 5
-        monkeypatch.setattr(
-            QMessageBox, "question", lambda *_a, **_kw: (d3.request_shutdown(), QMessageBox.StandardButton.Yes)[1]
+        stub_message_boxes(
+            monkeypatch,
+            question_result=lambda *_a: (d3.request_shutdown(), QMessageBox.StandardButton.Yes)[1],
         )
         d3._acknowledge_speed_checkpoint()
         assert d3.state == "stopped" and dispatched == []
@@ -600,14 +603,14 @@ def test_post_modal_shutdown_closed_handle_and_checkpoint_blocks_dispatch(
         assert not shiboken6.isValid(d3)
         QCoreApplication.processEvents()
     finally:
-        w._shutdown_requested = False
+        w.shutdown_coordinator.shutdown_requested = False
 
 
 @pytest.mark.parametrize("mode", ["idle", "paused", "running"])
 def test_mainwindow_close_closes_and_deletes_campaign_dialog(qtbot, monkeypatch, tmp_path, mode):
     """MainWindow.close() releases/journals and deletes the campaign dialog before native close in idle/paused/running."""
     w = _fresh_campaign_window(qtbot, monkeypatch, tmp_path)
-    monkeypatch.setattr(QMessageBox, "question", lambda *_a, **_kw: QMessageBox.StandardButton.Yes)
+    stub_message_boxes(monkeypatch, question_result=QMessageBox.StandardButton.Yes)
     entered, release = threading.Event(), threading.Event()
     stopped, closed = _install_worker_backed_fake(monkeypatch, w, start_entered=entered, release_start=release)
     out_dir = tmp_path / f"close_campaign_{mode}"
@@ -635,7 +638,7 @@ def test_mainwindow_close_closes_and_deletes_campaign_dialog(qtbot, monkeypatch,
             assert w.isVisible() and not closed
             release.set()
 
-        qtbot.waitUntil(lambda: w._shutdown_complete, timeout=5000)
+        qtbot.waitUntil(w.is_shutdown_complete, timeout=5000)
         assert w._ct400_campaign_dialog is None and len(finished_signals) == 1 and closed == [True]
         if shiboken6.isValid(dialog):
             assert not dialog.isVisible()
@@ -649,6 +652,6 @@ def test_mainwindow_close_closes_and_deletes_campaign_dialog(qtbot, monkeypatch,
     finally:
         release.set()
         w._ct400_error_reset_timer.stop()
-        if not w._shutdown_complete:
+        if not w.is_shutdown_complete():
             w.close()
-            qtbot.waitUntil(lambda: w._shutdown_complete, timeout=5000)
+            qtbot.waitUntil(w.is_shutdown_complete, timeout=5000)

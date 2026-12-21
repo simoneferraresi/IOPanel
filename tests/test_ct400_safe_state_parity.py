@@ -16,8 +16,6 @@ from PySide6.QtTest import QSignalSpy
 from PySide6.QtWidgets import QMessageBox
 
 import hardware.alignment_worker as alignment_worker_module
-import ui.control_panel as control_panel_module
-import ui.main_window as main_window_module
 from config_model import AppConfig
 from hardware.alignment_worker import AlignmentSettings, AlignmentWorker
 from hardware.ct400 import CT400, CT400CommunicationError, CT400Error
@@ -30,15 +28,15 @@ from tests.qt_helpers import (
     FakeAlignmentPiezo,
     NonSubclassProtocolCT400,
     build_test_mainwindow,
-    cleanup_module_widget,
     make_in_memory_config,
     make_settings,
-    native_window_roots,
+    module_widget_scope,
     reset_mainwindow_for_reuse,
+    stub_message_boxes,
 )
 from ui.alignment_panel import AlignmentPanel
 from ui.control_panel import CT400ControlPanel, HistogramControlPanel, PowerFetchWorker, ScanRequest, ScanWorker
-from ui.main_window import CT400OperationState, CT400Status, MainWindow
+from ui.main_window import CT400Status, MainWindow
 
 
 class _PhysicalCT400Sub(NonSubclassProtocolCT400, CT400):
@@ -74,34 +72,31 @@ def _ct400_lease_snapshot(window: MainWindow):
 
 
 def _make_window(qtbot, monkeypatch, tmp_path, *, stub_monitor_thread: bool = True) -> MainWindow:
+    kw: dict[str, object] = {"show": True}
+    if not stub_monitor_thread:
+        kw["stub_monitor_thread"] = False
     return build_test_mainwindow(
         qtbot,
         monkeypatch,
         config=_parity_config(),
         settings_path=tmp_path / "prefs.ini",
-        stub_histogram=True,
-        stub_log_console=True,
-        stub_monitor_thread=stub_monitor_thread,
-        show=True,
+        **kw,
     )
 
 
 @pytest.fixture(scope="module")
 def _module_parity_window(qapp, tmp_path_factory):
-    prev = native_window_roots(qapp)
-    w = build_test_mainwindow(
+    with module_widget_scope(
         qapp,
-        config=_parity_config(),
-        settings=make_settings(tmp_path_factory.mktemp("ct400-parity") / "prefs.ini"),
-        stub_histogram=True,
-        stub_log_console=True,
-        stub_monitor_thread=False,
-        register_qtbot=False,
-    )
-    try:
+        lambda: build_test_mainwindow(
+            qapp,
+            config=_parity_config(),
+            settings=make_settings(tmp_path_factory.mktemp("ct400-parity") / "prefs.ini"),
+            stub_monitor_thread=False,
+            register_qtbot=False,
+        ),
+    ) as w:
         yield w
-    finally:
-        cleanup_module_widget(w, qapp, prev)
 
 
 @pytest.fixture
@@ -132,7 +127,7 @@ def _install_fake_pool(monkeypatch) -> list[Thread]:
 def _close_window(qtbot, window: MainWindow) -> None:
     window._ct400_error_reset_timer.stop()
     window.close()
-    qtbot.waitUntil(lambda: window._shutdown_complete, timeout=5000)
+    qtbot.waitUntil(window.is_shutdown_complete, timeout=5000)
 
 
 def _close_histogram_panel(qtbot, panel: HistogramControlPanel) -> None:
@@ -152,12 +147,11 @@ def _wire_connected_physical(window: MainWindow, device) -> None:
 
 def _assert_quarantined_and_recover(qtbot, monkeypatch, window: MainWindow, device, expected_owner: str) -> None:
     snap = _ct400_lease_snapshot(window)
+    conn = window.ct400_connection_snapshot()
     assert snap.state is LeaseState.UNCERTAIN and snap.owner == expected_owner
-    assert window._ct400_scan_state_uncertain is True and window._ct400_visual_state is CT400Status.SCAN_STATE_UNCERTAIN
-    assert window._ct400_operation_state is CT400OperationState.IDLE and window._ct400_connected_laser_input is None
-    assert (
-        window._ct400_cleanup_laser_input is LaserInput.LI_1 and not window._ct400_lease_available_for_new_operation()
-    )
+    assert conn.scan_state_uncertain is True and window._ct400_visual_state is CT400Status.SCAN_STATE_UNCERTAIN
+    assert conn.operation_state_name == "IDLE" and conn.connected_laser_input is None
+    assert conn.cleanup_laser_input is LaserInput.LI_1 and not window.is_ct400_available_for_new_operation()
     assert not window.control_panel.scan_btn.isEnabled() and not window.histogram_control.monitor_btn.isEnabled()
     assert (
         not window.alignment_tab.align_button.isEnabled()
@@ -174,7 +168,7 @@ def _assert_quarantined_and_recover(qtbot, monkeypatch, window: MainWindow, devi
         len(device.cmd_laser_calls) == calls_before
         and not window.control_panel.scanning
         and not window.histogram_control.monitoring
-        and window.alignment_tab._active_mode is None
+        and window.alignment_tab.active_mode is None
     )
 
     device.fail_disable = False
@@ -183,8 +177,8 @@ def _assert_quarantined_and_recover(qtbot, monkeypatch, window: MainWindow, devi
         window.ct400_connect_action.trigger()
         qtbot.waitUntil(
             lambda: (
-                window._ct400_recovery_disconnect_completed
-                and window._ct400_operation_state is CT400OperationState.IDLE
+                window.ct400_connection_snapshot().recovery_disconnect_completed
+                and window.ct400_connection_snapshot().operation_state_name == "IDLE"
             ),
             timeout=3000,
         )
@@ -195,13 +189,12 @@ def _assert_quarantined_and_recover(qtbot, monkeypatch, window: MainWindow, devi
             and window._ct400_visual_state is CT400Status.RECOVERY_CONFIRMATION_REQUIRED
         )
 
-        monkeypatch.setattr(
-            main_window_module.QMessageBox, "question", lambda *_a, **_k: QMessageBox.StandardButton.Yes
-        )
+        stub_message_boxes(monkeypatch, question_result=QMessageBox.StandardButton.Yes)
         window.ct400_connect_action.trigger()
+        conn = window.ct400_connection_snapshot()
         assert (
-            not window._ct400_scan_state_uncertain
-            and not window._ct400_recovery_disconnect_completed
+            not conn.scan_state_uncertain
+            and not conn.recovery_disconnect_completed
             and window._ct400_operation_lease is None
         )
         clean_snap = _ct400_lease_snapshot(window)
@@ -210,7 +203,7 @@ def _assert_quarantined_and_recover(qtbot, monkeypatch, window: MainWindow, devi
             and clean_snap.state is None
             and window._ct400_visual_state is CT400Status.DISCONNECTED
         )
-        assert window._ct400_lease_available_for_new_operation()
+        assert window.is_ct400_available_for_new_operation()
 
         window._handle_ct400_connection_success("Reconnected", LaserInput.LI_1)
         assert (
@@ -229,7 +222,7 @@ def _assert_quarantined_and_recover(qtbot, monkeypatch, window: MainWindow, devi
 
 
 def test_power_monitor_failed_disable_quarantines_ct400_and_recovers(qtbot, monkeypatch, parity_window):
-    monkeypatch.setattr(control_panel_module.QMessageBox, "warning", lambda *_a, **_kw: QMessageBox.StandardButton.Ok)
+    stub_message_boxes(monkeypatch)
     device = _PhysicalCT400Sub(fail_disable=True)
     _wire_connected_physical(parity_window, device)
     panel = parity_window.histogram_control
@@ -238,19 +231,21 @@ def test_power_monitor_failed_disable_quarantines_ct400_and_recovers(qtbot, monk
     panel._start_monitoring()
     assert (
         panel.monitoring
-        and parity_window._ct400_operation_state is CT400OperationState.MONITORING
+        and parity_window.ct400_connection_snapshot().operation_state_name == "MONITORING"
         and _ct400_lease_snapshot(parity_window).state is LeaseState.RESERVED
     )
-    panel._stop_monitoring()
-    qtbot.waitUntil(lambda: parity_window._ct400_operation_state is CT400OperationState.IDLE, timeout=5000)
+    panel.stop_monitoring()
+    qtbot.waitUntil(
+        lambda: parity_window.ct400_connection_snapshot().operation_state_name == "IDLE",
+        timeout=5000,
+    )
     assert any(c[1] is Enable.DISABLE for c in device.cmd_laser_calls)
     _assert_quarantined_and_recover(qtbot, monkeypatch, parity_window, device, expected_owner="ct400-monitoring")
 
 
 def test_alignment_failed_disable_quarantines_ct400_and_recovers(qtbot, monkeypatch, parity_window):
     monkeypatch.setattr(alignment_worker_module.QThread, "msleep", lambda _ms: None)
-    for attr in ("information", "warning", "critical"):
-        monkeypatch.setattr(QMessageBox, attr, lambda *_a, **_kw: QMessageBox.StandardButton.Ok)
+    stub_message_boxes(monkeypatch)
     device = _PhysicalCT400Sub(fail_disable=True)
     _wire_connected_physical(parity_window, device)
     align = parity_window.alignment_tab
@@ -269,11 +264,12 @@ def test_alignment_failed_disable_quarantines_ct400_and_recovers(qtbot, monkeypa
         align.align_button.setChecked(True)
         align.toggle_alignment(True)
         assert (
-            parity_window._ct400_operation_state is CT400OperationState.ALIGNMENT
+            parity_window.ct400_connection_snapshot().operation_state_name == "ALIGNMENT"
             and _ct400_lease_snapshot(parity_window).state is LeaseState.RESERVED
         )
         qtbot.waitUntil(
-            lambda: finished.is_set() and parity_window._ct400_operation_state is CT400OperationState.IDLE, timeout=5000
+            lambda: finished.is_set() and parity_window.ct400_connection_snapshot().operation_state_name == "IDLE",
+            timeout=5000,
         )
         assert (
             any(c[1] is Enable.DISABLE for c in device.cmd_laser_calls)
@@ -288,7 +284,7 @@ def test_alignment_failed_disable_quarantines_ct400_and_recovers(qtbot, monkeypa
         )
         align.operation_finished.emit()
         assert (
-            not parity_window._ct400_scan_state_uncertain
+            not parity_window.ct400_connection_snapshot().scan_state_uncertain
             and _ct400_lease_snapshot(parity_window).state is None
             and align.align_button.isEnabled()
         )
@@ -298,8 +294,7 @@ def test_alignment_failed_disable_quarantines_ct400_and_recovers(qtbot, monkeypa
 
 def test_alignment_worker_and_standalone_panel_quarantine_and_skip_dummy(qtbot, monkeypatch):
     monkeypatch.setattr(alignment_worker_module.QThread, "msleep", lambda _ms: None)
-    for attr in ("information", "warning", "critical"):
-        monkeypatch.setattr(QMessageBox, attr, lambda *_a, **_kw: QMessageBox.StandardButton.Ok)
+    stub_message_boxes(monkeypatch)
 
     dev = NonSubclassProtocolCT400(fail_disable=True)
     left, right = FakeAlignmentPiezo("LEFT"), FakeAlignmentPiezo("RIGHT")
@@ -370,8 +365,7 @@ def test_alignment_worker_and_standalone_panel_quarantine_and_skip_dummy(qtbot, 
 
 def test_scan_worker_safety_issue_uses_non_simulated_capability_not_ct400_subclass(qtbot, monkeypatch, parity_window):
     monkeypatch.setattr(ScanWorker, "_LASER_COMMAND_DELAY_MS", 0)
-    monkeypatch.setattr(control_panel_module.QMessageBox, "critical", lambda *_a, **_kw: QMessageBox.StandardButton.Ok)
-    monkeypatch.setattr(main_window_module.QMessageBox, "warning", lambda *_a, **_kw: QMessageBox.StandardButton.Ok)
+    stub_message_boxes(monkeypatch)
 
     non_ct400 = NonSubclassProtocolCT400(fail_disable_on_call=2)
     assert (
@@ -411,7 +405,7 @@ def test_scan_worker_safety_issue_uses_non_simulated_capability_not_ct400_subcla
     try:
         cp._start_scan()
         qtbot.waitUntil(
-            lambda: parity_window._ct400_operation_state is CT400OperationState.IDLE and cp.scan_thread is None,
+            lambda: parity_window.ct400_connection_snapshot().operation_state_name == "IDLE" and cp.scan_thread is None,
             timeout=5000,
         )
         win_dev.fail_disable_on_call = None
@@ -427,19 +421,18 @@ def test_scan_worker_safety_issue_uses_non_simulated_capability_not_ct400_subcla
 
 @pytest.fixture(scope="module")
 def _module_hist_panel(qapp):
-    prev = native_window_roots(qapp)
     cfg = AppConfig.from_ini_dict(
         {
             "Instruments": {"ct400_backend": "simulation"},
             "ScanDefaults": {"safe_parking_wavelength": "1535.0", "laser_power": "2.0", "power_unit": "mW"},
         }
     )
-    panel = HistogramControlPanel(DummyCT400(scan_duration=0), cfg)
-    try:
+    with module_widget_scope(
+        qapp,
+        lambda: HistogramControlPanel(DummyCT400(scan_duration=0), cfg),
+        before_close=lambda p: p.cleanup_worker_thread(),
+    ) as panel:
         yield panel
-    finally:
-        panel.cleanup_worker_thread()
-        cleanup_module_widget(panel, qapp, prev)
 
 
 @pytest.mark.parametrize(
@@ -494,7 +487,7 @@ def test_monitor_forced_stop_executes_cmd_laser_disable_before_clearing_state(qt
 
 
 def test_monitor_forced_stop_failed_disable_detector_guards_and_stop_pending(qtbot, monkeypatch):
-    monkeypatch.setattr(control_panel_module.QMessageBox, "warning", lambda *_a, **_kw: QMessageBox.StandardButton.Ok)
+    stub_message_boxes(monkeypatch)
 
     # 1. Forced-stop failed disable still emits safety_uncertain & quarantines.
     dev_fail = NonSubclassProtocolCT400(fail_disable=True)
@@ -570,7 +563,7 @@ def test_monitor_forced_stop_failed_disable_detector_guards_and_stop_pending(qtb
         panel._start_monitoring()
         panel._request_power_fetch_from_worker()
         qtbot.waitUntil(fetch_entered.is_set, timeout=5000)
-        panel._stop_monitoring()
+        panel.stop_monitoring()
         assert not panel.monitoring and panel._monitor_stop_pending and panel.is_busy()
         panel.on_instrument_connected(True)
         assert not panel.monitor_btn.isEnabled() and all(not cb.isEnabled() for cb in panel.detector_cbs)
@@ -706,8 +699,8 @@ def test_power_fetch_worker_missing_ct400_blocked_stop_and_read_error(qtbot, mon
         qtbot.waitUntil(entered.is_set)
         QMetaObject.invokeMethod(p.power_fetch_worker, "fetch_power", Qt.ConnectionType.QueuedConnection)
         try:
-            p._stop_monitoring()
-            p._stop_monitoring()
+            p.stop_monitoring()
+            p.stop_monitoring()
             assert not p.power_fetch_worker.is_worker_running() and evs == ["read"] and finished == []
             p._start_monitoring()
             assert not p.monitoring
@@ -717,18 +710,17 @@ def test_power_fetch_worker_missing_ct400_blocked_stop_and_read_error(qtbot, mon
         assert evs == ["read", "returned", "disable"] and delivered == [] and finished == [True]
 
         # Read error (CT400Error & RuntimeError) releases monitor ownership once.
-        messages = []
-        monkeypatch.setattr(control_panel_module.QMessageBox, "critical", lambda *_a: messages.append(_a))
+        boxes = stub_message_boxes(monkeypatch)
         for error in (CT400Error("disconnected"), RuntimeError("read failed")):
             finished.clear()
-            messages.clear()
+            boxes.criticals.clear()
             monkeypatch.setattr(p.ct400, "get_all_powers", lambda e=error: (_ for _ in ()).throw(e))
             p._start_monitoring()
             p.timer.stop()
             p._request_power_fetch_from_worker()
             qtbot.waitUntil(lambda: finished == [True])
-            assert len(messages) == 1 and not p.monitoring
-            p._stop_monitoring()
+            assert len(boxes.criticals) == 1 and not p.monitoring
+            p.stop_monitoring()
             assert finished == [True]
     finally:
         p.power_data_ready.disconnect()
@@ -785,9 +777,9 @@ def test_mainwindow_close_retains_device_until_blocked_read_retires(qtbot, monke
     p._request_power_fetch_from_worker()
     qtbot.waitUntil(entered.is_set)
     try:
-        assert not w.close() and not w.close() and w.isVisible() and not w._shutdown_complete
+        assert not w.close() and not w.close() and w.isVisible() and not w.is_shutdown_complete()
         assert evs == [] and p.power_fetch_thread.isRunning()
     finally:
         release.set()
-        qtbot.waitUntil(lambda: w._shutdown_complete)
+        qtbot.waitUntil(w.is_shutdown_complete)
     assert evs == ["r", "d", "c"] and not w.isVisible()

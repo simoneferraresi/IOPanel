@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import shiboken6
-from PySide6.QtCore import QCoreApplication, QEvent, QObject, QThread, QTimer, Signal, Slot
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QThread, QTimer
 from PySide6.QtTest import QSignalSpy
 
 from config_model import CameraConfig
@@ -30,24 +30,16 @@ from tests.qt_helpers import (
     FakeEngine,
     FakeFuture,
     FastSimulatedCamera,
+    FinishedSignalWorker,
     build_test_mainwindow,
-    cleanup_module_widget,
-    native_window_roots,
+    module_widget_scope,
     reset_plot_widget,
+    stub_message_boxes,
 )
 from tools.qt_stall_stress_supervisor import _terminate_process_tree
 from ui import plot_widgets
 from ui.control_panel import ScanSettings
 from ui.plot_widgets import PlotWidget
-
-
-class FinishedWorker(QObject):
-    finished_saving = Signal(str, bool, str)
-    engine_unhealthy = Signal(str)
-
-    @Slot()
-    def run(self) -> None:
-        self.finished_saving.emit("fig", True, "scan.fig")
 
 
 def _patch_plotwidget_matlab(monkeypatch, start_matlab, *, double=None):
@@ -277,7 +269,9 @@ def test_shutdown_waits_for_completed_future_native_release_and_runs_quit_off_gu
 @pytest.mark.parametrize(("cancelled", "error"), [(True, False), (False, False), (False, True)])
 def test_pending_startup_has_owned_late_result_and_explicit_completion(qtbot, caplog, cancelled, error):
     caplog.set_level(logging.INFO, logger="LabApp.matlab_engine")
+    gui_ident = get_ident()
     entered, release = make_gate()
+    cancel_threads: list[int] = []
     quits, result_calls = [], 0
 
     class Future:
@@ -285,6 +279,7 @@ def test_pending_startup_has_owned_late_result_and_explicit_completion(qtbot, ca
             return False
 
         def cancel(self):
+            cancel_threads.append(get_ident())
             entered.set()
             assert release.wait(5)
             return cancelled
@@ -302,8 +297,9 @@ def test_pending_startup_has_owned_late_result_and_explicit_completion(qtbot, ca
     try:
         started = time.perf_counter()
         mgr.shutdown()
-        assert time.perf_counter() - started < 0.2
+        assert not release.is_set() and time.perf_counter() - started < 2.0
         qtbot.waitUntil(entered.is_set)
+        assert cancel_threads == [mgr._startup_disposal_thread.ident] and cancel_threads != [gui_ident]
         assert not mgr.shutdown_finished and not mgr.polling and mgr.state is MatlabEngineState.SHUTTING_DOWN
         assert not mgr._startup_disposal_thread.daemon and completed.count() == 0
         mgr.shutdown()
@@ -326,7 +322,7 @@ def test_starting_shutdown_blocking_result_and_quit_failure_retention(qtbot, cap
     mgr.prewarm()
     started = time.perf_counter()
     mgr.shutdown()
-    assert time.perf_counter() - started < 0.2 and future.result_started.wait(1)
+    assert not future.release_result.is_set() and time.perf_counter() - started < 2.0 and future.result_started.wait(5)
     dt = mgr._startup_disposal_thread
     mgr.shutdown()
     assert (
@@ -337,7 +333,7 @@ def test_starting_shutdown_blocking_result_and_quit_failure_retention(qtbot, cap
     )
 
     future.release_result.set()
-    dt.join(timeout=1)
+    dt.join(timeout=5)
     assert not dt.is_alive()
     _wait_done(qtbot, mgr, timeout=5000)
     assert engine.quit_calls == 1 and mgr.state is MatlabEngineState.SHUT_DOWN
@@ -367,14 +363,14 @@ def test_starting_disposal_never_emits_qt_callbacks_after_owner_destroyed(qtbot,
     state_changes = QSignalSpy(mgr.state_changed)
 
     widget.cleanup()
-    assert future.result_started.wait(1)
+    assert future.result_started.wait(5)
     changes_after = state_changes.count()
     widget.deleteLater()
     _clear_deferred()
     assert not shiboken6.isValid(widget) and not shiboken6.isValid(mgr)
 
     future.release_result.set()
-    mgr._startup_disposal_thread.join(timeout=1)
+    mgr._startup_disposal_thread.join(timeout=5)
     assert not mgr._startup_disposal_thread.is_alive()
     assert engine.quit_calls == 1 and state_changes.count() == changes_after
 
@@ -404,17 +400,17 @@ def _reset_matlab_plot_widget(widget: PlotWidget) -> PlotWidget:
     return widget
 
 
-@pytest.fixture(scope="module")
-def shared_matlab_plot_widget(qapp):
-    prev_roots = native_window_roots(qapp)
+def _make_matlab_plot_widget() -> PlotWidget:
     mgr = _mgr(plot_widgets._start_matlab_for_plot)
     widget = PlotWidget(ScanSettings(), matlab_engine_manager=mgr)
     mgr.setParent(widget)
-    try:
+    return widget
+
+
+@pytest.fixture(scope="module")
+def shared_matlab_plot_widget(qapp):
+    with module_widget_scope(qapp, _make_matlab_plot_widget, before_close=_reset_matlab_plot_widget) as widget:
         yield widget
-    finally:
-        _reset_matlab_plot_widget(widget)
-        cleanup_module_widget(widget, qapp, prev_roots)
 
 
 def _wait_fig_thread_cleared(qtbot, widget: PlotWidget, fig_thread: QThread) -> None:
@@ -429,7 +425,10 @@ def test_plotwidget_fig_thread_retirement_deleted_ref_tolerance_and_active_close
 ):
     _patch_plotwidget_matlab(monkeypatch, lambda **_kw: None)
     widget = _reset_matlab_plot_widget(shared_matlab_plot_widget)
-    thread, worker = QThread(widget), FinishedWorker()
+    thread, worker = (
+        QThread(widget),
+        FinishedSignalWorker(emit_finished=False, finished_saving_args=("fig", True, "scan.fig")),
+    )
     widget.matlab_save_thread, widget.matlab_save_worker = thread, worker
     worker.moveToThread(thread)
     retire_worker_on_thread_finish(thread, worker)
@@ -446,7 +445,7 @@ def test_plotwidget_fig_thread_retirement_deleted_ref_tolerance_and_active_close
         "invokeMethod",
         lambda target, *_a: QTimer.singleShot(0, lambda: target.finished_saving.emit("fig", True, "scan.fig")) or True,
     )
-    monkeypatch.setattr(plot_widgets.QMessageBox, "information", lambda *_a: None)
+    stub_message_boxes(monkeypatch)
     widget.matlab_engine_manager._engine = FakeEngine()
     widget.matlab_engine_manager._set_state(MatlabEngineState.READY)
     fig_threads = []
@@ -557,13 +556,13 @@ def test_failed_prewarm_retries_for_explicit_fig_and_handles_outcome(
     starts, start_engine = _start_sequence([_failed_future("first startup failed"), second])
     _patch_plotwidget_matlab(monkeypatch, start_engine)
     widget = _reset_matlab_plot_widget(shared_matlab_plot_widget)
-    started_saves, warnings = [], []
+    started_saves = []
     monkeypatch.setattr(widget, "_start_pending_matlab_fig", lambda: started_saves.append(widget._pending_matlab_fig))
-    monkeypatch.setattr(plot_widgets.QMessageBox, "warning", lambda *a: warnings.append(a[-1]))
+    boxes = stub_message_boxes(monkeypatch)
 
     widget.matlab_engine_manager.prewarm()
     _wait_state(qtbot, widget.matlab_engine_manager, MatlabEngineState.FAILED)
-    assert warnings == []
+    assert boxes.warnings == []
     request = ("payload", "scan.fig", "title", "x", "y")
     widget._queue_matlab_fig(request)
     if retry_succeeds:
@@ -571,12 +570,12 @@ def test_failed_prewarm_retries_for_explicit_fig_and_handles_outcome(
         assert widget.matlab_engine_manager.state is MatlabEngineState.STARTING and widget.pending_saves == 1
         second.value, second.complete = FakeEngine(), True
         _wait_state(qtbot, widget.matlab_engine_manager, MatlabEngineState.READY)
-        assert started_saves == [request] and warnings == []
+        assert started_saves == [request] and boxes.warnings == []
     else:
         qtbot.waitUntil(lambda: widget.pending_saves == 0, timeout=1000)
         assert starts == [{"background": True}, {"background": True}]
         assert widget.matlab_engine_manager.state is MatlabEngineState.FAILED
-        assert widget._pending_matlab_fig is None and warnings and "retry failed" in warnings[0]
+        assert widget._pending_matlab_fig is None and boxes.warnings and "retry failed" in boxes.warnings[0][2]
     widget.cleanup()
     _wait_done(qtbot, widget)
 
@@ -586,9 +585,6 @@ def _matlab_mw(qtbot, monkeypatch, *, stub_monitor_thread: bool):
         qtbot,
         monkeypatch,
         config=make_in_memory_config(ct400_backend="simulation"),
-        disable_lazy_init=True,
-        stub_histogram=True,
-        stub_log_console=True,
         stub_monitor_thread=stub_monitor_thread,
         stub_vimba=False,
     )
@@ -596,9 +592,8 @@ def _matlab_mw(qtbot, monkeypatch, *, stub_monitor_thread: bool):
 
 def test_mainwindow_close_during_fig_export_waits_for_worker_and_overlapped_hardware(qtbot, monkeypatch):
     entered, release = make_gate()
-    events, dialogs = [], []
-    for method in ("warning", "information", "critical"):
-        monkeypatch.setattr(plot_widgets.QMessageBox, method, lambda *a: dialogs.append(a))
+    events = []
+    boxes = stub_message_boxes(monkeypatch)
 
     class Engine:
         def __getattr__(self, _name):
@@ -669,9 +664,9 @@ def test_mainwindow_close_during_fig_export_waits_for_worker_and_overlapped_hard
         monitor_release.set()
         release.set()
         _wait_done(qtbot, widget, timeout=5000)
-    assert forbidden_calls == [] and dialogs == []
+    assert forbidden_calls == [] and boxes.calls == []
     assert events == ["save-started", "save-returned", "figure-closed", "engine-quit"]
-    qtbot.waitUntil(lambda: owner._shutdown_complete)
+    qtbot.waitUntil(lambda: owner.is_shutdown_complete())
     assert camera is not None and not camera.is_streaming and owner.close()
 
 
@@ -681,7 +676,7 @@ def test_mainwindow_defers_during_startup_without_building_lazy_ui(qtbot, monkey
     mgr = window.matlab_engine_manager
 
     def _assert_no_ui():
-        assert window._plot_widget is None and window._control_panel is None
+        assert window.initialized_panel("plot") is None and window.initialized_panel("scan") is None
         assert window.findChildren(MatlabEngineManager) == [mgr]
 
     _assert_no_ui()
@@ -703,7 +698,7 @@ def test_mainwindow_defers_during_startup_without_building_lazy_ui(qtbot, monkey
     try:
         assert not window.close()
         qtbot.waitUntil(entered.is_set)
-        assert window.isVisible() and not window._shutdown_complete and not mgr.shutdown_finished
+        assert window.isVisible() and not window.is_shutdown_complete() and not mgr.shutdown_finished
         mgr.ready.emit()
         mgr.startup_failed.emit("late startup signal")
         mgr.request_engine()
@@ -711,7 +706,7 @@ def test_mainwindow_defers_during_startup_without_building_lazy_ui(qtbot, monkey
         _assert_no_ui()
     finally:
         release.set()
-        qtbot.waitUntil(lambda: window._shutdown_complete)
+        qtbot.waitUntil(lambda: window.is_shutdown_complete())
     assert calls == ["start", "quit"] and len(engines) == 1 and engines[0].quit_calls == 1
     _assert_no_ui()
 

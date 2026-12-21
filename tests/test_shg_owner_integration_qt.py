@@ -30,7 +30,7 @@ def _owner(registry: DeviceLeaseRegistry, resource: DeviceResource) -> str | Non
 
 def _pm_panel(qtbot, simulator_factory, registry: DeviceLeaseRegistry) -> PM5020Panel:
     panel = PM5020Panel(worker=PM5020MonitorWorker(simulator_factory=simulator_factory), lease_registry=registry)
-    panel._configuration_timer.setInterval(0)
+    panel.configuration_timer.setInterval(0)
     qtbot.addWidget(panel)
     return panel
 
@@ -49,25 +49,27 @@ def test_pm_owner_keeps_lease_during_monitor_pause_and_disconnect(qtbot):
     p = _pm_panel(qtbot, lambda: (thread_ids.append(threading.get_ident()), DummyPM5020())[1], registry)
     try:
         p.request_connect()
-        _until(qtbot, lambda: p._backend_state is PM5020State.IDLE and p._configuration_applied)
+        _until(qtbot, lambda: p.session.backend_state is PM5020State.IDLE and p.session.configuration_applied)
         assert thread_ids and thread_ids[0] != threading.get_ident()
         assert _owner(registry, DeviceResource.PM5020) == "pm5020-owner-worker"
         with pytest.raises(DeviceBusyError):
             registry.acquire("shg", (DeviceResource.CT400, DeviceResource.PM5020))
-        p._start()
-        _until(qtbot, lambda: p._monitor_session, 2000)
+        p.start_button.click()
+        _until(qtbot, lambda: p.session.monitor_session, 2000)
         assert _owner(registry, DeviceResource.PM5020) == "pm5020-owner-worker"
         p.pause_resume_button.click()
-        _until(qtbot, lambda: p._paused, 2000)
+        _until(qtbot, lambda: p.session.paused, 2000)
         assert _owner(registry, DeviceResource.PM5020) == "pm5020-owner-worker"
         with pytest.raises(DeviceBusyError):
             registry.acquire("shg", (DeviceResource.CT400, DeviceResource.PM5020))
         p.stop_requested.emit()
-        _until(qtbot, lambda: not p._monitor_session, 3000)
+        _until(qtbot, lambda: not p.session.monitor_session, 3000)
         p.request_disconnect()
         _until(
             qtbot,
-            lambda: p._backend_state is PM5020State.DISCONNECTED and _owner(registry, DeviceResource.PM5020) is None,
+            lambda: (
+                p.session.backend_state is PM5020State.DISCONNECTED and _owner(registry, DeviceResource.PM5020) is None
+            ),
         )
         lease = registry.acquire("shg", (DeviceResource.CT400, DeviceResource.PM5020))
         registry.release(lease, operations_complete=True)
@@ -82,12 +84,12 @@ def test_existing_pm_lease_denies_connect_without_constructing_backend(qtbot):
     p = _pm_panel(qtbot, lambda: (created.append(True), DummyPM5020())[1], registry)
     try:
         p.request_connect()
-        _until(qtbot, lambda: not p._connection_request_pending, 3000)
-        assert not created and p._backend_state is PM5020State.DISCONNECTED
+        _until(qtbot, lambda: not p.session.connection_request_pending, 3000)
+        assert not created and p.session.backend_state is PM5020State.DISCONNECTED
         assert _owner(registry, DeviceResource.PM5020) == "active-sync"
         registry.release(competing, operations_complete=True)
         p.request_connect()
-        _until(qtbot, lambda: p._backend_state is PM5020State.IDLE, 3000)
+        _until(qtbot, lambda: p.session.backend_state is PM5020State.IDLE, 3000)
         assert created
     finally:
         _shutdown(qtbot, p)
@@ -101,15 +103,12 @@ def test_close_during_pending_pm_handoff_keeps_scan_and_alignment_unopened(qtbot
         monkeypatch,
         config=cfg,
         settings_path=tmp_path / "shg-close-no-lazy-views.ini",
-        stub_histogram=True,
-        stub_log_console=True,
-        stub_monitor_thread=True,
         show=True,
     )
     w._on_ct400_initialized(DummyCT400(scan_duration=0))
-    shg, pm = w.shg_tab, w._pm5020_panel
+    shg, pm = w.shg_tab, w.initialized_pm5020_panel()
     assert pm is not None and pm.backend_mode == "simulation"
-    pm._configuration_timer.setInterval(0)
+    pm.configuration_timer.setInterval(0)
     worker, native_thread = pm.worker, pm.task.worker_thread
     finished, quiesced = QSignalSpy(shg.finished), QSignalSpy(worker.synchronized_quiesced)
     cleaned = QSignalSpy(worker.synchronized_cleaned)
@@ -117,15 +116,19 @@ def test_close_during_pending_pm_handoff_keeps_scan_and_alignment_unopened(qtbot
     worker.synchronized_cleaned.disconnect(shg._on_pm_cleaned)
 
     def assert_views_unopened():
-        assert w._control_panel is None and w._plot_widget is None and w._alignment_tab is None
+        assert (
+            w.initialized_panel("control_panel") is None
+            and w.initialized_panel("plot_widget") is None
+            and w.initialized_panel("alignment") is None
+        )
 
     try:
         assert_views_unopened()
         shg.start_capture(destination_root=tmp_path / "cancelled-shg-close")
-        assert shg.active and shg._request is None and shg._ct_worker is None and not shg._pm_quiesced
+        assert shg.active and not shg.has_lease_request and shg._ct_worker is None and not shg._pm_quiesced
         assert_views_unopened()
         assert not w.close()
-        assert w._shutdown_requested and shg._cancelled and not w._shutdown_complete
+        assert w.is_shutdown_requested() and shg._cancelled and not w.is_shutdown_complete()
         for idx in (1, 2):
             w._on_lazy_tab_selected(idx)
             w.tab_widget.setCurrentIndex(idx)
@@ -134,20 +137,20 @@ def test_close_during_pending_pm_handoff_keeps_scan_and_alignment_unopened(qtbot
         tok, gen, ok, reason = quiesced.at(0)
         assert ok, reason
         shg._on_pm_quiesced(tok, gen, ok, reason)
-        assert shg._pm_quiesced and shg._pm_cleanup_requested and shg._request is None and shg._ct_worker is None
+        assert shg._pm_quiesced and shg._pm_cleanup_requested and not shg.has_lease_request and shg._ct_worker is None
         assert_views_unopened()
         _until(qtbot, lambda: cleaned.count() == 1, 5000)
         ctok, cgen, cok, creason = cleaned.at(0)
         assert cok, creason
         shg._on_pm_cleaned(ctok, cgen, cok, creason)
-        assert not shg.active and shg._token is None and shg._request is None and finished.count() == 1
+        assert not shg.active and shg._token is None and not shg.has_lease_request and finished.count() == 1
         assert w.synchronized_owner_leases._request is None
         assert all(item.owner is None for item in w.device_lease_registry.snapshot())
         assert worker._sync_token is None and worker._sync_lease is None
         assert worker._connection_lease is None and worker._backend is None
         assert not any((tmp_path / "cancelled-shg-close").rglob("*"))
         assert_views_unopened()
-        _until(qtbot, lambda: w._shutdown_complete, 5000)
+        _until(qtbot, w.is_shutdown_complete, 5000)
         _until(qtbot, lambda: not shiboken6.isValid(native_thread) or not native_thread.isRunning(), 5000)
         assert pm.shutdown_finished and w.close()
     finally:
@@ -163,7 +166,7 @@ def test_close_during_pending_pm_handoff_keeps_scan_and_alignment_unopened(qtbot
                 if shg.active:
                     _until(qtbot, lambda: cleaned.count() == 1, 5000)
                     shg._finalize() if shg._pm_ack else shg._on_pm_cleaned(*cleaned.at(0))
-                _until(qtbot, lambda: not shg.active and w._shutdown_complete, 5000)
+                _until(qtbot, lambda: not shg.active and w.is_shutdown_complete(), 5000)
                 _until(qtbot, lambda: not shiboken6.isValid(native_thread) or not native_thread.isRunning(), 5000)
 
 
@@ -176,42 +179,39 @@ def test_shg_start_capture_lazy_edfa_and_connected_block(qtbot, monkeypatch, tmp
         monkeypatch,
         config=cfg,
         settings_path=tmp_path / "shg-lazy-edfa.ini",
-        stub_histogram=True,
-        stub_log_console=True,
-        stub_monitor_thread=True,
     )
     window._on_ct400_initialized(DummyCT400(scan_duration=0))
     shg = window.shg_tab
     try:
-        assert window._edfa_panel is None
+        assert window.initialized_panel("edfa") is None
 
         # 1. Calling start_capture without an archive directory passes the EDFA check without opening EDFA tab.
         shg.start_capture()
         assert not shg.active
         assert "archive directory" in shg.status_label.text().lower()
-        assert window._edfa_panel is None
+        assert window.initialized_panel("edfa") is None
 
-        # 2. Running a full simulated synchronized capture also keeps _edfa_panel strictly lazy (None).
+        # 2. Running a full simulated synchronized capture also keeps EDFA panel strictly lazy (None).
         finished = QSignalSpy(shg.finished)
         shg.start_capture(destination_root=tmp_path / "shg_archive")
         assert shg.active
-        assert window._edfa_panel is None
+        assert window.initialized_panel("edfa") is None
         _until(qtbot, lambda: finished.count() == 1, 7000)
         assert finished.at(0)[0] is True
         assert not shg.active
-        assert window._edfa_panel is None
+        assert window.initialized_panel("edfa") is None
 
         # 3. Connecting the lazy EDFA panel blocks SHG capture until EDFA disconnects.
         edfa = window.edfa_panel
         edfa.request_connect()
-        _until(qtbot, lambda: edfa._backend_state is EDFAState.IDLE, 3000)
+        _until(qtbot, lambda: edfa.backend_state is EDFAState.IDLE, 3000)
 
         shg.start_capture(destination_root=tmp_path / "blocked_by_edfa")
         assert not shg.active
         assert "disconnect edfa" in shg.status_label.text().lower()
 
         edfa.request_disconnect()
-        _until(qtbot, lambda: edfa._backend_state is EDFAState.DISCONNECTED, 3000)
+        _until(qtbot, lambda: edfa.backend_state is EDFAState.DISCONNECTED, 3000)
 
         finished_after = QSignalSpy(shg.finished)
         shg.start_capture(destination_root=tmp_path / "allowed_after_edfa_disconnect")
@@ -219,4 +219,4 @@ def test_shg_start_capture_lazy_edfa_and_connected_block(qtbot, monkeypatch, tmp
         assert finished_after.at(0)[0] is True
     finally:
         window.close()
-        _until(qtbot, lambda: window._shutdown_complete, 5000)
+        _until(qtbot, window.is_shutdown_complete, 5000)

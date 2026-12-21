@@ -21,7 +21,7 @@ from hardware.edfa_types import (
 )
 from logic.edfa_monitor import EDFAMonitorWorker
 from logic.task_runner import TaskRunner
-from tests.qt_helpers import build_test_mainwindow, close_and_delete_widget, make_in_memory_config
+from tests.qt_helpers import build_test_mainwindow, make_in_memory_config, module_widget_scope, stub_message_boxes
 from ui.edfa_panel import EDFAReadOnlyPanel, format_edfa_power
 
 AGC_AVAILABLE = (1 << 0) | (1 << 20) | (1 << 21)
@@ -45,37 +45,35 @@ def _until(qtbot, pred, ms: int = 3000) -> None:
 
 def _connect_idle(qtbot, p: EDFAReadOnlyPanel) -> None:
     p.request_connect()
-    _until(qtbot, lambda: p._backend_state is EDFAState.IDLE)
+    _until(qtbot, lambda: p.backend_state is EDFAState.IDLE)
 
 
 def _disconnect_and_shutdown(qtbot, p: EDFAReadOnlyPanel) -> None:
     p.request_disconnect()
-    _until(qtbot, lambda: p._backend_state is EDFAState.DISCONNECTED)
+    _until(qtbot, lambda: p.backend_state is EDFAState.DISCONNECTED)
     p.request_shutdown()
     _until(qtbot, lambda: p.shutdown_finished)
 
 
 def _edfa_window(qtbot, monkeypatch, settings_path, overrides, *, show: bool = False):
+    kw = {"show": True} if show else {}
     return build_test_mainwindow(
         qtbot,
         monkeypatch,
         config=make_in_memory_config(instruments_overrides=overrides),
         settings_path=settings_path,
-        stub_histogram=True,
-        stub_log_console=True,
-        stub_monitor_thread=True,
-        show=show,
+        **kw,
     )
 
 
 @pytest.fixture(scope="module")
 def module_phys_edfa_panel(qapp):
-    panel = EDFAReadOnlyPanel(backend_mode="physical", resource_name=RESOURCE)
-    try:
+    with module_widget_scope(
+        qapp,
+        lambda: EDFAReadOnlyPanel(backend_mode="physical", resource_name=RESOURCE),
+        before_close=lambda p: p.request_shutdown(),
+    ) as panel:
         yield panel
-    finally:
-        panel.request_shutdown()
-        close_and_delete_widget(panel, qapp)
 
 
 @pytest.fixture
@@ -89,12 +87,12 @@ def phys_edfa_panel(module_phys_edfa_panel: EDFAReadOnlyPanel):
 
 @pytest.fixture(scope="module")
 def module_sim_edfa_panel(qapp):
-    panel = EDFAReadOnlyPanel(backend_mode="simulation")
-    try:
+    with module_widget_scope(
+        qapp,
+        lambda: EDFAReadOnlyPanel(backend_mode="simulation"),
+        before_close=lambda p: p.request_shutdown(),
+    ) as panel:
         yield panel
-    finally:
-        panel.request_shutdown()
-        close_and_delete_widget(panel, qapp)
 
 
 @pytest.fixture
@@ -116,7 +114,7 @@ def test_format_edfa_power_off_and_dark_offset_rendering():
 
 def test_inert_startup_error_observations_startup_bits_and_utc_rendering(sim_edfa_panel):
     p = sim_edfa_panel
-    assert p.backend_mode == "simulation" and p._backend_state is EDFAState.DISCONNECTED
+    assert p.backend_mode == "simulation" and p.backend_state is EDFAState.DISCONNECTED
     assert not p.task.worker_thread.isRunning() and not p.read_button.isEnabled()
     assert not any(hasattr(p, attr) for attr in ("connect_button", "disconnect_button", "emission_button"))
     assert "no emission" in p.safety_label.text().lower()
@@ -206,7 +204,7 @@ def test_simulation_worker_lifecycle_observations_and_extended_config(qtbot):
     assert "Disconnected" not in msgs[-1]
 
     p.request_disconnect()
-    _until(qtbot, lambda: p._backend_state is EDFAState.DISCONNECTED)
+    _until(qtbot, lambda: p.backend_state is EDFAState.DISCONNECTED)
     assert msgs[-1] == "EDFA [SIM]: Disconnected" and p.reading_labels["edfaGainLimitLabel"].text() == "—"
     p.request_shutdown()
     _until(qtbot, lambda: p.shutdown_finished)
@@ -214,9 +212,9 @@ def test_simulation_worker_lifecycle_observations_and_extended_config(qtbot):
 
 def test_physical_confirmation_missing_resource_and_extended_confirmation(phys_edfa_panel, monkeypatch):
     p = phys_edfa_panel
-    monkeypatch.setattr(QMessageBox, "question", lambda *_a, **_kw: QMessageBox.StandardButton.No)
+    stub_message_boxes(monkeypatch, question_result=QMessageBox.StandardButton.No)
     p.request_connect()
-    assert p._backend_state is EDFAState.DISCONNECTED and not p.task.worker_thread.isRunning()
+    assert p.backend_state is EDFAState.DISCONNECTED and not p.task.worker_thread.isRunning()
 
     p.resource_name = ""
     p.request_connect()
@@ -251,7 +249,7 @@ def test_failed_telemetry_and_dark_offset_telemetry_on_worker(qtbot):
     _connect_idle(qtbot, p_dark)
     p_dark.read_button.click()
     _until(qtbot, lambda: p_dark.reading_labels["edfaRawStatusLabel"].text() != "—")
-    assert p_dark._backend_state is EDFAState.IDLE and p_dark.error_label.text() == ""
+    assert p_dark.backend_state is EDFAState.IDLE and p_dark.error_label.text() == ""
     assert "dark offset: -0.01 mW" in p_dark.reading_labels["edfaInputLabel"].text()
     assert p_dark.reading_labels["edfaOutputLabel"].text().startswith("Off")
     _disconnect_and_shutdown(qtbot, p_dark)
@@ -261,7 +259,7 @@ def test_mainwindow_edfa_tab_lazy_no_autoconnect_and_close_wait(qtbot, monkeypat
     w_phys = _edfa_window(
         qtbot, monkeypatch, tmp_path / "phys.ini", {"edfa_backend": "physical", "edfa_gpib_resource_name": RESOURCE}
     )
-    assert w_phys._edfa_panel is None and w_phys.tab_widget.widget(4).objectName() == "DeferredTab4"
+    assert w_phys.initialized_panel("edfa") is None and w_phys.tab_widget.widget(4).objectName() == "DeferredTab4"
     w_phys.tab_widget.setCurrentIndex(4)
     assert w_phys.tab_widget.widget(4) is w_phys.edfa_panel and w_phys.tab_widget.tabText(4) == "IPG EDFA"
     assert (
@@ -270,7 +268,7 @@ def test_mainwindow_edfa_tab_lazy_no_autoconnect_and_close_wait(qtbot, monkeypat
     )
     assert (
         not w_phys.edfa_panel.task.worker_thread.isRunning()
-        and w_phys.edfa_panel._backend_state is EDFAState.DISCONNECTED
+        and w_phys.edfa_panel.backend_state is EDFAState.DISCONNECTED
     )
     w_phys.close()
 

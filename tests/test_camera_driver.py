@@ -18,49 +18,11 @@ from hardware import camera
 from hardware.camera import FrameBuffer, VimbaCam
 from hardware.camera_capabilities import ROI, FeatureCapability, resolve_feature_aliases
 from hardware.simulated_camera import SimulatedCamera
-from tests.pure_helpers import FakeDevice, FakeFeature
+from tests.pure_helpers import FakeDevice, FakeFeature, RecordingFeature, StreamingFakeCamera
 
 # =============================================================================
 # Shared Streaming & Lifecycle Doubles
 # =============================================================================
-
-
-class _LoggedFeature(FakeFeature):
-    def __init__(
-        self,
-        name: str,
-        value: Any,
-        events: list[tuple[object, ...]],
-        bounds=None,
-        increment=None,
-        entries=(),
-        *,
-        on_set: Callable[[str, Any, _LoggedFeature], None] | None = None,
-        dynamic_range: Callable[[], tuple[float, float]] | None = None,
-    ) -> None:
-        super().__init__(value, bounds, increment, entries=entries)
-        self.name, self._events, self._on_set, self._dynamic_range = name, events, on_set, dynamic_range
-
-    def get_range(self):
-        return self._dynamic_range() if self._dynamic_range is not None else super().get_range()
-
-    def set(self, value: Any) -> None:
-        self._events.append(("write", self.name, value))
-        if self._on_set is not None:
-            self._on_set(self.name, value, self)
-        super().set(value)
-
-
-class _StreamingDevice(FakeDevice):
-    def __init__(self, features: dict[str, FakeFeature], events: list[tuple[object, ...]]) -> None:
-        super().__init__(features)
-        self._events = events
-
-    def stop_streaming(self) -> None:
-        self._events.append(("stop",))
-
-    def start_streaming(self, *_args: Any, **_kwargs: Any) -> None:
-        self._events.append(("start",))
 
 
 def _make_streaming_view_cam(
@@ -73,7 +35,7 @@ def _make_streaming_view_cam(
     small_max_fps: float,
     full_max_fps: float,
     enable_feature: tuple[Any, tuple[Any, ...]] | None = None,
-    on_set: Callable[[str, Any, _LoggedFeature, dict[str, FakeFeature]], None] | None = None,
+    on_set: Callable[[str, Any, RecordingFeature, dict[str, FakeFeature]], None] | None = None,
     extra_features: dict[str, FakeFeature] | None = None,
 ) -> tuple[VimbaCam, dict[str, FakeFeature], list[tuple[object, ...]]]:
     events: list[tuple[object, ...]] = []
@@ -82,13 +44,13 @@ def _make_streaming_view_cam(
     rate_range = lambda: (1.0, small_max_fps if int(features["Height"].value) <= small_height_cutoff else full_max_fps)
     features.update(
         {
-            "Width": _LoggedFeature("Width", 1292, events, (1, 1292), 1, on_set=hook),
-            "Height": _LoggedFeature("Height", init_height, events, (1, 964), 1, on_set=hook),
-            "OffsetX": _LoggedFeature("OffsetX", 0, events, (0, 1292), 1, on_set=hook),
-            "OffsetY": _LoggedFeature("OffsetY", init_offset_y, events, (0, 964), 1, on_set=hook),
+            "Width": RecordingFeature("Width", 1292, events, (1, 1292), 1, on_set=hook),
+            "Height": RecordingFeature("Height", init_height, events, (1, 964), 1, on_set=hook),
+            "OffsetX": RecordingFeature("OffsetX", 0, events, (0, 1292), 1, on_set=hook),
+            "OffsetY": RecordingFeature("OffsetY", init_offset_y, events, (0, 964), 1, on_set=hook),
             "WidthMax": FakeFeature(1292),
             "HeightMax": FakeFeature(964),
-            "AcquisitionFrameRate": _LoggedFeature(
+            "AcquisitionFrameRate": RecordingFeature(
                 "AcquisitionFrameRate",
                 init_rate,
                 events,
@@ -100,41 +62,18 @@ def _make_streaming_view_cam(
         }
     )
     if enable_feature is not None:
-        features["AcquisitionFrameRateEnable"] = _LoggedFeature(
-            "AcquisitionFrameRateEnable", enable_feature[0], events, entries=enable_feature[1], on_set=hook
+        features["AcquisitionFrameRateEnable"] = RecordingFeature(
+            "AcquisitionFrameRateEnable",
+            enable_feature[0],
+            events,
+            entries=enable_feature[1],
+            on_set=hook,
         )
     if extra_features:
         features.update(extra_features)
     cam = VimbaCam(cam_id)
-    cam.device, cam.is_streaming = _StreamingDevice(features, events), True
+    cam.device, cam.is_streaming = StreamingFakeCamera(features, events=events), True
     return cam, features, events
-
-
-class _LifecycleFakeCamera:
-    def __init__(self, *, enter_error=None, start_error=None, stop_event: threading.Event | None = None):
-        self.enter_error, self.start_error, self.stop_event = enter_error, start_error, stop_event
-        self.enter_calls = self.exit_calls = self.start_calls = 0
-
-    def get_id(self):
-        return "fake-camera"
-
-    def __enter__(self):
-        self.enter_calls += 1
-        if self.enter_error:
-            raise self.enter_error
-        return self
-
-    def __exit__(self, *_args):
-        self.exit_calls += 1
-
-    def start_streaming(self, *_args, **_kwargs):
-        self.start_calls += 1
-        if self.start_error:
-            raise self.start_error
-
-    def stop_streaming(self):
-        if self.stop_event is not None:
-            self.stop_event.set()
 
 
 def _make_lifecycle_camera(monkeypatch, device):
@@ -366,7 +305,7 @@ def test_set_pixel_format_prefers_mono8_and_pascal_case_bgr8_no_rgb8_swap(monkey
 
 @pytest.mark.parametrize("failure_point", ["configure", "cache", "start", "enter", "unexpected"])
 def test_open_failure_rollback_releases_only_entered_context_once(monkeypatch, failure_point):
-    device = _LifecycleFakeCamera(
+    device = StreamingFakeCamera(
         enter_error=camera.VmbCameraError("entry failed") if failure_point == "enter" else None,
         start_error=camera.VmbCameraError("stream start failed") if failure_point == "start" else None,
     )
@@ -401,7 +340,7 @@ def test_open_failure_rollback_releases_only_entered_context_once(monkeypatch, f
 
 
 def test_successful_internal_open_recovery_and_failure_reporting(monkeypatch, caplog):
-    device = _LifecycleFakeCamera()
+    device = StreamingFakeCamera()
     instance = _make_lifecycle_camera(monkeypatch, device)
     monkeypatch.setattr(instance, "_configure_camera", lambda: None)
     monkeypatch.setattr(instance, "_update_settings_cache", lambda: None)
@@ -413,7 +352,7 @@ def test_successful_internal_open_recovery_and_failure_reporting(monkeypatch, ca
     instance.close()
     assert device.exit_calls == 1 and instance.device is None
 
-    rec_dev = _LifecycleFakeCamera()
+    rec_dev = StreamingFakeCamera()
     snaps = [[], [rec_dev]]
     sys_obj = type("S", (), {"get_all_cameras": lambda _s: snaps.pop(0) if snaps else [rec_dev]})()
     monkeypatch.setattr(camera, "VmbSystem", type("V", (), {"get_instance": staticmethod(lambda: sys_obj)}))
@@ -426,12 +365,7 @@ def test_successful_internal_open_recovery_and_failure_reporting(monkeypatch, ca
     instance.close()
 
     # Exit cleanup error logging, discovery timeout, and unavailable VmbPy binding.
-    class _ExitFailCam(_LifecycleFakeCamera):
-        def __exit__(self, *_args):
-            self.exit_calls += 1
-            raise RuntimeError("cleanup failed")
-
-    bad_dev = _ExitFailCam()
+    bad_dev = StreamingFakeCamera(exit_error=RuntimeError("cleanup failed"))
     inst2 = _make_lifecycle_camera(monkeypatch, bad_dev)
     monkeypatch.setattr(
         inst2, "_configure_camera", lambda: (_ for _ in ()).throw(camera.VmbCameraError("configuration failed"))
@@ -459,7 +393,7 @@ def test_successful_internal_open_recovery_and_failure_reporting(monkeypatch, ca
 
 def test_camera_close_waits_for_inflight_frame_callback_before_device_exit(monkeypatch):
     stop_event = threading.Event()
-    device = _LifecycleFakeCamera(stop_event=stop_event)
+    device = StreamingFakeCamera(stop_event=stop_event)
     instance = _make_lifecycle_camera(monkeypatch, device)
     instance.device, instance.is_streaming, instance._active_frame_callbacks = device, True, 1
     closer = threading.Thread(target=instance.close)
@@ -675,7 +609,7 @@ class _ConcurrencyDevice:
             raise self.stop_error
 
 
-class _ConcurrencyViewDevice(_StreamingDevice):
+class _ConcurrencyViewDevice(StreamingFakeCamera):
     """Fake streaming view-mode device with barrier hooks on stop, start, and exit."""
 
     def __init__(
@@ -687,7 +621,7 @@ class _ConcurrencyViewDevice(_StreamingDevice):
         stall_stop: bool = False,
         on_start: Callable[[], None] | None = None,
     ) -> None:
-        super().__init__(features, events)
+        super().__init__(features, events=events)
         self.events = events
         self.start_entered = threading.Event()
         self.start_release = threading.Event()
@@ -756,7 +690,7 @@ def _make_concurrency_view_cam(
     full_max_fps: float = 30.0,
     stall_start: bool = False,
     stall_stop: bool = False,
-    on_set: Callable[[str, Any, _LoggedFeature, dict[str, FakeFeature]], None] | None = None,
+    on_set: Callable[[str, Any, RecordingFeature, dict[str, FakeFeature]], None] | None = None,
     on_start: Callable[[], None] | None = None,
 ) -> tuple[VimbaCam, _ConcurrencyViewDevice, dict[str, FakeFeature], list[tuple[object, ...]]]:
     events: list[tuple[object, ...]] = []
@@ -765,13 +699,13 @@ def _make_concurrency_view_cam(
     rate_range = lambda: (1.0, small_max_fps if int(features["Height"].value) <= small_height_cutoff else full_max_fps)
     features.update(
         {
-            "Width": _LoggedFeature("Width", 1292, events, (1, 1292), 1, on_set=hook),
-            "Height": _LoggedFeature("Height", init_height, events, (1, 964), 1, on_set=hook),
-            "OffsetX": _LoggedFeature("OffsetX", 0, events, (0, 1292), 1, on_set=hook),
-            "OffsetY": _LoggedFeature("OffsetY", init_offset_y, events, (0, 964), 1, on_set=hook),
+            "Width": RecordingFeature("Width", 1292, events, (1, 1292), 1, on_set=hook),
+            "Height": RecordingFeature("Height", init_height, events, (1, 964), 1, on_set=hook),
+            "OffsetX": RecordingFeature("OffsetX", 0, events, (0, 1292), 1, on_set=hook),
+            "OffsetY": RecordingFeature("OffsetY", init_offset_y, events, (0, 964), 1, on_set=hook),
             "WidthMax": FakeFeature(1292),
             "HeightMax": FakeFeature(964),
-            "AcquisitionFrameRate": _LoggedFeature(
+            "AcquisitionFrameRate": RecordingFeature(
                 "AcquisitionFrameRate",
                 init_rate,
                 events,
@@ -780,7 +714,7 @@ def _make_concurrency_view_cam(
                 on_set=hook,
                 dynamic_range=rate_range,
             ),
-            "AcquisitionFrameRateEnable": _LoggedFeature(
+            "AcquisitionFrameRateEnable": RecordingFeature(
                 "AcquisitionFrameRateEnable", True, events, entries=(), on_set=hook
             ),
         }
@@ -1081,7 +1015,7 @@ def test_apply_view_mode_stalled_in_start_and_stop_window_concurrent_close():
     # (iii) Stalled in Site 3 rollback start_streaming() ↔ close(): monitor_reset < start_enter < start_return < stop < exit.
     armed = {"fail": True}
 
-    def _fail_target_rate(name: str, val: Any, feat: _LoggedFeature, _feats: dict[str, FakeFeature]) -> None:
+    def _fail_target_rate(name: str, val: Any, feat: RecordingFeature, _feats: dict[str, FakeFeature]) -> None:
         if name == "AcquisitionFrameRate" and armed["fail"] and float(val) > 40.0:
             armed["fail"] = False
             feat.value = 40.0
@@ -1173,7 +1107,7 @@ def test_frame_monitor_reset_strictly_precedes_start_streaming_at_all_four_sites
     # Site 3: apply_view_mode() rollback restart
     armed = {"fail": True}
 
-    def _fail_once(name: str, val: Any, feat: _LoggedFeature, _feats: dict[str, FakeFeature]) -> None:
+    def _fail_once(name: str, val: Any, feat: RecordingFeature, _feats: dict[str, FakeFeature]) -> None:
         if name == "AcquisitionFrameRate" and armed["fail"] and float(val) > 40.0:
             armed["fail"] = False
             feat.value = 40.0

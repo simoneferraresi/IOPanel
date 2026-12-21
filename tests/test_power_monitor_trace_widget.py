@@ -16,14 +16,15 @@ from hardware.ct400_types import Detector
 from logic.power_monitor_export import build_power_monitor_export_v1
 from logic.power_monitor_export_worker import PowerMonitorExportWorker
 from logic.power_monitor_recording import PowerMonitorRecordingSample
+from logic.shutdown_coordinator import PendingCloseFlag
 from tests.pure_helpers import gated_patch, make_pm_acquisition_settings, make_pm_recording
 from tests.qt_helpers import (
     build_test_mainwindow,
-    cleanup_module_widget,
     fake_left_click,
     make_settings,
-    native_window_roots,
+    module_widget_scope,
     stub_dialog_exec,
+    stub_message_boxes,
 )
 from ui import plot_widgets
 from ui.main_window import MainWindow
@@ -55,8 +56,7 @@ def _recording(settings, elapsed, detector_data):
 
 
 def _reset_trace_widget(w: PowerMonitorTraceWidget, settings=None) -> None:
-    w.discard_recording()
-    w._user_hidden = w._closing_for_power_monitor_export = w._pending_power_monitor_export_close = False
+    w.reset_for_test_reuse()
     w.app_settings = settings
     w.resize(640, 480)
     w.plot_widget.getViewBox().enableAutoRange()
@@ -64,13 +64,9 @@ def _reset_trace_widget(w: PowerMonitorTraceWidget, settings=None) -> None:
 
 @pytest.fixture(scope="module")
 def module_trace_widget(qapp, tmp_path_factory):
-    previous_roots = native_window_roots(qapp)
     ini = tmp_path_factory.mktemp("pm-trace-mod") / "settings.ini"
-    widget = PowerMonitorTraceWidget(make_settings(ini))
-    try:
+    with module_widget_scope(qapp, lambda: PowerMonitorTraceWidget(make_settings(ini))) as widget:
         yield widget, ini
-    finally:
-        cleanup_module_widget(widget, qapp, previous_roots)
 
 
 @pytest.fixture
@@ -200,7 +196,7 @@ def test_manual_hide_preserves_live_samples_completion_save_state_and_next_start
     assert isinstance(btn, QToolButton) and btn.text() == chr(215)
     assert btn.toolTip() == "Close Power Monitor trace" and btn.width() <= 32 and btn.height() <= 32
     btn.click()
-    assert t.isHidden() and t._user_hidden and t.recording_active and t.settings == _settings()
+    assert t.isHidden() and t.user_hidden and t.recording_active and t.settings == _settings()
     assert t.elapsed_values == [0.25] and t.detector_values == {Detector.DE_1: [1.0], Detector.DE_3: [3.0]}
     assert t.current_recording is None and not t.save_recording_button.isEnabled()
     _EQ(t.curve_items[Detector.DE_1].getData()[0], [0.25])
@@ -212,21 +208,19 @@ def test_manual_hide_preserves_live_samples_completion_save_state_and_next_start
     btn.click()
     rec = _recording(_settings(), [0.25, 0.7], [[5.0, np.nan], [6.0, 7.0]])
     t.set_completed_recording(rec)
-    assert t.isHidden() and t._user_hidden and t.current_recording is rec
+    assert t.isHidden() and t.user_hidden and t.current_recording is rec
     assert not t.recording_active and t.save_recording_button.isEnabled()
     _EQ(t.elapsed_values, rec.elapsed_s)
     assert np.isnan(t.detector_values[Detector.DE_1][1]) and t.detector_values[Detector.DE_3] == [6.0, 7.0]
     t.start_recording(_settings((Detector.DE_2,)))
-    assert not t._user_hidden and not t.isHidden() and t.current_recording is None
+    assert not t.user_hidden and not t.isHidden() and t.current_recording is None
     assert not t.save_recording_button.isEnabled() and t.elapsed_values == []
     assert t.detector_values == {Detector.DE_2: []} and set(t.curve_items) == {Detector.DE_2}
     completed_b = _recording(_settings((Detector.DE_2,)), [0.25], [[1.0]])
     t.set_completed_recording(completed_b)
     assert t.save_recording_button.isEnabled()
     btn.click()
-    assert (
-        t.isHidden() and t._user_hidden and t.current_recording is completed_b and t.save_recording_button.isEnabled()
-    )
+    assert t.isHidden() and t.user_hidden and t.current_recording is completed_b and t.save_recording_button.isEnabled()
 
 
 @pytest.mark.parametrize("manually_hidden", [False, True])
@@ -250,17 +244,18 @@ def test_completed_zero_sample_zero_detector_and_ndarray_rebind_contracts(shared
     rec = _recording(settings, [0.25, 0.63], [[2.0, np.nan], [5.0, 6.0]])
     t.set_completed_recording(rec)
     assert t.save_recording_button.isEnabled()
-    assert isinstance(t._elapsed_source, np.ndarray) and np.shares_memory(t._elapsed_source, rec.elapsed_s)
-    assert isinstance(t._detector_sources[Detector.DE_1], np.ndarray)
-    assert np.shares_memory(t._detector_sources[Detector.DE_1], rec.detector_data)
-    assert np.shares_memory(t._detector_sources[Detector.DE_3], rec.detector_data)
+    raw_elapsed, raw_det = t.raw_elapsed_values, t.raw_detector_values
+    assert isinstance(raw_elapsed, np.ndarray) and np.shares_memory(raw_elapsed, rec.elapsed_s)
+    assert isinstance(raw_det[Detector.DE_1], np.ndarray)
+    assert np.shares_memory(raw_det[Detector.DE_1], rec.detector_data)
+    assert np.shares_memory(raw_det[Detector.DE_3], rec.detector_data)
     assert t.elapsed_values == [0.25, 0.63] and t.detector_values[Detector.DE_3] == [5.0, 6.0]
     assert np.isnan(t.detector_values[Detector.DE_1][1])
 
     # W2-10 + R-12: appending after a completed ndarray-backed recording switches to owned mutable float64 buffers.
     t.show()
     t.append_sample(PowerMonitorRecordingSample(0.9, 0.0, settings.detectors, (3.0, 7.0)))
-    elapsed_src, det_srcs = t._elapsed_source, t._detector_sources
+    elapsed_src, det_srcs = t.raw_elapsed_values, t.raw_detector_values
     assert isinstance(elapsed_src, np.ndarray) and elapsed_src.flags.writeable and len(elapsed_src) == 3
     assert not np.shares_memory(elapsed_src, rec.elapsed_s)
     assert isinstance(det_srcs[Detector.DE_1], np.ndarray) and len(det_srcs[Detector.DE_1]) == 3
@@ -328,11 +323,12 @@ def _setup_export(t, tmp_path, monkeypatch, rec=None, *, csv=True, mat=True):
 def test_zero_sample_save_cancel_and_overwrite_decline_preflight(shared_trace, tmp_path, monkeypatch):
     # 1. Zero-sample recording reports warning without opening dialog.
     shared_trace.set_completed_recording(_recording(_settings(), [], [[], []]))
-    warnings = []
-    monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args[1:]))
+    boxes = stub_message_boxes(monkeypatch)
     monkeypatch.setattr(plot_widgets, "PowerMonitorExportDialog", lambda *_a: pytest.fail("dialog must not open"))
     shared_trace.save_recording()
-    assert warnings == [("No Samples", "This recording contains no captured samples and cannot be exported.")]
+    assert [(t, m) for _p, t, m in boxes.warnings] == [
+        ("No Samples", "This recording contains no captured samples and cannot be exported.")
+    ]
     assert not shared_trace.save_recording_button.isEnabled()
 
     # 2. Dialog cancel leaves preferences and files unchanged and proposes UTC default name.
@@ -359,11 +355,11 @@ def test_zero_sample_save_cancel_and_overwrite_decline_preflight(shared_trace, t
     # 3. Overwrite decline preflights only existing conflicts without invoking export builder.
     (tmp_path / "saved.csv").write_text("old", encoding="utf-8")
     settings = _setup_export(shared_trace, tmp_path, monkeypatch)
-    questions = []
-    monkeypatch.setattr(QMessageBox, "question", lambda *a: questions.append(a[2]) or QMessageBox.StandardButton.No)
+    q_boxes = stub_message_boxes(monkeypatch, question_result=QMessageBox.StandardButton.No)
     monkeypatch.setattr(plot_widgets, "build_power_monitor_export_v1", lambda *_a, **_kw: pytest.fail("must preflight"))
     shared_trace.save_recording()
-    assert len(questions) == 1 and "saved.csv" in questions[0] and "saved.mat" not in questions[0]
+    assert len(q_boxes.questions) == 1 and "saved.csv" in q_boxes.questions[0][2]
+    assert "saved.mat" not in q_boxes.questions[0][2]
     assert (tmp_path / "saved.csv").read_text(encoding="utf-8") == "old" and not (tmp_path / "saved.mat").exists()
     assert settings.power_monitor_export_formats() == (True, True)
 
@@ -372,7 +368,7 @@ def test_zero_sample_save_cancel_and_overwrite_decline_preflight(shared_trace, t
 def test_save_writes_only_selected_csv_or_mat(qtbot, shared_trace, tmp_path, monkeypatch, csv, mat, expected):
     rec = _recording(_settings(), [0.25, 0.66], [[1.0, 2.0], [3.0, 4.0]])
     settings = _setup_export(shared_trace, tmp_path, monkeypatch, rec, csv=csv, mat=mat)
-    monkeypatch.setattr(QMessageBox, "information", lambda *_args: None)
+    stub_message_boxes(monkeypatch)
     shared_trace.save_recording()
     qtbot.waitUntil(lambda: not shared_trace.power_monitor_export_busy, timeout=5000)
     assert sorted(p.name for p in tmp_path.glob("saved.*")) == sorted(expected)
@@ -394,12 +390,11 @@ def test_partial_mat_failure_keeps_csv_and_reports_save_issues(qtbot, shared_tra
 
     _setup_export(shared_trace, tmp_path, monkeypatch)
     monkeypatch.setattr(sio, "savemat", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("mat failed")))
-    warnings = []
-    monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args[1]))
-    monkeypatch.setattr(QMessageBox, "information", lambda *_a: pytest.fail("unexpected successful-save dialog"))
+    boxes = stub_message_boxes(monkeypatch)
     shared_trace.save_recording()
     qtbot.waitUntil(lambda: not shared_trace.power_monitor_export_busy, timeout=5000)
-    assert (tmp_path / "saved.csv").exists() and not (tmp_path / "saved.mat").exists() and warnings == ["Save Issues"]
+    assert (tmp_path / "saved.csv").exists() and not (tmp_path / "saved.mat").exists()
+    assert [t for _p, t, _m in boxes.warnings] == ["Save Issues"] and not boxes.informations
 
 
 def _async_recording():
@@ -425,8 +420,7 @@ def _prepare_async_widget(widget, monkeypatch, directory: Path, *, mat: bool = T
         "PowerMonitorExportDialog",
         request_factory=lambda *_a: PowerMonitorExportRequest(directory, "saved", True, mat, "line one\nline two"),
     )
-    monkeypatch.setattr(plot_widgets.QMessageBox, "information", lambda *_a: None)
-    monkeypatch.setattr(plot_widgets.QMessageBox, "warning", lambda *_a: None)
+    stub_message_boxes(monkeypatch)
 
 
 def test_power_monitor_staged_export_preserves_format_and_cleans_files(tmp_path):
@@ -482,15 +476,7 @@ def test_power_monitor_export_is_nonblocking_and_widget_close_defers(qtbot, monk
 
 
 def test_power_monitor_mainwindow_close_defers_until_native_thread_destroyed(qtbot, monkeypatch, tmp_path):
-    window = build_test_mainwindow(
-        qtbot,
-        monkeypatch,
-        settings_path=tmp_path / "main.ini",
-        stub_histogram=True,
-        stub_log_console=True,
-        stub_monitor_thread=True,
-        show=True,
-    )
+    window = build_test_mainwindow(qtbot, monkeypatch, settings_path=tmp_path / "main.ini", show=True)
     rec = _async_recording()
     window._handle_power_monitor_recording_started(rec.settings)
     window._handle_power_monitor_recording_completed(rec)
@@ -502,7 +488,7 @@ def test_power_monitor_mainwindow_close_defers_until_native_thread_destroyed(qtb
         w.save_recording()
         qtbot.waitUntil(started.is_set, timeout=3000)
         window.close()
-        assert window.isVisible() and window._pending_power_monitor_export_close
+        assert window.isVisible() and window.shutdown_coordinator.is_pending(PendingCloseFlag.POWER_MONITOR_EXPORT)
     finally:
         release.set()
     qtbot.waitUntil(lambda: not window.isVisible(), timeout=5000)

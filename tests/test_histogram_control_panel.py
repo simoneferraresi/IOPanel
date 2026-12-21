@@ -12,14 +12,14 @@ from PySide6.QtCore import QSignalBlocker
 from hardware.ct400_types import Detector, PowerData
 from hardware.dummy_ct400 import DummyCT400
 from logic.power_monitor_recording import PowerMonitorRecordingStopReason
-from tests.qt_helpers import close_and_delete_widget, make_in_memory_config
-from ui.control_panel import HistogramControlPanel, QMessageBox
+from tests.qt_helpers import make_in_memory_config, module_widget_scope, stub_message_boxes
+from ui.control_panel import HistogramControlPanel
 
 
 def _reset_histogram_panel(panel: HistogramControlPanel) -> None:
     panel.timer.stop()
     panel.monitoring = panel._monitor_starting = panel._monitor_stop_pending = False
-    panel._clear_recording_state()
+    panel.clear_recording_state()
     panel._clear_recording_error_banner()
     panel.last_recording = None
     panel.set_instrument(DummyCT400(scan_duration=0))
@@ -37,11 +37,10 @@ def _reset_histogram_panel(panel: HistogramControlPanel) -> None:
 
 @pytest.fixture(scope="module")
 def module_histogram_panel(qapp):
-    panel = HistogramControlPanel(DummyCT400(scan_duration=0), make_in_memory_config())
-    try:
+    with module_widget_scope(
+        qapp, lambda: HistogramControlPanel(DummyCT400(scan_duration=0), make_in_memory_config())
+    ) as panel:
         yield panel
-    finally:
-        close_and_delete_widget(panel, qapp)
 
 
 @pytest.fixture
@@ -69,14 +68,13 @@ def test_monitor_start_rejects_missing_ct400_when_connected_flag_is_true(hist_pa
     panel, _ = hist_panel
     panel.set_instrument(None)
     panel.is_instrument_connected, panel.ct400 = True, None
-    warnings, criticals, starts = [], [], []
-    monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args))
-    monkeypatch.setattr(QMessageBox, "critical", lambda *args: criticals.append(args))
+    starts = []
+    boxes = stub_message_boxes(monkeypatch)
     with ExitStack() as stack:
         _connect_temp(stack, panel.operation_started, lambda: starts.append(True))
         assert panel._apply_monitoring_settings() is False
         panel._start_monitoring()
-        assert warnings == [(panel, "Not Connected", "CT400 device is not connected.")] and criticals == []
+        assert boxes.warnings == [(panel, "Not Connected", "CT400 device is not connected.")] and boxes.criticals == []
         assert not panel.monitoring and not panel._monitor_starting and starts == []
         assert panel.power_fetch_worker.ct400 is None and not panel.timer.isActive()
         assert "CT400 device reference is unavailable" in caplog.text
@@ -141,7 +139,7 @@ def test_monitor_stop_auto_finalizes_and_keeps_zero_sample_recording(qtbot, hist
         _connect_temp(stack, panel.recording_completed, emitted.append)
         _connect_temp(stack, panel.recording_sample_captured, samples.append)
         _start_active_recording(panel)
-        panel._stop_monitoring()
+        panel.stop_monitoring()
         assert samples == [] and len(emitted) == 1
         assert emitted[0].stop_reason is PowerMonitorRecordingStopReason.MONITORING_STOPPED
         assert emitted[0].elapsed_s.shape == (0,) and emitted[0].pout_data.shape == (0,)
@@ -158,7 +156,7 @@ def test_monitor_error_auto_finalizes_captured_samples(qtbot, hist_panel, monkey
         _connect_temp(stack, panel.recording_completed, emitted.append)
         _start_active_recording(panel)
         panel._handle_worker_data_ready(PowerData(1.0, {Detector.DE_1: 2.0, Detector.DE_3: 3.0}))
-        panel._stop_monitoring(instrument_error_or_disconnect=True)
+        panel.stop_monitoring(instrument_error_or_disconnect=True)
         assert len(emitted) == 1 and emitted[0].stop_reason is PowerMonitorRecordingStopReason.MONITORING_ERROR
         np.testing.assert_array_equal(emitted[0].pout_data, [1.0])
         qtbot.waitUntil(lambda: not panel._monitor_stop_pending, timeout=3000)
@@ -207,7 +205,7 @@ def test_recording_stop_recovers_when_finalization_fails(qtbot, hist_panel, monk
         )
         _start_active_recording(panel)
         if stop_mode == "monitor_stop":
-            panel._stop_monitoring()
+            panel.stop_monitoring()
             assert not panel.monitoring and not panel.timer.isActive() and discarded == [True]
             qtbot.waitUntil(lambda: not panel._monitor_stop_pending, timeout=3000)
             assert finished == [True] and not panel.record_btn.isEnabled()
@@ -223,7 +221,7 @@ def test_recording_stop_recovers_when_finalization_fails(qtbot, hist_panel, monk
         if stop_mode == "manual_stop":
             panel._start_recording()
             assert panel.recording_error_label.isHidden()
-            panel._clear_recording_state()
+            panel.clear_recording_state()
 
 
 def test_backward_ntp_step_preserves_power_monitor_recording_and_logs_warning(hist_panel, monkeypatch, caplog):

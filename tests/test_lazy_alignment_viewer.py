@@ -7,9 +7,9 @@ import pytest
 import shiboken6
 from PySide6.QtCore import QCoreApplication, QEvent, Signal
 from PySide6.QtGui import QCloseEvent, QOffscreenSurface, QOpenGLContext
-from PySide6.QtWidgets import QLabel, QMessageBox, QRadioButton, QWidget
+from PySide6.QtWidgets import QLabel, QRadioButton, QWidget
 
-from tests.qt_helpers import build_test_mainwindow, close_and_delete_widget, make_settings
+from tests.qt_helpers import build_test_mainwindow, make_settings, module_widget_scope, stub_message_boxes
 from ui.alignment_panel import AlignmentPanel
 
 
@@ -54,16 +54,17 @@ def _pending_map(panel):
 
 def _reset_alignment_panel(panel: AlignmentPanel) -> None:
     panel.hide()
-    widget = panel._plot3d_widget
+    widget = panel.plot_3d_widget
     if widget is not None and shiboken6.isValid(widget):
         panel._plot_host_layout.removeWidget(widget)
         widget.setParent(None)
         widget.deleteLater()
     panel._plot3d_widget, panel._plot3d_initializing, panel._pending_mapping = None, False, None
-    if panel._plot_host_layout.indexOf(panel._plot_placeholder) < 0:
-        panel._plot_host_layout.addWidget(panel._plot_placeholder)
-    panel._plot_placeholder.setText("Select Auto Alignment to initialize the 3D viewer")
-    panel._plot_placeholder.show()
+    placeholder = panel.plot_placeholder
+    if panel._plot_host_layout.indexOf(placeholder) < 0:
+        panel._plot_host_layout.addWidget(placeholder)
+    placeholder.setText("Select Auto Alignment to initialize the 3D viewer")
+    placeholder.show()
     panel.colorbar_widget.update_colormap(None, 0.0, 0.0)
     panel.butt_coupling_cb.setChecked(True)
     panel.set_hardware_ready(False)
@@ -73,11 +74,8 @@ def _reset_alignment_panel(panel: AlignmentPanel) -> None:
 
 @pytest.fixture(scope="module")
 def module_alignment_panel(qapp):
-    panel = AlignmentPanel(None, None, None)
-    try:
+    with module_widget_scope(qapp, lambda: AlignmentPanel(None, None, None)) as panel:
         yield panel
-    finally:
-        close_and_delete_widget(panel, qapp)
 
 
 @pytest.fixture
@@ -92,35 +90,33 @@ def shared_panel(module_alignment_panel: AlignmentPanel):
 def _make_window(qtbot, tmp_path, monkeypatch, active_tab=0):
     settings = make_settings(tmp_path / "settings.ini")
     settings.set_active_tab(active_tab)
-    return build_test_mainwindow(
-        qtbot, monkeypatch, settings=settings, stub_histogram=True, stub_log_console=True, stub_monitor_thread=True
-    )
+    return build_test_mainwindow(qtbot, monkeypatch, settings=settings)
 
 
 def test_window_defers_alignment_viewer_until_selected_and_reuses_it(qtbot, tmp_path, monkeypatch):
     w = _make_window(qtbot, tmp_path, monkeypatch, active_tab=2)
     _install_viewer_stub(w.alignment_tab, monkeypatch)
     panel = w.alignment_tab
-    assert w.tab_widget.currentIndex() == 0 and panel._plot3d_widget is None
+    assert w.tab_widget.currentIndex() == 0 and panel.plot_3d_widget is None
     w.show()
     QCoreApplication.processEvents()
-    assert panel._plot3d_widget is None
+    assert panel.plot_3d_widget is None
     w.tab_widget.setCurrentIndex(1)
     QCoreApplication.processEvents()
-    assert panel._plot3d_widget is None
+    assert panel.plot_3d_widget is None
     w.tab_widget.setCurrentIndex(2)
-    qtbot.waitUntil(lambda: panel._plot3d_widget is not None)
-    viewer = panel._plot3d_widget
+    qtbot.waitUntil(lambda: panel.plot_3d_widget is not None)
+    viewer = panel.plot_3d_widget
     assert viewer.thread() == w.thread()
     w.tab_widget.setCurrentIndex(0)
     w.tab_widget.setCurrentIndex(2)
     QCoreApplication.processEvents()
-    assert panel._plot3d_widget is viewer
+    assert panel.plot_3d_widget is viewer
     w.close()
 
 
 def test_map_replay_immediate_title_and_unvisited_latest_copy(shared_panel, monkeypatch):
-    monkeypatch.setattr(QMessageBox, "information", lambda *args: None)
+    stub_message_boxes(monkeypatch)
     # 1) Unvisited panel retains only the latest deep-copied snapshot.
     x, y = np.array([0.0, 1.0]), np.array([0.0, 2.0])
     shared_panel.on_mapping_finished(x, y, np.ones((2, 2)))
@@ -150,8 +146,8 @@ def test_viewer_construction_failure_preserves_placeholder_and_retries(shared_pa
     _install_viewer_stub(p, monkeypatch, fail_construction=True)
     p.show()
     QCoreApplication.processEvents()
-    assert p._plot3d_widget is None and p._pending_mapping is not None and p._plot_placeholder.isVisible()
-    assert "viewer unavailable" in p._plot_placeholder.text() and "retry" in p._plot_placeholder.text()
+    assert p.plot_3d_widget is None and p._pending_mapping is not None and p.plot_placeholder.isVisible()
+    assert "viewer unavailable" in p.plot_placeholder.text() and "retry" in p.plot_placeholder.text()
     _install_viewer_stub(p, monkeypatch)
     assert p.plot3d_widget.title_label.text().endswith("\u00b5m)") and p._pending_mapping is None
 
@@ -161,15 +157,15 @@ def test_pending_map_replay_failure_rolls_back_and_retries(shared_panel, monkeyp
     created = _install_viewer_stub(shared_panel, monkeypatch, fail_first_update=True)
     with pytest.raises(RuntimeError, match="injected map replay failure"):
         _ = shared_panel.plot3d_widget
-    assert shared_panel._plot3d_widget is None and shared_panel._pending_mapping is not None
-    assert shared_panel._plot_placeholder.parent() is shared_panel._plot_host and created[0].parent() is None
+    assert shared_panel.plot_3d_widget is None and shared_panel._pending_mapping is not None
+    assert shared_panel.plot_placeholder.parent() is shared_panel._plot_host and created[0].parent() is None
 
     viewer = shared_panel.plot3d_widget
     assert viewer is created[1] and viewer.updates and shared_panel._pending_mapping is None
 
 
 def test_immediate_map_render_failure_retains_latest_snapshot_and_recovers(shared_panel, monkeypatch):
-    monkeypatch.setattr(QMessageBox, "information", lambda *args: None)
+    stub_message_boxes(monkeypatch)
     created = _install_viewer_stub(shared_panel, monkeypatch)
     viewer = shared_panel.plot3d_widget
     viewer.fail_update = True
@@ -177,9 +173,9 @@ def test_immediate_map_render_failure_retains_latest_snapshot_and_recovers(share
     shared_panel._pending_mapping = None
     shared_panel.on_mapping_finished(x, y, z)
 
-    assert shared_panel._plot3d_widget is None and shared_panel._pending_mapping is not None
+    assert shared_panel.plot_3d_widget is None and shared_panel._pending_mapping is not None
     assert shared_panel._pending_mapping[3] == title
-    assert "Power map retained" in shared_panel._plot_placeholder.text()
+    assert "Power map retained" in shared_panel.plot_placeholder.text()
     recovered = shared_panel.plot3d_widget
     assert recovered is created[1] and recovered.title_label.text() == title and shared_panel._pending_mapping is None
 
@@ -238,7 +234,7 @@ def test_real_viewer_restored_map_title_survives_failure_then_retry_with_usable_
 ):
     if err := _offscreen_gl_capability_error():
         pytest.skip(err)
-    monkeypatch.setattr(QMessageBox, "information", lambda *args: None)
+    stub_message_boxes(monkeypatch)
     window = _make_window(qtbot, tmp_path, monkeypatch, active_tab=0)
     panel = window.alignment_tab
     x, y, z, title = _pending_map(panel)
@@ -255,13 +251,13 @@ def test_real_viewer_restored_map_title_survives_failure_then_retry_with_usable_
     monkeypatch.setattr(panel, "_create_plot3d_widget", fail_once)
     window.show()
     window.tab_widget.setCurrentIndex(2)
-    qtbot.waitUntil(lambda: "viewer unavailable" in panel._plot_placeholder.text())
+    qtbot.waitUntil(lambda: "viewer unavailable" in panel.plot_placeholder.text())
     assert panel._pending_mapping is not None
 
     window.tab_widget.setCurrentIndex(0)
     window.tab_widget.setCurrentIndex(2)
-    qtbot.waitUntil(lambda: panel._plot3d_widget is not None)
-    w3d = panel._plot3d_widget
+    qtbot.waitUntil(lambda: panel.plot_3d_widget is not None)
+    w3d = panel.plot_3d_widget
     qtbot.waitUntil(lambda: w3d.view.isValid(), timeout=1500)
     QCoreApplication.processEvents()
 

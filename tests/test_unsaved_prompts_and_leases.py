@@ -1,4 +1,4 @@
-"""PR-09 regressions: unsaved-acquisition protection, modal suppression, and explicit CT400 lease lookup.
+"""Unsaved-acquisition protection, modal suppression, and explicit CT400 lease-lookup regression tests.
 
 Auto-assigned to the ``core`` pytest partition: intentionally uses ZERO
 ``SimulatedCamera`` instances per ``AGENTS.md`` partition hygiene rules.
@@ -19,6 +19,7 @@ from hardware.pm5020_types import PowerChannel, PowerReading
 from logic.ct400_calibration import CalibrationCase, build_calibration_matrix
 from logic.device_lease_registry import DeviceResource, LeaseState, ResourceSnapshot
 from logic.scan_measurement import ScanMeasurement
+from logic.shutdown_coordinator import PendingCloseFlag
 from tests.pure_helpers import (
     make_imported_scan,
     make_in_memory_config,
@@ -28,26 +29,17 @@ from tests.pure_helpers import (
 )
 from tests.qt_helpers import (
     build_test_mainwindow,
-    cleanup_module_widget,
     make_settings,
-    native_window_roots,
+    module_widget_scope,
     reset_mainwindow_for_reuse,
+    stub_message_boxes,
 )
-from ui import control_panel as control_panel_module
-from ui import main_window as main_window_module
 from ui import plot_widgets as plot_widgets_module
 from ui.main_window import MainWindow
 from ui.unsaved_prompts import ENV_SUPPRESS_UNSAVED_PROMPTS, suppress_unsaved_prompts
 
-_MW_KW = {
-    "stub_histogram": True,
-    "stub_log_console": True,
-    "stub_monitor_thread": True,
-    "show": False,
-}
 
-
-def _pr09_config():
+def _unsaved_config():
     return make_in_memory_config(
         instruments_overrides={"pm5020_backend": "simulation"},
         scan_defaults_overrides={
@@ -64,42 +56,41 @@ def _make_window(qtbot, monkeypatch, tmp_path: Path, *, suppress_flag: bool = Fa
     return build_test_mainwindow(
         qtbot,
         monkeypatch,
-        config=_pr09_config(),
+        config=_unsaved_config(),
         settings_path=tmp_path / "prefs.ini",
         suppress_unsaved_prompts=suppress_flag,
-        **_MW_KW,
     )
 
 
 @pytest.fixture(scope="module")
-def _module_pr09_window(qapp, tmp_path_factory):
-    prev_roots = native_window_roots(qapp)
-    settings = make_settings(tmp_path_factory.mktemp("pr09-mod") / "prefs.ini")
+def _module_unsaved_window(qapp, tmp_path_factory):
+    settings = make_settings(tmp_path_factory.mktemp("unsaved-mod") / "prefs.ini")
     orig_matlab = plot_widgets_module.MATLAB_ENGINE_AVAILABLE
     plot_widgets_module.MATLAB_ENGINE_AVAILABLE = False
     try:
-        window = build_test_mainwindow(
+        with module_widget_scope(
             qapp,
-            config=_pr09_config(),
-            settings=settings,
-            register_qtbot=False,
-            suppress_unsaved_prompts=False,
-            **_MW_KW,
-        )
-        yield window
+            lambda: build_test_mainwindow(
+                qapp,
+                config=_unsaved_config(),
+                settings=settings,
+                register_qtbot=False,
+                suppress_unsaved_prompts=False,
+            ),
+        ) as window:
+            yield window
     finally:
         plot_widgets_module.MATLAB_ENGINE_AVAILABLE = orig_matlab
-        cleanup_module_widget(window, qapp, prev_roots)
 
 
 @pytest.fixture
-def shared_window(_module_pr09_window: MainWindow, monkeypatch):
+def shared_window(_module_unsaved_window: MainWindow, monkeypatch):
     monkeypatch.setattr(plot_widgets_module, "MATLAB_ENGINE_AVAILABLE", False)
-    reset_mainwindow_for_reuse(_module_pr09_window)
+    reset_mainwindow_for_reuse(_module_unsaved_window)
     try:
-        yield _module_pr09_window
+        yield _module_unsaved_window
     finally:
-        reset_mainwindow_for_reuse(_module_pr09_window)
+        reset_mainwindow_for_reuse(_module_unsaved_window)
 
 
 def _sample_scan(
@@ -165,30 +156,30 @@ def test_plot_widget_clear_plot_confirms_unsaved_and_requires_exportable_measure
     widget.set_measurement(measurement)
     widget.freeze_current_trace()
 
-    prompts: list[str] = []
-    answers = [QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes]
-    monkeypatch.setattr(QMessageBox, "question", lambda _p, title, _m, *_a: prompts.append(title) or answers.pop(0))
+    boxes = stub_message_boxes(
+        monkeypatch, question_result=[QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes]
+    )
 
     with suppress_unsaved_prompts(False):
         widget.clear_btn.click()
-        assert prompts == ["Clear Unsaved Scan?"]
+        assert [title for _p, title, _m in boxes.questions] == ["Clear Unsaved Scan?"]
         assert widget.current_measurement is measurement and widget.reference_measurement is measurement
 
         widget.clear_btn.click()
-        assert len(prompts) == 2 and widget.current_measurement is None and widget.reference_measurement is None
+        assert len(boxes.questions) == 2 and widget.current_measurement is None and widget.reference_measurement is None
 
         saved = _sample_scan()
         widget.set_measurement(saved)
         widget._mark_measurement_saved(saved)
         assert not widget.has_unsaved_acquisition() and widget.clear_plot() is True
-        assert widget.current_measurement is None and len(prompts) == 2
+        assert widget.current_measurement is None and len(boxes.questions) == 2
 
         widget.set_imported_scan(_sample_imported(tmp_path / "saved.csv"))
         assert not widget.has_unsaved_acquisition() and widget.clear_plot() is True
-        assert widget.current_measurement is None and len(prompts) == 2
+        assert widget.current_measurement is None and len(boxes.questions) == 2
 
     widget.set_measurement(_sample_scan())
-    assert widget.clear_plot() is True and widget.current_measurement is None and len(prompts) == 2
+    assert widget.clear_plot() is True and widget.current_measurement is None and len(boxes.questions) == 2
 
     # W2-12: non-exportable scans (empty wavelengths, no detectors, DE_5) must not report unsaved.
     for wl, dets, exportable in (
@@ -211,30 +202,30 @@ def test_new_scan_start_confirms_unsaved_overwrite_and_checks_post_modal_toctou(
     window.plot_widget.set_measurement(_sample_scan())
     assert window.has_unsaved_acquisition() is True
 
-    prompts: list[str] = []
     answers = [QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes]
-    fake_q = lambda _p, title, _m, *_a: prompts.append(title) or answers.pop(0)
-    monkeypatch.setattr(control_panel_module.QMessageBox, "question", fake_q)
+    boxes = stub_message_boxes(monkeypatch, question_result=lambda *_a: answers.pop(0))
 
     with suppress_unsaved_prompts(False):
         panel._start_scan()
-        assert prompts == ["Replace Unsaved Scan?"]
-        assert not panel.scanning and panel.scan_thread is None and window._ct400_operation_state.name == "IDLE"
+        assert [title for _p, title, _m in boxes.questions] == ["Replace Unsaved Scan?"]
+        assert (
+            not panel.scanning
+            and panel.scan_thread is None
+            and window.ct400_connection_snapshot().operation_state_name == "IDLE"
+        )
 
         # Post-modal TOCTOU: shutdown during modal prevents scan start even when accepted.
-        def accept_after_shutdown(_p, title, _m, *_a):
-            prompts.append(title)
-            panel.prepare_shutdown()
-            return QMessageBox.StandardButton.Yes
-
-        monkeypatch.setattr(control_panel_module.QMessageBox, "question", accept_after_shutdown)
+        toctou_boxes = stub_message_boxes(
+            monkeypatch,
+            question_result=lambda *_a: (panel.prepare_shutdown(), QMessageBox.StandardButton.Yes)[1],
+        )
         panel._start_scan()
-        assert len(prompts) == 2 and not panel.scanning and panel.scan_thread is None
+        assert len(toctou_boxes.questions) == 1 and not panel.scanning and panel.scan_thread is None
 
         panel._shutdown_requested = False
-        monkeypatch.setattr(control_panel_module.QMessageBox, "question", fake_q)
+        accept_boxes = stub_message_boxes(monkeypatch, question_result=lambda *_a: answers.pop(0))
         panel._start_scan()
-        assert len(prompts) == 3
+        assert len(accept_boxes.questions) == 1
         qtbot.waitUntil(lambda: not panel.scanning and panel.scan_thread is None, timeout=4000)
 
 
@@ -256,22 +247,22 @@ def test_new_power_monitor_recording_confirms_unsaved_overwrite_and_clears_last_
     trace = window.power_monitor_trace_widget
     assert trace is not None and trace.has_unsaved_acquisition() and window.has_unsaved_acquisition()
 
-    prompts: list[str] = []
-    answers = [QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes]
-    monkeypatch.setattr(
-        control_panel_module.QMessageBox, "question", lambda _p, title, _m, *_a: prompts.append(title) or answers.pop(0)
+    boxes = stub_message_boxes(
+        monkeypatch, question_result=[QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes]
     )
 
     with suppress_unsaved_prompts(False):
         monitor._start_recording()
-        assert prompts == ["Replace Unsaved Recording?"] and not monitor._recording_active
+        assert [title for _p, title, _m in boxes.questions] == [
+            "Replace Unsaved Recording?"
+        ] and not monitor._recording_active
         assert monitor.last_recording is first and trace.current_recording is first
 
         monitor._start_recording()
-        assert len(prompts) == 2 and monitor._recording_active
+        assert len(boxes.questions) == 2 and monitor._recording_active
         assert monitor.last_recording is None and trace.current_recording is None
 
-    monitor._clear_recording_state()
+    monitor.clear_recording_state()
     monitor.last_recording = first
     window._handle_power_monitor_recording_completed(first)
     window._handle_power_monitor_recording_discarded()
@@ -284,16 +275,16 @@ def test_new_power_monitor_recording_confirms_unsaved_overwrite_and_clears_last_
     assert not trace.has_unsaved_acquisition()
     with suppress_unsaved_prompts(False):
         monitor._start_recording()
-        assert monitor._recording_active and len(prompts) == 2
+        assert monitor._recording_active and len(boxes.questions) == 2
 
-    monitor._clear_recording_state()
+    monitor.clear_recording_state()
     monitor.monitoring = False
 
 
 def test_mainwindow_close_prompts_before_shutdown_latch_and_never_reprompts_during_deferred_close(
     qtbot, monkeypatch, tmp_path
 ):
-    """IOP-012 / ARCH-004 + PR-05: prompt strictly BEFORE _shutdown_requested and Qt in_close deferral."""
+    """IOP-012 / ARCH-004 + PR-05: prompt strictly BEFORE shutdown_requested and Qt in_close deferral."""
     window = _make_window(qtbot, monkeypatch, tmp_path)
     window._on_ct400_initialized(DummyCT400(scan_duration=0))
     window.plot_widget.set_measurement(_sample_scan())
@@ -306,7 +297,7 @@ def test_mainwindow_close_prompts_before_shutdown_latch_and_never_reprompts_duri
     assert window.power_monitor_trace_widget.isHidden()
 
     pm = window.pm5020_panel
-    pm._on_monitoring_started(0, 1)
+    pm.action_coordinator.on_monitoring_started(0, 1)
     pm._on_reading(PowerReading.now(PowerChannel.CH1, 1e-3), 0.1)
     pm._on_activity_state("Connected / idle")
 
@@ -318,11 +309,11 @@ def test_mainwindow_close_prompts_before_shutdown_latch_and_never_reprompts_duri
 
     observed: list[tuple[str, str, bool, bool]] = []
     answers = [QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes]
-    monkeypatch.setattr(
-        main_window_module.QMessageBox,
-        "question",
-        lambda _p, title, msg, *_a: (
-            observed.append((title, msg, window._shutdown_requested, window._in_close_event)) or answers.pop(0)
+    stub_message_boxes(
+        monkeypatch,
+        question_result=lambda _p, title, msg, *_a: (
+            observed.append((title, msg, window.is_shutdown_requested(), window.shutdown_coordinator.in_close_event))
+            or answers.pop(0)
         ),
     )
 
@@ -336,36 +327,37 @@ def test_mainwindow_close_prompts_before_shutdown_latch_and_never_reprompts_duri
             for lbl in ("Wavelength Scan measurement", "CT400 Power Monitor recording", "PM5020 channel traces")
         )
         assert not sd_during and not in_close_during
-        assert not window._shutdown_requested and not window._shutdown_complete and not window._unsaved_close_confirmed
+        assert (
+            not window.is_shutdown_requested()
+            and not window.is_shutdown_complete()
+            and not window.shutdown_coordinator.unsaved_close_confirmed
+        )
         assert window.has_unsaved_acquisition()
 
         window._piezo_operations_in_flight.add("left")
         assert window.close() is False
         assert len(observed) == 2 and not observed[1][2] and not observed[1][3]
-        assert window._shutdown_requested and window._pending_piezo_operation_close
+        assert window.is_shutdown_requested() and window.shutdown_coordinator.is_pending(
+            PendingCloseFlag.PIEZO_OPERATION
+        )
 
         window._complete_piezo_operation("left")
-        qtbot.waitUntil(lambda: window._shutdown_complete, timeout=5000)
+        qtbot.waitUntil(lambda: window.is_shutdown_complete(), timeout=5000)
         assert len(observed) == 2
 
 
 def test_mainwindow_close_modal_suppression_guards_prevent_blocking_in_non_interactive_modes(
     qtbot, monkeypatch, tmp_path, shared_window
 ):
-    prompts: list[str] = []
-    monkeypatch.setattr(
-        main_window_module.QMessageBox,
-        "question",
-        lambda _p, title, *_a: prompts.append(title) or QMessageBox.StandardButton.No,
-    )
+    boxes = stub_message_boxes(monkeypatch, question_result=QMessageBox.StandardButton.No)
 
     # 1) Real MainWindow per-window / smoke-mode suppression flag through full shutdown.
     win_smoke = _make_window(qtbot, monkeypatch, tmp_path / "smoke", suppress_flag=True)
     win_smoke.plot_widget.set_measurement(_sample_scan())
     with suppress_unsaved_prompts(False):
         win_smoke.close()
-        qtbot.waitUntil(lambda: win_smoke._shutdown_complete, timeout=5000)
-    assert prompts == []
+        qtbot.waitUntil(lambda: win_smoke.is_shutdown_complete(), timeout=5000)
+    assert boxes.questions == []
 
     # 2) Env-var and 3) process-wide suppression guards through real closeEvent on shared_window.
     window = shared_window
@@ -376,13 +368,13 @@ def test_mainwindow_close_modal_suppression_guards_prevent_blocking_in_non_inter
     monkeypatch.setenv(ENV_SUPPRESS_UNSAVED_PROMPTS, "1")
     with suppress_unsaved_prompts(False):
         window.close()
-    assert prompts == [] and handled == [True] and window._unsaved_close_confirmed
+    assert boxes.questions == [] and handled == [True] and window.shutdown_coordinator.unsaved_close_confirmed
 
-    window._unsaved_close_confirmed = False
+    window.shutdown_coordinator.unsaved_close_confirmed = False
     monkeypatch.delenv(ENV_SUPPRESS_UNSAVED_PROMPTS, raising=False)
     with suppress_unsaved_prompts(True):
         window.close()
-    assert prompts == [] and handled == [True, True] and window._unsaved_close_confirmed
+    assert boxes.questions == [] and handled == [True, True] and window.shutdown_coordinator.unsaved_close_confirmed
 
 
 def test_mainwindow_ct400_lease_lookup_uses_explicit_resource_not_positional_index(monkeypatch, shared_window):
@@ -400,7 +392,7 @@ def test_mainwindow_ct400_lease_lookup_uses_explicit_resource_not_positional_ind
             ResourceSnapshot(DeviceResource.CT400, None, None, None, False, None),
         ),
     )
-    assert window._ct400_lease_available_for_new_operation() is True
+    assert window.is_ct400_available_for_new_operation() is True
     window._pending_ct400_device_replacement = replacement
     window._apply_pending_ct400_device_replacement()
     assert window.ct400_device is replacement and window._pending_ct400_device_replacement is None
@@ -414,7 +406,7 @@ def test_mainwindow_ct400_lease_lookup_uses_explicit_resource_not_positional_ind
             ResourceSnapshot(DeviceResource.CT400, "synchronized-acquisition", 2, LeaseState.RESERVED, False, None),
         ),
     )
-    assert window._ct400_lease_available_for_new_operation() is False
+    assert window.is_ct400_available_for_new_operation() is False
     window._pending_ct400_device_replacement = third
     window._apply_pending_ct400_device_replacement()
     assert window.ct400_device is replacement and window._pending_ct400_device_replacement is third
@@ -435,16 +427,11 @@ def test_active_recording_samples_count_as_unsaved_on_close_without_blocking_can
     monitor._capture_recording_sample(PowerData(pout=0.0, detectors={Detector.DE_1: -11.0}))
     assert window.has_unsaved_acquisition() is True
 
-    prompts: list[str] = []
-    monkeypatch.setattr(
-        main_window_module.QMessageBox,
-        "question",
-        lambda _p, title, *_a: prompts.append(title) or QMessageBox.StandardButton.No,
-    )
+    boxes = stub_message_boxes(monkeypatch, question_result=QMessageBox.StandardButton.No)
     with suppress_unsaved_prompts(False):
         assert window.close() is False
-        assert prompts == ["Close With Unsaved Measurements?"]
-        assert not window._shutdown_requested and monitor._recording_active
+        assert [title for _p, title, _m in boxes.questions] == ["Close With Unsaved Measurements?"]
+        assert not window.is_shutdown_requested() and monitor._recording_active
 
 
 def test_calibration_campaign_scan_dispatch_skips_unsaved_overwrite_prompt(qtbot, monkeypatch, shared_window):
@@ -464,12 +451,7 @@ def test_calibration_campaign_scan_dispatch_skips_unsaved_overwrite_prompt(qtbot
     window.plot_widget.set_measurement(_sample_scan())
     assert window.has_unsaved_acquisition() is True
 
-    prompts: list[str] = []
-    monkeypatch.setattr(
-        control_panel_module.QMessageBox,
-        "question",
-        lambda _p, title, *_a: prompts.append(title) or QMessageBox.StandardButton.No,
-    )
+    boxes = stub_message_boxes(monkeypatch, question_result=QMessageBox.StandardButton.No)
     owner = object()
     panel.set_connected_laser_input(LaserInput.LI_1, configured_speed_nm_s=10)
     panel.reserve_calibration(owner)
@@ -479,7 +461,7 @@ def test_calibration_campaign_scan_dispatch_skips_unsaved_overwrite_prompt(qtbot
             panel.run_calibration_scan(
                 owner, run=run, laser_power_mw=1.0, laser_input=LaserInput.LI_1, configured_speed_nm_s=10.0
             )
-            assert scan_entered.wait(timeout=3.0) and prompts == []
+            assert scan_entered.wait(timeout=3.0) and boxes.questions == []
     finally:
         release_scan.set()
         qtbot.waitUntil(lambda: not panel.scanning and panel.scan_thread is None, timeout=4000)
@@ -491,9 +473,7 @@ def test_start_scan_revalidates_parameters_and_input_authorization_after_unsaved
 ):
     """W2-06: mutations during the unsaved-scan modal must never emit unauthorized cmd_laser calls or stale metadata."""
     window = shared_window
-    cmd_calls, scan_calls, warnings, criticals = [], [], [], []
-    monkeypatch.setattr(control_panel_module.QMessageBox, "warning", lambda _p, _t, msg, *_a: warnings.append(msg))
-    monkeypatch.setattr(control_panel_module.QMessageBox, "critical", lambda _p, _t, msg, *_a: criticals.append(msg))
+    cmd_calls, scan_calls = [], []
 
     class RecordingDummy(DummyCT400):
         def cmd_laser(self, laser_input, enable, wavelength, power):
@@ -527,7 +507,7 @@ def test_start_scan_revalidates_parameters_and_input_authorization_after_unsaved
             panel.laser_power.setText("2.0")
             return QMessageBox.StandardButton.Yes
 
-        monkeypatch.setattr(control_panel_module.QMessageBox, "question", mutate_connected_only)
+        stub_message_boxes(monkeypatch, question_result=mutate_connected_only)
         panel._start_scan()
         assert not panel.scanning and panel.scan_thread is None and cmd_calls == [] and scan_calls == []
 
@@ -544,7 +524,7 @@ def test_start_scan_revalidates_parameters_and_input_authorization_after_unsaved
             panel.motor_speed.setText("25")
             return QMessageBox.StandardButton.Yes
 
-        monkeypatch.setattr(control_panel_module.QMessageBox, "question", mutate_both)
+        boxes_both = stub_message_boxes(monkeypatch, question_result=mutate_both)
         panel._start_scan()
         qtbot.waitUntil(lambda: not panel.scanning and panel.scan_thread is None, timeout=4000)
         assert cmd_calls and all(call[0] is LaserInput.LI_2 for call in cmd_calls)
@@ -557,26 +537,20 @@ def test_start_scan_revalidates_parameters_and_input_authorization_after_unsaved
         assert completed.settings.requested_speed_nm_s == "25"
 
         # 3) Mutate laser power to invalid during modal -> rejected with zero new calls.
-        assert warnings == [] and criticals == []
+        assert boxes_both.warnings == [] and boxes_both.criticals == []
         prev_cmd, prev_scan = len(cmd_calls), len(scan_calls)
-        monkeypatch.setattr(
-            control_panel_module.QMessageBox,
-            "question",
-            lambda *_a: (panel.laser_power.setText("-5.0"), QMessageBox.StandardButton.Yes)[1],
+        boxes_invalid = stub_message_boxes(
+            monkeypatch,
+            question_result=lambda *_a: (panel.laser_power.setText("-5.0"), QMessageBox.StandardButton.Yes)[1],
         )
         panel._start_scan()
         assert not panel.scanning and panel.scan_thread is None
-        assert len(cmd_calls) == prev_cmd and len(scan_calls) == prev_scan and criticals
+        assert len(cmd_calls) == prev_cmd and len(scan_calls) == prev_scan and boxes_invalid.criticals
 
 
 def test_apply_imported_scan_routes_through_confirm_discard_unsaved_acquisition(monkeypatch, tmp_path, shared_window):
     """W2-12: MainWindow._apply_imported_scan must respect suppress_unsaved_prompts."""
-    prompts: list[str] = []
-    monkeypatch.setattr(
-        main_window_module.QMessageBox,
-        "question",
-        lambda _p, title, *_a: prompts.append(title) or QMessageBox.StandardButton.No,
-    )
+    boxes = stub_message_boxes(monkeypatch, question_result=QMessageBox.StandardButton.No)
 
     window = shared_window
     imported = _sample_imported(tmp_path / "imported.csv")
@@ -585,7 +559,7 @@ def test_apply_imported_scan_routes_through_confirm_discard_unsaved_acquisition(
     window.plot_widget.set_measurement(_sample_scan())
     with suppress_unsaved_prompts(True):
         window._apply_imported_scan(imported, add_overlay=False)
-    assert prompts == [] and window.plot_widget.current_imported_scan is imported
+    assert boxes.questions == [] and window.plot_widget.current_imported_scan is imported
 
     # 2) Interactive mode prompts and preserves unsaved scan when declined.
     reset_mainwindow_for_reuse(window)
@@ -593,12 +567,15 @@ def test_apply_imported_scan_routes_through_confirm_discard_unsaved_acquisition(
     window.plot_widget.set_measurement(unsaved)
     with suppress_unsaved_prompts(False):
         window._apply_imported_scan(imported, add_overlay=False)
-    assert prompts == ["Replace Unsaved Scan?"]
+    assert [title for _p, title, _m in boxes.questions] == ["Replace Unsaved Scan?"]
     assert window.plot_widget.current_measurement is unsaved and window.plot_widget.current_imported_scan is None
 
     # 3) Per-window suppression flag (smoke mode) skips modal even when global suppression is False.
-    prompts.clear()
-    monkeypatch.setattr(window, "_suppress_unsaved_prompts", True)
-    with suppress_unsaved_prompts(False):
-        window._apply_imported_scan(imported, add_overlay=False)
-    assert prompts == [] and window.plot_widget.current_imported_scan is imported
+    boxes.questions.clear()
+    window.set_unsaved_prompts_suppressed(True)
+    try:
+        with suppress_unsaved_prompts(False):
+            window._apply_imported_scan(imported, add_overlay=False)
+        assert boxes.questions == [] and window.plot_widget.current_imported_scan is imported
+    finally:
+        window.set_unsaved_prompts_suppressed(False)

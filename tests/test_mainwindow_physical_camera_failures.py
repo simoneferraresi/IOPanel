@@ -6,6 +6,7 @@ from config_model import CameraConfig
 from hardware import camera as camera_module
 from hardware import camera_init_worker
 from hardware.simulated_camera import SimulatedCamera
+from logic.shutdown_coordinator import PendingCloseFlag
 from logic.task_runner import TaskRunner
 from tests.qt_helpers import (
     FastSimulatedCamera,
@@ -17,17 +18,12 @@ from ui import main_window as main_window_module
 
 
 def _build_cam_window(qtbot, monkeypatch, config, *, disable_lazy_init=True, show=False):
-    return build_test_mainwindow(
-        qtbot,
-        monkeypatch,
-        config=config,
-        disable_lazy_init=disable_lazy_init,
-        stub_histogram=True,
-        stub_log_console=True,
-        stub_monitor_thread=True,
-        stub_vimba=False,
-        show=show,
-    )
+    kw: dict[str, object] = {"stub_vimba": False}
+    if not disable_lazy_init:
+        kw["disable_lazy_init"] = False
+    if show:
+        kw["show"] = True
+    return build_test_mainwindow(qtbot, monkeypatch, config=config, **kw)
 
 
 def _start_with_config(qtbot, monkeypatch, cameras, *, show=False):
@@ -47,7 +43,7 @@ def _start_with_config(qtbot, monkeypatch, cameras, *, show=False):
 
 
 def _wait_for_camera_tasks(qtbot, window):
-    qtbot.waitUntil(lambda: all(runner_stopped(task) for task in window._init_tasks), timeout=4000)
+    qtbot.waitUntil(lambda: all(runner_stopped(task) for task in window.services.init_tasks.snapshot()), timeout=4000)
 
 
 def test_mainwindow_reports_configured_camera_when_vimba_is_unavailable(qtbot, monkeypatch):
@@ -104,13 +100,14 @@ def test_mainwindow_keeps_simulated_camera_when_physical_initialization_fails(qt
     assert isinstance(window.cameras[0], SimulatedCamera)
     assert "[SIMULATED]" in window.camera_panels["simulated-top"].title_label.text()
     assert "Physical camera" in window.camera_panels["physical-camera-2"].video_label.text()
-    qtbot.waitUntil(lambda: window.camera_panels["simulated-top"]._latest_pixmap is not None, timeout=2000)
-    assert not window.camera_panels["simulated-top"]._latest_pixmap.isNull()
+    qtbot.waitUntil(window.camera_panels["simulated-top"].has_rendered_frame, timeout=2000)
+    pm = window.camera_panels["simulated-top"].display_bridge.get_compat_pixmap()
+    assert pm is not None and not pm.isNull()
 
     frame_thread = window.cameras[0]._frame_thread
     window.close()
     qtbot.waitUntil(lambda: not frame_thread.is_alive(), timeout=1500)
-    qtbot.waitUntil(lambda: window._shutdown_complete, timeout=5000)
+    qtbot.waitUntil(window.is_shutdown_complete, timeout=5000)
     assert not window.cameras
 
 
@@ -137,8 +134,13 @@ def test_close_cancels_camera_init_while_discovery_is_waiting(qtbot, monkeypatch
     event = QCloseEvent()
     window.closeEvent(event)
     assert not event.isAccepted() and worker._cancel_event.is_set()
-    qtbot.waitUntil(lambda: task not in window._init_tasks and window._camera_cleanup_complete, timeout=3000)
-    assert runner_stopped(task) and window._pending_init_close is False and initialized == []
+    qtbot.waitUntil(
+        lambda: not window.services.init_tasks.contains(task) and window.shutdown_coordinator.camera_cleanup_complete,
+        timeout=3000,
+    )
+    assert (
+        runner_stopped(task) and not window.shutdown_coordinator.is_pending(PendingCloseFlag.INIT) and initialized == []
+    )
 
 
 def test_mainwindow_starts_offline_with_all_cameras_disabled(qtbot, monkeypatch):
@@ -166,5 +168,5 @@ def test_mainwindow_starts_offline_with_all_cameras_disabled(qtbot, monkeypatch)
         timeout=2000,
     )
     placeholder = next(a for a in window.cameras_menu.actions() if a.text() == "No enabled cameras found in config")
-    assert not placeholder.isEnabled() and window._init_tasks == set()
+    assert not placeholder.isEnabled() and not window.services.init_tasks.has_active
     window.close()

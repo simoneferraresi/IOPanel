@@ -29,7 +29,7 @@ from hardware.simulated_camera import SimulatedCamera
 from logic.matlab_engine_manager import MatlabEngineState
 from logic.scan_settings import ScanSettings
 from logic.task_runner import BaseWorker, TaskRunner
-from tests.qt_helpers import build_test_mainwindow
+from tests.qt_helpers import build_test_mainwindow, stub_message_boxes
 from tools.qt_stall_stress_supervisor import _terminate_process_tree
 from ui import plot_widgets as plot_widgets_module
 from ui.camera_widgets import CameraPanel
@@ -378,15 +378,7 @@ def test_emergency_safe_state_and_live_receiver_bound_init_slots(qtbot, monkeypa
             "HistogramDefaults": {"wavelength_nm": "1310.0"},
         }
     )
-    window = build_test_mainwindow(
-        qtbot,
-        monkeypatch,
-        config=config,
-        settings_path=tmp_path / "prefs.ini",
-        stub_histogram=True,
-        stub_log_console=True,
-        stub_monitor_thread=True,
-    )
+    window = build_test_mainwindow(qtbot, monkeypatch, config=config, settings_path=tmp_path / "prefs.ini")
 
     gui_tid, observed_tids = threading.get_ident(), []
     release_worker, status_emitted = threading.Event(), threading.Event()
@@ -409,13 +401,13 @@ def test_emergency_safe_state_and_live_receiver_bound_init_slots(qtbot, monkeypa
     qtbot.waitUntil(lambda: len(observed_tids) == 1, timeout=3000)
     assert observed_tids == [gui_tid]
     release_worker.set()
-    qtbot.waitUntil(lambda: window.ct400_task is None and not window._init_tasks, timeout=3000)
+    qtbot.waitUntil(lambda: window.ct400_task is None and not window.services.init_tasks.has_active, timeout=3000)
 
     task = TaskRunner(BaseWorker())
     window._track_init_task(task)
-    assert task in window._init_tasks
+    assert window.services.init_tasks.contains(task)
     task.worker_thread.finished.emit()
-    assert task not in window._init_tasks
+    assert not window.services.init_tasks.contains(task)
     task.deleteLater()
 
     monkeypatch.setattr(
@@ -423,7 +415,7 @@ def test_emergency_safe_state_and_live_receiver_bound_init_slots(qtbot, monkeypa
     )
     window._init_piezos_lazy()
     assert window.piezo_task is not None
-    qtbot.waitUntil(lambda: window.piezo_task is None and not window._init_tasks, timeout=3000)
+    qtbot.waitUntil(lambda: window.piezo_task is None and not window.services.init_tasks.has_active, timeout=3000)
 
     class FakePhysicalCT400(CT400):
         def __init__(self):
@@ -445,7 +437,7 @@ def test_emergency_safe_state_and_live_receiver_bound_init_slots(qtbot, monkeypa
     app.register_emergency_safe_state_hook(failing_hook)
     app.register_emergency_safe_state_hook(window.emergency_hardware_safe_state)
     monkeypatch.setattr(sys, "__excepthook__", lambda *_a: None)
-    monkeypatch.setattr(app.QMessageBox, "critical", lambda *_a, **_kw: QMessageBox.StandardButton.Ok)
+    stub_message_boxes(monkeypatch)
     try:
         bg = threading.Thread(target=lambda: app.global_exception_hook(RuntimeError, RuntimeError("bg crash"), None))
         bg.start()
@@ -460,9 +452,9 @@ def test_emergency_safe_state_and_live_receiver_bound_init_slots(qtbot, monkeypa
         )
 
         device.disable_calls.clear()
-        window._shutdown_complete = True
+        window.shutdown_coordinator.shutdown_complete = True
         assert window.emergency_hardware_safe_state() is False and device.disable_calls == []
-        window._shutdown_complete = False
+        window.shutdown_coordinator.shutdown_complete = False
         sim = DummyCT400()
         window.ct400_device = sim
         assert window.emergency_hardware_safe_state() is False and sim.cmd_laser_calls == []
@@ -507,9 +499,6 @@ def test_deleted_mainwindow_and_plotwidget_receiver_bound_slots_auto_disconnect(
         qtbot,
         monkeypatch,
         settings_path=tmp_path / "deleted.ini",
-        stub_histogram=True,
-        stub_log_console=True,
-        stub_monitor_thread=True,
         stub_vimba=False,
         register_qtbot=False,
     )
@@ -529,10 +518,10 @@ def test_deleted_mainwindow_and_plotwidget_receiver_bound_slots_auto_disconnect(
     window._request_camera_recovery("cam-del")
     recovery_task = window._camera_recovery_tasks["cam-del"]
 
-    window._init_tasks.clear()
+    window.services.init_tasks.clear()
     window._camera_recovery_tasks.clear()
     window.close()
-    qtbot.waitUntil(lambda: window._shutdown_complete, timeout=3000)
+    qtbot.waitUntil(window.is_shutdown_complete, timeout=3000)
     window.deleteLater()
     _drain_deferred_deletes(qapp)
     assert not shiboken6.isValid(window)

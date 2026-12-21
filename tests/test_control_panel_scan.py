@@ -9,7 +9,6 @@ import threading
 from pathlib import Path
 
 import pytest
-from PySide6.QtWidgets import QMessageBox
 
 from hardware.ct400_types import Detector, Enable, LaserInput, ScanWaitResult
 from hardware.dummy_ct400 import DummyCT400
@@ -18,9 +17,10 @@ from logic.scan_settings import ScanSettings
 from tests.qt_helpers import (
     NonSubclassProtocolCT400,
     _no_thread_histogram_panel_cls,
-    close_and_delete_widget,
     make_in_memory_config,
+    module_widget_scope,
     reset_ct400_panel,
+    stub_message_boxes,
 )
 from ui import control_panel as control_panel_module
 from ui.constants import (
@@ -38,12 +38,13 @@ from ui.plot_widgets import PlotWidget
 
 @pytest.fixture(scope="module")
 def module_scan_panel(qapp):
-    panel = CT400ControlPanel(ScanSettings(), DummyCT400(scan_duration=0), make_in_memory_config())
-    panel.show()
-    try:
+    def _build():
+        panel = CT400ControlPanel(ScanSettings(), DummyCT400(scan_duration=0), make_in_memory_config())
+        panel.show()
+        return panel
+
+    with module_widget_scope(qapp, _build) as panel:
         yield panel
-    finally:
-        close_and_delete_widget(panel, qapp)
 
 
 @pytest.fixture
@@ -112,13 +113,7 @@ def test_ct400_panels_compose_common_laser_group_without_qabcmeta_or_pyright_ign
 
 
 def test_shutdown_suppresses_validation_and_connection_modals_on_both_ct400_panels(qtbot, monkeypatch):
-    modals: list[tuple[str, str]] = []
-    for severity in ("information", "warning", "critical"):
-        monkeypatch.setattr(
-            QMessageBox,
-            severity,
-            lambda _parent, title, _msg, *_a, _sev=severity: modals.append((_sev, title)),
-        )
+    boxes = stub_message_boxes(monkeypatch)
 
     scan = CT400ControlPanel(ScanSettings(), None, make_in_memory_config())
     monitor = _no_thread_histogram_panel_cls()(None, make_in_memory_config())
@@ -134,7 +129,7 @@ def test_shutdown_suppresses_validation_and_connection_modals_on_both_ct400_pane
 
         scan.scan_btn.click()
         monitor.monitor_btn.click()
-        assert modals == []
+        assert boxes.calls == []
     finally:
         monitor.cleanup_worker_thread()
 
@@ -235,7 +230,7 @@ def test_stopping_state_calibrated_tooltip_and_perf_counter_skew(scan_panel, mon
 
 def test_invalid_scan_validation_does_not_start_activity(scan_panel, monkeypatch):
     scan_panel.final_wl.setText("1549")
-    monkeypatch.setattr(control_panel_module.QMessageBox, "critical", lambda *_args: None)
+    stub_message_boxes(monkeypatch)
     scan_panel._start_scan()
     assert not scan_panel.scanning
     _assert_activity_reset(scan_panel)
@@ -306,8 +301,7 @@ def test_stop_keeps_stopping_ui_until_cancelled_thread_finishes(qtbot, scan_pane
     entered, release = _gated_scan(device, 1, "cancelled")
     if fail_stop:
         device.stop_scan = lambda: (_ for _ in ()).throw(RuntimeError("stop request failed"))
-    dialogs = []
-    monkeypatch.setattr(QMessageBox, "critical", lambda *args: dialogs.append(args))
+    boxes = stub_message_boxes(monkeypatch)
     try:
         p._start_scan()
         assert entered.wait(2) and p.progress_bar.isVisible() and p._scan_elapsed_timer.isActive()
@@ -318,9 +312,9 @@ def test_stop_keeps_stopping_ui_until_cancelled_thread_finishes(qtbot, scan_pane
         assert (p.progress_bar.minimum(), p.progress_bar.maximum()) == (0, 0)
         assert p.scan_elapsed_label.isVisible() and p._scan_elapsed_timer.isActive() and p.scan_thread.isRunning()
         if fail_stop:
-            assert dialogs and dialogs[0][1] == "CT400 Stop Failed"
+            assert boxes.criticals and boxes.criticals[0][1] == "CT400 Stop Failed"
         else:
-            assert dialogs == []
+            assert boxes.criticals == []
 
         release.set()
         _wait_for_finish(qtbot, p)
@@ -362,15 +356,18 @@ def test_terminal_error_is_failed_preserves_critical_dialog_and_resets_activity(
 ):
     p = scan_panel
     entered, release = _gated_scan(p.ct400, result_code, "controlled error")
-    dialogs = []
-    monkeypatch.setattr(QMessageBox, "critical", lambda *args: dialogs.append(args))
+    boxes = stub_message_boxes(monkeypatch)
     try:
         p._start_scan()
         assert entered.wait(2) and p.progress_bar.isVisible()
         release.set()
         _wait_for_finish(qtbot, p)
         assert p.scan_status_label.text() == MSG_SCAN_FAILED
-        assert len(dialogs) == 1 and dialogs[0][1] == dialog_title and "controlled error" in dialogs[0][2]
+        assert (
+            len(boxes.criticals) == 1
+            and boxes.criticals[0][1] == dialog_title
+            and "controlled error" in boxes.criticals[0][2]
+        )
         _assert_activity_reset(p)
     finally:
         release.set()
@@ -380,12 +377,15 @@ def test_terminal_error_is_failed_preserves_critical_dialog_and_resets_activity(
 
 def test_generic_exception_sets_failed_after_critical_dialog(qtbot, scan_panel, monkeypatch):
     scan_panel.ct400.set_sampling_res = lambda _r: (_ for _ in ()).throw(RuntimeError("sampling setup broke"))
-    dialogs = []
-    monkeypatch.setattr(QMessageBox, "critical", lambda *args: dialogs.append(args))
+    boxes = stub_message_boxes(monkeypatch)
     scan_panel._start_scan()
     _wait_for_finish(qtbot, scan_panel)
     assert scan_panel.scan_status_label.text() == MSG_SCAN_FAILED
-    assert len(dialogs) == 1 and dialogs[0][1] == "CT400 Operation Error" and "sampling setup broke" in dialogs[0][2]
+    assert (
+        len(boxes.criticals) == 1
+        and boxes.criticals[0][1] == "CT400 Operation Error"
+        and "sampling setup broke" in boxes.criticals[0][2]
+    )
     _assert_activity_reset(scan_panel)
 
 

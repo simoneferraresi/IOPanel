@@ -3,33 +3,40 @@
 Reusable catalog (import from ``tests.qt_helpers`` instead of re-implementing per test file):
 - Window & settings: ``make_settings``, ``build_test_mainwindow`` (stubs histogram/log/monitor thread by default),
   ``StubHistogramWidget``, ``StubLogConsole``, ``FastSimulatedCamera`` (lazy PEP 562 export).
-- Lifecycle & reuse: ``reset_mainwindow_for_reuse``, ``reset_plot_widget``, ``reset_ct400_panel``,
-  ``close_and_delete_widget``, ``cleanup_module_widget``, ``ensure_histogram_worker_stopped``,
-  ``qt_thread_stopped``, ``runner_stopped``.
+- Lifecycle & reuse: ``module_widget_scope``, ``reset_mainwindow_for_reuse``, ``reset_plot_widget``,
+  ``reset_ct400_panel``, ``close_and_delete_widget``, ``cleanup_module_widget``, ``wait_until``,
+  ``ensure_histogram_worker_stopped``, ``qt_thread_stopped``, ``runner_stopped``.
 - Doubles & UI hooks: ``GatedDummyCT400``, ``NonSubclassProtocolCT400``, ``fake_physical_ct400``,
-  ``FakeFuture``, ``ControlledFuture``, ``FakeEngine``, ``stub_dialog_exec``, ``fake_left_click``.
+  ``FakeFuture``, ``ControlledFuture``, ``FakeEngine``, ``FinishedSignalWorker``, ``MemoryClipboard``,
+  ``stub_clipboard``, ``stub_dialog_exec``, ``stub_message_boxes``, ``MessageBoxRecorder``, ``fake_left_click``.
 """
 
 from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast, override
 
 import pytest
 import shiboken6
-from PySide6.QtCore import QCoreApplication, QEvent, QSettings, Qt, QThread, QTimer
-from PySide6.QtWidgets import QComboBox, QDialog, QMessageBox, QWidget
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QSettings, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtWidgets import QApplication, QComboBox, QDialog, QMessageBox, QWidget
 
 from app_settings import AppSettings
-from hardware.ct400_types import Detector, Enable, LaserInput, LaserSource, PowerData, ScanWaitResult
+from hardware.ct400_types import Detector
 from hardware.dummy_ct400 import DummyCT400
-from hardware.interfaces import AbstractCT400
+from logic.task_runner import BaseWorker
 from tests._qt_lifecycle import close_native_widget, native_window_roots, release_native_windows
-from tests.pure_helpers import FakeAlignmentPiezo, make_in_memory_config, make_sim_camera_config
+from tests.pure_helpers import (
+    FakeAlignmentPiezo,
+    NonSubclassProtocolCT400,
+    make_in_memory_config,
+    make_sim_camera_config,
+)
 
 if TYPE_CHECKING:
     from config_model import AppConfig
@@ -48,7 +55,9 @@ __all__ = [
     "FakeEngine",
     "FakeFuture",
     "FastSimulatedCamera",
+    "FinishedSignalWorker",
     "GatedDummyCT400",
+    "MemoryClipboard",
     "MessageBoxRecorder",
     "NonSubclassProtocolCT400",
     "StubHistogramWidget",
@@ -63,6 +72,7 @@ __all__ = [
     "make_in_memory_config",
     "make_settings",
     "make_sim_camera_config",
+    "module_widget_scope",
     "native_window_roots",
     "qt_thread_stopped",
     "release_native_windows",
@@ -70,8 +80,10 @@ __all__ = [
     "reset_mainwindow_for_reuse",
     "reset_plot_widget",
     "runner_stopped",
+    "stub_clipboard",
     "stub_dialog_exec",
     "stub_message_boxes",
+    "wait_until",
 ]
 
 
@@ -212,19 +224,23 @@ def build_test_mainwindow(
     return window
 
 
+def wait_until(app: Any, predicate: Callable[[], Any], *, timeout_ms: int = 5000) -> None:
+    """Process Qt events and deferred deletes until ``predicate()`` is truthy or ``timeout_ms`` elapses."""
+    deadline = time.monotonic() + timeout_ms / 1000.0
+    while not predicate():
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"waitUntil timed out after {timeout_ms} ms")
+        app.processEvents()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        time.sleep(0.005)
+
+
 class _AppWaitHelper:
     def __init__(self, app: Any, timeout_ms: int = 5000) -> None:
         self._app, self._timeout_ms = app, timeout_ms
 
     def waitUntil(self, callback: Callable[[], Any], *, timeout: int | None = None) -> None:
-        limit = self._timeout_ms if timeout is None else timeout
-        deadline = time.monotonic() + limit / 1000.0
-        while not callback():
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f"waitUntil timed out after {limit} ms")
-            self._app.processEvents()
-            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-            time.sleep(0.005)
+        wait_until(self._app, callback, timeout_ms=self._timeout_ms if timeout is None else timeout)
 
 
 def close_and_delete_widget(widget: QWidget, app: Any, *, timeout_ms: int = 5000) -> None:
@@ -242,6 +258,29 @@ def cleanup_module_widget(widget: QWidget, app: Any, previous_roots: Iterable[An
     for root in native_window_roots(app):
         if id(root) not in prev_ids:
             close_and_delete_widget(root, app)
+
+
+@contextmanager
+def module_widget_scope[W: QWidget](
+    qapp: Any,
+    factory: Callable[[], W],
+    *,
+    before_close: Callable[[W], Any] | None = None,
+    install_fonts: bool = False,
+) -> Iterator[W]:
+    """Create a module-scoped Qt widget/window and close all newly created native roots on exit."""
+    if install_fonts:
+        from ui.typography import install_application_fonts
+
+        install_application_fonts(qapp)
+    previous_roots = native_window_roots(qapp)
+    widget = factory()
+    try:
+        yield widget
+    finally:
+        if before_close is not None:
+            before_close(widget)
+        cleanup_module_widget(widget, qapp, previous_roots)
 
 
 def ensure_histogram_worker_stopped(window: Any, *, timeout_ms: int = 5000) -> None:
@@ -438,113 +477,34 @@ class GatedDummyCT400(DummyCT400):
         self.progression_gate = progression_gate
 
 
-class NonSubclassProtocolCT400(AbstractCT400):
-    """Strict AbstractCT400 test double (NOT a CT400 subclass and NOT DummyCT400)."""
+class FinishedSignalWorker(BaseWorker):
+    """Minimal QObject worker emitting ``finished`` (and optional ``finished_saving`` / callback) on ``run()``."""
+
+    finished_saving = Signal(str, bool, str)
+    engine_unhealthy = Signal(str)
 
     def __init__(
         self,
         *,
-        fail_disable: bool = False,
-        fail_disable_on_call: int | None = None,
-        simulated: bool = False,
-        connected: bool = True,
+        emit_finished: bool = True,
+        finished_saving_args: tuple[str, bool, str] | None = None,
+        on_run: Callable[[FinishedSignalWorker], None] | None = None,
+        parent: QObject | None = None,
     ) -> None:
-        self.fail_disable, self.fail_disable_on_call = fail_disable, fail_disable_on_call
-        self._simulated, self._connected = simulated, connected
-        self.disable_attempts = self.stop_scan_calls = self.close_calls = 0
-        self.cmd_laser_calls: list[tuple[LaserInput, Enable, float, float]] = []
-        self.set_detector_array_calls: list[tuple[Enable, Enable, Enable, Enable]] = []
-        self.set_laser_calls: list[dict[str, object]] = []
+        super().__init__(parent)
+        self._emit_finished = emit_finished
+        self._finished_saving_args = finished_saving_args
+        self._on_run = on_run
 
-    @property
+    @Slot()
     @override
-    def is_simulated(self) -> bool:
-        return self._simulated
-
-    @override
-    def is_connected(self) -> bool:
-        return self._connected
-
-    @override
-    def set_laser(
-        self,
-        laser_input: LaserInput,
-        enable: Enable,
-        gpib_address: int,
-        laser_type: LaserSource,
-        min_wavelength: float,
-        max_wavelength: float,
-        speed: int,
-    ) -> None:
-        self.set_laser_calls.append(
-            {
-                "laser_input": laser_input,
-                "enable": enable,
-                "gpib_address": gpib_address,
-                "laser_type": laser_type,
-                "min_wavelength": min_wavelength,
-                "max_wavelength": max_wavelength,
-                "speed": speed,
-            }
-        )
-
-    @override
-    def cmd_laser(self, laser_input: LaserInput, enable: Enable, wavelength: float, power: float) -> None:
-        from hardware.ct400 import CT400CommunicationError
-
-        self.cmd_laser_calls.append((laser_input, enable, wavelength, power))
-        if enable is Enable.DISABLE:
-            self.disable_attempts += 1
-            if self.fail_disable_on_call is not None:
-                if self.disable_attempts == self.fail_disable_on_call:
-                    raise CT400CommunicationError("simulated targeted CmdLaser(DISABLE) failure")
-            elif self.fail_disable:
-                raise CT400CommunicationError("simulated CmdLaser(DISABLE) failure")
-
-    @override
-    def set_sampling_res(self, resolution_pm: int) -> None:
-        pass
-
-    @override
-    def set_detector_array(self, det2: Enable, det3: Enable, det4: Enable, ext: Enable) -> None:
-        self.set_detector_array_calls.append((det2, det3, det4, ext))
-
-    @override
-    def set_external_synchronization(self, enable: Enable) -> None:
-        pass
-
-    @override
-    def set_scan(self, laser_power: float, min_wavelength: float, max_wavelength: float) -> None:
-        pass
-
-    @override
-    def start_scan(self) -> None:
-        pass
-
-    @override
-    def stop_scan(self) -> None:
-        self.stop_scan_calls += 1
-
-    @override
-    def scan_wait_end(self) -> ScanWaitResult:
-        return ScanWaitResult(0, "")
-
-    @override
-    def get_data_points(self, dets_used: list[Detector]) -> tuple[Any, Any]:
-        import numpy as np
-
-        wl = np.array([1550.0, 1550.5, 1551.0])
-        return wl, np.full((len(dets_used), len(wl)), -25.0)
-
-    @override
-    def get_all_powers(self) -> PowerData:
-        return PowerData(
-            -20.0, {Detector.DE_1: -30.0, Detector.DE_2: -40.0, Detector.DE_3: -50.0, Detector.DE_4: -60.0}
-        )
-
-    @override
-    def close(self) -> None:
-        self.close_calls += 1
+    def run(self) -> None:
+        if self._on_run is not None:
+            self._on_run(self)
+        if self._finished_saving_args is not None:
+            self.finished_saving.emit(*self._finished_saving_args)
+        if self._emit_finished:
+            self.finished.emit()
 
 
 def fake_physical_ct400(events: list[Any] | None = None, *, handle: int = 73) -> CT400:
@@ -709,6 +669,31 @@ def stub_message_boxes(
         QMessageBox, "critical", staticmethod(lambda *a, **_kw: _record("critical", recorder.criticals, *a))
     )
     return recorder
+
+
+class MemoryClipboard:
+    """In-memory QClipboard test double avoiding live Win32 OleSetClipboard calls."""
+
+    def __init__(self, initial_text: str = "") -> None:
+        self._text = initial_text
+        self.history: list[str] = []
+
+    def setText(self, text: str) -> None:
+        self._text = text
+        self.history.append(text)
+
+    def text(self) -> str:
+        return self._text
+
+    def clear(self) -> None:
+        self._text = ""
+
+
+def stub_clipboard(monkeypatch: pytest.MonkeyPatch, *, initial_text: str = "") -> MemoryClipboard:
+    """Patch ``QApplication.clipboard`` to return an isolated in-memory ``MemoryClipboard``."""
+    clipboard = MemoryClipboard(initial_text=initial_text)
+    monkeypatch.setattr(QApplication, "clipboard", staticmethod(lambda: clipboard))
+    return clipboard
 
 
 def fake_left_click() -> SimpleNamespace:

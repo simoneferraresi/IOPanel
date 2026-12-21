@@ -11,7 +11,6 @@ import shiboken6
 from PySide6.QtCore import QCoreApplication, Qt
 
 import ui.control_panel as control_panel_module
-import ui.main_window as main_window_module
 from config_model import AppConfig
 from hardware import ct400_init_worker
 from hardware.ct400_init_worker import CT400InitOutcome
@@ -23,11 +22,11 @@ from logic.task_runner import TaskRunner
 from tests.qt_helpers import (
     FakeAlignmentPiezo,
     build_test_mainwindow,
-    cleanup_module_widget,
     fake_physical_ct400,
     make_in_memory_config,
     make_settings,
-    native_window_roots,
+    module_widget_scope,
+    stub_message_boxes,
 )
 from ui.control_panel import (
     CT400ConnectionSignals,
@@ -65,7 +64,7 @@ def _reset_ct400_window(w, *, backend: str = "simulation", input_port: int = 3) 
     w.config = cfg
     w.device_lease_registry = DeviceLeaseRegistry()
     w.synchronized_owner_leases = SynchronizedOwnerLeases(w.device_lease_registry)
-    w._init_tasks.clear()
+    w.services.init_tasks.clear()
     w._ct400_disposed_candidates.clear()
     for a in ("_ct400_operation_lease", "ct400_device", "_pending_ct400_device_replacement", "ct400_task"):
         setattr(w, a, None)
@@ -75,29 +74,27 @@ def _reset_ct400_window(w, *, backend: str = "simulation", input_port: int = 3) 
     w.is_ct400_connected_state, w._ct400_connection_operation_token = False, 0
     w._ct400_connection_configured = w._ct400_scan_state_uncertain = w._ct400_recovery_disconnect_completed = False
     w._ct400_recovery_input_matches = True
-    for p in [x for x in (w.histogram_control, w._control_panel) if x is not None]:
+    ctrl = w.initialized_panel("control_panel")
+    for p in [x for x in (w.histogram_control, ctrl) if x is not None]:
         p.config = cfg
         p.set_instrument(None)
         p.set_ct400_operation_state("IDLE")
         p._calibration_blocked = False
         p.load_defaults_from_config(cfg)
         p.input_port.setCurrentIndex(0)
-    if w._control_panel is not None:
-        w._control_panel.connected_speed_nm_s = None
-        w._control_panel.scan_worker = w._control_panel.scan_thread = None
-        w._control_panel.motor_speed.setReadOnly(False)
-        w._control_panel.motor_speed.setToolTip("")
-        w._control_panel.scan_btn.setToolTip("")
-    if w._alignment_tab is not None:
-        a = w._alignment_tab
-        a._active_mode, a._ct400_operation_state = None, "IDLE"
-        a._shutdown_requested = False
-        a._shutdown_complete_emitted = False
-        a._close_pending = False
-        a._safety_quarantined = False
-        a._last_safety_issue = None
-        a.clear_hardware()
-        a.input_port_combo.setCurrentIndex(0)
+    if ctrl is not None:
+        ctrl.connected_speed_nm_s = None
+        ctrl.scan_worker = ctrl.scan_thread = None
+        ctrl.motor_speed.setReadOnly(False)
+        ctrl.motor_speed.setToolTip("")
+        ctrl.scan_btn.setToolTip("")
+    align = w.initialized_panel("alignment")
+    if align is not None:
+        align._active_mode, align._ct400_operation_state = None, "IDLE"
+        align.reset_shutdown_state()
+        align.clear_safety_quarantine()
+        align.clear_hardware()
+        align.input_port_combo.setCurrentIndex(0)
     w._update_ct400_visuals(CT400Status.UNKNOWN, "Initializing...")
     w._ct400_error_reset_timer.stop()
     w._update_ct400_retry_action()
@@ -106,16 +103,14 @@ def _reset_ct400_window(w, *, backend: str = "simulation", input_port: int = 3) 
 
 @pytest.fixture(scope="module")
 def shared_ct400_window(qapp, tmp_path_factory):
-    prev = native_window_roots(qapp)
-    kw = {"config": _config(), "settings": make_settings(tmp_path_factory.mktemp("mod-ct400-conn") / "prefs.ini")}
-    w = build_test_mainwindow(
-        qapp, stub_histogram=True, stub_log_console=True, stub_monitor_thread=True, register_qtbot=False, **kw
-    )
-    _reset_ct400_window(w)
-    try:
+    def _build():
+        kw = {"config": _config(), "settings": make_settings(tmp_path_factory.mktemp("mod-ct400-conn") / "prefs.ini")}
+        w = build_test_mainwindow(qapp, register_qtbot=False, **kw)
+        _reset_ct400_window(w)
+        return w
+
+    with module_widget_scope(qapp, _build) as w:
         yield w
-    finally:
-        cleanup_module_widget(w, qapp, prev)
 
 
 @pytest.fixture
@@ -176,26 +171,25 @@ def test_scan_start_rejects_missing_ct400_when_connected_flag_is_true(qtbot, mon
     p = CT400ControlPanel(ScanSettings(), None, AppConfig())
     qtbot.addWidget(p)
     p.is_instrument_connected, p.ct400 = True, None
-    warnings, starts = [], []
-    monkeypatch.setattr(QMessageBox, "warning", lambda *a: warnings.append(a))
+    starts = []
+    boxes = stub_message_boxes(monkeypatch)
     monkeypatch.setattr(
         "ui.control_panel.ScanWorker", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("no worker"))
     )
     p.operation_started.connect(lambda: starts.append(True))
     p._start_scan()
-    assert warnings == [(p, "Not Connected", "CT400 device is not connected.")]
+    assert boxes.warnings == [(p, "Not Connected", "CT400 device is not connected.")]
     assert not p.scanning and p.scan_worker is None and p.scan_thread is None
     assert starts == [] and "connected flag is true" in caplog.text
 
 
 def test_generic_scan_operation_error_uses_neutral_message(monkeypatch):
-    messages = []
-    monkeypatch.setattr(QMessageBox, "critical", lambda *args: messages.append(args))
+    boxes = stub_message_boxes(monkeypatch)
     CT400ControlPanel._handle_scan_error(
         None, InstrumentError(code=None, message="setting sampling failed", source="ScanWorker")
     )
-    assert len(messages) == 1 and messages[0][1] == "CT400 Operation Error"
-    assert messages[0][2] == "CT400 operation failed:\n\nsetting sampling failed"
+    assert len(boxes.criticals) == 1 and boxes.criticals[0][1] == "CT400 Operation Error"
+    assert boxes.criticals[0][2] == "CT400 operation failed:\n\nsetting sampling failed"
 
 
 def test_physical_actions_follow_confirmed_input_and_connection_transitions(ct400_window):
@@ -277,28 +271,32 @@ def test_queued_connection_signals_preserve_payload_and_reject_stale_or_replaced
     _select_inputs(w, LaserInput.LI_4)
     w._set_ct400_operation_state(CT400OperationState.CONNECTING)
     _emit_signal_batch(queued_signals, "Stale", token - 1, dev)
-    assert w._ct400_connected_laser_input is None and w._ct400_operation_state is CT400OperationState.CONNECTING
+    snap = w.ct400_connection_snapshot()
+    assert snap.connected_laser_input is None and snap.operation_state_name == "CONNECTING"
     w._set_ct400_operation_state(CT400OperationState.CONNECTING)
     queued_signals.connection_succeeded.emit("Connected on LI_4", LaserInput.LI_4, token, dev)
-    qtbot.waitUntil(lambda: w._ct400_connected_laser_input is LaserInput.LI_4)
-    assert w._ct400_cleanup_laser_input is LaserInput.LI_4 and w._ct400_connection_configured
+    qtbot.waitUntil(lambda: w.ct400_connection_snapshot().connected_laser_input is LaserInput.LI_4)
+    snap = w.ct400_connection_snapshot()
+    assert snap.cleanup_laser_input is LaserInput.LI_4 and snap.connection_configured
     assert not w.control_panel.scan_btn.isEnabled()
     queued_signals.finished.emit(token, dev)
-    qtbot.waitUntil(lambda: w._ct400_operation_state is CT400OperationState.IDLE)
+    qtbot.waitUntil(lambda: w.ct400_connection_snapshot().operation_state_name == "IDLE")
     _assert_ops_enabled(w, True)
     rep = fake_physical_ct400()
     w._on_ct400_initialized(rep)
     rep_token = w._ct400_connection_operation_token
-    assert not w.control_panel.scan_btn.isEnabled() and w._ct400_connected_laser_input is None
-    assert w._ct400_cleanup_laser_input is LaserInput.LI_4 and w.ct400_device is dev
+    snap = w.ct400_connection_snapshot()
+    assert not w.control_panel.scan_btn.isEnabled() and snap.connected_laser_input is None
+    assert snap.cleanup_laser_input is LaserInput.LI_4 and w.ct400_device is dev
     assert w._pending_ct400_device_replacement is rep
     w._handle_ct400_connection_success("Late old success", LaserInput.LI_4, token, dev)
-    assert not w.control_panel.scan_btn.isEnabled() and w._ct400_connected_laser_input is None
+    assert not w.control_panel.scan_btn.isEnabled() and w.ct400_connection_snapshot().connected_laser_input is None
     w._set_ct400_operation_state(CT400OperationState.CONNECTING)
     w._handle_ct400_connection_operation_finished(token, dev)
-    assert w._ct400_operation_state is CT400OperationState.CONNECTING
+    assert w.ct400_connection_snapshot().operation_state_name == "CONNECTING"
     _emit_signal_batch(queued_signals, "Old device", rep_token, rep)
-    assert w._ct400_connected_laser_input is None and w._ct400_operation_state is CT400OperationState.CONNECTING
+    snap = w.ct400_connection_snapshot()
+    assert snap.connected_laser_input is None and snap.operation_state_name == "CONNECTING"
     w._set_ct400_operation_state(CT400OperationState.IDLE)
 
 
@@ -309,15 +307,17 @@ def test_queued_disconnect_and_failure_revoke_authorization_but_keep_cleanup_inp
     _select_inputs(w, LaserInput.LI_4)
     queued_signals.connection_failed.emit("Connect failed", token, dev)
     qtbot.waitUntil(lambda: w._ct400_visual_state.name == "ERROR")
-    assert (w._ct400_connected_laser_input, w._ct400_cleanup_laser_input) == (None, None)
-    assert not w._ct400_connection_configured and not w.control_panel.scan_btn.isEnabled()
+    snap = w.ct400_connection_snapshot()
+    assert (snap.connected_laser_input, snap.cleanup_laser_input) == (None, None)
+    assert not snap.connection_configured and not w.control_panel.scan_btn.isEnabled()
     token += 1
     w._ct400_connection_operation_token = token
     queued_signals.connection_succeeded.emit("Connected on LI_4", LaserInput.LI_4, token, dev)
-    qtbot.waitUntil(lambda: w._ct400_connected_laser_input is LaserInput.LI_4)
+    qtbot.waitUntil(lambda: w.ct400_connection_snapshot().connected_laser_input is LaserInput.LI_4)
     queued_signals.disconnection_failed.emit("Disconnect failed", token, dev)
-    qtbot.waitUntil(lambda: w._ct400_connected_laser_input is None)
-    assert w._ct400_cleanup_laser_input is LaserInput.LI_4 and w._ct400_connection_configured
+    qtbot.waitUntil(lambda: w.ct400_connection_snapshot().connected_laser_input is None)
+    snap = w.ct400_connection_snapshot()
+    assert snap.cleanup_laser_input is LaserInput.LI_4 and snap.connection_configured
     _assert_ops_enabled(w, False)
     assert w._ct400_visual_state.name == "DISCONNECT_UNCONFIRMED"
     assert w.ct400_connect_action.isChecked() and "Retry" in w.ct400_connect_action.text()
@@ -327,10 +327,11 @@ def test_queued_disconnect_and_failure_revoke_authorization_but_keep_cleanup_inp
     next_token = token + 1
     w._ct400_connection_operation_token = next_token
     queued_signals.connection_succeeded.emit("Reconnected on LI_4", LaserInput.LI_4, next_token, dev)
-    qtbot.waitUntil(lambda: w._ct400_connected_laser_input is LaserInput.LI_4)
+    qtbot.waitUntil(lambda: w.ct400_connection_snapshot().connected_laser_input is LaserInput.LI_4)
     queued_signals.disconnection_succeeded.emit("Disconnected", next_token, dev)
-    qtbot.waitUntil(lambda: not w._ct400_connection_configured)
-    assert (w._ct400_connected_laser_input, w._ct400_cleanup_laser_input) == (None, None)
+    qtbot.waitUntil(lambda: not w.ct400_connection_snapshot().connection_configured)
+    snap = w.ct400_connection_snapshot()
+    assert (snap.connected_laser_input, snap.cleanup_laser_input) == (None, None)
     _assert_ops_enabled(w, False)
 
 
@@ -351,7 +352,7 @@ def test_gui_disconnect_retry_stays_on_captured_input_after_failure(
     qtbot, monkeypatch, ct400_window, fake_pool, retry_succeeds
 ):
     w = ct400_window
-    monkeypatch.setattr(QMessageBox, "warning", lambda *_a, **_kw: QMessageBox.StandardButton.Ok)
+    stub_message_boxes(monkeypatch)
     dev, calls, disconnect_count = fake_physical_ct400(), [], 0
     dev.set_laser = lambda **kw: calls.append(("connect", kw["laser_input"]))
 
@@ -369,27 +370,35 @@ def test_gui_disconnect_retry_stays_on_captured_input_after_failure(
     w.ct400_connect_action.trigger()
     fake_pool.threads[-1].join()
     qtbot.waitUntil(
-        lambda: w._ct400_connected_laser_input is LaserInput.LI_4 and w._ct400_operation_state.name == "IDLE"
+        lambda: (
+            w.ct400_connection_snapshot().connected_laser_input is LaserInput.LI_4
+            and w.ct400_connection_snapshot().operation_state_name == "IDLE"
+        )
     )
     _assert_ops_enabled(w, True)
     w.config.scan_defaults.input_port = 1
     w.ct400_connect_action.trigger()
     fake_pool.threads[-1].join()
     qtbot.waitUntil(
-        lambda: w._ct400_visual_state.name == "DISCONNECT_UNCONFIRMED" and w._ct400_operation_state.name == "IDLE"
+        lambda: (
+            w._ct400_visual_state.name == "DISCONNECT_UNCONFIRMED"
+            and w.ct400_connection_snapshot().operation_state_name == "IDLE"
+        )
     )
-    assert w._ct400_cleanup_laser_input is LaserInput.LI_4 and w._ct400_connected_laser_input is None
+    snap = w.ct400_connection_snapshot()
+    assert snap.cleanup_laser_input is LaserInput.LI_4 and snap.connected_laser_input is None
     assert w.ct400_connect_action.isChecked() and "Retry" in w.ct400_connect_action.text()
     _assert_ops_enabled(w, False)
     w.ct400_connect_action.trigger()
     fake_pool.threads[-1].join()
-    qtbot.waitUntil(lambda: disconnect_count == 2 and w._ct400_operation_state.name == "IDLE")
+    qtbot.waitUntil(lambda: disconnect_count == 2 and w.ct400_connection_snapshot().operation_state_name == "IDLE")
     assert [p for _, p in calls] == [LaserInput.LI_4] * 3 and all(p is not LaserInput.LI_1 for _, p in calls)
+    snap = w.ct400_connection_snapshot()
     if retry_succeeds:
-        assert not w._ct400_connection_configured and w._ct400_cleanup_laser_input is None
+        assert not snap.connection_configured and snap.cleanup_laser_input is None
         assert w._ct400_visual_state.name == "DISCONNECTED"
     else:
-        assert w._ct400_connection_configured and w._ct400_cleanup_laser_input is LaserInput.LI_4
+        assert snap.connection_configured and snap.cleanup_laser_input is LaserInput.LI_4
         assert w._ct400_visual_state.name == "DISCONNECT_UNCONFIRMED"
         _assert_ops_enabled(w, False)
 
@@ -402,7 +411,11 @@ def test_replacement_waits_for_confirmed_disconnect_before_closing_old_device(ct
     w._handle_ct400_connection_success("Connected", LaserInput.LI_4)
     w._on_ct400_initialized(rep)
     assert w.ct400_device is old and w._pending_ct400_device_replacement is rep
-    assert closed == [] and w._ct400_cleanup_laser_input is LaserInput.LI_4 and not w.control_panel.scan_btn.isEnabled()
+    assert (
+        closed == []
+        and w.ct400_connection_snapshot().cleanup_laser_input is LaserInput.LI_4
+        and not w.control_panel.scan_btn.isEnabled()
+    )
     for method, msg, exp in (
         (w._handle_ct400_disconnection_failure, "no", old),
         (w._handle_ct400_disconnection_success, "ok", rep),
@@ -413,12 +426,12 @@ def test_replacement_waits_for_confirmed_disconnect_before_closing_old_device(ct
         method(msg, tok, old)
         w._handle_ct400_connection_operation_finished(tok, old)
         assert w.ct400_device is exp
-    assert w._ct400_cleanup_laser_input is None and closed == ["close"]
+    assert w.ct400_connection_snapshot().cleanup_laser_input is None and closed == ["close"]
 
 
 def test_unknown_configured_input_blocks_reconnect_and_shutdown_guess(monkeypatch, ct400_window):
     w, dev = ct400_window, fake_physical_ct400()
-    monkeypatch.setattr(QMessageBox, "warning", lambda *_a, **_kw: QMessageBox.StandardButton.Ok)
+    stub_message_boxes(monkeypatch)
     w._on_ct400_initialized(dev)
     w._ct400_connection_configured = True
     w._handle_ct400_disconnection_failure("disconnect state unknown")
@@ -438,8 +451,7 @@ def _wire_scan_dev(dev, events, start_scan, scan_wait_end=None):
 
 
 def _prep_physical_ops(w, monkeypatch, dev, li: LaserInput) -> None:
-    monkeypatch.setattr(control_panel_module.QMessageBox, "critical", lambda *_a: None)
-    monkeypatch.setattr(main_window_module.QMessageBox, "warning", lambda *_a: None)
+    stub_message_boxes(monkeypatch)
     w._on_ct400_initialized(dev)
     _select_inputs(w, li)
     w._handle_ct400_connection_success("Connected", li)
@@ -473,10 +485,13 @@ def test_normal_physical_scan_outcomes_preserve_authorization(
             w.control_panel.scan_btn.click()
             assert events.count(("stop",)) == 1
             release_wait.set()
-        qtbot.waitUntil(lambda: w._ct400_operation_state.name == "IDLE" and w.control_panel.scan_thread is None)
-        assert events.count(("stop",)) == expected_stop_calls and not w._ct400_scan_state_uncertain
-        assert (w._ct400_connected_laser_input, w._ct400_cleanup_laser_input) == (LaserInput.LI_3, LaserInput.LI_3)
-        assert w._ct400_connection_configured
+        qtbot.waitUntil(
+            lambda: w.ct400_connection_snapshot().operation_state_name == "IDLE" and w.control_panel.scan_thread is None
+        )
+        snap = w.ct400_connection_snapshot()
+        assert events.count(("stop",)) == expected_stop_calls and not snap.scan_state_uncertain
+        assert (snap.connected_laser_input, snap.cleanup_laser_input) == (LaserInput.LI_3, LaserInput.LI_3)
+        assert snap.connection_configured
         _assert_ops_enabled(w, True)
     finally:
         release_wait.set()
@@ -525,47 +540,50 @@ def test_scanstart_exception_revokes_authorization_and_requires_explicit_recover
     try:
         cp.scan_btn.click()
         qtbot.waitUntil(start_entered.is_set)
-        assert w._ct400_operation_state is CT400OperationState.SCANNING
+        assert w.ct400_connection_snapshot().operation_state_name == "SCANNING"
         assert cp.scan_worker is not None and not cp.scan_worker._started
         cp.scan_btn.click()
         assert not any(e[0] == "stop" for e in events) and "CT400_ScanStart entry" in caplog.text
         assert "Cancellation requested while CT400_ScanStart is in progress" in caplog.text
         release_start.set()
-        qtbot.waitUntil(lambda: w._ct400_operation_state.name == "IDLE" and cp.scan_thread is None)
+        qtbot.waitUntil(lambda: w.ct400_connection_snapshot().operation_state_name == "IDLE" and cp.scan_thread is None)
         assert "CT400_ScanStart exit" in caplog.text
         assert "Unexpected exception at stage start_scan_seconds (OSError)" in caplog.text
         assert not any(e[0] == "stop" for e in events)
         assert [e[1] for e in events if e[0] == "laser"] == [LaserInput.LI_4, LaserInput.LI_4]
-        assert w._ct400_scan_state_uncertain and w._ct400_visual_state.name == "SCAN_STATE_UNCERTAIN"
-        assert w._ct400_connected_laser_input is None and w._ct400_cleanup_laser_input is LaserInput.LI_4
-        assert w._ct400_connection_configured and w.ct400_connect_action.isEnabled()
+        snap = w.ct400_connection_snapshot()
+        assert snap.scan_state_uncertain and w._ct400_visual_state.name == "SCAN_STATE_UNCERTAIN"
+        assert snap.connected_laser_input is None and snap.cleanup_laser_input is LaserInput.LI_4
+        assert snap.connection_configured and w.ct400_connect_action.isEnabled()
         assert "Recovery" in w.ct400_connect_action.text()
         _assert_ops_enabled(w, False)
         rep = fake_physical_ct400()
         w._on_ct400_initialized(rep)
         assert w.ct400_device is dev and w._pending_ct400_device_replacement is rep
         w._handle_ct400_connect_action_triggered(True)
-        assert w._ct400_scan_state_uncertain and set_laser_calls == [] and disconnect_count == 2
+        assert w.ct400_connection_snapshot().scan_state_uncertain and set_laser_calls == [] and disconnect_count == 2
         w.ct400_connect_action.trigger()
         fake_pool.threads[-1].join()
-        qtbot.waitUntil(lambda: disconnect_count == 3 and w._ct400_operation_state is CT400OperationState.IDLE)
+        qtbot.waitUntil(lambda: disconnect_count == 3 and w.ct400_connection_snapshot().operation_state_name == "IDLE")
         assert events[-1] == ("laser", LaserInput.LI_4, Enable.DISABLE) and set_laser_calls == []
         if recovery_disconnect_succeeds:
-            assert w._ct400_scan_state_uncertain and w._ct400_recovery_disconnect_completed
+            snap = w.ct400_connection_snapshot()
+            assert snap.scan_state_uncertain and snap.recovery_disconnect_completed
             assert w._ct400_visual_state.name == "RECOVERY_CONFIRMATION_REQUIRED"
             assert "does not independently confirm" in w.statusBar().currentMessage()
             if operator_confirms_safe_state:
-                mb, yes = main_window_module.QMessageBox, QMessageBox.StandardButton.Yes
-                monkeypatch.setattr(mb, "question", lambda *_a: yes)
+                stub_message_boxes(monkeypatch, question_result=QMessageBox.StandardButton.Yes)
                 w.ct400_connect_action.trigger()
-                assert w.ct400_device is rep and not w._ct400_scan_state_uncertain
-                assert not w._ct400_recovery_disconnect_completed and w._ct400_connected_laser_input is None
-                assert not w._ct400_connection_configured
+                snap = w.ct400_connection_snapshot()
+                assert w.ct400_device is rep and not snap.scan_state_uncertain
+                assert not snap.recovery_disconnect_completed and snap.connected_laser_input is None
+                assert not snap.connection_configured
                 _assert_ops_enabled(w, False)
                 return
+        snap = w.ct400_connection_snapshot()
         assert w.ct400_device is dev and w._pending_ct400_device_replacement is rep
-        assert w._ct400_scan_state_uncertain and w._ct400_cleanup_laser_input is LaserInput.LI_4
-        assert w._ct400_recovery_disconnect_completed is recovery_disconnect_succeeds
+        assert snap.scan_state_uncertain and snap.cleanup_laser_input is LaserInput.LI_4
+        assert snap.recovery_disconnect_completed is recovery_disconnect_succeeds
         _assert_ops_enabled(w, False)
     finally:
         release_start.set()
@@ -585,23 +603,18 @@ def _issue(device):
 
 def test_scan_failure_with_unknown_captured_input_blocks_recovery_command(monkeypatch, ct400_window):
     w, dev = ct400_window, fake_physical_ct400()
-    monkeypatch.setattr(main_window_module.QMessageBox, "warning", lambda *_a: None)
+    stub_message_boxes(monkeypatch)
     w._on_ct400_initialized(dev)
     w._ct400_connection_configured = True
     w._handle_ct400_scan_safety_uncertain(_issue(dev))
     assert w._ct400_visual_state.name == "SCAN_STATE_UNCERTAIN" and not w.ct400_connect_action.isEnabled()
     _assert_ops_enabled(w, False)
     w._handle_ct400_connect_action_triggered(False)
-    assert dev.laser_calls == [] and w._ct400_scan_state_uncertain
-
-
-class _ReadyAlignmentPiezo(FakeAlignmentPiezo):
-    def is_connected(self) -> bool:
-        return True
+    assert dev.laser_calls == [] and w.ct400_connection_snapshot().scan_state_uncertain
 
 
 def _install_mock_alignment_hardware(p, dev) -> None:
-    p.ct400, p.piezo_left, p.piezo_right = dev, _ReadyAlignmentPiezo("left"), _ReadyAlignmentPiezo("right")
+    p.ct400, p.piezo_left, p.piezo_right = dev, FakeAlignmentPiezo("left"), FakeAlignmentPiezo("right")
     p.set_hardware_ready(True)
 
 
@@ -625,10 +638,11 @@ def test_alignment_modes_fail_closed_during_scan_recovery_even_if_controls_are_r
         "spiral": p.toggle_spiral_alignment,
         "mapping": lambda: p.toggle_mapping(True),
     }[mode]()
-    assert native_commands == [] and p._active_mode is None and p.alignment_worker is None
-    assert w._ct400_operation_state is CT400OperationState.IDLE and w._ct400_scan_state_uncertain
+    snap = w.ct400_connection_snapshot()
+    assert native_commands == [] and p.active_mode is None and p.alignment_worker is None
+    assert snap.operation_state_name == "IDLE" and snap.scan_state_uncertain
     p.operation_started.emit()
-    assert w._ct400_operation_state is CT400OperationState.IDLE
+    assert w.ct400_connection_snapshot().operation_state_name == "IDLE"
 
 
 def test_physical_alignment_requires_explicit_connect_matching_input_and_keeps_picker_usable(ct400_window):
@@ -651,7 +665,7 @@ def test_physical_alignment_requires_explicit_connect_matching_input_and_keeps_p
     p.input_port_combo.setCurrentIndex(p.input_port_combo.findData(3))
     assert w._is_alignment_operation_authorized() and p.align_button.isEnabled()
     w._ct400_scan_state_uncertain = True
-    p._update_control_availability()
+    p.refresh_control_availability()
     assert not w._is_alignment_operation_authorized() and not p.align_button.isEnabled()
     w._ct400_scan_state_uncertain = False
     w._handle_ct400_disconnection_success("Disconnected")
@@ -664,19 +678,20 @@ def test_physical_alignment_requires_explicit_connect_matching_input_and_keeps_p
 
 @pytest.mark.parametrize(
     "answer",
-    [main_window_module.QMessageBox.StandardButton.No, main_window_module.QMessageBox.StandardButton.Cancel],
+    [QMessageBox.StandardButton.No, QMessageBox.StandardButton.Cancel],
     ids=["reject", "close-dialog"],
 )
 def test_safe_state_confirmation_rejection_preserves_uncertainty(monkeypatch, ct400_window, answer):
-    w, prompts = ct400_window, []
+    w = ct400_window
     w._on_ct400_initialized(fake_physical_ct400())
     w._ct400_scan_state_uncertain = w._ct400_recovery_disconnect_completed = w._ct400_connection_configured = True
     w._ct400_cleanup_laser_input, w._ct400_connected_laser_input = LaserInput.LI_4, None
-    monkeypatch.setattr(main_window_module.QMessageBox, "question", lambda *a: (prompts.append(a), answer)[1])
+    boxes = stub_message_boxes(monkeypatch, question_result=answer)
     w.ct400_connect_action.trigger()
-    assert len(prompts) == 1 and "independently verifying" in prompts[0][2]
-    assert w._ct400_scan_state_uncertain and w._ct400_recovery_disconnect_completed and w._ct400_connection_configured
-    assert w._ct400_cleanup_laser_input is LaserInput.LI_4 and not w._is_alignment_operation_authorized()
+    snap = w.ct400_connection_snapshot()
+    assert len(boxes.questions) == 1 and "independently verifying" in boxes.questions[0][2]
+    assert snap.scan_state_uncertain and snap.recovery_disconnect_completed and snap.connection_configured
+    assert snap.cleanup_laser_input is LaserInput.LI_4 and not w._is_alignment_operation_authorized()
     assert w._ct400_visual_state.name == "RECOVERY_CONFIRMATION_REQUIRED"
 
 
@@ -766,8 +781,7 @@ def test_physical_failure_dummy_stays_unavailable_and_cannot_enable_operations(p
 
 
 def test_failed_initialization_can_be_retried_to_disconnected_ready(qtbot, monkeypatch, tmp_path):
-    kw = {"config": _config("physical"), "settings_path": tmp_path / "retry.ini", "stub_histogram": True}
-    w = build_test_mainwindow(qtbot, monkeypatch, stub_log_console=True, stub_monitor_thread=True, **kw)
+    w = build_test_mainwindow(qtbot, monkeypatch, config=_config("physical"), settings_path=tmp_path / "retry.ini")
     dll_path = tmp_path / "mock-ct400.dll"
     dll_path.touch()
     attempts, calls = iter((None, dll_path)), []
@@ -783,7 +797,7 @@ def test_failed_initialization_can_be_retried_to_disconnected_ready(qtbot, monke
     assert calls == ["initialize"] and not w.is_ct400_connected_state
     assert not w.control_panel.is_instrument_connected and not w.histogram_control.is_instrument_connected
     w.close()
-    qtbot.waitUntil(lambda: w._shutdown_complete)
+    qtbot.waitUntil(w.is_shutdown_complete)
     assert calls == ["initialize", "close"]
 
 
@@ -819,15 +833,14 @@ def test_motor_speed_is_locked_while_physical_ct400_connected_and_synced(ct400_w
 def test_control_panel_rejects_invalid_or_nonpositive_motor_speed_before_scan(monkeypatch, ct400_window):
     panel = ct400_window.control_panel
     panel.set_instrument(DummyCT400(scan_duration=0), simulated=True)
-    criticals: list[str] = []
-    monkeypatch.setattr(control_panel_module.QMessageBox, "critical", lambda *args: criticals.append(args[-1]))
+    boxes = stub_message_boxes(monkeypatch)
 
     for bad_speed in ("", "0", "-5", "abc"):
-        criticals.clear()
+        boxes.criticals.clear()
         panel.motor_speed.setText(bad_speed)
         panel._start_scan()
         assert not panel.scanning and panel.scan_worker is None
-        assert len(criticals) == 1 and "speed" in criticals[0].lower()
+        assert len(boxes.criticals) == 1 and "speed" in boxes.criticals[0][2].lower()
 
 
 def test_unavailable_ct400_connect_action_remains_disabled(ct400_window):
