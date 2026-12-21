@@ -247,7 +247,7 @@ def _finalize_qt_session(app: Any) -> None:
     global _SESSION_QAPP, _PREVIOUS_QT_MESSAGE_HANDLER, _PREVIOUS_UNSAVED_PROMPTS_SUPPRESSED
     from PySide6.QtCore import QThreadPool, qInstallMessageHandler
 
-    from tools.qt_test_lifecycle import native_window_roots
+    from tests._qt_lifecycle import native_window_roots
     from ui.unsaved_prompts import set_unsaved_prompts_suppressed
 
     try:
@@ -412,7 +412,7 @@ def qt_test_scope(
         return
 
     assert _SESSION_QAPP is app, "A QApplication exists that was not created by pytest-qt's qapp fixture."
-    from tools.qt_test_lifecycle import native_window_roots, release_native_windows
+    from tests._qt_lifecycle import native_window_roots, release_native_windows
     from ui.unsaved_prompts import set_unsaved_prompts_suppressed
 
     previous_windows = native_window_roots(app)
@@ -443,7 +443,7 @@ def pytest_runtest_teardown(item: pytest.Item):
             import shiboken6
             from pytestqt.qtbot import QtBot
 
-            from tools.qt_test_lifecycle import close_native_widget
+            from tests._qt_lifecycle import close_native_widget
 
             bot = QtBot(item._request)  # type: ignore[attr-defined]
             item.qt_widgets = []  # type: ignore[attr-defined]

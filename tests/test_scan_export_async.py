@@ -15,8 +15,13 @@ from logic.scan_export import build_scan_export_v2
 from logic.scan_export_worker import ScanExportWorker, _write_staged_format
 from logic.scan_import import ScanImportError, load_scan
 from tests.pure_helpers import make_gate, make_in_memory_config, make_scan_measurement, save_scan_fixture
-from tests.qt_helpers import build_test_mainwindow, cleanup_module_widget, reset_plot_widget, stub_dialog_exec
-from tools.qt_test_lifecycle import native_window_roots
+from tests.qt_helpers import (
+    build_test_mainwindow,
+    cleanup_module_widget,
+    native_window_roots,
+    reset_plot_widget,
+    stub_dialog_exec,
+)
 from ui import main_window as main_window_module
 from ui import plot_widgets
 from ui.control_panel import ScanSettings

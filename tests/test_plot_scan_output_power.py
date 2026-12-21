@@ -10,8 +10,7 @@ from hardware.ct400_types import Detector, LaserInput
 from logic.scan_import import load_scan
 from logic.scan_settings import ScanSettings
 from tests.pure_helpers import make_scan_measurement, save_scan_fixture
-from tests.qt_helpers import cleanup_module_widget, make_settings, reset_plot_widget
-from tools.qt_test_lifecycle import native_window_roots
+from tests.qt_helpers import cleanup_module_widget, make_settings, native_window_roots, reset_plot_widget
 from ui.plot_widgets import PlotWidget
 
 _EQ = np.testing.assert_array_equal

@@ -22,7 +22,7 @@ from logic.device_lease_registry import DeviceBusyError, DeviceResource, LeaseSt
 from logic.pm5020_capture_audit import audit_pm5020_burst_run
 from logic.simulated_synchronized_acquisition import SimulatedSyncSettings
 from tests import qt_helpers as qth
-from tools.qt_test_lifecycle import native_window_roots
+from tests.qt_helpers import native_window_roots
 from ui import control_panel as control_panel_module
 from ui import main_window as main_window_module
 from ui import shg_synchronized_panel as shg_module

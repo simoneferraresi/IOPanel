@@ -33,12 +33,12 @@ from tests.qt_helpers import (
     ensure_histogram_worker_stopped,
     make_in_memory_config,
     make_sim_camera_config,
+    native_window_roots,
     qt_thread_stopped,
     runner_stopped,
 )
 from tools import camera_display_characterize as display_diagnostic
 from tools.camera_display_characterize import DiagnosticCameraWindow, InstrumentedCameraPanel, validate_args
-from tools.qt_test_lifecycle import native_window_roots
 from ui import camera_widgets
 from ui import discovery_dialog as discovery_mod
 from ui import main_window as main_window_module

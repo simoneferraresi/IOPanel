@@ -23,8 +23,8 @@ from tests.qt_helpers import (
     fake_physical_ct400,
     make_in_memory_config,
     make_settings,
+    native_window_roots,
 )
-from tools.qt_test_lifecycle import native_window_roots
 from ui.ct400_calibration_campaign import CT400SupervisedCampaignDialog
 from ui.ct400_calibration_dialog import CT400CalibrationDialog
 from ui.main_window import CT400OperationState

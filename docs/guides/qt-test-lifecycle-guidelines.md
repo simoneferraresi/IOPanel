@@ -20,7 +20,7 @@ def test_dialog_closes_without_workers(qtbot):
     # The autouse native-lifecycle fixture confirms accepted close/destruction.
 ```
 
-Avoid unregistered top-level widgets when possible. If a specialized test intentionally owns an unregistered window, explicitly release its native graph (see `tools.qt_test_lifecycle`) and assert no workers or timers remain. Calling `close()` without checking acceptance and using `deleteLater()` after a closing event loop is not sufficient. Do not directly destroy a busy window.
+Avoid unregistered top-level widgets when possible. If a specialized test intentionally owns an unregistered window, explicitly release its native graph (see `tests._qt_lifecycle`, re-exported by `tests.qt_helpers`) and assert no workers or timers remain. Calling `close()` without checking acceptance and using `deleteLater()` after a closing event loop is not sufficient. Do not directly destroy a busy window.
 
 ## Background workers and callbacks
 

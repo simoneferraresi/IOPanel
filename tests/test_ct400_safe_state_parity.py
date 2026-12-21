@@ -33,9 +33,9 @@ from tests.qt_helpers import (
     cleanup_module_widget,
     make_in_memory_config,
     make_settings,
+    native_window_roots,
     reset_mainwindow_for_reuse,
 )
-from tools.qt_test_lifecycle import native_window_roots
 from ui.alignment_panel import AlignmentPanel
 from ui.control_panel import CT400ControlPanel, HistogramControlPanel, PowerFetchWorker, ScanWorker
 from ui.main_window import CT400OperationState, CT400Status, MainWindow

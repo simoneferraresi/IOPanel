@@ -2,6 +2,7 @@ import itertools
 import logging
 import threading
 from pathlib import Path
+from typing import override
 
 import pytest
 from PySide6.QtCore import QCoreApplication
@@ -132,7 +133,7 @@ def test_copy_visible_uses_qt_clipboard(shared_console, monkeypatch):
 
 
 def test_diagnostics_action_uses_api_and_displays_report(qtbot, shared_console, monkeypatch, tmp_path):
-    from tools import check_environment
+    from logic import environment_diagnostics
 
     clipboard = _MemoryClipboard()
     monkeypatch.setattr(QApplication, "clipboard", staticmethod(lambda: clipboard))
@@ -145,11 +146,11 @@ def test_diagnostics_action_uses_api_and_displays_report(qtbot, shared_console, 
         "Overall assessment: REVIEW\nStatic diagnostics do not qualify physical hardware.\n"
     )
     monkeypatch.setattr(
-        check_environment,
+        environment_diagnostics,
         "collect_diagnostics",
         lambda config_path=None: (received_configs.append(config_path), calls.append("collect"), {"checks": []})[2],
     )
-    monkeypatch.setattr(check_environment, "render_report", lambda _r: calls.append("render") or rendered)
+    monkeypatch.setattr(environment_diagnostics, "render_report", lambda _r: calls.append("render") or rendered)
     c.show()
     c.tabs.setCurrentWidget(c.diagnostics_page)
     c.run_diagnostics_button.click()
@@ -167,12 +168,12 @@ def test_diagnostics_action_uses_api_and_displays_report(qtbot, shared_console, 
 
 
 def test_diagnostics_failure_is_visible_and_logged(shared_console, monkeypatch):
-    from tools import check_environment
+    from logic import environment_diagnostics
 
     def boom(_config_path=None):
         raise RuntimeError("static inspection failed")
 
-    monkeypatch.setattr(check_environment, "collect_diagnostics", boom)
+    monkeypatch.setattr(environment_diagnostics, "collect_diagnostics", boom)
     shared_console.run_diagnostics()
     assert "static inspection failed" in shared_console.diagnostics_text.toPlainText()
     assert "Environment diagnostics failed" in shared_console.handler.snapshot()[0][-1].formatted_text
@@ -282,6 +283,7 @@ def test_hidden_console_pauses_timer_and_flushes_queued_entries_on_show(qtbot):
 
 def test_empty_filter_fast_path_skips_casefold_and_preserves_filtering(shared_console):
     class _ForbiddenCasefoldStr(str):
+        @override
         def casefold(self) -> str:
             raise AssertionError("Empty search query must not casefold log fields")
 

@@ -86,13 +86,13 @@ class LogHighlighter(QSyntaxHighlighter):
 
     def __init__(self, document) -> None:
         super().__init__(document)
-        self.timestamp_format = self._format("#64748b")
-        self.message_format = self._format("#1f2937")
-        self.traceback_format = self._format("#64748b")
-        self.severity_formats = {name: self._format(color, bold=True) for name, color in LEVEL_COLORS.items()}
+        self.timestamp_format = self.make_format("#64748b")
+        self.message_format = self.make_format("#1f2937")
+        self.traceback_format = self.make_format("#64748b")
+        self.severity_formats = {name: self.make_format(color, bold=True) for name, color in LEVEL_COLORS.items()}
 
     @staticmethod
-    def _format(color: str, *, bold: bool = False) -> QTextCharFormat:
+    def make_format(color: str, *, bold: bool = False) -> QTextCharFormat:
         text_format = QTextCharFormat()
         text_format.setForeground(QColor(color))
         if bold:
@@ -130,9 +130,9 @@ class DiagnosticsHighlighter(QSyntaxHighlighter):
 
     def __init__(self, document) -> None:
         super().__init__(document)
-        self.formats = {status: LogHighlighter._format(color, bold=True) for status, color in self.COLORS.items()}
-        self.heading_format = LogHighlighter._format("#334155", bold=True)
-        self.rule_format = LogHighlighter._format("#cbd5e1")
+        self.formats = {status: LogHighlighter.make_format(color, bold=True) for status, color in self.COLORS.items()}
+        self.heading_format = LogHighlighter.make_format("#334155", bold=True)
+        self.rule_format = LogHighlighter.make_format("#cbd5e1")
 
     @override
     def highlightBlock(self, text: str) -> None:
@@ -428,7 +428,7 @@ class LogConsole(QWidget):
 
     def run_diagnostics(self) -> None:
         try:
-            from tools.check_environment import collect_diagnostics, render_report
+            from logic.environment_diagnostics import collect_diagnostics, render_report
 
             report_data = collect_diagnostics(self.config_path)
             report = _gui_diagnostics_report(render_report(report_data))

@@ -1,7 +1,9 @@
 # Reproducible Windows x64 one-folder build. Dependencies are installed from uv.lock.
 # Preserves PyInstaller --onedir dynamic .dll layout for LGPL-3.0 Qt6/PySide6 relinking.
 import importlib.metadata
+import re
 import shutil
+import tomllib
 from pathlib import Path
 
 from PyInstaller.building.datastruct import TOC
@@ -12,17 +14,25 @@ icon_path = repo_root / "assets" / "icons" / "windows" / "optical_burst.ico"
 if not icon_path.is_file():
     raise FileNotFoundError(f"Required Windows application icon not found: {icon_path}")
 
-CORE_DISTRIBUTIONS = (
-    "PySide6-Essentials",
-    "numpy",
-    "pyqtgraph",
-    "scipy",
-    "opencv-python-headless",
-    "pydantic",
-    "pyserial",
-    "PyOpenGL",
-    "pyvisa",
-)
+_DEP_NAME_RE = re.compile(r"^([A-Za-z0-9_.-]+)")
+
+
+def _load_core_distributions(pyproject_path: Path) -> tuple[str, ...]:
+    if not pyproject_path.is_file():
+        raise FileNotFoundError(f"Required project manifest not found: {pyproject_path}")
+    project = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    names: list[str] = []
+    for raw_dep in project["project"]["dependencies"]:
+        match = _DEP_NAME_RE.match(raw_dep.strip())
+        if match is None:
+            raise ValueError(f"Unparseable dependency entry in {pyproject_path}: {raw_dep!r}")
+        names.append(match.group(1))
+    if not names:
+        raise ValueError(f"No [project.dependencies] entries found in {pyproject_path}")
+    return tuple(names)
+
+
+CORE_DISTRIBUTIONS = _load_core_distributions(repo_root / "pyproject.toml")
 
 COMPLIANCE_FILES = (
     (repo_root / "LICENSE", "."),
@@ -160,7 +170,7 @@ for src_path, dest_dir in COMPLIANCE_FILES:
 
 # Lazy physical GPIB import (pyvisa + submodules) and static diagnostics must survive freezing.
 hiddenimports = [
-    "tools.check_environment",
+    "logic.environment_diagnostics",
     *collect_submodules("pyvisa", filter=lambda name: not name.startswith("pyvisa.testsuite")),
 ]
 

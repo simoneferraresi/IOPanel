@@ -161,8 +161,8 @@ continues to follow its configured rotation and retention policy and remains
 the source for older history. The console shows IOPanel Python logging records;
 it does not necessarily capture arbitrary native DLL stdout/stderr output.
 
-The GUI diagnostics action uses the same read-only `tools.check_environment`
-API as the command-line report. It inspects static environment and configuration
+The GUI diagnostics action uses the same read-only `logic.environment_diagnostics`
+API as the `python -m tools.check_environment` command-line report. It inspects static environment and configuration
 details only; a report does not establish that physical hardware has been
 validated. This console supports future terminal-free Windows launches, but
 does not itself package or install IOPanel.

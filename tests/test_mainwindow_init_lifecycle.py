@@ -28,10 +28,10 @@ from tests.qt_helpers import (
     ensure_histogram_worker_stopped,
     make_in_memory_config,
     make_settings,
+    native_window_roots,
     qt_thread_stopped,
     runner_stopped,
 )
-from tools.qt_test_lifecycle import native_window_roots
 from ui import main_window as main_window_module
 
 

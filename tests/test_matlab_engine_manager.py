@@ -32,10 +32,10 @@ from tests.qt_helpers import (
     FastSimulatedCamera,
     build_test_mainwindow,
     cleanup_module_widget,
+    native_window_roots,
     reset_plot_widget,
 )
 from tools.qt_stall_stress_supervisor import _terminate_process_tree
-from tools.qt_test_lifecycle import native_window_roots
 from ui import plot_widgets
 from ui.control_panel import ScanSettings
 from ui.plot_widgets import PlotWidget

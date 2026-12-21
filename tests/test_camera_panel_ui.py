@@ -17,8 +17,7 @@ from hardware.camera import VimbaCam
 from hardware.camera_capabilities import ROI, FeatureCapability
 from hardware.simulated_camera import SimulatedCamera
 from tests.pure_helpers import CountingDevice, CountingFeature, FakeDevice, FakeFeature
-from tests.qt_helpers import FastSimulatedCamera, cleanup_module_widget, make_settings
-from tools.qt_test_lifecycle import native_window_roots
+from tests.qt_helpers import FastSimulatedCamera, cleanup_module_widget, make_settings, native_window_roots
 from ui import camera_widgets
 from ui.camera_widgets import VIEW_MODES, AutoOpWorker, CameraPanel, ImageConversionWorker, ParameterControl
 

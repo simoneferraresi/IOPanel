@@ -30,9 +30,9 @@ from tests.qt_helpers import (
     build_test_mainwindow,
     cleanup_module_widget,
     make_settings,
+    native_window_roots,
     reset_mainwindow_for_reuse,
 )
-from tools.qt_test_lifecycle import native_window_roots
 from ui import control_panel as control_panel_module
 from ui import main_window as main_window_module
 from ui import plot_widgets as plot_widgets_module

@@ -42,9 +42,11 @@ EXPLICIT_QT_BACKEND_MODULES = frozenset(
     }
 )
 
-EXPLICIT_QT_ROOT_MODULES = frozenset({"app", "app_settings"})
+EXPLICIT_QT_ROOT_MODULES = frozenset({"app", "app_opengl_smoke", "app_settings", "app_smoke"})
 
 DEFERRED_STARTUP_MODULES = (
+    "app_opengl_smoke",
+    "app_smoke",
     "ui.alignment_panel",
     "ui.pm5020_panel",
     "ui.edfa_panel",
@@ -53,6 +55,7 @@ DEFERRED_STARTUP_MODULES = (
     "ui.ct400_calibration_dialog",
     "ui.ct400_calibration_campaign",
     "ui.discovery_dialog",
+    "ui.notices_dialog",
     "ui.plot_3d_widget",
     "hardware.alignment_worker",
     "logic.pm5020_monitor",
