@@ -383,3 +383,68 @@ def test_overflow_appends_incrementally_with_maximum_block_count_and_idle_short_
         assert "matching error after filter" in console.text.toPlainText()
     finally:
         console.stop_updates()
+
+
+def test_viewport_highlighting_colors_incremental_and_rebuild_and_wrap_toggle(qtbot, shared_console):
+    from PySide6.QtGui import QFont
+    from PySide6.QtWidgets import QPlainTextEdit
+
+    from ui.log_console import LEVEL_COLORS
+
+    console = shared_console
+    logger = console.logger
+    console.resize(700, 320)
+    console.show()
+    try:
+        # Default wrap mode is WidgetWidth and toolbar toggle switches cleanly to NoWrap and back.
+        assert console.text.lineWrapMode() == QPlainTextEdit.LineWrapMode.WidgetWidth
+        assert console.wrap_lines_checkbox.isChecked() is True
+        console.wrap_lines_checkbox.setChecked(False)
+        assert console.text.lineWrapMode() == QPlainTextEdit.LineWrapMode.NoWrap
+        console.wrap_lines_checkbox.setChecked(True)
+        assert console.text.lineWrapMode() == QPlainTextEdit.LineWrapMode.WidgetWidth
+
+        # 1) Incremental appends color timestamp, severity, and traceback spans via extraSelections().
+        logger.info("viewport info line")
+        logger.warning("viewport warning line")
+        try:
+            raise ValueError("synthetic viewport failure")
+        except ValueError:
+            logger.exception("viewport error with traceback")
+        qtbot.waitUntil(lambda: "synthetic viewport failure" in console.text.toPlainText(), timeout=2000)
+
+        def _selection_colors() -> dict[str, tuple[str, int]]:
+            return {
+                sel.cursor.selectedText(): (sel.format.foreground().color().name().lower(), sel.format.fontWeight())
+                for sel in console.text.extraSelections()
+            }
+
+        incremental_spans = _selection_colors()
+        assert incremental_spans["INFO"] == (LEVEL_COLORS["INFO"].lower(), QFont.Weight.DemiBold)
+        assert incremental_spans["WARNING"] == (LEVEL_COLORS["WARNING"].lower(), QFont.Weight.DemiBold)
+        assert incremental_spans["ERROR"] == (LEVEL_COLORS["ERROR"].lower(), QFont.Weight.DemiBold)
+        assert any(color == "#64748b" and ":" in text for text, (color, _w) in incremental_spans.items())
+        assert any(
+            color == "#64748b" and "Traceback (most recent call last):" in text
+            for text, (color, _w) in incremental_spans.items()
+        )
+
+        # 2) setPlainText filter rebuild preserves timestamp, severity, and traceback colors.
+        console.level_filter.setCurrentText("ERROR+")
+        rebuilt_spans = _selection_colors()
+        assert "INFO" not in rebuilt_spans and "WARNING" not in rebuilt_spans
+        assert rebuilt_spans["ERROR"] == (LEVEL_COLORS["ERROR"].lower(), QFont.Weight.DemiBold)
+        assert any(color == "#64748b" and ":" in text for text, (color, _w) in rebuilt_spans.items())
+        assert any(
+            color == "#64748b" and "Traceback (most recent call last):" in text
+            for text, (color, _w) in rebuilt_spans.items()
+        )
+
+        # 3) Restoring "All" rebuilds and retains all severity colors.
+        console.level_filter.setCurrentText("All")
+        restored_spans = _selection_colors()
+        assert restored_spans["INFO"][0] == LEVEL_COLORS["INFO"].lower()
+        assert restored_spans["WARNING"][0] == LEVEL_COLORS["WARNING"].lower()
+        assert restored_spans["ERROR"][0] == LEVEL_COLORS["ERROR"].lower()
+    finally:
+        console.wrap_lines_checkbox.setChecked(True)

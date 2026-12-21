@@ -58,11 +58,7 @@ PROD_CV2_ALLOWLIST = frozenset(
         "hardware/camera.py",
     }
 )
-LEGACY_TYPE_CHECKING_SCC_ALLOWLIST: frozenset[tuple[str, ...]] = frozenset(
-    {
-        ("ui.ct400_calibration_campaign", "ui.main_window"),
-    }
-)
+LEGACY_TYPE_CHECKING_SCC_ALLOWLIST: frozenset[tuple[str, ...]] = frozenset()
 
 # Standard Python / stdlib / namedtuple / ctypes / enum single-underscore APIs.
 STDLIB_PUBLIC_UNDERSCORE_ATTRS = frozenset(
@@ -115,10 +111,10 @@ STDLIB_PRIVATE_RECEIVERS = frozenset(
     }
 )
 
-# Monotonic <= ratchet: 49 production cross-object private pokes across 5 files (0 for unlisted).
+# Monotonic <= ratchet: 47 production cross-object private pokes across 5 files (0 for unlisted).
 LEGACY_PROD_PRIVATE_POKE_ALLOWLIST: dict[str, int] = {
     "hardware/piezo.py": 1,
-    "ui/alignment_panel.py": 3,
+    "ui/alignment_panel.py": 1,
     "ui/discovery_dialog.py": 2,
     "ui/main_window.py": 39,
     "ui/unsaved_prompts.py": 4,
@@ -187,15 +183,13 @@ LEGACY_TEST_PRIVATE_POKE_ALLOWLIST: dict[str, int] = {
     "tests/test_windows_packaging.py": 10,
 }
 
-# Monotonic <= ratchet: default production file LOC <= 600; 7 legacy monoliths allowlisted (0 in logic/).
+# Monotonic <= ratchet: default production file LOC <= 600; 5 legacy monoliths allowlisted (0 in logic/).
 DEFAULT_MAX_PROD_FILE_LOC = 600
 LEGACY_LARGE_FILE_ALLOWLIST: dict[str, int] = {
     "hardware/alignment_worker.py": 1006,
     "hardware/camera.py": 1546,  # Post-R-04 surgical lock hotfix; shrinks to <=500 in R-24
     "hardware/ct400.py": 754,
     "hardware/pm5020.py": 610,
-    "ui/alignment_panel.py": 1299,
-    "ui/ct400_calibration_campaign.py": 715,
     "ui/main_window.py": 4355,
 }
 
@@ -230,13 +224,6 @@ LEGACY_COMPLEX_FUNC_ALLOWLIST: dict[str, tuple[int, int, int, int]] = {
     "logic/scan_export.py::build_scan_export_v2": (22, 24, 2, 4),
     "logic/simulated_synchronized_archive.py::archive_simulated_synchronized_capture": (19, 15, 2, 4),
     "logic/trigger_sync_alignment.py::align_ct400_burst": (17, 8, 1, 5),
-    "ui/alignment_panel.py::AlignmentPanel._update_control_availability": (16, 7, 0, 0),
-    "ui/alignment_panel.py::AlignmentPanel.on_alignment_finished": (17, 28, 3, 5),
-    "ui/alignment_panel.py::AlignmentPanel.on_mapping_finished": (21, 26, 3, 3),
-    "ui/ct400_calibration_campaign.py::CT400SupervisedCampaignDialog._dispatch_next": (17, 16, 2, 0),
-    "ui/ct400_calibration_campaign.py::CT400SupervisedCampaignDialog._finalize_active_run": (19, 23, 2, 0),
-    "ui/ct400_calibration_campaign.py::CT400SupervisedCampaignDialog._physical_ready": (20, 10, 1, 1),
-    "ui/ct400_calibration_campaign.py::CT400SupervisedCampaignDialog._record": (16, 15, 1, 4),
     "ui/main_window.py::MainWindow._defer_close_for_active_work": (45, 50, 3, 1),
     "ui/main_window.py::MainWindow._ensure_lazy_tab": (23, 30, 3, 1),
     "ui/main_window.py::MainWindow._handle_ct400_connect_action_triggered": (47, 62, 3, 1),
@@ -1107,7 +1094,7 @@ def test_production_import_graph_has_zero_runtime_cycles_and_ratcheted_type_chec
 
 
 def test_production_cross_object_private_pokes_and_private_imports_ratchet() -> None:
-    """Monotonically ratchet cross-object private pokes (<=66 across 10 files) and private imports (<=1)."""
+    """Monotonically ratchet cross-object private pokes (<=47 across 5 files) and private imports (<=1)."""
     modules = _repo_production_modules()
 
     poke_violations: list[str] = []

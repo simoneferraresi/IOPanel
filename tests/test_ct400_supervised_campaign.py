@@ -243,7 +243,7 @@ def test_connect_speed_preflight_guards_power_cap_and_restore_fields(qtbot, monk
     # Export probe failure blocks before reserving scan.
     d2 = _prepare_dialog(qtbot, monkeypatch, w, tmp_path, subdir="probe")
     monkeypatch.setattr(
-        "ui.ct400_calibration_campaign.tempfile.NamedTemporaryFile",
+        "logic.io.atomic_io.tempfile.NamedTemporaryFile",
         lambda **_kw: (_ for _ in ()).throw(PermissionError("read-only")),
     )
     d2._start()
