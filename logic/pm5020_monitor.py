@@ -83,6 +83,11 @@ class PM5020MonitorWorker(BaseWorker):
     def _sync_lease(self, value: _dlr.DeviceLease | None) -> None:
         self._sync_handoff.lease = value
 
+    @property
+    def has_synchronized_state(self) -> bool:
+        """Whether the owner thread still retains any synchronized token, lease, or backend."""
+        return bool(self._sync_token is not None or self._sync_lease is not None or self._backend is not None)
+
     def allow_simulated_sync(self) -> None:
         """Configured before QThread startup; never authorizes a physical PM5020."""
         if self._timer is not None or self._backend is not None:

@@ -266,3 +266,183 @@ class EDFAConfiguration:
         expected_power_unit = PowerUnit.DBM if self.status.logarithmic_power_units else PowerUnit.W
         if self.power_limit.unit is not expected_power_unit:
             raise ValueError("power limit unit disagrees with status bit 18")
+
+
+# Bitmask of status-register fields whose change invalidates cached read-only configuration.
+EDFA_CONFIG_INVALIDATION_BITS = (1 << 0) | (1 << 9) | (1 << 16) | (1 << 18) | (1 << 20)
+
+
+def format_edfa_power(value: EDFAOpticalPower | None, *, nonnumeric_reply: str | None = None) -> str:
+    """Format an optical power reading, dark-offset clamp, or explicit non-numeric reply."""
+    if value is None:
+        return f"{nonnumeric_reply} (instrument reply; not a measurement)" if nonnumeric_reply else "—"
+    if value.raw_negative_offset is not None:
+        return f"{value.value:.5g} {value.unit.value} (dark offset: {value.raw_negative_offset:.5g} {value.unit.value})"
+    return f"{value.value:.5g} {value.unit.value}"
+
+
+@dataclass(frozen=True, slots=True)
+class EDFAAlarmDisplay:
+    """Pure presentation view of EDFA transient startup flags, faults, and status observations."""
+
+    emission_starting_text: str
+    emission_starting_alert: bool
+    three_second_startup_text: str
+    three_second_startup_alert: bool
+    startup_banner_text: str | None
+    alarms: tuple[str, ...]
+    observations_summary: str
+
+
+@dataclass(frozen=True, slots=True)
+class EDFATelemetryView:
+    """Pure formatted display fields and alarm/invalidation summary for one telemetry sample."""
+
+    field_texts: tuple[tuple[str, str], ...]
+    alarms: EDFAAlarmDisplay
+    invalidates_configuration: bool
+
+
+@dataclass(frozen=True, slots=True)
+class EDFAObservationStatusInput:
+    """Pure state bundle formatted into the persistent EDFA status-bar observation text."""
+
+    backend_mode: str
+    state: EDFAState
+    activity: str
+    operation_pending: bool
+    monitoring: bool
+    last_error: str | None
+    last_observations: str | None
+
+
+def _collect_edfa_alarms(report: EDFATelemetry) -> tuple[str, ...]:
+    status = report.status
+    flag_messages: tuple[tuple[bool, str], ...] = (
+        (status.emission_starting, "Emission starting (bit 5 — not proof of steady emission)"),
+        (status.three_second_startup, "3-second startup active (bit 14)"),
+        (status.interlock_open, "Interlock open"),
+        (status.overtemperature, "Overtemperature"),
+        (status.input_power_low, "Input-low flag"),
+        (status.back_reflection_alarm, "Back-reflection alarm"),
+    )
+    alarms = [label for active, label in flag_messages if active]
+    if status.unassigned_bits:
+        alarms.append(f"Unassigned status bits set (0x{status.unassigned_bits:08X})")
+    if (
+        report.input_power is not None
+        and report.minimum_input_power is not None
+        and report.input_power.unit is report.minimum_input_power.unit
+        and report.input_power.value < report.minimum_input_power.value
+    ):
+        alarms.append("Input reading below device threshold (even if the input-low flag is clear)")
+    return tuple(alarms)
+
+
+def format_edfa_alarms(report: EDFATelemetry) -> EDFAAlarmDisplay:
+    """Format EDFA startup bits, fault flags, startup banner, and observation summary."""
+    status = report.status
+    startup_flags = [
+        label
+        for active, label in (
+            (status.emission_starting, "Emission starting (bit 5)"),
+            (status.three_second_startup, "3-second startup (bit 14)"),
+        )
+        if active
+    ]
+    banner_text = (
+        f"TRANSIENT STARTUP STATE: {'; '.join(startup_flags)}"
+        " — read-only indicator; not proof of steady emission or optical safety."
+        if startup_flags
+        else None
+    )
+    alarms = _collect_edfa_alarms(report)
+    summary = "; ".join(alarms) if alarms else "No alarm bits asserted (not a safety check)"
+    return EDFAAlarmDisplay(
+        emission_starting_text=(
+            "ASSERTED (bit 5 — startup in progress; not proof of steady emission)"
+            if status.emission_starting
+            else "Clear (not a safety check)"
+        ),
+        emission_starting_alert=status.emission_starting,
+        three_second_startup_text=(
+            "ASSERTED (bit 14 — 3 s startup delay active)" if status.three_second_startup else "Clear"
+        ),
+        three_second_startup_alert=status.three_second_startup,
+        startup_banner_text=banner_text,
+        alarms=alarms,
+        observations_summary=summary,
+    )
+
+
+def format_edfa_telemetry_view(
+    report: EDFATelemetry,
+    *,
+    previous_configuration: EDFAConfiguration | None = None,
+) -> EDFATelemetryView:
+    """Format a read-only ``EDFATelemetry`` sample into widget field strings and alarm metadata."""
+    status = report.status
+    alarms = format_edfa_alarms(report)
+    invalidates_configuration = previous_configuration is not None and bool(
+        (previous_configuration.status.raw_word ^ status.raw_word) & EDFA_CONFIG_INVALIDATION_BITS
+    )
+    refl = (
+        f"{report.back_reflection_percent_of_max:.5g} %"
+        if report.back_reflection_percent_of_max is not None
+        else "Not available"
+    )
+    fields: tuple[tuple[str, str], ...] = (
+        (
+            "edfaOutputLabel",
+            format_edfa_power(report.output_power, nonnumeric_reply=report.output_power_non_numeric_reply),
+        ),
+        ("edfaInputLabel", format_edfa_power(report.input_power)),
+        ("edfaInputThresholdLabel", format_edfa_power(report.minimum_input_power)),
+        ("edfaSetpointLabel", format_edfa_power(report.power_setpoint)),
+        ("edfaCurrentLabel", f"{report.diode_current_a:.5g} A"),
+        ("edfaTemperatureLabel", f"{report.case_temperature_c:.5g} °C"),
+        ("edfaReflectionLabel", refl),
+        ("edfaControlModeLabel", status.control_mode.name if status.control_mode else "Unknown"),
+        ("edfaRawStatusLabel", f"{status.raw_word} (0x{status.raw_word:08X})"),
+        ("edfaUpdatedLabel", report.acquired_at_utc.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")),
+        ("edfaEmissionStartingLabel", alarms.emission_starting_text),
+        ("edfaThreeSecondStartupLabel", alarms.three_second_startup_text),
+    )
+    return EDFATelemetryView(field_texts=fields, alarms=alarms, invalidates_configuration=invalidates_configuration)
+
+
+def _format_optional_gain(value: float | None, *, agc_available: bool) -> str:
+    if value is not None:
+        return f"{value:.5g} dB"
+    return "Not available" if not agc_available else "—"
+
+
+def format_edfa_configuration_fields(report: EDFAConfiguration) -> tuple[tuple[str, str], ...]:
+    """Format a read-only ``EDFAConfiguration`` snapshot into widget field strings."""
+    agc = report.status.agc_available
+    return (
+        ("edfaPowerLimitLabel", format_edfa_power(report.power_limit)),
+        ("edfaCurrentSetpointLabel", f"{report.diode_current_setpoint_a:.5g} A"),
+        ("edfaCurrentLimitLabel", f"{report.diode_current_limit_a:.5g} A"),
+        ("edfaGainSetpointLabel", _format_optional_gain(report.gain_setpoint_db, agc_available=agc)),
+        ("edfaGainLimitLabel", _format_optional_gain(report.gain_limit_db, agc_available=agc)),
+        ("edfaConfigUpdatedLabel", report.acquired_at_utc.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")),
+    )
+
+
+def format_edfa_observations_status(status_input: EDFAObservationStatusInput) -> str:
+    """Format the persistent EDFA status-bar text combining backend mode and observation detail."""
+    prefix = "EDFA [SIM]" if status_input.backend_mode == "simulation" else "EDFA [GPIB]"
+    if status_input.last_error:
+        detail = "Error — see EDFA tab"
+    elif status_input.operation_pending:
+        detail = status_input.activity
+    elif status_input.state is EDFAState.DISCONNECTED:
+        detail = "Disconnected"
+    elif status_input.state is EDFAState.ERROR:
+        detail = "Recovery required"
+    elif status_input.last_observations is not None:
+        detail = status_input.last_observations
+    else:
+        detail = "Monitoring — awaiting telemetry" if status_input.monitoring else "Connected — awaiting telemetry"
+    return f"{prefix}: {detail}"
