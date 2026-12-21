@@ -22,7 +22,7 @@ from hardware.pm5020_types import BurstAcquisitionConfig, ChannelConfig, PowerCh
 from logic.io.atomic_io import StreamingSha256Writer
 from logic.io.encoding import dumps_strict_json, format_utc_iso
 from logic.io.schemas import CSV_FLOAT_FORMAT, FILE_BUFFER_BYTES, require_aware_utc
-from logic.simulated_synchronized_acquisition import SimulatedSynchronizedCapture
+from logic.sync_types import SimulatedSynchronizedCapture
 
 _PM_HEADER = (
     "pm5020_buffer_index_0_based",
@@ -98,6 +98,7 @@ def _write_optional_mat(
     """Stream optional MATLAB .mat bundle directly to staged file and digest without BytesIO."""
     from scipy.io import savemat
 
+    aligned_wl = np.asarray(capture.aligned.wavelengths_nm, dtype=np.float64)
     mat_payload: dict[str, object] = {
         "ct400_wavelengths_nm": wavelengths,
         "ct400_detector_data": detector_data,
@@ -106,8 +107,8 @@ def _write_optional_mat(
         "pm5020_power_ch1_w": np.asarray(capture.pm_burst.power_ch1_w, dtype=np.float64),
         "pm5020_power_ch2_w": np.asarray(capture.pm_burst.power_ch2_w, dtype=np.float64),
         "aligned_buffer_indices": np.asarray(capture.aligned.buffer_indices, dtype=np.int64),
-        "aligned_wavelengths_nm": np.asarray(capture.aligned.wavelengths_nm, dtype=np.float64),
-        "aligned_ch2_shg_expected_wavelengths_nm": np.asarray(capture.aligned.wavelengths_nm, dtype=np.float64) / 2.0,
+        "aligned_wavelengths_nm": aligned_wl,
+        "aligned_ch2_shg_expected_wavelengths_nm": aligned_wl / 2.0,
         "aligned_power_ch1_w": np.asarray(capture.aligned.power_ch1_w, dtype=np.float64),
         "aligned_power_ch2_w": np.asarray(capture.aligned.power_ch2_w, dtype=np.float64),
         "simulated": np.bool_(True),

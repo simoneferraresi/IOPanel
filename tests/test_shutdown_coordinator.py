@@ -430,3 +430,125 @@ def test_campaign_and_shg_panels_have_zero_cross_object_private_accesses() -> No
                 continue
             violations.append(f"{path.name}:{node.lineno}: {ast.unparse(node)}")
     assert violations == [], f"Unexpected cross-object private accesses: {violations}"
+
+
+def test_every_active_work_rule_exact_status_messages_and_dynamic_toggles() -> None:
+    """Verify exact Unicode-ellipsis messages across all 15 rules plus SHG archiving and SCAN toggles."""
+    cases: tuple[tuple[ActiveWorkSnapshot, ActiveWorkReason, frozenset[PendingCloseFlag], str], ...] = (
+        (
+            ActiveWorkSnapshot(campaign_active=True),
+            ActiveWorkReason.CAMPAIGN,
+            frozenset(),
+            "Stopping CT400 ETA campaign and saving its final record\u2026",
+        ),
+        (
+            ActiveWorkSnapshot(shg_active=True, shg_archiving=False),
+            ActiveWorkReason.SHG,
+            frozenset(),
+            "Cancelling synchronized simulation; waiting for both owner cleanups\u2026",
+        ),
+        (
+            ActiveWorkSnapshot(shg_active=True, shg_archiving=True),
+            ActiveWorkReason.SHG,
+            frozenset(),
+            "Waiting for synchronized SHG background archive to finish\u2026",
+        ),
+        (
+            ActiveWorkSnapshot(edfa_present=True, edfa_shutdown_finished=False),
+            ActiveWorkReason.EDFA,
+            frozenset({PendingCloseFlag.EDFA}),
+            "Releasing EDFA session before application shutdown\u2026",
+        ),
+        (
+            ActiveWorkSnapshot(pm5020_present=True, pm5020_shutdown_finished=False),
+            ActiveWorkReason.PM5020,
+            frozenset({PendingCloseFlag.PM5020}),
+            "Closing PM5020 safely before application shutdown\u2026",
+        ),
+        (
+            ActiveWorkSnapshot(camera_discovery_running=True),
+            ActiveWorkReason.CAMERA_DISCOVERY,
+            frozenset({PendingCloseFlag.CAMERA_DISCOVERY}),
+            "Cancelling camera discovery before Vimba shutdown\u2026",
+        ),
+        (
+            ActiveWorkSnapshot(scan_in_progress=True, scan_thread_running=False),
+            ActiveWorkReason.SCAN,
+            frozenset({PendingCloseFlag.CT400_OPERATION}),
+            "Stopping/waiting for CT400 scan to finish\u2026",
+        ),
+        (
+            ActiveWorkSnapshot(scan_in_progress=True, scan_thread_running=True),
+            ActiveWorkReason.SCAN,
+            frozenset({PendingCloseFlag.CT400_OPERATION, PendingCloseFlag.SCAN}),
+            "Stopping/waiting for CT400 scan to finish\u2026",
+        ),
+        (
+            ActiveWorkSnapshot(scan_import_active=True),
+            ActiveWorkReason.SCAN_IMPORT,
+            frozenset({PendingCloseFlag.SCAN_IMPORT}),
+            "Waiting for the scan file reader to finish before closing\u2026",
+        ),
+        (
+            ActiveWorkSnapshot(scan_export_busy=True),
+            ActiveWorkReason.SCAN_EXPORT,
+            frozenset({PendingCloseFlag.SCAN_EXPORT}),
+            "Waiting for scan data file writing to complete before closing\u2026",
+        ),
+        (
+            ActiveWorkSnapshot(power_monitor_export_busy=True),
+            ActiveWorkReason.POWER_MONITOR_EXPORT,
+            frozenset({PendingCloseFlag.POWER_MONITOR_EXPORT}),
+            "Waiting for Power Monitor file writing to finish\u2026",
+        ),
+        (
+            ActiveWorkSnapshot(camera_lifecycle_busy=True),
+            ActiveWorkReason.CAMERA_LIFECYCLE,
+            frozenset({PendingCloseFlag.CAMERA_LIFECYCLE}),
+            "Waiting for camera operation to finish\u2026",
+        ),
+        (
+            ActiveWorkSnapshot(ct400_operation_state_name="CONNECTING"),
+            ActiveWorkReason.CT400_CONNECTION,
+            frozenset({PendingCloseFlag.CT400_OPERATION}),
+            "Waiting for CT400 connection operation to finish\u2026",
+        ),
+        (
+            ActiveWorkSnapshot(ct400_operation_state_name="DISCONNECTING"),
+            ActiveWorkReason.CT400_CONNECTION,
+            frozenset({PendingCloseFlag.CT400_OPERATION}),
+            "Waiting for CT400 connection operation to finish\u2026",
+        ),
+        (
+            ActiveWorkSnapshot(ct400_operation_state_name="MONITORING"),
+            ActiveWorkReason.CT400_MONITORING,
+            frozenset({PendingCloseFlag.CT400_OPERATION}),
+            "Stopping power monitoring before CT400 shutdown\u2026",
+        ),
+        (
+            ActiveWorkSnapshot(ct400_operation_state_name="ALIGNMENT"),
+            ActiveWorkReason.CT400_ALIGNMENT,
+            frozenset({PendingCloseFlag.CT400_OPERATION}),
+            "Stopping/waiting for alignment CT400 cleanup\u2026",
+        ),
+        (
+            ActiveWorkSnapshot(init_tasks_active=True),
+            ActiveWorkReason.INIT_TASKS,
+            frozenset({PendingCloseFlag.INIT}),
+            "Waiting for hardware initialization to finish\u2026",
+        ),
+        (
+            ActiveWorkSnapshot(piezo_operations_active=True),
+            ActiveWorkReason.PIEZO_OPERATIONS,
+            frozenset({PendingCloseFlag.PIEZO_OPERATION}),
+            "Waiting for piezo operation to finish\u2026",
+        ),
+    )
+    for snapshot, expected_reason, expected_flags, expected_message in cases:
+        coord = ShutdownCoordinator()
+        decision = coord.evaluate_active_work(snapshot)
+        assert decision.should_defer is True
+        assert decision.reason is expected_reason
+        assert decision.latched_flags == expected_flags
+        assert decision.status_message == expected_message
+        assert coord.pending_flags == expected_flags
