@@ -57,6 +57,8 @@ def _classify_module_tier(path: Path) -> int:
         elif isinstance(node, ast.ImportFrom) and node.module:
             imported.add(node.module)
             for alias in node.names:
+                if alias.name != "*":
+                    imported.add(f"{node.module}.{alias.name}")
                 if alias.name == "MainWindow":
                     constructs_mainwindow = True
         elif isinstance(node, ast.Call) and (
@@ -68,11 +70,23 @@ def _classify_module_tier(path: Path) -> int:
     roots = {name.split(".")[0] for name in imported}
     if not (roots & {"PySide6", "pyqtgraph", "shiboken6", "pytestqt", "OpenGL", "ui", "app", "app_settings"}):
         tier = 0
-    elif constructs_mainwindow or "ui.main_window" in imported:
+    elif (
+        constructs_mainwindow
+        or "ui.main_window" in imported
+        or "ui.shell" in imported
+        or any(name.startswith("ui.shell.") for name in imported)
+    ):
         tier = 5
-    elif "ui.camera_widgets" in imported:
+    elif any(name == "ui.camera_widgets" or name.startswith("ui.camera_") for name in imported):
         tier = 4
-    elif "pyqtgraph" in roots or "ui.plot_widgets" in imported or "ui.plot_3d_widget" in imported:
+    elif (
+        "pyqtgraph" in roots
+        or "ui.plot_widgets" in imported
+        or "ui.plot_3d_widget" in imported
+        or "ui.alignment_3d_host" in imported
+        or "ui.plots" in imported
+        or any(name.startswith("ui.plots.") for name in imported)
+    ):
         tier = 3
     elif "PySide6.QtWidgets" in imported or "ui" in roots:
         tier = 2

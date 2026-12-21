@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import ctypes
 import fnmatch
 import json
@@ -35,6 +36,7 @@ def test_repository_modules_partition_across_five_disjoint_groups_exactly_once()
     assert len(modules) == len(set(selected)) and set(selected) == set(modules) and all(groups.values())
 
     for pure_mod in (
+        "tests/test_architecture_boundaries.py",
         "tests/test_ci_pytest_partition.py",
         "tests/test_startup_import_boundaries.py",
         "tests/test_scan_import.py",
@@ -87,6 +89,49 @@ def test_ast_pure_vs_qt_classification_and_default_assignment(tmp_path: Path) ->
         "tests/test_indirect_qt_worker.py",
         "tests/test_new_qt_feature.py",
     ]
+
+
+def test_relative_imports_and_non_empty_init_cannot_evade_pure_classification(tmp_path: Path) -> None:
+    """Relative imports (., .sub, .., over-relative) and non-empty __init__.py must never bypass pure zero-Qt."""
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "logic" / "sub").mkdir(parents=True)
+    (tmp_path / "logic" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "logic" / "sub" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "logic" / "qt_leaf.py").write_text("from PySide6.QtCore import QObject\n", encoding="utf-8")
+    (tmp_path / "logic" / "sub" / "rel_dot.py").write_text("from . import qt_sibling\n", encoding="utf-8")
+    (tmp_path / "logic" / "sub" / "qt_sibling.py").write_text("from PySide6.QtCore import QTimer\n", encoding="utf-8")
+    (tmp_path / "logic" / "sub" / "rel_dotdot.py").write_text("from .. import qt_leaf\n", encoding="utf-8")
+    (tmp_path / "logic" / "rel_sub.py").write_text("from .sub import qt_sibling\n", encoding="utf-8")
+    (tmp_path / "logic" / "over_rel.py").write_text("from ..... import nonexistent\n", encoding="utf-8")
+
+    # Package whose __init__.py itself pulls in PySide6 via relative import.
+    (tmp_path / "pkg_qt" / "nested").mkdir(parents=True)
+    (tmp_path / "pkg_qt" / "__init__.py").write_text("from . import secret_qt\n", encoding="utf-8")
+    (tmp_path / "pkg_qt" / "secret_qt.py").write_text("from PySide6.QtCore import QObject\n", encoding="utf-8")
+    (tmp_path / "pkg_qt" / "nested" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "pkg_qt" / "nested" / "pure_leaf.py").write_text("VALUE = 1\n", encoding="utf-8")
+
+    cases = {
+        "test_rel_dot.py": "from logic.sub import rel_dot\ndef test_x(): assert rel_dot\n",
+        "test_rel_sub.py": "from logic import rel_sub\ndef test_x(): assert rel_sub\n",
+        "test_rel_dotdot.py": "from logic.sub import rel_dotdot\ndef test_x(): assert rel_dotdot\n",
+        "test_non_empty_init.py": "from pkg_qt.nested.pure_leaf import VALUE\ndef test_x(): assert VALUE == 1\n",
+        "test_over_rel_safe.py": "from logic import over_rel\ndef test_x(): assert over_rel\n",
+    }
+    for name, src in cases.items():
+        (tmp_path / "tests" / name).write_text(src, encoding="utf-8")
+
+    assert partitions.is_pure_zero_qt_module(Path("tests/test_rel_dot.py"), root=tmp_path) is False
+    assert partitions.is_pure_zero_qt_module(Path("tests/test_rel_sub.py"), root=tmp_path) is False
+    assert partitions.is_pure_zero_qt_module(Path("tests/test_rel_dotdot.py"), root=tmp_path) is False
+    assert partitions.is_pure_zero_qt_module(Path("tests/test_non_empty_init.py"), root=tmp_path) is False
+    assert partitions.is_pure_zero_qt_module(Path("tests/test_over_rel_safe.py"), root=tmp_path) is True
+    assert partitions.paths_for_group("pure", tmp_path) == ["tests/test_over_rel_safe.py"]
+
+    # Over-relative AST import never wraps around via negative slice indexing.
+    over_node = ast.parse("from ..... import qt_leaf").body[0]
+    assert isinstance(over_node, ast.ImportFrom)
+    assert partitions.resolve_import_from("logic.sub.mod", False, over_node) == set()
 
 
 def test_verify_partition_coverage_mocked_and_real_importorskip_zero_collection(
@@ -757,3 +802,173 @@ def test_pyright_covers_all_production_modules_and_uses_active_venv() -> None:
         if bare_ignore_re.search(line)
     ]
     assert not bare_ignores, f"Bare # pyright: ignore directives without bracketed rule codes: {bare_ignores}"
+
+
+# Temporary R-01 allowlist for pre-existing be74c5d doc defects (cleared in R-02).
+TEMPORARY_DOC_BROKEN_LINK_ALLOWLIST: dict[str, frozenset[str]] = {
+    "docs/phase-e-final-qualification-2026-10-27.md": frozenset(
+        {
+            "../output/phase-e-final-qualification-4de5211/campaign.json",
+            "../output/phase-e-package-4de5211/dist/IOPanel/IOPanel.exe",
+        }
+    ),
+}
+TEMPORARY_DOC_PRIVACY_ALLOWLIST: dict[str, int] = {
+    "docs/edfa-m3-1-readback.md": 1,
+    "docs/matlab-fig-native-acceptance-stage1-2026-10-23.md": 1,
+    "docs/phase-e-lab-validation-2026-10-26.md": 1,
+}
+
+_MD_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
+_HTML_IMG_SRC_RE = re.compile(r"""<img\b[^>]*\bsrc=["']([^"']+)["']""", re.IGNORECASE)
+_INLINE_CODE_RE = re.compile(r"`[^`]+`")
+_WINDOWS_USER_PATH_RE = re.compile(r"""(?i)[A-Za-z]:[/\\]Users[/\\](?![<{$])[^/\\\s`"'\)>]+""")
+_DOC_SCAN_SKIP_DIRS = frozenset({".git", ".venv", "__pycache__", "build", "dist", ".worktrees", "output"})
+
+
+def _scan_markdown_relative_links_and_privacy(
+    root: Path,
+) -> tuple[list[tuple[str, int, str]], list[tuple[str, int, str]]]:
+    broken_links: list[tuple[str, int, str]] = []
+    privacy_hits: list[tuple[str, int, str]] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(
+            d for d in dirnames if d not in _DOC_SCAN_SKIP_DIRS and (d == ".github" or not d.startswith("."))
+        )
+        dir_path = Path(dirpath)
+        for filename in sorted(filenames):
+            if not filename.endswith(".md"):
+                continue
+            md_path = dir_path / filename
+            rel = md_path.relative_to(root).as_posix()
+            lines = md_path.read_text(encoding="utf-8").splitlines()
+            in_fence = False
+            for line_no, line in enumerate(lines, start=1):
+                for match in _WINDOWS_USER_PATH_RE.finditer(line):
+                    privacy_hits.append((rel, line_no, match.group(0)))
+                if line.lstrip().startswith("```"):
+                    in_fence = not in_fence
+                    continue
+                if in_fence:
+                    continue
+                unquoted = _INLINE_CODE_RE.sub("", line)
+                for raw_target in (*_MD_LINK_RE.findall(unquoted), *_HTML_IMG_SRC_RE.findall(unquoted)):
+                    target = raw_target.strip()
+                    if target.startswith("<") and target.endswith(">"):
+                        target = target[1:-1].strip()
+                    if " " in target and not (md_path.parent / target.split("#", 1)[0]).exists():
+                        target = target.split()[0]
+                    target_path = target.split("#", 1)[0].split("?", 1)[0]
+                    if not target_path or target_path.startswith(("http://", "https://", "mailto:", "data:")):
+                        continue
+                    if not (md_path.parent / target_path).resolve().exists():
+                        broken_links.append((rel, line_no, target))
+    return broken_links, privacy_hits
+
+
+def test_all_markdown_relative_links_and_windows_user_path_privacy(tmp_path: Path) -> None:
+    """Scan all repository Markdown files for broken local links (<img src> & [...](...)) and user-path leaks."""
+    broken_links, privacy_hits = _scan_markdown_relative_links_and_privacy(partitions.REPOSITORY_ROOT)
+
+    unexpected_links = [
+        f"{rel}:{line_no} -> {target}"
+        for rel, line_no, target in broken_links
+        if target not in TEMPORARY_DOC_BROKEN_LINK_ALLOWLIST.get(rel, frozenset())
+    ]
+    assert not unexpected_links, "Broken local Markdown/HTML link(s):\n  - " + "\n  - ".join(unexpected_links)
+
+    privacy_by_file: dict[str, list[tuple[int, str]]] = {}
+    for rel, line_no, token in privacy_hits:
+        privacy_by_file.setdefault(rel, []).append((line_no, token))
+    unexpected_privacy = [
+        f"{rel}: {len(hits)} Windows user path leak(s) > ceiling {TEMPORARY_DOC_PRIVACY_ALLOWLIST.get(rel, 0)} "
+        f"({', '.join(f'L{ln}:{tok}' for ln, tok in hits)})"
+        for rel, hits in sorted(privacy_by_file.items())
+        if len(hits) > TEMPORARY_DOC_PRIVACY_ALLOWLIST.get(rel, 0)
+    ]
+    assert not unexpected_privacy, "Windows personal user-path leak(s) in docs:\n  - " + "\n  - ".join(
+        unexpected_privacy
+    )
+
+    # Synthetic verification: catches backslash & forward-slash paths, broken md/img links, and exempts placeholders.
+    (tmp_path / "sample.md").write_text(
+        (
+            "Valid placeholder: `C:/Users/<LAB_WINDOWS_USER>/AppData` and `C:\\Users\\{user}\\repo`\n"
+            "Leak backslash: `C:\\Users\\alice\\Desktop`\n"
+            "Leak slash: `C:/Users/bob/Desktop`\n"
+            "Broken md: [missing](nope.md)\n"
+            'Broken img: <img src="missing.png" alt="x">\n'
+        ),
+        encoding="utf-8",
+    )
+    syn_links, syn_privacy = _scan_markdown_relative_links_and_privacy(tmp_path)
+    assert {(rel, target) for rel, _ln, target in syn_links} == {
+        ("sample.md", "nope.md"),
+        ("sample.md", "missing.png"),
+    }
+    assert [tok for _rel, _ln, tok in syn_privacy] == [r"C:\Users\alice", "C:/Users/bob"]
+
+
+def _extract_top_level_literal_assignment(path: Path, name: str) -> object:
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign):
+            for target in stmt.targets:
+                if isinstance(target, ast.Name) and target.id == name:
+                    return ast.literal_eval(stmt.value)
+        elif (
+            isinstance(stmt, ast.AnnAssign)
+            and isinstance(stmt.target, ast.Name)
+            and stmt.target.id == name
+            and stmt.value is not None
+        ):
+            return ast.literal_eval(stmt.value)
+    raise AssertionError(f"Top-level literal assignment {name!r} not found in {path}")
+
+
+def test_dependency_manifest_and_pm5020_dll_sha256_single_source_parity() -> None:
+    """Verify pure-AST 1:1 parity across pyproject.toml, IOPanel.spec, check_environment.py, and pm5020.py."""
+    repo = partitions.REPOSITORY_ROOT
+    pyproject = tomllib.loads((repo / "pyproject.toml").read_text(encoding="utf-8"))
+    dep_re = re.compile(r"^([A-Za-z0-9_.-]+)\s*(==|>=|<=|~=|!=|>|<)\s*([^\s;]+)$")
+
+    pyproject_specs: list[tuple[str, str, str]] = []
+    for raw_dep in pyproject["project"]["dependencies"]:
+        match = dep_re.fullmatch(raw_dep.strip())
+        assert match is not None, f"Unparseable dependency spec in pyproject.toml: {raw_dep!r}"
+        pyproject_specs.append((match.group(1), match.group(2), match.group(3)))
+    assert len(pyproject_specs) == 9
+
+    spec_distributions = _extract_top_level_literal_assignment(
+        repo / "packaging" / "IOPanel.spec", "CORE_DISTRIBUTIONS"
+    )
+    check_env_specs = _extract_top_level_literal_assignment(
+        repo / "tools" / "check_environment.py", "CORE_DEPENDENCY_SPECS"
+    )
+    assert isinstance(spec_distributions, tuple)
+    assert isinstance(check_env_specs, tuple)
+    assert tuple(name for name, _, _ in pyproject_specs) == spec_distributions, (
+        "packaging/IOPanel.spec::CORE_DISTRIBUTIONS drifted from pyproject.toml [project.dependencies]"
+    )
+    assert tuple(pyproject_specs) == check_env_specs, (
+        "tools/check_environment.py::CORE_DEPENDENCY_SPECS drifted from pyproject.toml [project.dependencies]"
+    )
+
+    pm5020_verified = _extract_top_level_literal_assignment(
+        repo / "hardware" / "pm5020.py", "_VERIFIED_PM5020_DLL_X64_SHA256"
+    )
+    pm5020_broken = _extract_top_level_literal_assignment(
+        repo / "hardware" / "pm5020.py", "_KNOWN_BROKEN_PM5020_DLL_X64_SHA256"
+    )
+    check_verified = _extract_top_level_literal_assignment(
+        repo / "tools" / "check_environment.py", "VERIFIED_PM5020_DLL_X64_SHA256"
+    )
+    check_broken = _extract_top_level_literal_assignment(
+        repo / "tools" / "check_environment.py", "KNOWN_BROKEN_PM5020_DLL_X64_SHA256"
+    )
+    sha256_re = re.compile(r"^[0-9a-f]{64}$")
+    assert isinstance(pm5020_verified, str) and sha256_re.fullmatch(pm5020_verified)
+    assert isinstance(pm5020_broken, str) and sha256_re.fullmatch(pm5020_broken)
+    assert pm5020_verified == check_verified, "PM5020 verified DLL SHA-256 drifted from tools/check_environment.py"
+    assert pm5020_broken == check_broken, "PM5020 known-broken DLL SHA-256 drifted from tools/check_environment.py"
+    assert pm5020_verified != pm5020_broken

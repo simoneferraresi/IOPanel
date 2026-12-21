@@ -11,36 +11,38 @@ from pathlib import Path
 
 import pytest
 
+from tools.ci_pytest_partition import module_name_for_path, resolve_import_from
+
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 
-PURE_ZERO_QT_MODULES = (
-    "application_icon_registry",
-    "cameras_info",
-    "config_model",
-    "find_piezos",
-    "hardware.dummy_piezo",
-    "logic.ct400_calibration",
-    "logic.ct400_calibration_simulation",
-    "logic.device_lease_registry",
-    "logic.export_file_io",
-    "logic.laser_power",
-    "logic.matlab_deferred_start",
-    "logic.pm5020_capture_audit",
-    "logic.pm5020_trace_export",
-    "logic.power_monitor_display",
-    "logic.power_monitor_export",
-    "logic.power_monitor_recording",
-    "logic.scan_eta",
-    "logic.scan_export",
-    "logic.scan_import",
-    "logic.scan_measurement",
-    "logic.scan_settings",
-    "logic.shutdown_coordinator",
-    "logic.simulated_synchronized_acquisition",
-    "logic.simulated_synchronized_archive",
-    "logic.synchronized_owner_leases",
-    "logic.trigger_sync_alignment",
+# Default-pure inversion: every hardware.*, logic.*, package __init__.py, and root
+# production module outside these explicit Qt allowlists is automatically enforced
+# zero-Qt at import time. Stale entries fail immediately.
+EXPLICIT_QT_BACKEND_MODULES = frozenset(
+    {
+        # hardware (8)
+        "hardware.alignment_worker",
+        "hardware.camera",
+        "hardware.camera_init_worker",
+        "hardware.camera_recovery_worker",
+        "hardware.ct400_init_worker",
+        "hardware.piezo_init_worker",
+        "hardware.simulated_camera",
+        "hardware.vimba_system_init_worker",
+        # logic (9)
+        "logic.edfa_monitor",
+        "logic.export_task_lifecycle",
+        "logic.matlab_engine_manager",
+        "logic.pm5020_monitor",
+        "logic.power_monitor_export_worker",
+        "logic.qt_worker_lifecycle",
+        "logic.scan_export_worker",
+        "logic.scan_import_worker",
+        "logic.task_runner",
+    }
 )
+
+EXPLICIT_QT_ROOT_MODULES = frozenset({"app", "app_settings"})
 
 DEFERRED_STARTUP_MODULES = (
     "ui.alignment_panel",
@@ -59,29 +61,38 @@ DEFERRED_STARTUP_MODULES = (
 )
 
 
-def _discover_production_modules(root: Path = REPOSITORY_ROOT) -> dict[str, Path]:
-    files = [
-        *root.glob("*.py"),
-        *(root / "hardware").glob("*.py"),
-        *(root / "logic").glob("*.py"),
-        *(root / "ui").glob("*.py"),
-    ]
-    return {
-        path.relative_to(root).with_suffix("").as_posix().replace("/", "."): path
-        for path in sorted(files)
-        if path.is_file() and path.name != "__init__.py"
-    }
+def _discover_production_modules(root: Path = REPOSITORY_ROOT) -> dict[str, tuple[Path, bool]]:
+    files: list[Path] = [*root.glob("*.py")]
+    for pkg in ("hardware", "logic", "ui"):
+        pkg_dir = root / pkg
+        if pkg_dir.is_dir():
+            files.extend(path for path in pkg_dir.rglob("*.py") if "__pycache__" not in path.parts)
+    modules: dict[str, tuple[Path, bool]] = {}
+    for path in sorted(files):
+        if not path.is_file():
+            continue
+        mod_name, is_pkg_init = module_name_for_path(path, root)
+        if mod_name:
+            modules[mod_name] = (path, is_pkg_init)
+    return modules
 
 
 def _is_type_checking_guard(node: ast.expr) -> bool:
-    return (
-        (isinstance(node, ast.Name) and node.id == "TYPE_CHECKING")
-        or (isinstance(node, ast.Attribute) and node.attr == "TYPE_CHECKING")
-        or any(_is_type_checking_guard(child) for child in ast.iter_child_nodes(node) if isinstance(child, ast.expr))
-    )
+    if isinstance(node, ast.Name):
+        return node.id == "TYPE_CHECKING"
+    if isinstance(node, ast.Attribute):
+        return node.attr == "TYPE_CHECKING" and isinstance(node.value, ast.Name)
+    if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And):
+        return any(_is_type_checking_guard(value) for value in node.values)
+    return False
 
 
-def _extract_import_time_targets(tree: ast.Module, known_modules: set[str]) -> set[str]:
+def _extract_import_time_targets(
+    tree: ast.Module,
+    *,
+    module_name: str,
+    is_package_init: bool,
+) -> set[str]:
     targets: set[str] = set()
 
     def walk_stmts(stmts: list[ast.stmt]) -> None:
@@ -90,15 +101,12 @@ def _extract_import_time_targets(tree: ast.Module, known_modules: set[str]) -> s
                 continue
             if isinstance(stmt, ast.Import):
                 targets.update(alias.name for alias in stmt.names)
-            elif isinstance(stmt, ast.ImportFrom) and stmt.module:
-                targets.add(stmt.module)
-                targets.update(
-                    f"{stmt.module}.{a.name}" for a in stmt.names if f"{stmt.module}.{a.name}" in known_modules
-                )
+            elif isinstance(stmt, ast.ImportFrom):
+                targets.update(resolve_import_from(module_name, is_package_init, stmt))
             elif isinstance(stmt, ast.If):
                 if not _is_type_checking_guard(stmt.test):
                     walk_stmts(stmt.body)
-                    walk_stmts(stmt.orelse)
+                walk_stmts(stmt.orelse)
             elif isinstance(stmt, (ast.ClassDef, ast.With, ast.AsyncWith)):
                 walk_stmts(stmt.body)
             elif isinstance(stmt, (ast.Try, ast.TryStar)):
@@ -110,6 +118,9 @@ def _extract_import_time_targets(tree: ast.Module, known_modules: set[str]) -> s
             elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
                 walk_stmts(stmt.body)
                 walk_stmts(stmt.orelse)
+            elif isinstance(stmt, ast.Match):
+                for case in stmt.cases:
+                    walk_stmts(case.body)
 
     walk_stmts(tree.body)
     return targets
@@ -117,16 +128,25 @@ def _extract_import_time_targets(tree: ast.Module, known_modules: set[str]) -> s
 
 def _build_import_graph(root: Path = REPOSITORY_ROOT) -> dict[str, set[str]]:
     modules = _discover_production_modules(root)
-    known = set(modules)
     return {
-        name: _extract_import_time_targets(ast.parse(path.read_text(encoding="utf-8"), filename=str(path)), known)
-        for name, path in modules.items()
+        name: _extract_import_time_targets(
+            ast.parse(path.read_text(encoding="utf-8"), filename=str(path)),
+            module_name=name,
+            is_package_init=is_pkg_init,
+        )
+        for name, (path, is_pkg_init) in modules.items()
     }
 
 
 def _transitive_closure(start: str, graph: dict[str, set[str]]) -> set[str]:
     visited: set[str] = set()
     queue: deque[str] = deque([start])
+    start_parts = start.split(".")
+    for length in range(1, len(start_parts)):
+        parent = ".".join(start_parts[:length])
+        if parent in graph and parent not in visited:
+            visited.add(parent)
+            queue.append(parent)
     while queue:
         current = queue.popleft()
         for target in graph.get(current, ()):
@@ -144,11 +164,31 @@ def _transitive_closure(start: str, graph: dict[str, set[str]]) -> set[str]:
 
 
 def test_static_production_import_closures_preserve_architectural_boundaries() -> None:
-    """Prove import-time isolation algebraically across all non-empty production modules."""
+    """Prove import-time isolation algebraically across all production modules (recursive + __init__.py)."""
+    modules = _discover_production_modules()
     graph = _build_import_graph()
     assert "app" in graph and "ui.main_window" in graph
 
-    for module_name in PURE_ZERO_QT_MODULES:
+    stale_backend = sorted(EXPLICIT_QT_BACKEND_MODULES - set(graph))
+    assert not stale_backend, f"Stale EXPLICIT_QT_BACKEND_MODULES entries: {stale_backend}"
+    stale_root = sorted(EXPLICIT_QT_ROOT_MODULES - set(graph))
+    assert not stale_root, f"Stale EXPLICIT_QT_ROOT_MODULES entries: {stale_root}"
+
+    default_pure_modules = sorted(
+        name
+        for name, (_path, is_pkg_init) in modules.items()
+        if (
+            is_pkg_init
+            or (
+                (name in {"hardware", "logic"} or name.startswith(("hardware.", "logic.")))
+                and name not in EXPLICIT_QT_BACKEND_MODULES
+            )
+            or ("." not in name and name not in {"hardware", "logic", "ui"} and name not in EXPLICIT_QT_ROOT_MODULES)
+        )
+    )
+    assert len(default_pure_modules) >= 40
+
+    for module_name in default_pure_modules:
         closure = _transitive_closure(module_name, graph)
         roots = {item.split(".")[0] for item in closure}
         forbidden = roots & {"PySide6", "pyqtgraph", "shiboken6", "OpenGL", "ui", "app", "app_settings", "vmbpy"}
@@ -183,6 +223,40 @@ def test_static_production_import_closures_preserve_architectural_boundaries() -
     for tab in lazy_tabs:
         cross = (set(lazy_tabs) - {tab}).intersection(_transitive_closure(tab, graph))
         assert not cross, f"Deferred tab {tab} eagerly cross-imports peer deferred tabs: {sorted(cross)}"
+
+
+def test_type_checking_guard_rejects_negation_and_extracts_orelse_imports() -> None:
+    """Verify negated/disjunctive TYPE_CHECKING expressions and else branches remain runtime imports."""
+    for positive in (
+        "TYPE_CHECKING",
+        "typing.TYPE_CHECKING",
+        "TYPE_CHECKING and flag",
+        "flag and typing.TYPE_CHECKING",
+    ):
+        expr = ast.parse(positive, mode="eval").body
+        assert _is_type_checking_guard(expr), positive
+    for runtime_expr in (
+        "not TYPE_CHECKING",
+        "not typing.TYPE_CHECKING",
+        "TYPE_CHECKING or True",
+        "(not TYPE_CHECKING) and flag",
+    ):
+        expr = ast.parse(runtime_expr, mode="eval").body
+        assert not _is_type_checking_guard(expr), runtime_expr
+
+    tree = ast.parse(
+        "from typing import TYPE_CHECKING\n"
+        "if TYPE_CHECKING:\n"
+        "    import only_type_checked\n"
+        "else:\n"
+        "    import runtime_else_target\n"
+        "if not TYPE_CHECKING:\n"
+        "    import runtime_not_tc_target\n"
+    )
+    targets = _extract_import_time_targets(tree, module_name="logic.sample", is_package_init=False)
+    assert "only_type_checked" not in targets
+    assert "runtime_else_target" in targets
+    assert "runtime_not_tc_target" in targets
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Production cold-start Qt boundary validated on Windows")

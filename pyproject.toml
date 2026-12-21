@@ -143,3 +143,8 @@ pythonPlatform = "Windows"
 typeCheckingMode = "basic"
 reportIncompatibleMethodOverride = "error"
 reportImplicitOverride = "error"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+xfail_strict = true
