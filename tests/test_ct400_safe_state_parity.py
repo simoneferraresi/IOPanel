@@ -123,7 +123,9 @@ def _install_fake_pool(monkeypatch) -> list[Thread]:
             threads.append(t)
             t.start()
 
-    monkeypatch.setattr(main_window_module, "QThreadPool", SimpleNamespace(globalInstance=lambda: _FakePool()))
+    from ui.shell import ct400_controller as ct400_ctrl_module
+
+    monkeypatch.setattr(ct400_ctrl_module, "QThreadPool", SimpleNamespace(globalInstance=lambda: _FakePool()))
     return threads
 
 

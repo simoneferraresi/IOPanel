@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import pytest
 from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtTest import QSignalSpy
-from PySide6.QtWidgets import QMessageBox
+from PySide6.QtWidgets import QDialog, QMessageBox, QWidget
 
 from config_model import AppConfig
 from hardware.camera_init_worker import CameraInitWorker
@@ -34,7 +34,14 @@ from logic.pm5020_monitor import PM5020MonitorWorker
 from logic.shutdown_coordinator import ActiveWorkReason, PendingCloseFlag, ShutdownPhase
 from logic.task_runner import TaskRunner
 from tests.pure_helpers import make_pm_recording, make_scan_measurement
-from tests.qt_helpers import FakeEngine, FakeFuture, build_test_mainwindow, stub_dialog_exec
+from tests.qt_helpers import (
+    FakeEngine,
+    FakeFuture,
+    NonSubclassProtocolCT400,
+    build_test_mainwindow,
+    stub_dialog_exec,
+    stub_message_boxes,
+)
 from ui import alignment_panel as alignment_panel_module
 from ui import control_panel as control_panel_module
 from ui import edfa_panel as edfa_panel_module
@@ -1046,3 +1053,210 @@ def test_mainwindow_shutdown_coordinator_delegation_and_public_host_facades(qtbo
     window.close()
     qtbot.waitUntil(lambda: window.is_shutdown_complete(), timeout=3000)
     assert coord.phase is ShutdownPhase.COMPLETE and window._shutdown_complete is True
+
+
+def test_live_laser_exit_safety_alerts_bypass_modal_suppression_during_shutdown(qtbot, monkeypatch, tmp_path):
+    """S-VETO-5: All 3 live-laser exit alerts must still fire when shutdown_requested is True."""
+    alerts: list[tuple[str, str, bool]] = []
+    window_ref: list[MainWindow] = []
+
+    def _capture_warning(_parent, title: str, text: str, *_a, **_kw):
+        alerts.append((title, text, window_ref[0].is_shutdown_requested()))
+        return QMessageBox.StandardButton.Ok
+
+    monkeypatch.setattr(QMessageBox, "warning", _capture_warning)
+
+    # Alert 1: "CT400 State Uncertain" when configured/connected input is unknown at shutdown.
+    w1 = _make_window(qtbot, monkeypatch, tmp_path / "unknown-input", extra_instruments={"ct400_backend": "physical"})
+    window_ref[:] = [w1]
+    dev_unknown = NonSubclassProtocolCT400(simulated=False, connected=True)
+    w1.ct400_device = dev_unknown
+    w1.is_ct400_connected_state = True
+    w1.close()
+    qtbot.waitUntil(lambda: w1.is_shutdown_complete(), timeout=3000)
+    assert [(t, req) for t, _msg, req in alerts] == [("CT400 State Uncertain", True)]
+    assert dict(w1.shutdown_coordinator.hardware_cleanup_errors).get("ct400_disable_input")
+
+    # Alerts 2 & 3: "Laser Disable Not Confirmed" and "CT400 Resource Close Failed" during same shutdown.
+    alerts.clear()
+    w2 = _make_window(
+        qtbot, monkeypatch, tmp_path / "disable-close-fail", extra_instruments={"ct400_backend": "physical"}
+    )
+    window_ref[:] = [w2]
+
+    class _FailingShutdownCT400(NonSubclassProtocolCT400):
+        def cmd_laser(self, laser_input, enable, wavelength, power):
+            super().cmd_laser(laser_input, enable, wavelength, power)
+            if enable is Enable.DISABLE:
+                raise RuntimeError("injected disable failure")
+
+        def close(self):
+            self.close_calls += 1
+            raise RuntimeError("injected close failure")
+
+    dev_fail = _FailingShutdownCT400(simulated=False, connected=True)
+    w2.ct400_device = dev_fail
+    w2.ct400_connect_action.setEnabled(True)
+    w2.ct400_connect_action.setChecked(False)
+    w2.ct400_connect_action.trigger()
+    qtbot.waitUntil(
+        lambda: (
+            w2.ct400_connection_snapshot().connected_laser_input is not None
+            and w2.ct400_connection_snapshot().operation_state_name == "IDLE"
+        ),
+        timeout=3000,
+    )
+    w2.close()
+    qtbot.waitUntil(lambda: w2.is_shutdown_complete(), timeout=3000)
+    assert [(t, req) for t, _msg, req in alerts] == [
+        ("Laser Disable Not Confirmed", True),
+        ("CT400 Resource Close Failed", True),
+    ]
+    errors = dict(w2.shutdown_coordinator.hardware_cleanup_errors)
+    assert "injected disable failure" in errors["ct400_disable_input"]
+    assert "injected close failure" in errors["ct400_close"]
+
+
+def test_uncoordinated_child_modal_rejected_before_camera_panel_teardown(qtbot, monkeypatch, tmp_path):
+    """S-MAJOR-2: Uncoordinated child QDialog is rejected in shutdown guards strictly before camera panel teardown."""
+    window = _make_window(qtbot, monkeypatch, tmp_path / "modal-order")
+    events: list[str] = []
+
+    class _StubCameraPanel(QWidget):
+        conversion_shutdown_complete = Signal()
+
+        def __init__(self, parent: QWidget) -> None:
+            super().__init__(parent)
+            self.camera = None
+            self.auto_operation_active = False
+            self.mode_change_active = False
+            self.is_conversion_shutdown_complete = True
+
+        def get_controls_visible(self) -> bool:
+            return False
+
+        def prepare_camera_shutdown(self) -> None:
+            events.append("panel-prepare-shutdown")
+
+        def teardown_conversion_pipeline(self) -> None:
+            events.append("panel-teardown")
+
+        def deleteLater(self) -> None:
+            events.append("panel-deleteLater")
+            super().deleteLater()
+
+    panel = _StubCameraPanel(window.camera_container)
+    window.camera_layout.addWidget(panel)
+    window.camera_panels["cam-modal"] = panel  # type: ignore[assignment]
+
+    uncoordinated_dialog = QDialog(window)
+    uncoordinated_dialog.rejected.connect(lambda: events.append("child-modal-rejected"))
+    uncoordinated_dialog.show()
+    qtbot.waitUntil(uncoordinated_dialog.isVisible, timeout=2000)
+
+    campaign_visible_before_coordinated_shutdown: list[bool] = []
+    campaign_action = next(
+        a for a in window.instrument_menu.actions() if a.objectName() == "ct400SupervisedCampaignAction"
+    )
+    campaign_action.trigger()
+    coordinated_dialogs = [d for d in window.findChildren(QDialog) if d is not uncoordinated_dialog and d.isVisible()]
+    assert len(coordinated_dialogs) == 1
+    campaign_dialog = coordinated_dialogs[0]
+    orig_request_shutdown = campaign_dialog.request_shutdown
+
+    def _trace_campaign_shutdown() -> None:
+        campaign_visible_before_coordinated_shutdown.append(campaign_dialog.isVisible())
+        events.append("campaign-request-shutdown")
+        orig_request_shutdown()
+
+    monkeypatch.setattr(campaign_dialog, "request_shutdown", _trace_campaign_shutdown)
+
+    window.close()
+    qtbot.waitUntil(lambda: window.is_shutdown_complete(), timeout=3000)
+    assert "child-modal-rejected" in events and "panel-deleteLater" in events
+    assert events.index("child-modal-rejected") < events.index("campaign-request-shutdown")
+    assert events.index("child-modal-rejected") < events.index("panel-deleteLater")
+    assert uncoordinated_dialog.result() == QDialog.DialogCode.Rejected
+    assert campaign_visible_before_coordinated_shutdown == [True]
+
+
+def test_isolated_per_domain_hardware_cleanup_records_all_errors_without_aborting_siblings(
+    qtbot, monkeypatch, tmp_path
+):
+    """S-MAJOR-8 / D18: Faults in any hardware cleanup domain are recorded without aborting sibling cleanup."""
+    stub_message_boxes(monkeypatch)
+    attempted: list[str] = []
+
+    def _failing_piezo(name: str):
+        def _disconnect() -> None:
+            attempted.append(name)
+            raise RuntimeError(f"{name} fault")
+
+        return SimpleNamespace(is_connected=lambda: True, disconnect=_disconnect)
+
+    class _FaultingCT400(NonSubclassProtocolCT400):
+        def cmd_laser(self, laser_input, enable, wavelength, power):
+            super().cmd_laser(laser_input, enable, wavelength, power)
+            if enable is Enable.DISABLE:
+                attempted.append("ct400_disable_input")
+                raise RuntimeError("ct400 disable fault")
+
+        def close(self):
+            attempted.append("ct400_close")
+            raise RuntimeError("ct400 close fault")
+
+    def _failing_camera_close() -> None:
+        attempted.append("camera_cam-fault")
+        raise RuntimeError("camera close fault")
+
+    def _failing_vimba_exit(*_args) -> None:
+        attempted.append("vimba_system")
+        raise RuntimeError("vimba exit fault")
+
+    window = _make_window(
+        qtbot, monkeypatch, tmp_path / "d18-physical", extra_instruments={"ct400_backend": "physical"}
+    )
+    window.piezo_left = _failing_piezo("piezo_left")  # type: ignore[assignment]
+    window.piezo_right = _failing_piezo("piezo_right")  # type: ignore[assignment]
+    window.cameras.append(  # type: ignore[arg-type]
+        SimpleNamespace(identifier="cam-fault", camera_name="FaultCam", close=_failing_camera_close)
+    )
+    window.vmb_instance = SimpleNamespace(__exit__=_failing_vimba_exit)
+
+    ct_dev = _FaultingCT400(simulated=False, connected=True)
+    window.ct400_device = ct_dev
+    window.ct400_connect_action.setEnabled(True)
+    window.ct400_connect_action.setChecked(False)
+    window.ct400_connect_action.trigger()
+    qtbot.waitUntil(
+        lambda: (
+            window.ct400_connection_snapshot().connected_laser_input is not None
+            and window.ct400_connection_snapshot().operation_state_name == "IDLE"
+        ),
+        timeout=3000,
+    )
+    window.close()
+    qtbot.waitUntil(lambda: window.is_shutdown_complete(), timeout=3000)
+
+    expected_stages = (
+        "camera_cam-fault",
+        "piezo_left",
+        "piezo_right",
+        "ct400_disable_input",
+        "ct400_close",
+        "vimba_system",
+    )
+    assert set(attempted) == set(expected_stages)
+    recorded = dict(window.shutdown_coordinator.hardware_cleanup_errors)
+    for stage in expected_stages:
+        assert stage in recorded, f"Missing recorded cleanup error for {stage}: {recorded}"
+
+    # Verify connected DummyCT400.close() failures are also recorded cleanly under ct400_close.
+    w_sim = _make_window(qtbot, monkeypatch, tmp_path / "d18-dummy")
+    dummy = DummyCT400(scan_duration=0)
+    monkeypatch.setattr(dummy, "close", lambda: (_ for _ in ()).throw(RuntimeError("dummy close fault")))
+    w_sim.ct400_device = dummy
+    w_sim.is_ct400_connected_state = True
+    w_sim.close()
+    qtbot.waitUntil(lambda: w_sim.is_shutdown_complete(), timeout=3000)
+    assert dict(w_sim.shutdown_coordinator.hardware_cleanup_errors).get("ct400_close") == "dummy close fault"

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.util
 import logging
 import time
 from collections.abc import Callable
@@ -13,7 +14,17 @@ from logic.matlab_types import MatlabEngineState
 
 logger = logging.getLogger("LabApp.matlab_engine")
 
-__all__ = ["MatlabEngineManager", "MatlabEngineState"]
+try:
+    MATLAB_ENGINE_AVAILABLE = (
+        importlib.util.find_spec("matlab") is not None and importlib.util.find_spec("matlab.engine") is not None
+    )
+except ModuleNotFoundError:
+    MATLAB_ENGINE_AVAILABLE = False
+except (ImportError, AttributeError, ValueError) as _matlab_discovery_error:
+    logger.warning("MATLAB Engine discovery failed: %s", _matlab_discovery_error)
+    MATLAB_ENGINE_AVAILABLE = False
+
+__all__ = ["MATLAB_ENGINE_AVAILABLE", "MatlabEngineManager", "MatlabEngineState"]
 
 
 @dataclass

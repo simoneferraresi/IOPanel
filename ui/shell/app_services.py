@@ -6,7 +6,7 @@ import logging
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast, overload
 
 from app_settings import AppSettings
 from config_model import AppConfig, ScanDefaults
@@ -14,7 +14,7 @@ from hardware.ct400_types import Enable, LaserInput
 from hardware.interfaces import AbstractCT400, is_non_simulated_ct400
 from logic.device_lease_registry import DeviceLeaseRegistry
 from logic.laser_power import resolve_safe_disable_parameters
-from logic.shutdown_coordinator import ShutdownCoordinator
+from logic.shutdown_coordinator import PendingCloseFlag, ShutdownCoordinator
 from logic.synchronized_owner_leases import SynchronizedOwnerLeases
 
 if TYPE_CHECKING:
@@ -25,8 +25,13 @@ logger = logging.getLogger("LabApp.shell.app_services")
 __all__ = [
     "AppServices",
     "CT400SafeStateHandle",
+    "Ct400FsmAttr",
     "EmergencySafeStateCoordinator",
+    "ForwardAttr",
+    "ForwardMethod",
     "InitTaskRegistry",
+    "LazyTabAttr",
+    "PendingFlagAttr",
     "UiWidgetFactories",
 ]
 
@@ -66,16 +71,16 @@ class InitTaskRegistry:
     def add(self, task: TaskRunner) -> None:
         self._tasks.add(task)
 
-    def discard(self, task: TaskRunner) -> None:
-        self._tasks.discard(task)
+    def discard(self, task: object) -> None:
+        cast(set[object], self._tasks).discard(task)
 
-    def remove(self, task: TaskRunner) -> None:
-        self._tasks.remove(task)
+    def remove(self, task: object) -> None:
+        cast(set[object], self._tasks).remove(task)
 
     def clear(self) -> None:
         self._tasks.clear()
 
-    def contains(self, task: TaskRunner) -> bool:
+    def contains(self, task: object) -> bool:
         return task in self._tasks
 
     def snapshot(self) -> tuple[TaskRunner, ...]:
@@ -244,3 +249,115 @@ class AppServices:
                 scan_defaults=config.scan_defaults,
             ),
         )
+
+
+class ForwardAttr[T]:
+    """Typed descriptor forwarding compatibility attributes onto a shell controller or sub-object."""
+
+    def __init__(self, path: str, attr: str, *, read_only: bool = False) -> None:
+        self._parts = tuple(path.split("."))
+        self._attr = attr
+        self._read_only = read_only
+
+    def _resolve_owner(self, obj: Any) -> Any:
+        owner = obj
+        for part in self._parts:
+            owner = getattr(owner, part)
+        return owner
+
+    @overload
+    def __get__(self, obj: None, owner: type) -> ForwardAttr[T]: ...
+
+    @overload
+    def __get__(self, obj: Any, owner: type) -> T: ...
+
+    def __get__(self, obj: Any, owner: type | None = None) -> Any:
+        return self if obj is None else getattr(self._resolve_owner(obj), self._attr)
+
+    def __set__(self, obj: Any, value: T) -> None:
+        if self._read_only:
+            raise AttributeError(f"Attribute {self._attr!r} is read-only")
+        setattr(self._resolve_owner(obj), self._attr, value)
+
+
+class ForwardMethod:
+    """Non-data descriptor forwarding compatibility methods onto a shell controller (monkeypatch-friendly)."""
+
+    def __init__(self, path: str, method: str) -> None:
+        self._parts = tuple(path.split("."))
+        self._method = method
+
+    def _resolve_owner(self, obj: Any) -> Any:
+        owner = obj
+        for part in self._parts:
+            owner = getattr(owner, part)
+        return owner
+
+    def __get__(self, obj: Any, owner: type | None = None) -> Any:
+        return self if obj is None else getattr(self._resolve_owner(obj), self._method)
+
+    def __call__(self, obj: Any, *args: Any, **kwargs: Any) -> Any:
+        return getattr(self._resolve_owner(obj), self._method)(*args, **kwargs)
+
+
+class Ct400FsmAttr[T]:
+    """Typed descriptor forwarding CT400 FSM fields with safe-state mirror synchronization."""
+
+    def __init__(self, target: str, field_name: str) -> None:
+        self._target = target
+        self._field_name = field_name
+
+    @overload
+    def __get__(self, obj: None, owner: type) -> Ct400FsmAttr[T]: ...
+
+    @overload
+    def __get__(self, obj: Any, owner: type) -> T: ...
+
+    def __get__(self, obj: Any, owner: type | None = None) -> Any:
+        return self if obj is None else getattr(obj, self._target).get_fsm_field(self._field_name)
+
+    def __set__(self, obj: Any, value: T) -> None:
+        getattr(obj, self._target).set_fsm_field(self._field_name, value)
+
+
+class PendingFlagAttr:
+    """Typed descriptor forwarding one ``PendingCloseFlag`` onto ``ShutdownCoordinator``."""
+
+    def __init__(self, flag: PendingCloseFlag) -> None:
+        self._flag = flag
+
+    @overload
+    def __get__(self, obj: None, owner: type) -> PendingFlagAttr: ...
+
+    @overload
+    def __get__(self, obj: Any, owner: type) -> bool: ...
+
+    def __get__(self, obj: Any, owner: type | None = None) -> Any:
+        return self if obj is None else obj.shutdown_coordinator.is_pending(self._flag)
+
+    def __set__(self, obj: Any, value: bool) -> None:
+        obj.shutdown_coordinator.set_pending(self._flag, bool(value))
+
+
+class LazyTabAttr[T]:
+    """Typed descriptor materializing a deferred tab on first access."""
+
+    def __init__(self, target: str, index: int, attr: str) -> None:
+        self._target = target
+        self._index = index
+        self._attr = attr
+
+    @overload
+    def __get__(self, obj: None, owner: type) -> LazyTabAttr[T]: ...
+
+    @overload
+    def __get__(self, obj: Any, owner: type) -> T: ...
+
+    def __get__(self, obj: Any, owner: type | None = None) -> Any:
+        if obj is None:
+            return self
+        registry = getattr(obj, self._target)
+        registry.ensure_tab(self._index)
+        value = getattr(registry, self._attr)
+        assert value is not None
+        return value

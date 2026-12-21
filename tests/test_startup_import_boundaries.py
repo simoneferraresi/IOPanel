@@ -53,6 +53,7 @@ DEFERRED_STARTUP_MODULES = (
     "app_opengl_smoke",
     "app_smoke",
     "ui.log_console",
+    "ui.camera_widgets",
     "ui.control_panel",
     "ui.ct400_scan_panel",
     "ui.alignment_panel",
@@ -65,10 +66,20 @@ DEFERRED_STARTUP_MODULES = (
     "ui.discovery_dialog",
     "ui.notices_dialog",
     "ui.plot_3d_widget",
+    "ui.plots.scan_plot_widget",
+    "ui.plots.matlab_fig_export",
     "hardware.alignment_worker",
+    "hardware.camera",
+    "hardware.camera_init_worker",
+    "hardware.camera_recovery_worker",
+    "hardware.ct400",
+    "hardware.ct400_init_worker",
+    "hardware.dummy_ct400",
     "hardware.piezo",
     "hardware.piezo_connection_worker",
     "hardware.piezo_init_worker",
+    "hardware.simulated_camera",
+    "hardware.vimba_system_init_worker",
     "logic.ct400_scan_worker",
     "logic.pm5020_monitor",
     "logic.edfa_monitor",
@@ -76,6 +87,11 @@ DEFERRED_STARTUP_MODULES = (
     "logic.scan_import_worker",
     "logic.simulated_synchronized_acquisition",
 )
+
+# Core Phase 2/3 PERF-A1 empirical cold-import ceilings (numpy + pyqtgraph stay eager;
+# deferred hardware drivers, camera UI, LogConsole, scan/export workers, and inactive tabs stay unloaded).
+MAX_COLD_APP_IMPORTTIME_LINES = 595
+MAX_COLD_APP_SYS_MODULES = 615
 
 
 def _discover_production_modules(root: Path = REPOSITORY_ROOT) -> dict[str, tuple[Path, bool]]:
@@ -365,19 +381,12 @@ class _NoThreadHistCtrl(mw_mod.HistogramControlPanel):
                 QTimer.singleShot(0, self, self.close)
 
 lazy_tabs_checked = []
-orig_init = app.MainWindow.__init__
 orig_close = app.MainWindow.close
-
-def _fast_init(self, *args, **kwargs):
-    orig_init(self, *args, **kwargs)
-    self._lazy_init_timer.setInterval(1)
 
 def _close_with_lazy_tab_probe(self):
     if not lazy_tabs_checked:
         lazy_tabs_checked.append(True)
-        # Note: tools.benchmark_startup still imports ui.plot_widgets (fixed in R-18), which loads logic.scan_import.
-        stage3_deferred = set(deferred) - {{"logic.scan_import"}}
-        assert not stage3_deferred.intersection(sys.modules), stage3_deferred.intersection(sys.modules)
+        assert not set(deferred).intersection(sys.modules), set(deferred).intersection(sys.modules)
         assert not self.has_log_console
         manager = self.matlab_engine_manager
         real_import = builtins.__import__
@@ -408,10 +417,9 @@ def _close_with_lazy_tab_probe(self):
 with (
     patch.object(mw_mod, "HistogramWidget", _StubHistWidget),
     patch.object(mw_mod, "HistogramControlPanel", _NoThreadHistCtrl),
-    patch.object(app.MainWindow, "__init__", _fast_init),
     patch.object(app.MainWindow, "close", _close_with_lazy_tab_probe),
 ):
-    characterize(Path({str(startup_json)!r}), parent_started=time.perf_counter())
+    characterize(Path({str(startup_json)!r}), parent_started=time.perf_counter(), deferred_init_delay_ms=1)
 assert lazy_tabs_checked == [True], "Lazy-tab probe did not run"
 
 # Stage 4b: legacy compat exports & untouched production delay defaults.
@@ -450,3 +458,38 @@ assert CT400SupervisedCampaignDialog._INTER_RUN_DELAY_MS == 2500
     )
     assert result.returncode == 0, f"stdout:\n{result.stdout[-4000:]}\nstderr:\n{result.stderr[-4000:]}"
     assert startup_json.is_file()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Core Phase 2/3 PERF-A1 cold-import budget validated on Windows")
+def test_cold_app_import_module_budget_perf_a1() -> None:
+    """Lock Core Phase 2/3 PERF-A1: cold `import app` stays within tight empirical importtime & sys.modules bounds."""
+    env = os.environ.copy()
+    env["QT_QPA_PLATFORM"] = "offscreen"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    probe = (
+        "import sys\n"
+        "import app\n"
+        f"deferred = {DEFERRED_STARTUP_MODULES!r}\n"
+        "leaked = sorted(set(deferred).intersection(sys.modules))\n"
+        "assert not leaked, f'Leaked deferred modules: {leaked}'\n"
+        "print(f'SYS_MODULES={len(sys.modules)}')\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-X", "importtime", "-c", probe],
+        cwd=REPOSITORY_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=45,
+        check=False,
+    )
+    assert result.returncode == 0, f"stdout:\n{result.stdout[-2000:]}\nstderr:\n{result.stderr[-2000:]}"
+    importtime_lines = sum(1 for line in result.stderr.splitlines() if line.startswith("import time:"))
+    sys_modules_line = next(line for line in result.stdout.splitlines() if line.startswith("SYS_MODULES="))
+    sys_modules_count = int(sys_modules_line.split("=", 1)[1])
+    assert importtime_lines <= MAX_COLD_APP_IMPORTTIME_LINES, (
+        f"Cold `import app` loaded {importtime_lines} -X importtime modules (budget <= {MAX_COLD_APP_IMPORTTIME_LINES})"
+    )
+    assert sys_modules_count <= MAX_COLD_APP_SYS_MODULES, (
+        f"Cold `import app` populated {sys_modules_count} sys.modules entries (budget <= {MAX_COLD_APP_SYS_MODULES})"
+    )

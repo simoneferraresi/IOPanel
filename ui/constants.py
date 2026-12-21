@@ -50,3 +50,63 @@ MSG_SCAN_COMPLETED = "Status: Completed"
 MSG_SCAN_COMPLETED_WITH_WARNING = "Status: Completed with warning"
 MSG_SCAN_CANCELLED = "Status: Cancelled"
 MSG_SCAN_FAILED = "Status: Failed"
+
+
+# =============================================================================
+# Shared MainWindow Shell Stylesheets
+# =============================================================================
+GLOBAL_STATUS_BAR_STYLE = """
+QStatusBar QLabel[status] {
+    border-radius: 3px;
+    padding: 1px 6px;
+}
+QStatusBar QLabel[status="error"] {
+    background-color: #fdecea;
+    color: #8b1e1e;
+    border: 1px solid #f5c2c7;
+    font-weight: 600;
+}
+QStatusBar QLabel[status="warning"],
+QStatusBar QLabel[status="mixed"] {
+    background-color: #fff4e5;
+    color: #7a4100;
+    border: 1px solid #f5c27b;
+    font-weight: 600;
+}
+QStatusBar QLabel[status="connected"],
+QStatusBar QLabel[status="ready"] {
+    background-color: #e8f5e9;
+    color: #1b5e20;
+    border: 1px solid #a5d6a7;
+}
+QStatusBar QLabel[status="busy"],
+QStatusBar QLabel[status="initializing"] {
+    background-color: #e3f2fd;
+    color: #0d47a1;
+    border: 1px solid #90caf9;
+}
+QStatusBar QLabel[status="simulated"] {
+    background-color: #f3e8ff;
+    color: #5b21b6;
+    border: 1px solid #d8b4fe;
+}
+QStatusBar QLabel[status="disconnected"],
+QStatusBar QLabel[status="unavailable"],
+QStatusBar QLabel[status="disabled"],
+QStatusBar QLabel[status="idle"] {
+    background-color: transparent;
+    color: #555555;
+    border: 1px solid transparent;
+}
+"""
+
+CINEMA_MODE_BANNER_STYLE = """
+QFrame#cinemaModeBanner {
+    background-color: #eef5ff;
+    border: 1px solid #b6d4fe;
+    border-radius: 4px;
+}
+QFrame#cinemaModeBanner QLabel {
+    color: #0d47a1;
+}
+"""

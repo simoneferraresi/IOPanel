@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import importlib
-import importlib.util
 import json
 import logging
 import sys
@@ -19,7 +18,7 @@ from PySide6.QtCore import Q_ARG, QMetaObject, QObject, Qt, QThread, Signal, Slo
 from hardware.ct400_types import Detector
 from logic.io.atomic_io import staged_external_file
 from logic.matlab_deferred_start import start_matlab_with_deferred_import
-from logic.matlab_engine_manager import MatlabEngineManager, MatlabEngineState
+from logic.matlab_engine_manager import MATLAB_ENGINE_AVAILABLE, MatlabEngineManager, MatlabEngineState
 from logic.qt_worker_lifecycle import retire_worker_on_thread_finish
 from logic.scan_measurement import ScanMeasurement
 from ui.plots.canvas import DETECTOR_COLOR_BY_ID, resolve_plot_compat
@@ -40,12 +39,6 @@ __all__ = [
 ]
 
 logger = logging.getLogger("LabApp.plot_widgets")
-
-try:
-    MATLAB_ENGINE_AVAILABLE = importlib.util.find_spec("matlab.engine") is not None
-except (ImportError, AttributeError, ValueError) as error:
-    logging.getLogger("LabApp.gui_panels").warning("MATLAB Engine discovery failed: %s", error)
-    MATLAB_ENGINE_AVAILABLE = False
 
 # Existing tests inject an in-memory MATLAB module here. Production only loads
 # the real package in the dedicated startup worker or an already-ready FIG worker.

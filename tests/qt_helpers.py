@@ -327,59 +327,11 @@ def reset_ct400_panel(panel: CT400ControlPanel, device: Any = None) -> None:
     panel.on_instrument_connected(True)
 
 
-_MW_FALSE_FLAGS = (
-    "_shutdown_requested",
-    "_shutdown_complete",
-    "_hardware_cleanup_complete",
-    "_in_close_event",
-    "_deferred_close_needed",
-    "_prompting_unsaved_on_close",
-    "_unsaved_close_confirmed",
-    "_pending_ct400_operation_close",
-    "_pending_scan_close",
-    "_pending_init_close",
-    "_pending_camera_lifecycle_close",
-    "_pending_camera_discovery_close",
-    "_pending_piezo_operation_close",
-    "_pending_edfa_close",
-    "_pending_pm5020_close",
-    "_pending_scan_import_close",
-    "_pending_scan_export_close",
-    "_pending_power_monitor_export_close",
-    "_ct400_connection_configured",
-    "_ct400_scan_state_uncertain",
-    "_ct400_recovery_disconnect_completed",
-    "is_ct400_connected_state",
-)
-_MW_NONE_ATTRS = (
-    "_ct400_operation_lease",
-    "ct400_device",
-    "_pending_ct400_device_replacement",
-    "ct400_task",
-    "vmb_instance",
-    "_active_ct400_init_attempt_id",
-    "_ct400_connected_laser_input",
-    "_ct400_cleanup_laser_input",
-    "_ct400_pending_connect_speed",
-    "_ct400_connected_speed_nm_s",
-    "_ct400_next_connect_speed_override_nm_s",
-)
-
-
 def reset_mainwindow_for_reuse(window: MainWindow) -> None:
     from logic.device_lease_registry import DeviceLeaseRegistry
     from logic.synchronized_owner_leases import SynchronizedOwnerLeases
-    from ui import main_window as main_window_module
     from ui.constants import MSG_SCAN_READY
 
-    window._ct400_error_reset_timer.stop()
-    window.shutdown_coordinator.reset()
-    for attr in _MW_FALSE_FLAGS:
-        setattr(window, attr, False)
-    for attr in _MW_NONE_ATTRS:
-        setattr(window, attr, None)
-    for col in ("cameras", "_ct400_disposed_candidates"):
-        getattr(window, col).clear()
     pm = window.initialized_panel("pm5020")
     if (
         pm is not None
@@ -393,10 +345,6 @@ def reset_mainwindow_for_reuse(window: MainWindow) -> None:
         window.synchronized_owner_leases = SynchronizedOwnerLeases(window.device_lease_registry)
         if pm is not None and shiboken6.isValid(pm):
             pm.worker._lease_registry = window.device_lease_registry
-    window._ct400_latest_finished_attempt_id = window._ct400_connection_operation_token = 0
-    window._ct400_uncertain_reason = ""
-    window._ct400_recovery_input_matches = True
-    window._ct400_operation_state = main_window_module.CT400OperationState.IDLE
 
     cp = window.initialized_panel("scan")
     if cp is not None and shiboken6.isValid(cp):
@@ -438,8 +386,7 @@ def reset_mainwindow_for_reuse(window: MainWindow) -> None:
             setattr(hc, attr, val)
         hc.clear_safety_quarantine()
         hc.discard_last_recording()
-        hc._clear_recording_state()
-        hc._clear_recording_error_banner()
+        hc.clear_recording_state()
         hc.timer.stop()
         hc.set_instrument(None)
         hc.set_ct400_operation_state("IDLE")
@@ -447,15 +394,13 @@ def reset_mainwindow_for_reuse(window: MainWindow) -> None:
 
     align = window.initialized_panel("alignment")
     if align is not None and shiboken6.isValid(align):
-        align._active_mode, align._ct400_operation_state = None, "IDLE"
-        align._shutdown_requested = align._shutdown_complete_emitted = align._close_pending = False
+        align.reset_shutdown_state()
         align.clear_safety_quarantine()
         align.clear_hardware()
         align.input_port_combo.setCurrentIndex(0)
 
     if pm is not None and shiboken6.isValid(pm):
-        for tmr in (pm._redraw_timer, pm._shutdown_timer, pm._configuration_timer):
-            tmr.stop()
+        pm.stop_ui_timers()
         for attr in (
             "_shutdown_requested",
             "_shutdown_dispatched",
@@ -470,9 +415,6 @@ def reset_mainwindow_for_reuse(window: MainWindow) -> None:
         pm.clear_trace_recording(confirm=False)
 
     window.reset_shell_controllers_for_reuse()
-    window._update_ct400_visuals(main_window_module.CT400Status.UNKNOWN, "Initializing...")
-    window._ct400_error_reset_timer.stop()
-    window._update_ct400_retry_action()
     window.statusBar().clearMessage()
 
 

@@ -11,6 +11,7 @@ from PySide6.QtCore import QObject, QThreadPool, QTimer, Signal, Slot
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import QMainWindow, QMessageBox
 
+from config_model import AppConfig
 from hardware.ct400_types import LaserInput
 from hardware.interfaces import AbstractCT400, AbstractPiezo, is_non_simulated_ct400, is_simulated_ct400
 from logic.ct400_state_machine import CT400OperationState
@@ -25,7 +26,22 @@ __all__ = [
     "PiezoAlignmentController",
     "PiezoAlignmentHooks",
     "PiezoWidgets",
+    "has_configured_piezo_bindings",
 ]
+
+
+def has_configured_piezo_bindings(config: AppConfig) -> bool:
+    """Return True when at least one piezo serial or USB binding is configured."""
+    instruments = config.instruments
+    return any(
+        binding.strip()
+        for binding in (
+            instruments.piezo_left_serial,
+            instruments.piezo_right_serial,
+            instruments.piezo_left_usb_serial,
+            instruments.piezo_right_usb_serial,
+        )
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,16 +129,7 @@ class PiezoAlignmentController(QObject):
 
     def has_configured_piezo_bindings(self) -> bool:
         """Return True when at least one piezo serial or USB binding is configured."""
-        instruments = self._services.config.instruments
-        return any(
-            binding.strip()
-            for binding in (
-                instruments.piezo_left_serial,
-                instruments.piezo_right_serial,
-                instruments.piezo_left_usb_serial,
-                instruments.piezo_right_usb_serial,
-            )
-        )
+        return has_configured_piezo_bindings(self._services.config)
 
     def reset_for_test_reuse(self) -> None:
         """Reset transient piezo ownership and refresh actions for reused test windows."""
@@ -369,8 +376,9 @@ class PiezoAlignmentController(QObject):
             try:
                 if piezo and piezo.is_connected():
                     piezo.disconnect()
-            except Exception:
+            except Exception as exc:
                 logger.exception("Error disconnecting %s piezo hardware during shutdown", side)
+                self._services.shutdown_coordinator.record_hardware_cleanup_error(f"piezo_{side}", str(exc))
 
     @Slot()
     def show_piezo_configuration(self) -> None:

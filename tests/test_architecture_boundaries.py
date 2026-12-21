@@ -111,12 +111,11 @@ STDLIB_PRIVATE_RECEIVERS = frozenset(
     }
 )
 
-# Monotonic <= ratchet: 18 production cross-object private pokes across 5 files (0 for unlisted).
+# Monotonic <= ratchet: 8 production cross-object private pokes across 4 files (0 for unlisted).
 LEGACY_PROD_PRIVATE_POKE_ALLOWLIST: dict[str, int] = {
     "hardware/piezo.py": 1,
     "ui/alignment_panel.py": 1,
     "ui/discovery_dialog.py": 2,
-    "ui/main_window.py": 10,
     "ui/unsaved_prompts.py": 4,
 }
 
@@ -132,7 +131,7 @@ LEGACY_PROD_PRIVATE_IMPORT_ALLOWLIST: frozenset[tuple[str, str, str]] = frozense
 LEGACY_TEST_PRIVATE_POKE_ALLOWLIST: dict[str, int] = {
     "tests/conftest.py": 3,
     "tests/pure_helpers.py": 3,
-    "tests/qt_helpers.py": 34,
+    "tests/qt_helpers.py": 15,
     "tests/test_alignment_worker.py": 37,
     "tests/test_app_exception_handling.py": 30,
     "tests/test_app_settings.py": 14,
@@ -190,7 +189,7 @@ LEGACY_LARGE_FILE_ALLOWLIST: dict[str, int] = {
     "hardware/camera.py": 1546,  # Post-R-04 surgical lock hotfix; shrinks to <=500 in R-24
     "hardware/ct400.py": 754,
     "hardware/pm5020.py": 610,
-    "ui/main_window.py": 3799,
+    "ui/main_window.py": 1137,
 }
 
 # Monotonic <= ratchet: default prod function limits (McCabe CC, Sonar Cognitive, Block Nesting, Effective Params).
@@ -224,10 +223,6 @@ LEGACY_COMPLEX_FUNC_ALLOWLIST: dict[str, tuple[int, int, int, int]] = {
     "logic/scan_export.py::build_scan_export_v2": (22, 24, 2, 4),
     "logic/simulated_synchronized_archive.py::archive_simulated_synchronized_capture": (19, 15, 2, 4),
     "logic/trigger_sync_alignment.py::align_ct400_burst": (17, 8, 1, 5),
-    "ui/main_window.py::MainWindow._defer_close_for_active_work": (45, 50, 3, 1),
-    "ui/main_window.py::MainWindow._handle_ct400_connect_action_triggered": (47, 62, 3, 1),
-    "ui/main_window.py::MainWindow._on_ct400_initialized": (24, 27, 3, 1),
-    "ui/main_window.py::MainWindow._set_ct400_operation_state": (24, 32, 2, 1),
 }
 
 
@@ -1089,7 +1084,7 @@ def test_production_import_graph_has_zero_runtime_cycles_and_ratcheted_type_chec
 
 
 def test_production_cross_object_private_pokes_and_private_imports_ratchet() -> None:
-    """Monotonically ratchet cross-object private pokes (<=18 across 5 files) and private imports (<=1)."""
+    """Monotonically ratchet cross-object private pokes (<=8 across 4 files) and private imports (<=1)."""
     modules = _repo_production_modules()
 
     poke_violations: list[str] = []

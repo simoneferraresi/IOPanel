@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import logging
+import sys
 import threading
 from typing import TYPE_CHECKING, Any, override
 
 from PySide6.QtCore import QMutex, QMutexLocker, QObject, QRunnable, QThread, Signal, Slot
 
 from config_model import AppConfig
-from hardware.ct400 import CT400Error
 from hardware.ct400_types import Enable, LaserInput, PowerData
 from hardware.interfaces import AbstractCT400
 from logic.ct400_panel_presenter import ScanRequest
@@ -28,6 +28,12 @@ __all__ = [
     "ScanSafetyIssue",
     "ScanWorker",
 ]
+
+
+def _ct400_error_types() -> tuple[type[Exception], ...]:
+    ct400_mod = sys.modules.get("hardware.ct400")
+    error_cls = getattr(ct400_mod, "CT400Error", None) if ct400_mod is not None else None
+    return (error_cls,) if isinstance(error_cls, type) and issubclass(error_cls, Exception) else ()
 
 
 class CT400ConnectionSignals(QObject):
@@ -170,7 +176,7 @@ class PowerFetchWorker(QObject):
             power_data_tuple: PowerData = ct400.get_all_powers()
             if self.is_worker_running():
                 self.data_ready.emit(power_data_tuple)
-        except CT400Error as exc:
+        except _ct400_error_types() as exc:
             if self.is_worker_running():
                 self.error_occurred.emit(f"CT400 Error: {exc}")
         except Exception as exc:  # noqa: BLE001  # Preserve CT400 worker recovery and cleanup behavior.

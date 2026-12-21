@@ -41,6 +41,7 @@ __all__ = [
     "place_dock_on_primary_screen",
     "render_status_label",
     "restore_dock_preferences",
+    "save_window_preferences",
 ]
 
 
@@ -215,6 +216,34 @@ def _resolve_edfa_action_presentation(snapshot: Any | None) -> tuple[str, str, b
     return ("Disconnect EDFA", "disconnect.svg", True, checked)
 
 
+def save_window_preferences(window: Any, settings: Any, *, widgets: tuple[Any, ...], panels: tuple[Any, ...]) -> None:
+    """Persist window layout, scan detector choices, and LogConsole preferences (Gate Q7-C)."""
+    control_container, main_splitter, log_console, log_console_dock = widgets
+    control_panel, pm5020_panel, camera_panels = panels
+    if not window.isFullScreen():
+        settings.set_geometry(window.saveGeometry())
+    if control_container.isVisible():
+        settings.set_splitter_sizes(main_splitter.sizes())
+    # Gate Q7-C: never overwrite stored LogConsole level/geometry/state/layout_version
+    # when LogConsole remained lazily unconstructed during this session.
+    if log_console is None or log_console_dock is None:
+        settings.set_log_console_visible(False)
+    else:
+        settings.set_log_console_visible(log_console_dock.isVisible())
+        settings.set_log_console_state(window.saveState())
+        settings.set_log_console_layout_version(2)
+        if log_console_dock.isFloating():
+            settings.set_log_console_geometry(log_console_dock.saveGeometry())
+        settings.set_log_console_level(log_console.level_filter.currentText())
+    if control_panel is not None:
+        settings.set_scan_detectors([detector.value for detector in control_panel.selected_scan_detectors()])
+    if pm5020_panel is not None:
+        pm5020_panel.save_preferences(settings)
+    for camera_id, panel in camera_panels.items():
+        settings.set_camera_controls_visible(camera_id, panel.get_controls_visible())
+    settings.sync()
+
+
 class WindowChromeController(QObject):
     """Coordinate PM5020/EDFA menus, global status bar, UI preferences, and lazy ``LogConsole``."""
 
@@ -355,31 +384,21 @@ class WindowChromeController(QObject):
 
     def save_ui_preferences(self) -> None:
         """Persist window layout, scan detector choices, and LogConsole preferences (Gate Q7-C)."""
-        settings = self._services.settings
-        if not self._window.isFullScreen():
-            settings.set_geometry(self._window.saveGeometry())
-        if self._widgets.control_container.isVisible():
-            settings.set_splitter_sizes(self._widgets.main_splitter.sizes())
-        # Gate Q7-C: never overwrite stored LogConsole level/geometry/state/layout_version
-        # when LogConsole remained lazily unconstructed during this session.
-        if self._log_console is None or self._log_console_dock is None:
-            settings.set_log_console_visible(False)
-        else:
-            settings.set_log_console_visible(self._log_console_dock.isVisible())
-            settings.set_log_console_state(self._window.saveState())
-            settings.set_log_console_layout_version(2)
-            if self._log_console_dock.isFloating():
-                settings.set_log_console_geometry(self._log_console_dock.saveGeometry())
-            settings.set_log_console_level(self._log_console.level_filter.currentText())
-        control_panel = self._hooks.get_control_panel_if_created()
-        if control_panel is not None:
-            settings.set_scan_detectors([detector.value for detector in control_panel.selected_scan_detectors()])
-        pm5020_panel = self._hooks.get_pm5020_panel_if_created()
-        if pm5020_panel is not None:
-            pm5020_panel.save_preferences(settings)
-        for camera_id, panel in self._hooks.get_camera_panels().items():
-            settings.set_camera_controls_visible(camera_id, panel.get_controls_visible())
-        settings.sync()
+        save_window_preferences(
+            self._window,
+            self._services.settings,
+            widgets=(
+                self._widgets.control_container,
+                self._widgets.main_splitter,
+                self._log_console,
+                self._log_console_dock,
+            ),
+            panels=(
+                self._hooks.get_control_panel_if_created(),
+                self._hooks.get_pm5020_panel_if_created(),
+                self._hooks.get_camera_panels(),
+            ),
+        )
 
     def finish_shutdown_ui(self) -> None:
         """Stop ``LogConsole`` timer updates only when the lazy console was actually instantiated."""

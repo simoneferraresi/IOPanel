@@ -449,8 +449,7 @@ def test_close_defers_active_ct400_retry_until_terminal_thread_boundary(qtbot, m
             stop_requests.append("stop")
             super().stop()
 
-    monkeypatch.setattr(main_window_module, "CT400InitWorker", BlockingCT400InitWorker)
-    monkeypatch.setattr(main_window_module, "CT400", _FakePhysicalCT400)
+    monkeypatch.setattr(ct400_init_worker, "CT400InitWorker", BlockingCT400InitWorker)
     w = _fresh_window(qtbot, monkeypatch, tmp_path, request, config=_config("physical"), stub_monitor_thread=False)
     task_starts, orig_start = [], TaskRunner.start
     monkeypatch.setattr(TaskRunner, "start", lambda t: (task_starts.append(t), orig_start(t))[1])

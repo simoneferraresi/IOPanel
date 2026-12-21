@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import sys
 from collections.abc import Callable
 from datetime import datetime
 from typing import override
@@ -12,7 +13,6 @@ from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import QWidget
 
 from config_model import AppConfig
-from hardware.ct400 import CT400Error
 from hardware.ct400_types import Enable, LaserInput, PowerData
 from hardware.interfaces import AbstractCT400, CT400SafetyIssue
 from logic.ct400_panel_presenter import MonitorInputDraft, map_detector_powers_to_ui, validate_monitor_inputs
@@ -34,6 +34,12 @@ from ui.primitives.lifecycle import DeferredCloseGuard
 from ui.primitives.styling import repolish_widget
 
 logger = logging.getLogger("LabApp.control_panel")
+
+
+def _ct400_error_types() -> tuple[type[Exception], ...]:
+    ct400_mod = sys.modules.get("hardware.ct400")
+    error_cls = getattr(ct400_mod, "CT400Error", None) if ct400_mod is not None else None
+    return (error_cls,) if isinstance(error_cls, type) and issubclass(error_cls, Exception) else ()
 
 
 class HistogramControlPanel(CT400InstrumentPanelBase):
@@ -279,7 +285,7 @@ class HistogramControlPanel(CT400InstrumentPanelBase):
         except ValueError as ve:
             self._show_modal("critical", "Invalid Input", f"Invalid monitoring parameter: {ve}", context="mon_cfg")
             logger.warning(f"Monitor Panel: Settings validation failed: {ve}")
-        except CT400Error as ce:
+        except _ct400_error_types() as ce:
             self._show_modal("critical", "Instrument Error", f"Failed to apply settings: {ce}", context="mon_cfg")
             logger.error(f"Monitor Panel: CT400 Error applying settings: {ce}")
         except Exception as exc:
@@ -323,6 +329,10 @@ class HistogramControlPanel(CT400InstrumentPanelBase):
         self.on_instrument_connected(True)
         self.timer.start()
         self._update_recording_button()
+
+    def stop_monitoring(self, *, instrument_error_or_disconnect: bool = False) -> None:
+        """Public facade stopping active live power monitoring cooperatively."""
+        self._stop_monitoring(instrument_error_or_disconnect=instrument_error_or_disconnect)
 
     def _stop_monitoring(self, instrument_error_or_disconnect: bool = False) -> None:
         if (not self.monitoring and not instrument_error_or_disconnect) or self._monitor_stop_pending:
@@ -410,7 +420,7 @@ class HistogramControlPanel(CT400InstrumentPanelBase):
             ct400.cmd_laser(input_port_enum, Enable.DISABLE, disable_params.wavelength_nm, disable_params.power_mw)
             logger.info(f"Monitor Panel: Laser disable command sent for port {input_port_enum.name}.")
             return True
-        except (CT400Error, ValueError) as exc:
+        except (*_ct400_error_types(), ValueError) as exc:
             return self._handle_disable_failure(ct400, input_port_enum, exc, unexpected=False)
         except Exception as exc:  # noqa: BLE001  # Preserve CT400 safe-state quarantine on unexpected disable failure.
             return self._handle_disable_failure(ct400, input_port_enum, exc, unexpected=True)
@@ -503,6 +513,11 @@ class HistogramControlPanel(CT400InstrumentPanelBase):
             reason, ct400=self.ct400, monitoring=self.monitoring, stop_pending=self._monitor_stop_pending
         )
 
+    def clear_recording_state(self) -> None:
+        """Public facade clearing active recording session state and error banner."""
+        self._clear_recording_state()
+        self._clear_recording_error_banner()
+
     def _clear_recording_state(self) -> None:
         self._recording.clear_state(monitoring=self.monitoring, stop_pending=self._monitor_stop_pending)
 
@@ -563,7 +578,7 @@ class HistogramControlPanel(CT400InstrumentPanelBase):
                 ct400.set_detector_array(det_enables[1], det_enables[2], det_enables[3], Enable.DISABLE)
             else:
                 logger.error(f"Monitor Panel: Incorrect detector checkbox count ({len(det_enables)}).")
-        except CT400Error as exc:
+        except _ct400_error_types() as exc:
             logger.error(f"Monitor Panel: Failed to update CT400 detector array: {exc}")
             self._show_modal("warning", "Detector Error", f"Failed to update detector selection on CT400: {exc}")
         except Exception as exc:
