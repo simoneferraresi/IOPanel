@@ -24,6 +24,7 @@ import tempfile
 import time
 from collections import deque
 from collections.abc import Sequence
+from collections.abc import Set as AbstractSet
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
@@ -131,6 +132,7 @@ _MODULE_RUNTIME_WEIGHTS: dict[str, float] = {
     "test_mainwindow_camera_integration.py": 1.99,
     "test_lazy_alignment_viewer.py": 1.87,
     "test_ci_pytest_partition.py": 1.85,
+    "test_architecture_boundaries.py": 1.75,
     "test_pm5020_monitor.py": 1.56,
     "test_plot_widget_lifetime.py": 1.48,
     "test_mainwindow_ct400_shg_lifecycle.py": 1.13,
@@ -189,9 +191,88 @@ class ShardRunResult:
     qt_lifecycle_errors: tuple[str, ...]
 
 
-_AST_IMPORT_CACHE: dict[tuple[str, int, int], tuple[frozenset[str], bool]] = {}
+_AST_IMPORT_CACHE: dict[tuple[str, int, int, str, bool], tuple[frozenset[str], bool]] = {}
 _PURE_MODULE_CACHE: dict[tuple[str, int, int], bool] = {}
 _REPO_MODULE_INDEX_CACHE: dict[Path, dict[str, Path]] = {}
+
+_SKIP_MODULE_INDEX_DIRS = frozenset(
+    {
+        ".git",
+        ".venv",
+        "__pycache__",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".worktrees",
+        "build",
+        "dist",
+        "output",
+        "docs",
+        "assets",
+        "packaging",
+    }
+)
+
+
+def module_name_for_path(path: Path, root: Path = REPOSITORY_ROOT) -> tuple[str, bool]:
+    """Return ``(dotted_module_name, is_package_init)`` for ``path`` relative to ``root``."""
+    full_path = path if path.is_absolute() else (root / path)
+    try:
+        rel = full_path.relative_to(root)
+    except ValueError:
+        rel = full_path.resolve().relative_to(root.resolve())
+    if rel.name == "__init__.py":
+        return ".".join(rel.parent.parts), True
+    return ".".join(rel.with_suffix("").parts), False
+
+
+def resolve_import_from(
+    module_name: str,
+    is_package_init: bool,
+    node: ast.ImportFrom,
+    known_modules: AbstractSet[str] | None = None,
+) -> set[str]:
+    """Resolve absolute and relative ``ast.ImportFrom`` statements into dotted target candidates."""
+    targets: set[str] = set()
+    if node.level == 0:
+        if not node.module:
+            return targets
+        targets.add(node.module)
+        for alias in node.names:
+            if alias.name == "*":
+                continue
+            sub = f"{node.module}.{alias.name}"
+            if known_modules is None or sub in known_modules:
+                targets.add(sub)
+        return targets
+
+    parts = [part for part in module_name.split(".") if part]
+    pkg_parts = parts if is_package_init else parts[:-1]
+    up = node.level - 1
+    if up > len(pkg_parts):
+        return targets
+    base = pkg_parts[: len(pkg_parts) - up]
+    if node.module:
+        full = ".".join([*base, node.module])
+        if full:
+            targets.add(full)
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                sub = f"{full}.{alias.name}"
+                if known_modules is None or sub in known_modules:
+                    targets.add(sub)
+    else:
+        base_mod = ".".join(base)
+        if base_mod:
+            targets.add(base_mod)
+        for alias in node.names:
+            if alias.name == "*":
+                continue
+            sub = ".".join([*base, alias.name])
+            if sub and (known_modules is None or sub in known_modules):
+                targets.add(sub)
+    return targets
 
 
 def _repo_module_index(root: Path) -> dict[str, Path]:
@@ -201,26 +282,22 @@ def _repo_module_index(root: Path) -> dict[str, Path]:
     if cached is not None and is_default_repo:
         return cached
 
-    candidates: list[Path] = [*resolved_root.glob("*.py")]
-    for subdir in ("hardware", "logic", "ui", "tools", "tests"):
-        folder = resolved_root / subdir
-        if folder.is_dir():
-            candidates.extend(folder.rglob("*.py"))
-
     mapping: dict[str, Path] = {}
-    for file_path in candidates:
-        try:
-            if not file_path.is_file():
+    for dirpath, dirnames, filenames in os.walk(resolved_root):
+        dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_MODULE_INDEX_DIRS and not d.startswith("."))
+        dir_path = Path(dirpath)
+        for filename in sorted(filenames):
+            if not filename.endswith(".py"):
                 continue
-        except OSError:
-            continue
-        rel = file_path.relative_to(resolved_root)
-        if rel.name == "__init__.py":
-            mod_name = rel.parent.as_posix().replace("/", ".")
-        else:
-            mod_name = rel.with_suffix("").as_posix().replace("/", ".")
-        if mod_name and mod_name != ".":
-            mapping[mod_name] = file_path
+            file_path = dir_path / filename
+            try:
+                if not file_path.is_file():
+                    continue
+            except OSError:
+                continue
+            mod_name, _is_pkg = module_name_for_path(file_path, resolved_root)
+            if mod_name:
+                mapping[mod_name] = file_path
 
     if is_default_repo:
         _REPO_MODULE_INDEX_CACHE[resolved_root] = mapping
@@ -235,10 +312,15 @@ def _is_usefixtures_call(func: ast.expr) -> bool:
     return isinstance(func, ast.Name) and "usefixtures" in func.id
 
 
-def _parse_module_imports_and_qt_fixtures(path: Path) -> tuple[frozenset[str], bool]:
+def _parse_module_imports_and_qt_fixtures(
+    path: Path,
+    *,
+    module_name: str,
+    is_package_init: bool,
+) -> tuple[frozenset[str], bool]:
     key_path = os.path.abspath(path)
     st = os.stat(key_path)
-    cache_key = (key_path, st.st_mtime_ns, st.st_size)
+    cache_key = (key_path, st.st_mtime_ns, st.st_size, module_name, is_package_init)
     cached = _AST_IMPORT_CACHE.get(cache_key)
     if cached is not None:
         return cached
@@ -258,11 +340,7 @@ def _parse_module_imports_and_qt_fixtures(path: Path) -> tuple[frozenset[str], b
                 imports.add(alias.name)
             continue
         if isinstance(node, ast.ImportFrom):
-            if node.module:
-                imports.add(node.module)
-                for alias in node.names:
-                    if alias.name != "*":
-                        imports.add(f"{node.module}.{alias.name}")
+            imports.update(resolve_import_from(module_name, is_package_init, node))
             continue
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             if not uses_qt_fixture:
@@ -324,14 +402,26 @@ def is_pure_zero_qt_module(path: Path, root: Path = REPOSITORY_ROOT) -> bool:
         return False
 
     is_default_repo = root == REPOSITORY_ROOT or os.path.abspath(root) == str(REPOSITORY_ROOT)
+    resolved_root = REPOSITORY_ROOT if is_default_repo else root.resolve()
     pure_cache_key = (key_path, st.st_mtime_ns, st.st_size)
     if is_default_repo:
         cached_pure = _PURE_MODULE_CACHE.get(pure_cache_key)
         if cached_pure is not None:
             return cached_pure
 
+    key_file = Path(key_path)
     try:
-        direct_imports, uses_qt_fixture = _parse_module_imports_and_qt_fixtures(Path(key_path))
+        mod_name, is_pkg_init = module_name_for_path(key_file, resolved_root)
+    except ValueError:
+        mod_name = "" if key_file.name == "__init__.py" else key_file.stem
+        is_pkg_init = key_file.name == "__init__.py"
+
+    try:
+        direct_imports, uses_qt_fixture = _parse_module_imports_and_qt_fixtures(
+            key_file,
+            module_name=mod_name,
+            is_package_init=is_pkg_init,
+        )
     except (OSError, SyntaxError):
         return False
 
@@ -340,10 +430,14 @@ def is_pure_zero_qt_module(path: Path, root: Path = REPOSITORY_ROOT) -> bool:
             _PURE_MODULE_CACHE[pure_cache_key] = False
         return False
 
-    module_index = _repo_module_index(REPOSITORY_ROOT if is_default_repo else root)
+    module_index = _repo_module_index(resolved_root)
     visited: set[str] = set()
-    expanded_files: set[Path] = set()
+    expanded_files: set[Path] = {key_file}
     queue: deque[str] = deque(direct_imports)
+    if mod_name:
+        start_parts = mod_name.split(".")
+        for length in range(1, len(start_parts)):
+            queue.append(".".join(start_parts[:length]))
 
     while queue:
         target = queue.popleft()
@@ -358,7 +452,12 @@ def is_pure_zero_qt_module(path: Path, root: Path = REPOSITORY_ROOT) -> bool:
             if local_file is not None and local_file not in expanded_files:
                 expanded_files.add(local_file)
                 try:
-                    sub_imports, _ = _parse_module_imports_and_qt_fixtures(local_file)
+                    sub_mod_name, sub_is_pkg_init = module_name_for_path(local_file, resolved_root)
+                    sub_imports, _ = _parse_module_imports_and_qt_fixtures(
+                        local_file,
+                        module_name=sub_mod_name,
+                        is_package_init=sub_is_pkg_init,
+                    )
                 except (OSError, SyntaxError):
                     if is_default_repo:
                         _PURE_MODULE_CACHE[pure_cache_key] = False
