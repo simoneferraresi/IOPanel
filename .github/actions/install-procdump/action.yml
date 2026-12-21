@@ -1,0 +1,31 @@
+name: Install signed Microsoft ProcDump
+description: Download, verify dual SHA-256 digests and Microsoft Authenticode signature, and export PROCDUMP_PATH.
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install signed Microsoft ProcDump
+      shell: pwsh
+      run: |
+        # Pinned Sysinternals ProcDump v12.02 SHA-256 digests (archive + x64 binary).
+        # Update both digests together when upgrading ProcDump.
+        $expectedArchiveSha256 = '5FE68E81632F13188930AFFFF20A9A9910170BAE654360850D3108CEAD708A2D'
+        $expectedBinarySha256 = '22C2A2B09ADE73A342A18DAB838354385F73FC98E324B9903FD61FFF949C5124'
+        $archive = Join-Path $env:RUNNER_TEMP 'procdump.zip'
+        $destination = Join-Path $env:RUNNER_TEMP 'procdump'
+        Invoke-WebRequest -Uri 'https://download.sysinternals.com/files/Procdump.zip' -OutFile $archive
+        $archiveHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+        if ($archiveHash -ne $expectedArchiveSha256) {
+          throw "ProcDump archive SHA-256 mismatch: expected $expectedArchiveSha256, got $archiveHash"
+        }
+        Expand-Archive -LiteralPath $archive -DestinationPath $destination -Force
+        $tool = Join-Path $destination 'procdump64.exe'
+        $toolHash = (Get-FileHash -LiteralPath $tool -Algorithm SHA256).Hash
+        if ($toolHash -ne $expectedBinarySha256) {
+          throw "procdump64.exe SHA-256 mismatch: expected $expectedBinarySha256, got $toolHash"
+        }
+        $signature = Get-AuthenticodeSignature -LiteralPath $tool
+        if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch '(?:^|,\s*)CN="?Microsoft Corporation"?(?:,|$)') {
+          throw "ProcDump signature verification failed: $($signature.Status); $($signature.SignerCertificate.Subject)"
+        }
+        "PROCDUMP_PATH=$tool" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8

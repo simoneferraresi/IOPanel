@@ -21,6 +21,7 @@ from tools import ci_pytest_partition as partitions
 from tools import qt_stall_stress_supervisor as supervisor
 
 WORKFLOWS_DIR = partitions.REPOSITORY_ROOT / ".github" / "workflows"
+ACTIONS_DIR = partitions.REPOSITORY_ROOT / ".github" / "actions"
 SAFE_DIAGNOSTIC_EXTENSIONS = frozenset({".json", ".jsonl", ".log", ".txt"})
 BLOCK_SCALAR_HEADER_RE = re.compile(r"^[|>](?:[+-]?[1-9]|[1-9]?[+-]?)$")
 
@@ -612,7 +613,11 @@ def test_github_workflows_block_raw_dump_uploads_and_keep_diagnostic_allowlist()
     assert total_uploads >= 4 and not all_violations, "\n".join(all_violations)
 
     diag_text = (WORKFLOWS_DIR / "qt-stall-diagnostic.yml").read_text(encoding="utf-8")
-    assert "PROCDUMP_PATH" in diag_text
+    tests_text = (WORKFLOWS_DIR / "tests.yml").read_text(encoding="utf-8")
+    procdump_action_text = (ACTIONS_DIR / "install-procdump" / "action.yml").read_text(encoding="utf-8")
+    assert "uses: ./.github/actions/install-procdump" in diag_text
+    assert "uses: ./.github/actions/install-procdump" in tests_text
+    assert "PROCDUMP_PATH" in procdump_action_text
     diag_uploads, _ = _scan_workflow_uploads(diag_text, "qt-stall-diagnostic.yml")
     assert len(diag_uploads) == 1
     assert [p for p in diag_uploads[0][1] if not p.startswith("!")] == [
@@ -645,44 +650,101 @@ def test_ci_supply_chain_uv_policy_ruff_dependabot_and_docs_sync() -> None:
     assert {"tests.yml", "qt-stall-diagnostic.yml", "windows-package.yml", "performance-baseline.yml"}.issubset(
         {p.name for p in workflow_files}
     )
+    action_files = sorted([*ACTIONS_DIR.glob("*/action.yml"), *ACTIONS_DIR.glob("*/action.yaml")])
+    assert {"setup-python-uv", "install-procdump"}.issubset({p.parent.name for p in action_files})
 
     pinned_uses_re = re.compile(
         r"^(?:-\s*)?uses:\s*([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)@([0-9a-f]{40})\s+#\s+v\d+\.\d+\.\d+$"
     )
-    setup_uv_count = 0
+    local_uses_re = re.compile(r"^(?:-\s*)?uses:\s*\./\.github/actions/([A-Za-z0-9_.-]+)$")
+    setup_python_uv_count = 0
     procdump_workflows: list[str] = []
     for wf in workflow_files:
         text = wf.read_text(encoding="utf-8")
         assert re.search(r"(?m)^permissions:\s*\r?\n\s+contents:\s*read\b", text), (
             f"{wf.name} must declare explicit top-level 'permissions: contents: read'"
         )
+        assert "Procdump.zip" not in text, (
+            f"{wf.name} must invoke ./.github/actions/install-procdump instead of inlining Procdump.zip"
+        )
         lines = text.splitlines()
+        seen_checkout = False
         for idx, raw in enumerate(lines):
             stripped = raw.strip()
-            if re.match(r"^(?:-\s*)?uses:", stripped):
-                match = pinned_uses_re.fullmatch(stripped)
-                assert match is not None, (
-                    f"{wf.name}:{idx + 1} is not pinned to a 40-char SHA with # vX.Y.Z: {stripped}"
+            if stripped == "steps:":
+                seen_checkout = False
+                continue
+            if not re.match(r"^(?:-\s*)?uses:", stripped):
+                continue
+            local_match = local_uses_re.fullmatch(stripped)
+            if local_match is not None:
+                action_name = local_match.group(1)
+                assert seen_checkout, f"{wf.name}:{idx + 1} invokes local action before actions/checkout: {stripped}"
+                assert (ACTIONS_DIR / action_name / "action.yml").is_file(), (
+                    f"{wf.name}:{idx + 1} references missing local composite action: {stripped}"
                 )
-                if match.group(1) == "astral-sh/setup-uv":
-                    setup_uv_count += 1
-                    block = "\n".join(lines[idx : idx + 5])
-                    assert re.search(r'version:\s*"0\.13\.4"', block), (
-                        f"{wf.name}:{idx + 1} must pin astral-sh/setup-uv version to 0.13.4"
-                    )
-        if "Procdump.zip" in text:
-            procdump_workflows.append(wf.name)
-            zip_idx = text.index("Procdump.zip")
-            expand_idx = text.index("Expand-Archive")
-            assert re.search(r"\$expectedArchiveSha256\s*=\s*'[0-9A-Fa-f]{64}'", text)
-            assert re.search(r"\$expectedBinarySha256\s*=\s*'[0-9A-Fa-f]{64}'", text)
-            assert "Get-FileHash" in text[zip_idx:expand_idx], (
-                f"{wf.name} must verify Procdump.zip SHA-256 before Expand-Archive"
+                if action_name == "setup-python-uv":
+                    setup_python_uv_count += 1
+                elif action_name == "install-procdump":
+                    procdump_workflows.append(wf.name)
+                continue
+            match = pinned_uses_re.fullmatch(stripped)
+            assert match is not None, f"{wf.name}:{idx + 1} is not pinned to a 40-char SHA with # vX.Y.Z: {stripped}"
+            if match.group(1) == "actions/checkout":
+                seen_checkout = True
+            assert match.group(1) != "astral-sh/setup-uv", (
+                f"{wf.name}:{idx + 1} must invoke ./.github/actions/setup-python-uv instead of inline astral-sh/setup-uv"
             )
-            assert "Get-FileHash" in text[expand_idx:], f"{wf.name} must verify extracted procdump64.exe SHA-256"
-            assert "Get-AuthenticodeSignature" in text and "CN=" in text
 
-    assert setup_uv_count >= 7 and set(procdump_workflows) == {"qt-stall-diagnostic.yml", "tests.yml"}
+    setup_python_in_action = 0
+    setup_uv_in_action = 0
+    for action_file in action_files:
+        action_rel = action_file.relative_to(repo).as_posix()
+        action_text = action_file.read_text(encoding="utf-8")
+        assert re.search(r'(?m)^\s+using:\s*["\']?composite["\']?\s*$', action_text), (
+            f"{action_rel} must declare using: composite"
+        )
+        action_lines = action_text.splitlines()
+        for idx, raw in enumerate(action_lines):
+            stripped = raw.strip()
+            if not re.match(r"^(?:-\s*)?uses:", stripped):
+                continue
+            match = pinned_uses_re.fullmatch(stripped)
+            assert match is not None, f"{action_rel}:{idx + 1} is not pinned to a 40-char SHA with # vX.Y.Z: {stripped}"
+            if action_file.parent.name == "setup-python-uv" and match.group(1) == "actions/setup-python":
+                setup_python_in_action += 1
+            if action_file.parent.name == "setup-python-uv" and match.group(1) == "astral-sh/setup-uv":
+                setup_uv_in_action += 1
+                block = "\n".join(action_lines[idx : idx + 5])
+                assert re.search(r'version:\s*"0\.13\.4"', block), (
+                    f"{action_rel}:{idx + 1} must pin astral-sh/setup-uv version to 0.13.4"
+                )
+                assert re.search(r"enable-cache:\s*", block), (
+                    f"{action_rel}:{idx + 1} must pass enable-cache to astral-sh/setup-uv"
+                )
+
+    assert setup_python_in_action == 1, "Expected pinned actions/setup-python in setup-python-uv/action.yml"
+    assert setup_uv_in_action == 1, "Expected pinned astral-sh/setup-uv in setup-python-uv/action.yml"
+    assert setup_python_uv_count >= 9, (
+        f"Expected >= 9 setup-python-uv invocations across workflows, got {setup_python_uv_count}"
+    )
+    assert set(procdump_workflows) == {"qt-stall-diagnostic.yml", "tests.yml"}
+
+    procdump_text = (ACTIONS_DIR / "install-procdump" / "action.yml").read_text(encoding="utf-8")
+    assert "Procdump.zip" in procdump_text and "Expand-Archive" in procdump_text
+    zip_idx = procdump_text.index("Procdump.zip")
+    expand_idx = procdump_text.index("Expand-Archive")
+    assert re.search(r"\$expectedArchiveSha256\s*=\s*'[0-9A-Fa-f]{64}'", procdump_text)
+    assert re.search(r"\$expectedBinarySha256\s*=\s*'[0-9A-Fa-f]{64}'", procdump_text)
+    assert "Get-FileHash" in procdump_text[zip_idx:expand_idx], (
+        "install-procdump/action.yml must verify Procdump.zip SHA-256 before Expand-Archive"
+    )
+    assert "Get-FileHash" in procdump_text[expand_idx:], (
+        "install-procdump/action.yml must verify extracted procdump64.exe SHA-256"
+    )
+    assert "Get-AuthenticodeSignature" in procdump_text and "CN=" in procdump_text
+    assert "PROCDUMP_PATH=" in procdump_text
+
     tests_wf = (WORKFLOWS_DIR / "tests.yml").read_text(encoding="utf-8")
     assert "python-313-compat:" in tests_wf
     assert "continue-on-error: true" in tests_wf

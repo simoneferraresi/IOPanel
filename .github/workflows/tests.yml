@@ -15,13 +15,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
-        with:
-          version: "0.13.4"
-          enable-cache: true
+      - uses: ./.github/actions/setup-python-uv
       - run: uv sync --locked --no-default-groups --extra test --extra typecheck --extra lint
       - run: uv run --no-sync ruff check .
       - run: uv run --no-sync ruff format --check .
@@ -42,41 +36,11 @@ jobs:
     name: pytest / ${{ matrix.group }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
-        with:
-          version: "0.13.4"
-          enable-cache: true
+      - uses: ./.github/actions/setup-python-uv
       - run: uv sync --locked --no-default-groups --extra test
       # Each matrix cell has a separate Windows runner and pytest/Qt process.
       # Native Qt freezes remain bounded; no group may fail silently or skip CI.
-      - name: Install signed Microsoft ProcDump
-        shell: pwsh
-        run: |
-          # Pinned Sysinternals ProcDump v12.02 SHA-256 digests (archive + x64 binary).
-          # Update both digests together when upgrading ProcDump.
-          $expectedArchiveSha256 = '5FE68E81632F13188930AFFFF20A9A9910170BAE654360850D3108CEAD708A2D'
-          $expectedBinarySha256 = '22C2A2B09ADE73A342A18DAB838354385F73FC98E324B9903FD61FFF949C5124'
-          $archive = Join-Path $env:RUNNER_TEMP 'procdump.zip'
-          $destination = Join-Path $env:RUNNER_TEMP 'procdump'
-          Invoke-WebRequest -Uri 'https://download.sysinternals.com/files/Procdump.zip' -OutFile $archive
-          $archiveHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
-          if ($archiveHash -ne $expectedArchiveSha256) {
-            throw "ProcDump archive SHA-256 mismatch: expected $expectedArchiveSha256, got $archiveHash"
-          }
-          Expand-Archive -LiteralPath $archive -DestinationPath $destination -Force
-          $tool = Join-Path $destination 'procdump64.exe'
-          $toolHash = (Get-FileHash -LiteralPath $tool -Algorithm SHA256).Hash
-          if ($toolHash -ne $expectedBinarySha256) {
-            throw "procdump64.exe SHA-256 mismatch: expected $expectedBinarySha256, got $toolHash"
-          }
-          $signature = Get-AuthenticodeSignature -LiteralPath $tool
-          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch '(?:^|,\s*)CN="?Microsoft Corporation"?(?:,|$)') {
-            throw "ProcDump signature verification failed: $($signature.Status); $($signature.SignerCertificate.Subject)"
-          }
-          "PROCDUMP_PATH=$tool" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - uses: ./.github/actions/install-procdump
       - name: Supervise pytest partition
         shell: pwsh
         run: >-
@@ -107,13 +71,9 @@ jobs:
       UV_PYTHON: "3.13"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: ./.github/actions/setup-python-uv
         with:
           python-version: "3.13"
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
-        with:
-          version: "0.13.4"
-          enable-cache: true
       # Non-blocking driver-free Python 3.13 readiness probe. The qualified lab
       # profile stays on Python 3.12 while matlabengine==24.2.2 requires <3.13.
       - name: Sync driver-free test environment on Python 3.13
