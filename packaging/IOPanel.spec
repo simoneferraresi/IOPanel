@@ -79,6 +79,12 @@ PRUNED_QT_BINARIES = frozenset(
 PRUNED_QT_PLUGINS = frozenset(
     {
         "qpdf.dll",
+        "qgif.dll",
+        "qicns.dll",
+        "qtga.dll",
+        "qtiff.dll",
+        "qwbmp.dll",
+        "qwebp.dll",
         "qtvirtualkeyboardplugin.dll",
         "qtuiotouchplugin.dll",
         "qnetworklistmanager.dll",
@@ -88,6 +94,43 @@ PRUNED_QT_PLUGINS = frozenset(
     }
 )
 
+# Verified safe non-scipy.io subpackages never used by IOPanel.
+# Never exclude scipy.io.{arff,harwell_boeing,idl,mmio,netcdf,wavfile}:
+# scipy/io/__init__.py imports them eagerly on `import scipy.io`.
+SCIPY_SAFE_EXCLUDES: tuple[str, ...] = (
+    "scipy.stats",
+    "scipy.special",
+    "scipy.optimize",
+    "scipy.linalg",
+    "scipy.spatial",
+    "scipy.signal",
+    "scipy.ndimage",
+    "scipy.interpolate",
+    "scipy.integrate",
+    "scipy.fft",
+    "scipy.fftpack",
+    "scipy.cluster",
+    "scipy.odr",
+    "scipy.datasets",
+    "scipy.differentiate",
+    "scipy.constants",
+    "scipy.sparse.linalg",
+    "scipy.sparse.csgraph",
+)
+
+# Exact 7 compiled SciPy extensions required for scipy.io.matlab (MAT-v4/v5 + miUTF32 fallback).
+# None link OpenBLAS; scipy.libs/ and all other SciPy .pyd/.dll extensions (including _fmm_core)
+# are pruned deterministically below.
+ALLOWED_SCIPY_PYD_PREFIXES: tuple[str, ...] = (
+    "_cyutility",
+    "_ccallback_c",
+    "_mio5_utils",
+    "_mio_utils",
+    "_streams",
+    "_csparsetools",
+    "_sparsetools",
+)
+
 
 def _is_32bit_opengl_dll(dest_name: str) -> bool:
     basename = Path(dest_name).name.lower()
@@ -95,11 +138,16 @@ def _is_32bit_opengl_dll(dest_name: str) -> bool:
 
 
 def _keep_binary(dest_name: str) -> bool:
-    basename = Path(dest_name).name.lower()
+    normalized = dest_name.replace("\\", "/").lower()
+    basename = Path(normalized).name
     if basename.startswith("opencv_videoio_ffmpeg"):
         return False
     if basename in PRUNED_QT_BINARIES or basename in PRUNED_QT_PLUGINS:
         return False
+    if normalized.startswith("scipy.libs/") or "/scipy.libs/" in normalized:
+        return False
+    if (normalized.startswith("scipy/") or "/scipy/" in normalized) and normalized.endswith((".pyd", ".dll")):
+        return any(basename.startswith(f"{prefix}.") for prefix in ALLOWED_SCIPY_PYD_PREFIXES)
     return not _is_32bit_opengl_dll(dest_name)
 
 
@@ -107,6 +155,8 @@ def _keep_data(dest_name: str) -> bool:
     normalized = dest_name.replace("\\", "/").lower()
     basename = Path(normalized).name
     if _is_32bit_opengl_dll(dest_name):
+        return False
+    if "pyqtgraph/icons/peegee/" in normalized:
         return False
     if ("pyside6/translations/" in normalized) and basename.endswith(".qm"):
         return basename.endswith("_en.qm")
@@ -201,6 +251,7 @@ excludes = [
     "PySide6.Qt3DRender",
     "PySide6.QtPositioning",
     "PySide6.QtBluetooth",
+    *SCIPY_SAFE_EXCLUDES,
 ]
 
 a = Analysis(
@@ -216,9 +267,11 @@ a = Analysis(
     noarchive=False,
 )
 # IOPanel obtains frames from camera backends and uses OpenCV for array transforms only
-# (no video file I/O). Also prune unused Qt6 modules/plugins, non-English Qt .qm
-# translations, and 32-bit OpenGL DLLs while preserving QtSvg, QtOpenGLWidgets,
-# opengl32sw.dll, and the --onedir dynamic Qt6 .dll layout (LGPL-3.0).
+# (no video file I/O). Also prune unused Qt6 modules/imageformats/plugins, non-English Qt .qm
+# translations, 32-bit OpenGL DLLs, duplicate SciPy OpenBLAS/unused SciPy .pyd extensions,
+# and pyqtgraph peegee icons while preserving QtSvg, QtOpenGLWidgets, opengl32sw.dll,
+# qjpeg/qsvg/qico imageformats, the 7 required SciPy MATLAB/sparse extensions, and the
+# --onedir dynamic Qt6 .dll layout (LGPL-3.0).
 a.binaries = TOC(entry for entry in a.binaries if _keep_binary(entry[0]))
 a.datas = TOC(entry for entry in a.datas if _keep_data(entry[0]))
 

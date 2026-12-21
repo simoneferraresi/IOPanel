@@ -357,3 +357,64 @@ def test_frozen_opengl_routing_and_unavailable_surface(
     panel.on_mapping_finished(np.array([0.0, 1.0]), np.array([0.0, 1.0]), np.ones((2, 2)))
     assert modal_calls == []
     panel.close()
+
+
+def test_verify_smoke_environment_scipy_io_roundtrip_and_exit_code_8(
+    qapp, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """verify_smoke_environment logs SMOKE_SCIPY_IO_OK on pass and returns exit code 8 on SciPy I/O failure."""
+    import scipy.io as sio
+
+    import app_smoke
+    from logic.io import mat_scan_reader
+    from ui.typography import install_application_fonts
+
+    sim_config = ROOT / "packaging" / "config.simulation.ini"
+    logger = logging.getLogger("LabApp.smoke_scipy_test")
+    orig_font = qapp.font()
+    install_application_fonts(qapp)
+    try:
+        # 1. Passing run exercises MAT-v5, MAT-v4, and miUTF32 fallback through scipy.io.loadmat.
+        loadmat_var_names: list[object] = []
+        real_loadmat = sio.loadmat
+
+        def _spy_loadmat(*args, **kwargs):
+            loadmat_var_names.append(kwargs.get("variable_names"))
+            return real_loadmat(*args, **kwargs)
+
+        monkeypatch.setattr(sio, "loadmat", _spy_loadmat)
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger=logger.name):
+            rc = app_smoke.verify_smoke_environment(sim_config, logger)
+        assert rc is None
+        assert "SMOKE_SCIPY_IO_OK formats=mat4,mat5,miUTF32" in caplog.text
+        assert ["comment"] in loadmat_var_names
+
+        # 2. Direct SciPy loadmat failure returns exit code 8 without emitting SMOKE_SCIPY_IO_OK.
+        monkeypatch.setattr(
+            sio,
+            "loadmat",
+            lambda *_a, **_kw: (_ for _ in ()).throw(ImportError("simulated missing _mio5_utils")),
+        )
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger=logger.name):
+            rc_loadmat_fail = app_smoke.verify_smoke_environment(sim_config, logger)
+        assert rc_loadmat_fail == 8
+        assert "Smoke SciPy I/O verification failed." in caplog.text
+        assert "SMOKE_SCIPY_IO_OK" not in caplog.text
+
+        # 3. Production miUTF32 fallback failure returns exit code 8 without emitting SMOKE_SCIPY_IO_OK.
+        monkeypatch.setattr(sio, "loadmat", real_loadmat)
+        monkeypatch.setattr(
+            mat_scan_reader,
+            "load_mat_scan",
+            lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("simulated miUTF32 fallback failure")),
+        )
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger=logger.name):
+            rc_fallback_fail = app_smoke.verify_smoke_environment(sim_config, logger)
+        assert rc_fallback_fail == 8
+        assert "Smoke SciPy I/O verification failed." in caplog.text
+        assert "SMOKE_SCIPY_IO_OK" not in caplog.text
+    finally:
+        qapp.setFont(orig_font)

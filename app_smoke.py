@@ -7,9 +7,12 @@ GUI startup never imports this module.
 from __future__ import annotations
 
 import importlib
+import io
 import logging
+import struct
+import tempfile
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from PySide6.QtCore import QObject, QSettings, QTimer
 from PySide6.QtWidgets import QApplication
@@ -73,8 +76,115 @@ def _verify_environment_diagnostics(config_path: Path, logger: logging.Logger) -
     return None
 
 
+def _pack_mat_v5_subelement(mdtype: int, payload: bytes, endian: str) -> bytes:
+    pad = (-len(payload)) % 8
+    return struct.pack(f"{endian}II", mdtype, len(payload)) + payload + (b"\x00" * pad)
+
+
+def _build_miutf32_char_element(name: str, text: str, endian: str) -> bytes:
+    """Build an uncompressed MAT-v5 ``mxCHAR_CLASS`` (4) element encoded as ``miUTF32`` (18)."""
+    codec = "utf-32-le" if endian == "<" else "utf-32-be"
+    body = (
+        _pack_mat_v5_subelement(6, struct.pack(f"{endian}2I", 4, 0), endian)
+        + _pack_mat_v5_subelement(5, struct.pack(f"{endian}2i", 1, len(text)), endian)
+        + _pack_mat_v5_subelement(1, name.encode("latin1"), endian)
+        + _pack_mat_v5_subelement(18, text.encode(codec), endian)
+    )
+    return struct.pack(f"{endian}II", 14, len(body)) + body
+
+
+def _verify_direct_mat_roundtrip(fmt: Literal["4", "5"], *, do_compression: bool) -> None:
+    import numpy as np
+    from scipy.io import loadmat, savemat, whosmat
+
+    expected_wl = np.array([1500.0, 1501.5, 1503.0], dtype=np.float64)
+    expected_label = f"smoke-mat{fmt}"
+    buf = io.BytesIO()
+    payload = {"wl_nm": expected_wl, "label": expected_label}
+    if fmt == "5":
+        savemat(buf, payload, format="5", do_compression=do_compression)
+    else:
+        savemat(buf, payload, format="4")
+
+    buf.seek(0)
+    names = {name for name, _shape, _dtype in whosmat(buf)}
+    if not {"wl_nm", "label"}.issubset(names):
+        raise RuntimeError(f"MAT-v{fmt} whosmat missing expected variables: {sorted(names)}")
+
+    buf.seek(0)
+    loaded = loadmat(buf, squeeze_me=False, chars_as_strings=True)
+    loaded_wl = np.asarray(loaded["wl_nm"], dtype=np.float64).reshape(-1)
+    loaded_label = str(np.asarray(loaded["label"]).reshape(-1)[0])
+    if not np.array_equal(loaded_wl, expected_wl) or loaded_label != expected_label:
+        raise RuntimeError(f"MAT-v{fmt} loadmat round-trip mismatch: label={loaded_label!r}")
+
+
+def _verify_miutf32_mat_fallback() -> None:
+    import numpy as np
+    from scipy.io import savemat
+
+    from logic.io.mat_scan_reader import load_mat_scan
+    from logic.io.schemas import DEFAULT_SCAN_IMPORT_LIMITS
+
+    wl = np.array([1500.0, 1501.0, 1502.0], dtype=np.float64)
+    det1 = np.array([-1.5, 0.25, 2.0], dtype=np.float64)
+    inactive = np.array([np.nan, np.nan, np.nan], dtype=np.float64)
+    expected_comment = "smoke utf32 caf\u00e9 \U0001f600"
+    base_fields = {
+        "schema_version": np.int32(2),
+        "wl_nm": wl,
+        "transfer_function_det_1_dB": det1,
+        "transfer_function_det_2_dB": inactive,
+        "transfer_function_det_3_dB": inactive,
+        "transfer_function_det_4_dB": inactive,
+        "active_detector_count": np.int32(1),
+        "active_detector_ids": np.array([1], dtype=np.int32),
+        "active_detector_mask": np.array([1, 0, 0, 0], dtype=np.int32),
+        "completed_at_utc": "2026-10-01T12:30:00Z",
+        "res_pm": np.int32(10),
+        "speed_nms": "5",
+        "lp_set": "1.0",
+        "lp_unit": "mW",
+        "laser_input": "LI_1",
+        "backend": "smoke.scipy",
+        "simulated": np.uint8(1),
+        "result_kind": "SUCCESS",
+        "raw_result_code": np.int32(0),
+    }
+
+    buf = io.BytesIO()
+    savemat(buf, base_fields, format="5", do_compression=False)
+    prefix = buf.getvalue()
+    endian = "<" if prefix[126:128] == b"IM" else ">"
+    mat_bytes = prefix + _build_miutf32_char_element("comment", expected_comment, endian)
+
+    with tempfile.TemporaryDirectory(prefix="iopanel-smoke-mat-") as temp_dir:
+        mat_path = Path(temp_dir) / "smoke_miutf32.mat"
+        mat_path.write_bytes(mat_bytes)
+        decoded = load_mat_scan(mat_path, limits=DEFAULT_SCAN_IMPORT_LIMITS)
+
+    if (
+        decoded["comment"] != expected_comment
+        or not np.array_equal(decoded["wavelengths_nm"], wl)
+        or not np.array_equal(decoded["detector_data"][0], det1)
+    ):
+        raise RuntimeError(f"miUTF32 MAT fallback decode mismatch: comment={decoded.get('comment')!r}")
+
+
+def _verify_scipy_io(logger: logging.Logger) -> int | None:
+    try:
+        _verify_direct_mat_roundtrip("5", do_compression=True)
+        _verify_direct_mat_roundtrip("4", do_compression=False)
+        _verify_miutf32_mat_fallback()
+    except Exception:
+        logger.exception("Smoke SciPy I/O verification failed.")
+        return 8
+    logger.info("SMOKE_SCIPY_IO_OK formats=mat4,mat5,miUTF32")
+    return None
+
+
 def verify_smoke_environment(config_path: Path, logger: logging.Logger) -> int | None:
-    """Run pre-window smoke checks for bundled resources, PyVISA, and diagnostics.
+    """Run pre-window smoke checks for bundled resources, PyVISA, diagnostics, and SciPy I/O.
 
     Returns ``None`` when all checks succeed, or the non-zero smoke exit code.
     """
@@ -82,6 +192,7 @@ def verify_smoke_environment(config_path: Path, logger: logging.Logger) -> int |
         lambda: _verify_smoke_resources(logger),
         lambda: _verify_pyvisa_imports(logger),
         lambda: _verify_environment_diagnostics(config_path, logger),
+        lambda: _verify_scipy_io(logger),
     ):
         failure_code = check_fn()
         if failure_code is not None:

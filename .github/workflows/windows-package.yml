@@ -21,6 +21,8 @@ jobs:
       - name: Add simulation-only sidecar configuration
         run: Copy-Item packaging/config.simulation.ini dist/IOPanel/config.ini
         shell: pwsh
+      - name: Enforce packaged size and compliance budget
+        run: uv run --no-sync python -m tools frozen inventory dist/IOPanel --check-budget --max-extracted-mib 240 --max-zip-mib 95
       - name: Launch packaged application and verify clean shutdown
         run: uv run --no-sync python -m tools frozen smoke dist/IOPanel/IOPanel.exe --timeout 45
       - name: Safely exercise packaged OpenGL first view
