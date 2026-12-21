@@ -27,7 +27,7 @@ CORE_DISTRIBUTIONS = (
 COMPLIANCE_FILES = (
     (repo_root / "LICENSE", "."),
     (repo_root / "THIRD_PARTY_NOTICES.md", "."),
-    (repo_root / "resources" / "fonts" / "OFL.txt", "licenses"),
+    (repo_root / "packaging" / "licenses" / "OFL.txt", "licenses"),
     (repo_root / "packaging" / "licenses" / "LGPL-3.0.txt", "licenses"),
     (repo_root / "packaging" / "licenses" / "GPL-3.0.txt", "licenses"),
 )
@@ -121,7 +121,38 @@ def _collect_core_metadata() -> list[tuple[str, str]]:
     return collected
 
 
+def _collect_runtime_assets(root: Path) -> list[tuple[str, str]]:
+    resources_root = root / "resources"
+    icons_dir = resources_root / "icons"
+    app_icons_dir = icons_dir / "app"
+    fonts_dir = resources_root / "fonts"
+
+    svg_files = sorted(path for path in icons_dir.glob("*.svg") if path.is_file())
+    if not svg_files:
+        raise FileNotFoundError(f"No runtime SVG icons found under: {icons_dir}")
+
+    png_files = sorted(path for path in app_icons_dir.rglob("*.png") if path.is_file())
+    if not png_files:
+        raise FileNotFoundError(f"No runtime application PNG icons found under: {app_icons_dir}")
+
+    font_files = sorted(path for path in fonts_dir.glob("*.ttf") if path.is_file())
+    expected_fonts = {"Geist-Variable.ttf", "GeistMono-Variable.ttf"}
+    found_fonts = {path.name for path in font_files}
+    if not expected_fonts <= found_fonts:
+        missing = sorted(expected_fonts - found_fonts)
+        raise FileNotFoundError(f"Required runtime font(s) missing under {fonts_dir}: {missing}")
+
+    collected: list[tuple[str, str]] = [(str(path), "resources/icons") for path in svg_files]
+    for png_path in png_files:
+        rel_parent = png_path.parent.relative_to(app_icons_dir).as_posix()
+        dest_dir = f"resources/icons/app/{rel_parent}" if rel_parent != "." else "resources/icons/app"
+        collected.append((str(png_path), dest_dir))
+    collected.extend((str(path), "resources/fonts") for path in font_files)
+    return collected
+
+
 datas: list[tuple[str, str]] = _collect_core_metadata()
+datas.extend(_collect_runtime_assets(repo_root))
 for src_path, dest_dir in COMPLIANCE_FILES:
     if not src_path.is_file():
         raise FileNotFoundError(f"Required license/notice file not found: {src_path}")
@@ -129,7 +160,6 @@ for src_path, dest_dir in COMPLIANCE_FILES:
 
 # Lazy physical GPIB import (pyvisa + submodules) and static diagnostics must survive freezing.
 hiddenimports = [
-    "resources.resources_rc",
     "tools.check_environment",
     *collect_submodules("pyvisa", filter=lambda name: not name.startswith("pyvisa.testsuite")),
 ]

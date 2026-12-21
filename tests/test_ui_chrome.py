@@ -7,7 +7,7 @@ import threading
 
 import pytest
 from PySide6 import QtWidgets
-from PySide6.QtCore import QSettings, QSize, Qt
+from PySide6.QtCore import QDir, QSettings, QSize, Qt
 from PySide6.QtGui import QFont, QFontInfo
 from PySide6.QtWidgets import QApplication, QDialog, QScrollArea, QSizePolicy, QWidget
 
@@ -18,7 +18,7 @@ from config_model import CameraConfig
 from hardware.pm5020_types import PowerChannel
 from tests.qt_helpers import build_test_mainwindow, make_in_memory_config, make_settings
 from ui import application_icons as application_icon_ui
-from ui import discovery_dialog, typography
+from ui import assets, discovery_dialog, typography
 from ui.active_page_tabs import ActivePageTabWidget
 from ui.appearance_dialog import AppearanceDialog
 from ui.application_icons import APPLICATION_ICON_SIZES, application_icon
@@ -191,8 +191,16 @@ def test_application_configuration_selects_fusion_without_stylesheet(qapp, monke
     stylesheet_calls, font_calls = [], []
     monkeypatch.setattr(qapp, "setStyleSheet", lambda *args, **kwargs: stylesheet_calls.append((args, kwargs)))
     monkeypatch.setattr(app, "install_application_fonts", font_calls.append)
-    app.configure_qt_application(qapp, "IOPanel test")
-    assert qapp.style().objectName().lower() == "fusion" and not stylesheet_calls and font_calls == [qapp]
+    QDir.setSearchPaths(assets.ICONS_SEARCH_PREFIX, [])
+    QDir.setSearchPaths(assets.FONTS_SEARCH_PREFIX, [])
+    try:
+        app.configure_qt_application(qapp, "IOPanel test")
+        assert qapp.style().objectName().lower() == "fusion" and not stylesheet_calls and font_calls == [qapp]
+        expected_root = assets.resource_root()
+        assert QDir.searchPaths(assets.ICONS_SEARCH_PREFIX) == [str(expected_root / "icons")]
+        assert QDir.searchPaths(assets.FONTS_SEARCH_PREFIX) == [str(expected_root / "fonts")]
+    finally:
+        assets.register_asset_search_paths()
 
 
 def test_camera_panel_title_distinguishes_physical_and_simulated_modes(qtbot):
@@ -222,6 +230,7 @@ def test_bundled_fonts_baseline_group_box_and_load_failure(preserved_application
         qapp.setFont(font)
         sans, mono = typography.install_application_fonts(qapp)
         assert (sans, mono) == ("Geist", "Geist Mono")
+        assert typography.loaded_font_families() == ("Geist", "Geist Mono")
         assert qapp.font().family() == sans and qapp.font().pointSizeF() == expected_size
 
     # Group box title styling must not bold or resize children.
@@ -255,6 +264,7 @@ def test_bundled_fonts_baseline_group_box_and_load_failure(preserved_application
     with caplog.at_level(logging.WARNING, logger="LabApp.Typography"):
         families = typography.install_application_fonts(qapp)
     assert families == (None, None)
+    assert typography.loaded_font_families() == (None, None)
     assert qapp.font().family() == fallback.family() and qapp.font().pointSize() == fallback.pointSize()
     assert "keeping Qt's existing application font" in caplog.text
 

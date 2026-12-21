@@ -96,11 +96,6 @@ config.lab.ini
 !resources/icons/*.svg
 *.fig
 
-# Compiled resource module. Generated from resources/resources.qrc and
-# intentionally versioned so a fresh checkout can launch without compiling it.
-resources_rc.py
-!resources/resources_rc.py
-
 # Environment
 .env
 .venv

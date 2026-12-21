@@ -480,8 +480,10 @@ def test_license_compliance_and_pyinstaller_spec_contract(tmp_path: Path, monkey
     ):
         assert token in notices_text, token
 
+    ofl_text = (ROOT / "packaging" / "licenses" / "OFL.txt").read_text(encoding="utf-8")
     lgpl_text = (ROOT / "packaging" / "licenses" / "LGPL-3.0.txt").read_text(encoding="utf-8")
     gpl_text = (ROOT / "packaging" / "licenses" / "GPL-3.0.txt").read_text(encoding="utf-8")
+    assert "SIL OPEN FONT LICENSE Version 1.1" in ofl_text
     assert "GNU LESSER GENERAL PUBLIC LICENSE" in lgpl_text and "Version 3, 29 June 2007" in lgpl_text
     assert "GNU GENERAL PUBLIC LICENSE" in gpl_text and "Version 3, 29 June 2007" in gpl_text
     assert (ROOT / "assets" / "icons" / "windows" / "optical_burst.ico").is_file()
@@ -562,11 +564,44 @@ def test_license_compliance_and_pyinstaller_spec_contract(tmp_path: Path, monkey
     }
     exec(compile(spec_source, str(spec_path), "exec"), namespace)  # noqa: S102
 
-    # 1. PyVISA submodules collected without testsuite.
+    # 1. PyVISA submodules collected without testsuite, and resources_rc is retired.
+    analysis_kwargs = recorded["analysis_kwargs"]
+    assert isinstance(analysis_kwargs, dict)
+    assert "resources.resources_rc" not in analysis_kwargs["hiddenimports"]
     assert collected_submodules and collected_submodules[0][0] == "pyvisa"
     assert "pyvisa.ctwrapper" in collected_submodules[0][1]
     assert "pyvisa.resources.gpib" in collected_submodules[0][1]
     assert not any(name.startswith("pyvisa.testsuite") for name in collected_submodules[0][1])
+
+    # 1b. All 21 SVGs, 14 app PNGs, and 2 Geist fonts are bundled under resources/{icons,fonts}
+    #     with no retired or license files under resources/.
+    packaged_resources: dict[str, Path] = {}
+    for src, dest in analysis_kwargs["datas"]:
+        if dest == "resources" or dest.startswith("resources/"):
+            src_path = Path(src)
+            assert src_path.is_file(), f"Missing packaged resource source: {src_path}"
+            packaged_resources[f"{dest}/{src_path.name}"] = src_path
+
+    expected_svgs = {
+        f"resources/icons/{path.name}" for path in (ROOT / "resources" / "icons").glob("*.svg") if path.is_file()
+    }
+    expected_pngs = {
+        f"resources/icons/app/{icon_id}/{size}.png"
+        for icon_id in ("optical_burst", "prism_spectrum")
+        for size in (16, 24, 32, 48, 64, 128, 256)
+    }
+    expected_fonts = {
+        "resources/fonts/Geist-Variable.ttf",
+        "resources/fonts/GeistMono-Variable.ttf",
+    }
+    assert len(expected_svgs) == 21
+    assert set(packaged_resources) == expected_svgs | expected_pngs | expected_fonts
+    for forbidden_rel in (
+        "resources/fonts/OFL.txt",
+        "resources/icons/chevron-down.svg",
+        "resources/icons/radio-checked.svg",
+    ):
+        assert forbidden_rel not in packaged_resources, forbidden_rel
 
     # 2. All 9 core distributions from pyproject.toml had copy_metadata invoked.
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))

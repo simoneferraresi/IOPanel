@@ -216,7 +216,7 @@ class PM5020ChannelControls(QGroupBox):
         self.input_filter.setObjectName(f"pm5020Ch{channel.value}InputFilterButton")
         self.input_filter.setCheckable(True)
         self.input_filter.setAutoRaise(True)
-        self.input_filter.setIcon(QIcon(":/icons/filter-lowpass.svg"))
+        self.input_filter.setIcon(QIcon("icons:filter-lowpass.svg"))
         self.input_filter.setToolTip(f"Toggle the PM5020 input filter / smoothing for CH{channel.value}")
         self.input_filter.setAccessibleName(f"Toggle PM5020 input filter for channel {channel.value}")
         self.input_filter.setIconSize(QSize(18, 18))
@@ -248,7 +248,7 @@ class PM5020ChannelControls(QGroupBox):
         actions_layout.setSpacing(2)
         self.clear_button = QToolButton(self.plot_host)
         self.clear_button.setObjectName(f"pm5020Ch{channel.value}ClearPlotButton")
-        self.clear_button.setIcon(QIcon(":/icons/eraser.svg"))
+        self.clear_button.setIcon(QIcon("icons:eraser.svg"))
         self.clear_button.setToolTip(
             f"Clear CH{channel.value} plot history, latest reading, and captured CH{channel.value} trace samples"
         )
@@ -259,7 +259,7 @@ class PM5020ChannelControls(QGroupBox):
         actions_layout.addWidget(self.input_filter)
         self.save_traces_button = QToolButton(self.plot_host)
         self.save_traces_button.setObjectName(f"pm5020Ch{channel.value}SaveTracesButton")
-        self.save_traces_button.setIcon(QIcon(":/icons/save.svg"))
+        self.save_traces_button.setIcon(QIcon("icons:save.svg"))
         self.save_traces_button.setToolTip(_DEFAULT_SAVE_TRACES_TOOLTIP)
         self.save_traces_button.setAccessibleName(f"Save PM5020 CH1 and CH2 traces from channel {channel.value} plot")
         self.save_traces_button.setAutoRaise(True)
@@ -468,9 +468,9 @@ class PM5020Panel(QWidget):
         self._pending_widget_close = False
         self._thread_started = False
         self._redraw_pending = True
-        self._icon_play = QIcon(":/icons/play.svg")
-        self._icon_pause = QIcon(":/icons/pause.svg")
-        self._icon_stop = QIcon(":/icons/stop.svg")
+        self._icon_play = QIcon("icons:play.svg")
+        self._icon_pause = QIcon("icons:pause.svg")
+        self._icon_stop = QIcon("icons:stop.svg")
         self._pause_button_shows_resume: bool | None = None
         self._redraw_timer = QTimer(self)
         self._redraw_timer.setSingleShot(True)

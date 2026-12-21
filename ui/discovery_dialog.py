@@ -3,7 +3,7 @@ import threading
 from typing import override
 
 from PySide6.QtCore import Qt, QTimer, Signal, Slot
-from PySide6.QtGui import QCloseEvent, QIcon
+from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QDialog,
@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 
 from hardware.camera import VIMBA_AVAILABLE, VimbaCam
 from logic.task_runner import BaseWorker, TaskRunner
+from ui.assets import ui_icon
 
 logger = logging.getLogger("LabApp.DiscoveryDialog")
 
@@ -88,7 +89,7 @@ class CameraDiscoveryDialog(QDialog):
         # Buttons layout
         button_layout = QHBoxLayout()
         self.refresh_button = QPushButton("Refresh List")
-        self.refresh_button.setIcon(QIcon(":/icons/refresh.svg"))
+        self.refresh_button.setIcon(ui_icon("refresh.svg"))
         self.refresh_button.setToolTip("Refresh the detected camera list")
         self.refresh_button.setAccessibleName("Refresh camera discovery list")
         self.refresh_button.clicked.connect(self.populate_table)

@@ -1,4 +1,4 @@
-"""Copy the approved icon generator's PNGs into the Qt runtime resource tree."""
+"""Copy the approved icon generator's PNGs into the packaged resources/icons/app tree."""
 
 from __future__ import annotations
 

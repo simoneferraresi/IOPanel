@@ -352,7 +352,7 @@ def test_pm5020_and_edfa_menu_lifecycles_failure_recovery_and_deferred_close(qtb
     w = _make_window(qtbot, monkeypatch, tmp_path, name="pm-edfa-lifecycle.ini")
     panel, action, indicator = w.pm5020_panel, w.pm5020_connect_action, w.pm5020_status_label
     panel._configuration_timer.setInterval(0)
-    connect_icon, disconnect_icon = _icon_img(":/icons/connect.svg"), _icon_img(":/icons/disconnect.svg")
+    connect_icon, disconnect_icon = _icon_img("icons:connect.svg"), _icon_img("icons:disconnect.svg")
     assert not connect_icon.isNull() and not disconnect_icon.isNull() and connect_icon != disconnect_icon
 
     # 1) PM5020 normal connect -> monitor -> disconnect -> pending duplicate-trigger dedup -> connect failure -> worker error recovery.

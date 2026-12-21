@@ -137,10 +137,9 @@ LEGACY_PROD_PRIVATE_POKE_ALLOWLIST: dict[str, int] = {
     "ui/unsaved_prompts.py": 4,
 }
 
-# Monotonic <= ratchet: 2 production cross-module private imports (0 for unlisted).
+# Monotonic <= ratchet: 1 production cross-module private import (0 for unlisted).
 LEGACY_PROD_PRIVATE_IMPORT_ALLOWLIST: frozenset[tuple[str, str, str]] = frozenset(
     {
-        ("app.py", "ui.typography", "_FONT_FAMILIES"),
         ("hardware/camera.py", "hardware.camera_capabilities", "_safe_call"),
     }
 )
@@ -219,7 +218,7 @@ LEGACY_LARGE_FILE_ALLOWLIST: dict[str, int] = {
     "ui/ct400_calibration_campaign.py": 715,
     "ui/edfa_panel.py": 672,
     "ui/log_console.py": 644,
-    "ui/main_window.py": 4574,
+    "ui/main_window.py": 4551,
     "ui/plot_widgets.py": 3338,
     "ui/pm5020_panel.py": 1947,
     "ui/shg_synchronized_panel.py": 828,
@@ -300,7 +299,6 @@ LEGACY_COMPLEX_FUNC_ALLOWLIST: dict[str, tuple[int, int, int, int]] = {
     "ui/main_window.py::MainWindow._is_alignment_operation_authorized": (16, 12, 1, 0),
     "ui/main_window.py::MainWindow._on_ct400_initialized": (24, 27, 3, 1),
     "ui/main_window.py::MainWindow._on_piezos_initialized": (16, 29, 5, 2),
-    "ui/main_window.py::MainWindow._read_notice_text": (9, 19, 5, 3),
     "ui/main_window.py::MainWindow._refresh_global_status": (21, 26, 2, 0),
     "ui/main_window.py::MainWindow._set_ct400_operation_state": (24, 32, 2, 1),
     "ui/main_window.py::MainWindow._update_pm5020_action": (17, 23, 2, 0),
@@ -1186,7 +1184,7 @@ def test_production_import_graph_has_zero_runtime_cycles_and_ratcheted_type_chec
 
 
 def test_production_cross_object_private_pokes_and_private_imports_ratchet() -> None:
-    """Monotonically ratchet cross-object private pokes (<=75 across 12 files) and private imports (<=2)."""
+    """Monotonically ratchet cross-object private pokes (<=75 across 12 files) and private imports (<=1)."""
     modules = _repo_production_modules()
 
     poke_violations: list[str] = []

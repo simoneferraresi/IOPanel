@@ -275,7 +275,7 @@ from unittest.mock import patch
 import application_icon_registry
 import logic.scan_settings
 assert not any(name == "PySide6" or name.startswith("PySide6.") for name in sys.modules)
-for forbidden in ("resources.resources_rc", "ui.application_icons", "ui.control_panel", "ui.plot_widgets", "hardware.ct400", "vmbpy", "matlab.engine"):
+for forbidden in ("ui.assets", "ui.application_icons", "ui.control_panel", "ui.plot_widgets", "hardware.ct400", "vmbpy", "matlab.engine"):
     assert forbidden not in sys.modules, forbidden
 
 # Stage 2: cold app import defers optional I/O, SDKs, OpenGL, and all inactive views/dialogs.

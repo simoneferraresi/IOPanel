@@ -246,20 +246,16 @@ Perform hardware integration checks on the laboratory PC, where the CT400 DLL, i
 
 For changes, branch from the intended base (`main` for independent work), link the branch to a GitHub issue, and keep each PR scoped to one issue. Use descriptive commit subjects in imperative form, run the focused tests and `git diff --check`, then open a draft PR when review is useful. Add tests for behavior changes and state clearly which hardware checks remain outstanding. CI should run hardware-independent tests on a standard runner with no proprietary drivers installed; hardware integration results must be recorded separately after lab testing.
 
-### Compiling Qt Resources
+### Runtime Icons and Font Assets
 
-The SVG source assets under `resources/icons/` and their aliases in
-`resources/resources.qrc` are versioned. `resources/resources_rc.py` is generated
-from that source and intentionally committed so a fresh clone can launch with
-`python app.py` without a separate resource-compilation step. When changing an
-icon or the resource collection, regenerate the module from the project
-environment and commit it with the source changes:
-
-Run the following command from the project root:
-
-```bash
-uv run pyside6-rcc resources/resources.qrc -o resources/resources_rc.py
-```
+SVG icons under `resources/icons/`, pre-rendered application icon PNGs under
+`resources/icons/app/`, and bundled Geist variable fonts under
+`resources/fonts/` are shipped directly as package assets and resolved at
+runtime via Qt `QDir` search paths (`icons:` and `fonts:`, registered by
+`ui/assets.py`). No `pyside6-rcc` compilation step is required. When adding,
+removing, or renaming a runtime asset under `resources/`, update
+`tests/test_qt_resources.py`; `packaging/IOPanel.spec` packages all runtime
+icons and fonts into the frozen Windows distribution automatically.
 
 ### Application icon
 
@@ -280,23 +276,22 @@ alternative). Reproducible Windows one-folder packaging is defined in
 [Windows one-folder packaging](windows-packaging.md) and
 [Windows package optimization](windows-package-optimization.md).
 
-Runtime icons are pre-rendered transparent PNGs embedded in the Qt resource
-bundle, so launching or switching icons needs no external image packages or
-repository-relative paths. To regenerate them from the approved SVG masters,
-install `tools/icons/requirements-icon-tools.txt` in an isolated environment,
-then run:
+Runtime icons are pre-rendered transparent PNGs under `resources/icons/app/`
+resolved through Qt `icons:` search paths (`ui/assets.py`), so launching or
+switching icons needs no external image packages or CWD-relative paths. To
+regenerate them from the approved SVG masters, install
+`tools/icons/requirements-icon-tools.txt` in an isolated environment, then run:
 
 ```powershell
 .icon-tools\Scripts\python tools\icons\build_icons.py
 .icon-tools\Scripts\python tools\icons\export_runtime_resources.py
-uv run pyside6-rcc resources/resources.qrc -o resources/resources_rc.py
 ```
 
 The exporter copies the 16, 24, 32, 48, 64, 128, and 256 px RGBA outputs for
 both identifiers from the generator's ignored output directory. To add a future
 candidate, first approve its vector master and generated PNGs, then add its
-stable identifier and display name in `application_icon_registry.py`,
-then update Qt resource aliases and focused tests. The GUI and QSettings
+stable identifier and display name in `application_icon_registry.py`, then
+update `tests/test_qt_resources.py` and focused tests. The GUI and QSettings
 validator use that same shared registry.
 
 ### Project Structure
@@ -308,7 +303,7 @@ module:
 - `hardware/` — device adapters, interfaces, and simulators
 - `ui/` — Qt widgets, panels, and user interactions
 - `logic/` — application coordination and measurement logic
-- `resources/` — Qt resources and vector/icon assets
+- `resources/` — runtime SVG icons, pre-rendered app icon PNGs, and bundled Geist fonts
 - `packaging/` — packaging configuration and simulation profile
 - `tests/` — automated tests runnable without laboratory hardware
 - `docs/` — guides, qualifications, and experiment-specific evidence

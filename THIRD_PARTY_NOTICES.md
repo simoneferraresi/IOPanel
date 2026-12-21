@@ -102,10 +102,10 @@ above.
 - **License:** SIL Open Font License 1.1 (OFL-1.1)
 - **Copyright:** Copyright 2024 The Geist Project Authors
 - **Source & Project:** [vercel/geist-font](https://github.com/vercel/geist-font), tag `v1.7.2` (commit `a73329da8fc62afc917f796555202e4997f79b7c`)
-- **License Text:** `resources/fonts/OFL.txt` (embedded in Qt resources as `:/fonts/OFL.txt` and bundled as `licenses/OFL.txt` in packaged builds)
+- **License Text:** `packaging/licenses/OFL.txt` (bundled as `licenses/OFL.txt` in packaged builds)
 
-IOPanel bundles Geist Sans and Geist Mono variable TrueType fonts in the Qt
-resource collection. SHA-256:
+IOPanel bundles Geist Sans and Geist Mono variable TrueType fonts under
+`resources/fonts/` (resolved at runtime via Qt `fonts:` search paths). SHA-256:
 
 - `Geist-Variable.ttf`: `73894e0448cae90a92b6c2f8732b7bb9acb7b94c418bff559dad4a18e1de9659`
 - `GeistMono-Variable.ttf`: `87c2aff9723544a9adaea19d92e42a33705c9723624801b6e0224c2206a6af0d`
