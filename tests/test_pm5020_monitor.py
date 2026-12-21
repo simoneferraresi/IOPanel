@@ -16,6 +16,8 @@ from PySide6.QtTest import QSignalSpy
 from PySide6.QtWidgets import QMessageBox
 from shiboken6 import isValid
 
+import logic.pm5020_monitor as pm_monitor_mod
+import logic.pm5020_sync_handoff as pm_handoff_mod
 import ui.pm5020_panel as pm_mod
 from app_settings import AppSettings
 from hardware.dummy_ct400 import DummyCT400
@@ -1282,3 +1284,99 @@ def test_unstarted_pm5020_panel_does_not_leak_task_runner_on_delete(qtbot) -> No
     started_panel.request_shutdown()
     _until(qtbot, lambda: started_panel.shutdown_finished and not isValid(started_runner), 5000)
     assert started_runner not in core_app.children()
+
+
+def test_pm5020_worker_d16_docstring_lazy_import_and_reject_handshake() -> None:
+    """D16 + lazy TLPMXPM5020 import + mandatory Connecting->Disconnected rejection handshake (0 new pokes)."""
+    assert PM5020MonitorWorker.update_monitor_interval.__doc__ is not None
+    assert "timer" in PM5020MonitorWorker.update_monitor_interval.__doc__.lower()
+    assert not hasattr(pm_monitor_mod, "TLPMXPM5020")
+
+    worker = PM5020MonitorWorker()
+    worker.initialize()
+    activity_spy = QSignalSpy(worker.activity_state)
+    error_spy = QSignalSpy(worker.error_occurred)
+
+    worker.connect_instrument("InvalidMode", "", 1)
+    assert [activity_spy.at(i)[0] for i in range(activity_spy.count())] == ["Connecting", "Disconnected"]
+    assert error_spy.count() == 1 and "Select Simulator or Physical PM5020" in error_spy.at(0)[0]
+
+    prev_act = activity_spy.count()
+    worker.connect_instrument("Physical PM5020", "   ", 2)
+    assert [activity_spy.at(i)[0] for i in range(prev_act, activity_spy.count())] == ["Connecting", "Disconnected"]
+    assert "resource identifier" in error_spy.at(error_spy.count() - 1)[0]
+
+    # Already-connected rejection must NOT announce "Connecting" before restoring "Connected / idle".
+    worker.connect_instrument("Simulator", "", 3)
+    prev_act = activity_spy.count()
+    worker.connect_instrument("Simulator", "", 4)
+    assert [activity_spy.at(i)[0] for i in range(prev_act, activity_spy.count())] == ["Connected / idle"]
+    assert "Disconnect the current PM5020" in error_spy.at(error_spy.count() - 1)[0]
+    worker.shutdown()
+
+
+def test_pm5020_worker_empty_message_exceptions_fail_closed_in_configure_and_poll(monkeypatch) -> None:
+    """Empty-message exceptions (e.g., TimeoutError()) and empty helper errors must never be treated as success."""
+
+    class _EmptyTimeoutDummyPM(DummyPM5020):
+        def configure_channel(self, channel: PowerChannel, config: ChannelConfig) -> None:
+            raise TimeoutError()
+
+        def read_power(self, channel: PowerChannel) -> PowerReading:
+            raise TimeoutError()
+
+    worker = PM5020MonitorWorker(simulator_factory=_EmptyTimeoutDummyPM)
+    worker.initialize()
+    cfg_spy = QSignalSpy(worker.configuration_result)
+    activity_spy = QSignalSpy(worker.activity_state)
+    error_spy = QSignalSpy(worker.error_occurred)
+    interval_spy = QSignalSpy(worker.monitor_interval_result)
+
+    worker.connect_instrument("Simulator", "", 1)
+
+    # 1. Empty-message TimeoutError() in configure_channels -> explicit failure, no false-success Connected / idle.
+    prev_act = activity_spy.count()
+    worker.configure_channels(
+        ConfigurationRequest(
+            generation=1,
+            request_id=7,
+            settings_revision=2,
+            channel_configs=((PowerChannel.CH1, ChannelConfig()),),
+        )
+    )
+    assert cfg_spy.count() == 1
+    assert [cfg_spy.at(0)[i] for i in range(5)] == [1, 7, 2, False, "TimeoutError"]
+    assert error_spy.count() == 1 and error_spy.at(0)[0] == "Channel configuration failed: TimeoutError"
+    assert [activity_spy.at(i)[0] for i in range(prev_act, activity_spy.count())] == []
+
+    # 2. Empty-message TimeoutError() during _poll (via start_monitoring) stops monitoring and emits error.
+    prev_act = activity_spy.count()
+    worker.start_monitoring(250)
+    assert error_spy.count() == 2 and error_spy.at(1)[0] == "PM5020 measurement failed: TimeoutError"
+    poll_activities = [activity_spy.at(i)[0] for i in range(prev_act, activity_spy.count())]
+    assert poll_activities[-1] == "Connected / idle"
+    worker.update_monitor_interval(1, 1, 9, 500)
+    assert interval_spy.count() == 1 and interval_spy.at(0)[3] is False
+
+    # 3. Defensive is-not-None check even if a helper directly returns an empty error string "".
+    monkeypatch.setattr(pm_handoff_mod, "apply_monitor_channel_configs", lambda *_a, **_kw: "")
+    monkeypatch.setattr(pm_handoff_mod, "poll_monitor_channels", lambda *_a, **_kw: "")
+
+    worker.configure_channels(
+        ConfigurationRequest(
+            generation=1,
+            request_id=8,
+            settings_revision=3,
+            channel_configs=((PowerChannel.CH1, ChannelConfig()),),
+        )
+    )
+    assert cfg_spy.count() == 2 and [cfg_spy.at(1)[i] for i in range(5)] == [1, 8, 3, False, ""]
+    assert error_spy.count() == 3 and error_spy.at(2)[0] == "Channel configuration failed: "
+
+    prev_act = activity_spy.count()
+    worker.start_monitoring(250)
+    assert error_spy.count() == 4 and error_spy.at(3)[0] == "PM5020 measurement failed: "
+    assert [activity_spy.at(i)[0] for i in range(prev_act, activity_spy.count())][-1] == "Connected / idle"
+    worker.update_monitor_interval(1, 2, 10, 500)
+    assert interval_spy.count() == 2 and interval_spy.at(1)[3] is False
+    worker.shutdown()

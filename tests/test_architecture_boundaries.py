@@ -188,16 +188,13 @@ LEGACY_TEST_PRIVATE_POKE_ALLOWLIST: dict[str, int] = {
     "tests/test_windows_packaging.py": 10,
 }
 
-# Monotonic <= ratchet: default production file LOC <= 600; 16 legacy monoliths allowlisted.
+# Monotonic <= ratchet: default production file LOC <= 600; 13 legacy monoliths allowlisted (0 in logic/).
 DEFAULT_MAX_PROD_FILE_LOC = 600
 LEGACY_LARGE_FILE_ALLOWLIST: dict[str, int] = {
     "hardware/alignment_worker.py": 1006,
     "hardware/camera.py": 1546,  # Post-R-04 surgical lock hotfix; shrinks to <=500 in R-24
     "hardware/ct400.py": 754,
     "hardware/pm5020.py": 610,
-    "logic/pm5020_monitor.py": 690,
-    "logic/shutdown_coordinator.py": 667,
-    "logic/simulated_synchronized_acquisition.py": 655,
     "ui/alignment_panel.py": 1299,
     "ui/camera_widgets.py": 2029,
     "ui/control_panel.py": 2790,
@@ -236,16 +233,11 @@ LEGACY_COMPLEX_FUNC_ALLOWLIST: dict[str, tuple[int, int, int, int]] = {
     "hardware/simulated_camera.py::SimulatedCamera.__init__": (9, 7, 1, 9),
     "logic/ct400_calibration.py::CalibrationCase.__post_init__": (20, 11, 1, 0),
     "logic/matlab_engine_manager.py::_dispose_engine": (10, 20, 5, 1),
-    "logic/pm5020_monitor.py::PM5020MonitorWorker.connect_instrument": (19, 25, 3, 3),
     "logic/pm5020_trace_export.py::_assemble_pm5020_trace_payload": (9, 7, 2, 12),
     "logic/pm5020_trace_export.py::build_pm5020_trace_export_from_columns": (14, 11, 1, 8),
     "logic/pm5020_trace_export.py::validate_pm5020_trace_metadata": (13, 9, 1, 9),
     "logic/power_monitor_recording.py::PowerMonitorRecording.__post_init__": (17, 15, 1, 0),
     "logic/scan_export.py::build_scan_export_v2": (22, 24, 2, 4),
-    "logic/shutdown_coordinator.py::ShutdownCoordinator.evaluate_active_work": (21, 22, 2, 1),
-    "logic/simulated_synchronized_acquisition.py::SimulatedSyncSettings.__post_init__": (32, 32, 2, 0),
-    "logic/simulated_synchronized_acquisition.py::_AbstractSynchronizedCoordinator.run": (39, 48, 4, 0),
-    "logic/simulated_synchronized_acquisition.py::execute_ct400_synchronized_scan": (28, 44, 3, 7),
     "logic/simulated_synchronized_archive.py::archive_simulated_synchronized_capture": (19, 15, 2, 4),
     "logic/trigger_sync_alignment.py::align_ct400_burst": (17, 8, 1, 5),
     "ui/alignment_panel.py::AlignmentPanel._update_control_availability": (16, 7, 0, 0),

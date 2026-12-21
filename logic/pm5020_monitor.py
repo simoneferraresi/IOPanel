@@ -10,34 +10,14 @@ from PySide6.QtCore import QTimer, Signal, Slot
 
 from hardware.dummy_pm5020 import DummyPM5020
 from hardware.interfaces import AbstractPM5020
-from hardware.pm5020 import TLPMXPM5020
-from hardware.pm5020_types import (
-    BurstAcquisitionConfig,
-    ChannelConfig,
-    PM5020State,
-    PowerChannel,
-    coerce_power_channel,
-)
-from logic.device_lease_registry import (
-    DeviceLease,
-    DeviceLeaseRegistry,
-    DeviceRecoveryRequired,
-    DeviceResource,
-    LeaseState,
-    ResourceSnapshot,
-)
+from hardware.pm5020_types import BurstAcquisitionConfig, ChannelConfig, PM5020State, PowerChannel, coerce_power_channel
+from logic import device_lease_registry as _dlr
+from logic import pm5020_sync_handoff as _h
 from logic.pm5020_units import DISPLAY_UNITS, ConfigurationRequest, convert_power, format_power
 from logic.task_runner import BaseWorker
 
 logger = logging.getLogger("LabApp.pm5020_monitor")
-
-__all__ = [
-    "DISPLAY_UNITS",
-    "ConfigurationRequest",
-    "PM5020MonitorWorker",
-    "convert_power",
-    "format_power",
-]
+__all__ = ["DISPLAY_UNITS", "ConfigurationRequest", "PM5020MonitorWorker", "convert_power", "format_power"]
 
 
 class PM5020MonitorWorker(BaseWorker):
@@ -66,85 +46,70 @@ class PM5020MonitorWorker(BaseWorker):
         wrapper_path: str | None = None,
         dll_path: str | None = None,
         wrapper_sha256: str | None = None,
-        lease_registry: DeviceLeaseRegistry | None = None,
+        lease_registry: _dlr.DeviceLeaseRegistry | None = None,
     ) -> None:
         super().__init__()
-        self._physical_factory = physical_factory
-        self._simulator_factory = simulator_factory
-        self._wrapper_path = wrapper_path
-        self._dll_path = dll_path
-        self._wrapper_sha256 = wrapper_sha256
-        self._lease_registry = lease_registry if lease_registry is not None else DeviceLeaseRegistry()
-        self._connection_lease: DeviceLease | None = None
+        self._physical_factory, self._simulator_factory = physical_factory, simulator_factory
+        self._wrapper_path, self._dll_path, self._wrapper_sha256 = wrapper_path, dll_path, wrapper_sha256
+        self._lease_registry = lease_registry if lease_registry is not None else _dlr.DeviceLeaseRegistry()
+        self._connection_lease: _dlr.DeviceLease | None = None
         self._backend: AbstractPM5020 | None = None
         self._timer: QTimer | None = None
-        self._monitoring = False
-        self._paused = False
-        self._poll_in_progress = False
-        self._monitor_started_at = 0.0
-        self._channels = (PowerChannel.CH1, PowerChannel.CH2)
-        self._connection_generation = 0
-        self._monitor_session_id = 0
-        self._sync_token: int | None = None
-        self._sync_generation = 0
-        self._sync_lease: DeviceLease | None = None
-        self._sync_simulation_allowed = False
-        self._sync_trigger_delivery_error = ""
-        self._sync_applied_channel_configs: tuple[tuple[PowerChannel, ChannelConfig], ...] = ()
+        self._monitoring = self._paused = self._poll_in_progress = False
+        self._monitor_started_at, self._channels = 0.0, (PowerChannel.CH1, PowerChannel.CH2)
+        self._connection_generation, self._monitor_session_id, self._sync_handoff = 0, 0, _h.PM5020SyncHandoff()
+
+    @property
+    def _sync_token(self) -> int | None:
+        return self._sync_handoff.token
+
+    @_sync_token.setter
+    def _sync_token(self, value: int | None) -> None:
+        self._sync_handoff.token = value
+
+    @property
+    def _sync_generation(self) -> int:
+        return self._sync_handoff.generation
+
+    @_sync_generation.setter
+    def _sync_generation(self, value: int) -> None:
+        self._sync_handoff.generation = value
+
+    @property
+    def _sync_lease(self) -> _dlr.DeviceLease | None:
+        return self._sync_handoff.lease
+
+    @_sync_lease.setter
+    def _sync_lease(self, value: _dlr.DeviceLease | None) -> None:
+        self._sync_handoff.lease = value
 
     def allow_simulated_sync(self) -> None:
         """Configured before QThread startup; never authorizes a physical PM5020."""
         if self._timer is not None or self._backend is not None:
             raise RuntimeError("Synchronized mode must be configured before worker startup")
-        self._sync_simulation_allowed = True
-
-    def _sync_matches(self, token: int, generation: int) -> bool:
-        return self._sync_token == token and self._sync_generation == generation
-
-    def _require_active_sync_lease(self, lease: DeviceLease) -> None:
-        snapshot = self.pm5020_lease_snapshot()
-        if (
-            snapshot is None
-            or snapshot.lease_sequence != lease.sequence
-            or snapshot.owner != "synchronized-acquisition"
-            or snapshot.state is not LeaseState.RESERVED
-            or snapshot.cancel_requested
-        ):
-            raise RuntimeError("Missing active synchronized PM reservation")
+        self._sync_handoff.allow_simulation()
 
     @Slot(int, int)
     def quiesce_for_synchronized(self, token: int, generation: int) -> None:
         """Queued on the PM owner thread: stop/drain, close and release monitor lease."""
-        if not self._sync_simulation_allowed or self._sync_token is not None:
-            self.synchronized_quiesced.emit(token, generation, False, "PM owner cannot hand off this session")
-            return
-        if generation != self._connection_generation:
-            self.synchronized_quiesced.emit(token, generation, False, "Stale PM connection generation")
-            return
-        try:
-            if self._backend is not None and not isinstance(self._backend, DummyPM5020):
-                raise RuntimeError("Physical PM5020 handoff is prohibited")
-            self._stop_timer()  # Executed after any earlier queued _poll completed.
-            if self._poll_in_progress:
-                raise RuntimeError("PM poll still in progress")
-            if self._backend is not None and self._backend.is_connected():
-                self._backend.close()
-            if self._backend is not None and self._backend.is_connected():
-                raise RuntimeError("PM5020 could not confirm disconnection")
-            self._release_connection_lease()
+        ctx = _h.SyncQuiesceContext(
+            self._connection_generation,
+            self._backend,
+            self._stop_timer,
+            lambda: self._poll_in_progress,
+            self._release_connection_lease,
+        )
+        res = self._sync_handoff.quiesce(token, generation, ctx)
+        if res.ok:
             self._backend = None
-            self._sync_token = token
-            self._sync_generation = generation
-            self._publish_state()
-            self.activity_state.emit("Disconnected")
+            self._emit_state("Disconnected")
             self.synchronized_quiesced.emit(token, generation, True, "")
-        except Exception as exc:  # noqa: BLE001 - ambiguous device close must retain ownership.
-            message = f"Synchronized PM handoff failed: {exc}"
-            self._quarantine_connection_lease(message)
-            self._publish_state()
-            self.activity_state.emit(self._activity_for_state())
-            self.error_occurred.emit(message)
-            self.synchronized_quiesced.emit(token, generation, False, str(exc))
+            return
+        if res.quarantine_message:
+            _h.mark_leases_uncertain(self._lease_registry, self._connection_lease, None, res.quarantine_message)
+            self._emit_state()
+            self.error_occurred.emit(res.quarantine_message)
+        self.synchronized_quiesced.emit(token, generation, False, res.error)
 
     @Slot(int, int, object, object)
     @Slot(int, int, object, object, object)
@@ -152,167 +117,70 @@ class PM5020MonitorWorker(BaseWorker):
         self,
         token: int,
         generation: int,
-        lease: DeviceLease,
+        lease: _dlr.DeviceLease,
         config: BurstAcquisitionConfig,
         channel_configs: Sequence[tuple[PowerChannel, ChannelConfig]] = (),
     ) -> None:
         """Arm ONLY the DummyPM5020 on the permanent PM owner QThread."""
-        if not self._sync_matches(token, generation):
-            self.synchronized_armed.emit(token, generation, False, "Stale synchronized PM request")
-            return
-        try:
-            if not isinstance(config, BurstAcquisitionConfig) or not self._sync_simulation_allowed:
-                raise RuntimeError("Only validated simulated burst configurations are supported")
-            self._require_active_sync_lease(lease)
-            if self._sync_lease is not None or self._backend is not None:
-                raise RuntimeError("PM synchronized request already owns a backend")
-            self._sync_lease = lease
-            self._sync_trigger_delivery_error = ""
-            self._sync_applied_channel_configs = ()
-            backend = self._simulator_factory()
-            if not isinstance(backend, DummyPM5020):
-                raise TypeError("Simulated synchronized PM backend must be DummyPM5020")
-            self._backend = backend
-            backend.connect(None)
-            for channel, ch_config in channel_configs:
-                if not isinstance(ch_config, ChannelConfig):
-                    raise TypeError("Synchronized PM5020 channel configs must be ChannelConfig instances")
-                backend.configure_channel(coerce_power_channel(channel), ch_config)
-            self._sync_applied_channel_configs = tuple(
-                sorted(backend.channel_configs.items(), key=lambda item: item[0].value)
-            )
-            backend.configure_burst(config)
-            backend.start_burst()
-            if backend.state is not PM5020State.ARMED:
-                raise RuntimeError("PM5020 arm did not acknowledge ARMED state")
+        req = _h.SyncArmRequest(
+            lease, config, channel_configs, self._lease_registry, self._simulator_factory, self._backend
+        )
+        res = self._sync_handoff.arm(token, generation, req)
+        if res.backend_assigned:
+            self._backend = res.backend
+        if res.ok:
             self._publish_state()
-            self.synchronized_armed.emit(token, generation, True, "")
-        except Exception as exc:  # noqa: BLE001 - do not interpret unknown PM state as arm success.
-            self.synchronized_armed.emit(token, generation, False, str(exc))
+        self.synchronized_armed.emit(token, generation, res.ok, res.error)
 
     @Slot(int, int, int)
     def deliver_synchronized_triggers(self, token: int, generation: int, pulse_count: int) -> None:
         """Deliver simulated CT400 trigger pulses on the PM owner thread while ARMED."""
-        if not self._sync_matches(token, generation) or self._sync_lease is None:
-            return
-        if self._backend is None or not isinstance(self._backend, DummyPM5020):
-            self._sync_trigger_delivery_error = "Missing simulated PM backend during trigger delivery"
-            return
-        try:
-            self._require_active_sync_lease(self._sync_lease)
-            accepted = self._backend.receive_simulated_triggers(pulse_count)
-            if accepted != pulse_count:
-                self._sync_trigger_delivery_error = (
-                    f"PM5020 accepted {accepted} of {pulse_count} simulated triggers (state={self._backend.state.name})"
-                )
-        except Exception as exc:
-            self._sync_trigger_delivery_error = f"Simulated synchronized trigger delivery failed: {exc}"
-            logger.exception("Simulated synchronized trigger delivery failed")
+        self._sync_handoff.deliver_triggers(
+            token, generation, pulse_count, backend=self._backend, lease_registry=self._lease_registry
+        )
 
     @Slot(int, int)
     def retrieve_synchronized(self, token: int, generation: int) -> None:
-        if not self._sync_matches(token, generation) or self._sync_lease is None:
-            self.synchronized_data.emit(token, generation, None, "Stale/unowned PM retrieval")
-            return
-        try:
-            if self._sync_trigger_delivery_error:
-                raise RuntimeError(self._sync_trigger_delivery_error)
-            if self._backend is None or not isinstance(self._backend, DummyPM5020):
-                raise RuntimeError("Missing simulated PM backend")
-            self._require_active_sync_lease(self._sync_lease)
-            data = self._backend.retrieve_burst()
-            self.synchronized_data.emit(token, generation, data, "")
-        except Exception as exc:  # noqa: BLE001 - preserve raw PM exception and reject partial arrays.
-            self.synchronized_data.emit(token, generation, None, str(exc))
+        res = self._sync_handoff.retrieve(token, generation, backend=self._backend, lease_registry=self._lease_registry)
+        self.synchronized_data.emit(token, generation, res.data, res.error)
 
     @Slot(int, int)
     def cleanup_synchronized(self, token: int, generation: int) -> None:
-        if not self._sync_matches(token, generation):
+        res = self._sync_handoff.cleanup(token, generation, backend=self._backend, stop_timer=self._stop_timer)
+        if res is None:
             return
-        try:
-            self._stop_timer()
-            if self._backend is not None:
-                self._backend.close()
-                if self._backend.is_connected():
-                    raise RuntimeError("PM5020 remains connected after close")
+        if res.ok:
             self._backend = None
-            self._sync_lease = None  # Only coordinator releases the combined lease.
-            self._sync_token = None
-            self._sync_trigger_delivery_error = ""
-            self._sync_applied_channel_configs = ()
-            self._publish_state()
-            self.activity_state.emit("Disconnected")
-            self.synchronized_cleaned.emit(token, generation, True, "")
-        except Exception as exc:  # noqa: BLE001 - coordinator quarantines BOTH resources.
-            self.synchronized_cleaned.emit(token, generation, False, str(exc))
+            self._emit_state("Disconnected")
+        self.synchronized_cleaned.emit(token, generation, res.ok, res.error)
 
     @Slot(bool)
     def recover_synchronized(self, operator_confirmed: bool) -> None:
         """Clear wedged synchronized PM state on the owner thread after operator confirmation."""
-        if operator_confirmed is not True:
-            return
-        self._stop_timer()
-        backend = self._backend
-        if backend is not None:
-            needs_discard = False
-            try:
-                backend.close()
-                needs_discard = backend.is_connected()
-            except Exception:
-                needs_discard = True
-                logger.exception("PM5020 close failed during operator-confirmed synchronized recovery")
-            if needs_discard:
-                discard = getattr(backend, "discard_after_operator_recovery", None)
-                if callable(discard):
-                    try:
-                        discard(operator_confirmed=True)
-                    except Exception:
-                        logger.exception("PM5020 discard_after_operator_recovery failed during synchronized recovery")
-        self._backend = None
-        self._sync_lease = None
-        self._sync_token = None
-        self._sync_generation = 0
-        self._sync_trigger_delivery_error = ""
-        self._sync_applied_channel_configs = ()
-        self._publish_state()
-        self.activity_state.emit("Disconnected")
+        if self._sync_handoff.recover(operator_confirmed, backend=self._backend, stop_timer=self._stop_timer):
+            self._backend = None
+            self._emit_state("Disconnected")
 
-    def bind_lease_registry(self, registry: DeviceLeaseRegistry) -> None:
+    def bind_lease_registry(self, registry: _dlr.DeviceLeaseRegistry) -> None:
         """Bind MainWindow registry before starting this owner thread."""
         if self._backend is not None or self._timer is not None or self._connection_lease is not None:
             raise RuntimeError("Cannot change registry after PM5020 worker initialization")
         self._lease_registry = registry
 
     def _release_connection_lease(self) -> None:
-        lease = self._connection_lease
-        if lease is not None:
-            self._lease_registry.release(lease, operations_complete=True)
+        if self._connection_lease is not None:
+            self._lease_registry.release(self._connection_lease, operations_complete=True)
             self._connection_lease = None
 
-    def _quarantine_connection_lease(self, reason: str) -> None:
-        if self._connection_lease is not None:
-            self._lease_registry.mark_uncertain(self._connection_lease, reason)
-
-    def _quarantine_active_leases(self, reason: str) -> None:
-        self._quarantine_connection_lease(reason)
-        if self._sync_lease is not None:
-            self._lease_registry.mark_uncertain(self._sync_lease, reason)
-
-    def pm5020_lease_snapshot(self) -> ResourceSnapshot | None:
+    def pm5020_lease_snapshot(self) -> _dlr.ResourceSnapshot | None:
         """Return the current immutable PM5020 lease snapshot without device I/O."""
-        for item in self._lease_registry.snapshot():
-            if item.resource is DeviceResource.PM5020:
-                return item
-        return None
-
-    def _pm5020_quarantine_reason(self) -> str | None:
-        snapshot = self.pm5020_lease_snapshot()
-        if snapshot is not None and snapshot.state is LeaseState.UNCERTAIN:
-            return snapshot.reason or "PM5020 ownership is uncertain; explicit operator recovery is required."
-        return None
+        return self._lease_registry.snapshot_for(_dlr.DeviceResource.PM5020)
 
     def _is_quarantined(self) -> bool:
-        return self._pm5020_quarantine_reason() is not None
+        return _h.quarantine_reason_from_snapshot(self.pm5020_lease_snapshot()) is not None
+
+    def _recovery_or_disconnected(self) -> str:
+        return "Recovery required" if (self._connected() or self._is_quarantined()) else "Disconnected"
 
     @Slot()
     def initialize(self) -> None:
@@ -320,180 +188,148 @@ class PM5020MonitorWorker(BaseWorker):
         self._timer.setSingleShot(False)
         self._timer.timeout.connect(self._poll)
         self.instrument_state.emit(PM5020State.DISCONNECTED)
-        self.activity_state.emit(
-            "Recovery required" if (self._connected() or self._is_quarantined()) else "Disconnected"
+        self.activity_state.emit(self._recovery_or_disconnected())
+
+    def _reject_connect_request(self, message: str, *, announce_connecting: bool = True) -> None:
+        if announce_connecting:
+            self.activity_state.emit("Connecting")
+        self._emit_state()
+        self.error_occurred.emit(message)
+
+    def _connect_selected_backend(self, mode: str, resource_name: str) -> None:
+        if mode == "Simulator":
+            self._backend = self._simulator_factory()
+            self._backend.connect(None)
+            return
+        if self._physical_factory is not None:
+            self._backend = self._physical_factory()
+        else:
+            from hardware.pm5020 import TLPMXPM5020
+
+            self._backend = TLPMXPM5020(
+                wrapper_path=self._wrapper_path, dll_path=self._dll_path, wrapper_sha256=self._wrapper_sha256
+            )
+        self._backend.connect(resource_name.strip())
+
+    def _handle_connect_failure(self, exc: Exception) -> None:
+        logger.exception("PM5020 connection failed")
+        msg = f"PM5020 connection failed: {exc}"
+        self._connection_lease = _h.reconcile_monitor_leases_after_close(
+            self._lease_registry,
+            self._connection_lease,
+            None,
+            self._connected,
+            (msg, "PM5020 connection state could not be verified"),
         )
+        state = PM5020State.DISCONNECTED if self._backend is None else self._backend.state
+        self._emit_state(
+            "Recovery required" if (state is PM5020State.ERROR or self._is_quarantined()) else "Disconnected"
+        )
+        self.error_occurred.emit(msg)
 
     @Slot(str, str, int)
     def connect_instrument(self, mode: str, resource_name: str, generation: int) -> None:
-        if self._sync_token is not None:
-            self.activity_state.emit("Connecting")
-            self._publish_state()
-            self.activity_state.emit(self._activity_for_state())
-            self.error_occurred.emit("PM5020 is reserved for synchronized acquisition")
-            return
-        if self._backend is not None and self._backend.is_connected():
-            self._publish_state()
-            self.activity_state.emit(self._activity_for_state())
-            self.error_occurred.emit("Disconnect the current PM5020 before connecting again.")
-            return
-        if mode not in {"Simulator", "Physical PM5020"}:
-            self.activity_state.emit("Connecting")
-            self._publish_state()
-            self.activity_state.emit(self._activity_for_state())
-            self.error_occurred.emit("Select Simulator or Physical PM5020.")
-            return
-        if mode == "Physical PM5020" and not resource_name.strip():
-            self.activity_state.emit("Connecting")
-            self._publish_state()
-            self.activity_state.emit(self._activity_for_state())
-            self.error_occurred.emit("Enter the PM5020 USB/VISA resource identifier.")
+        if rej := _h.validate_pm5020_connect_request(
+            self._sync_token is not None, self._connected(), mode, resource_name
+        ):
+            self._reject_connect_request(rej[0], announce_connecting=rej[1])
             return
         self.activity_state.emit("Connecting")
         try:
             if self._is_quarantined():
-                raise DeviceRecoveryRequired("PM5020 is quarantined until explicit recovery")
+                raise _dlr.DeviceRecoveryRequired("PM5020 is quarantined until explicit recovery")
             if self._connection_lease is None:
-                self._connection_lease = self._lease_registry.acquire("pm5020-owner-worker", (DeviceResource.PM5020,))
-            if mode == "Simulator":
-                self._backend = self._simulator_factory()
-                self._backend.connect(None)
-            elif self._physical_factory is not None:
-                self._backend = self._physical_factory()
-                self._backend.connect(resource_name.strip())
-            else:
-                self._backend = TLPMXPM5020(
-                    wrapper_path=self._wrapper_path,
-                    dll_path=self._dll_path,
-                    wrapper_sha256=self._wrapper_sha256,
+                self._connection_lease = self._lease_registry.acquire(
+                    "pm5020-owner-worker", (_dlr.DeviceResource.PM5020,)
                 )
-                self._backend.connect(resource_name.strip())
+            self._connect_selected_backend(mode, resource_name)
             self._connection_generation = generation
-            self.connection_generation_changed.emit(self._connection_generation)
-            self._publish_state()
-            self.activity_state.emit("Connected / idle")
-        except Exception as exc:  # Vendor wrappers may raise types outside the backend hierarchy.
-            logger.exception("PM5020 connection failed")
-            try:
-                if self._backend is None or not self._backend.is_connected():
-                    self._release_connection_lease()
-                else:
-                    self._quarantine_connection_lease(f"PM5020 connection failed: {exc}")
-            except DeviceRecoveryRequired:
-                pass
-            except Exception:  # noqa: BLE001 - cannot trust vendor/native close state
-                self._quarantine_connection_lease("PM5020 connection state could not be verified")
-            self._publish_state()
-            state = PM5020State.DISCONNECTED if self._backend is None else self._backend.state
-            self.activity_state.emit(
-                "Recovery required" if (state is PM5020State.ERROR or self._is_quarantined()) else "Disconnected"
-            )
-            self.error_occurred.emit(f"PM5020 connection failed: {exc}")
+            self.connection_generation_changed.emit(generation)
+            self._emit_state("Connected / idle")
+        except Exception as exc:  # noqa: BLE001 - vendor wrappers may raise arbitrary exceptions.
+            self._handle_connect_failure(exc)
 
     @Slot(object)
     def configure_channels(self, request: ConfigurationRequest) -> None:
-        if self._sync_token is not None:
+        if self._sync_token is not None or request.generation != self._connection_generation:
             return
-        if request.generation != self._connection_generation:
-            return
-        backend = self._ready_backend()
-        if backend is None:
+        if (backend := self._ready_backend()) is None:
             self.configuration_result.emit(
                 request.generation, request.request_id, request.settings_revision, False, "PM5020 is not ready."
             )
             return
-        try:
-            for channel, config in request.channel_configs:
-                backend.configure_channel(coerce_power_channel(channel), config)
-                self._publish_state()
-            self.activity_state.emit("Connected / idle")
-            self.configuration_result.emit(request.generation, request.request_id, request.settings_revision, True, "")
-        except Exception as exc:
-            logger.exception("PM5020 channel configuration failed")
+        if (err := _h.apply_monitor_channel_configs(backend, request.channel_configs, self._publish_state)) is not None:
             self._publish_state()
             self.configuration_result.emit(
-                request.generation, request.request_id, request.settings_revision, False, str(exc)
+                request.generation, request.request_id, request.settings_revision, False, err
             )
-            self.error_occurred.emit(f"Channel configuration failed: {exc}")
+            self.error_occurred.emit(f"Channel configuration failed: {err}")
+            return
+        self.activity_state.emit("Connected / idle")
+        self.configuration_result.emit(request.generation, request.request_id, request.settings_revision, True, "")
 
     @Slot(object)
     def set_channels(self, channels: Sequence[PowerChannel]) -> None:
-        if self._sync_token is not None:
-            return
-        self._channels = tuple(coerce_power_channel(channel) for channel in channels)
+        if self._sync_token is None:
+            self._channels = tuple(coerce_power_channel(channel) for channel in channels)
+
+    def _begin_polling(self, interval_ms: int, *, emit_started: bool) -> None:
+        assert self._timer is not None
+        self._timer.start(max(250, min(5000, int(interval_ms))))
+        if emit_started:
+            self.monitoring_started.emit(self._connection_generation, self._monitor_session_id)
+        self.activity_state.emit("Monitoring")
+        self._poll()
 
     @Slot(int)
     def start_monitoring(self, interval_ms: int) -> None:
-        if self._sync_token is not None:
-            return
-        if self._ready_backend() is None or self._timer is None:
+        if self._sync_token is not None or self._ready_backend() is None or self._timer is None:
             return
         if not self._channels:
             self.error_occurred.emit("Enable at least one channel for monitoring.")
             return
-        self._monitoring = True
-        self._paused = False
-        self._monitor_started_at = time.monotonic()
-        self._monitor_session_id += 1
-        self._timer.start(max(250, min(5000, int(interval_ms))))
-        self.monitoring_started.emit(self._connection_generation, self._monitor_session_id)
-        self.activity_state.emit("Monitoring")
-        self._poll()
+        self._monitoring, self._paused = True, False
+        self._monitor_started_at, self._monitor_session_id = time.monotonic(), self._monitor_session_id + 1
+        self._begin_polling(interval_ms, emit_started=True)
 
     @Slot()
     def pause_monitoring(self) -> None:
-        if self._sync_token is not None:
-            return
-        if not self._monitoring or self._timer is None:
-            return
-        self._timer.stop()
-        self._paused = True
-        self.activity_state.emit("Paused")
+        if self._sync_token is None and self._monitoring and self._timer is not None:
+            self._timer.stop()
+            self._paused = True
+            self.activity_state.emit("Paused")
 
     @Slot(int)
     def resume_monitoring(self, interval_ms: int) -> None:
-        if self._sync_token is not None:
+        if self._sync_token is not None or not self._monitoring or not self._paused or self._timer is None:
             return
-        if not self._monitoring or not self._paused or self._timer is None:
-            return
-        if self._ready_backend() is None:
-            return
-        self._paused = False
-        self._timer.start(max(250, min(5000, int(interval_ms))))
-        self.activity_state.emit("Monitoring")
-        self._poll()
+        if self._ready_backend() is not None:
+            self._paused = False
+            self._begin_polling(interval_ms, emit_started=False)
 
     @Slot(int, int, int, int)
     def update_monitor_interval(self, generation: int, session_id: int, request_id: int, interval_ms: int) -> None:
+        """Update the active worker timer without restarting its monitoring session."""
         if self._sync_token is not None:
             return
-        """Update the active worker timer without restarting its monitoring session."""
-        if not 250 <= interval_ms <= 5000:
-            self.monitor_interval_result.emit(
-                generation, session_id, request_id, False, "Update interval must be between 250 and 5000 ms."
-            )
-            return
+        same = (generation, session_id) == (self._connection_generation, self._monitor_session_id)
+        live = same and self._monitoring and not self._paused and self._timer is not None
         if (
-            generation != self._connection_generation
-            or session_id != self._monitor_session_id
-            or not self._monitoring
-            or self._paused
-            or self._timer is None
-            or self._ready_backend() is None
-        ):
-            self.monitor_interval_result.emit(
-                generation, session_id, request_id, False, "The monitoring session is no longer active."
+            err := _h.validate_monitor_interval_update(
+                interval_ms=interval_ms, is_session_active=lambda: live and self._ready_backend() is not None
             )
+        ) is not None:
+            self.monitor_interval_result.emit(generation, session_id, request_id, False, err)
             return
+        assert self._timer is not None
         self._timer.setInterval(interval_ms)
         self.monitor_interval_result.emit(generation, session_id, request_id, True, "")
 
     @Slot()
     def stop_monitoring(self) -> None:
-        if self._sync_token is not None:
-            return
-        self._stop_timer()
-        self.activity_state.emit(self._activity_for_state())
+        if self._sync_token is None:
+            self._stop_timer()
+            self.activity_state.emit(_h.activity_for_pm5020_state(self._backend, quarantined=self._is_quarantined()))
 
     @Slot(int)
     def disconnect_instrument(self, generation: int) -> None:
@@ -501,186 +337,116 @@ class PM5020MonitorWorker(BaseWorker):
             return
         self._connection_generation = generation
         self._stop_timer()
-        close_error: str | None = None
         if self._backend is not None:
             self.activity_state.emit("Disconnecting")
-            try:
-                self._backend.close()
-            except Exception as exc:
-                logger.exception("PM5020 disconnect failed")
-                close_error = f"PM5020 disconnect failed: {exc}"
-                self._quarantine_connection_lease(close_error)
-        try:
-            if not self._connected():
-                self._release_connection_lease()
-            else:
-                self._quarantine_connection_lease(close_error or "PM5020 disconnect is not confirmed")
-        except DeviceRecoveryRequired:
-            pass
-        except Exception:  # noqa: BLE001 - cannot trust vendor/native close state
-            self._quarantine_connection_lease("PM5020 disconnect state could not be verified")
-        self.connection_generation_changed.emit(self._connection_generation)
-        self._publish_state()
-        quarantined = self._is_quarantined()
-        self.activity_state.emit("Recovery required" if (self._connected() or quarantined) else "Disconnected")
-        if close_error is not None:
-            self.error_occurred.emit(close_error)
-        elif quarantined:
-            reason = self._pm5020_quarantine_reason()
-            if reason:
-                self.error_occurred.emit(reason)
+        self._connection_lease, close_err = _h.close_and_reconcile_monitor_backend(
+            self._backend, self._lease_registry, self._connection_lease, None, _h.CLOSE_FOR_DISCONNECT
+        )
+        self.connection_generation_changed.emit(generation)
+        self._emit_state(self._recovery_or_disconnected())
+        err = close_err if close_err is not None else _h.quarantine_reason_from_snapshot(self.pm5020_lease_snapshot())
+        if err is not None:
+            self.error_occurred.emit(err)
+
+    def _emit_recovery_done(self, generation: int, ok: bool, message: str, *, emit_error: bool = False) -> None:
+        self.recovery_completed.emit(generation, ok, message)
+        if emit_error:
+            self.error_occurred.emit(message)
 
     @Slot(int, bool)
     def confirm_operator_recovery(self, generation: int, operator_confirmed: bool) -> None:
         """Clear a quarantined PM5020 owner lease ONLY after explicit operator confirmation."""
-        if self._sync_token is not None:
-            self.recovery_completed.emit(generation, False, "PM5020 is reserved for synchronized acquisition.")
+        if self._sync_token is None and operator_confirmed is True:
+            self._stop_timer()
+        snap = None if self._connection_lease is not None else self.pm5020_lease_snapshot()
+        if rej := _h.validate_operator_recovery_request(
+            self._sync_token is not None, operator_confirmed, self._connection_lease is not None, snap
+        ):
+            self._emit_recovery_done(generation, False, rej[0], emit_error=rej[1])
             return
-        if operator_confirmed is not True:
-            message = "External operator must confirm PM5020 recovery explicitly."
-            self.recovery_completed.emit(generation, False, message)
-            self.error_occurred.emit(message)
-            return
-        self._stop_timer()
-        lease = self._connection_lease
-        if lease is None:
-            snapshot = self.pm5020_lease_snapshot()
-            if snapshot is not None and snapshot.state is LeaseState.UNCERTAIN:
-                message = f"PM5020 is quarantined by {snapshot.owner}; confirm recovery from that workflow."
-            else:
-                message = "PM5020 has no quarantined owner lease requiring recovery."
-            self.recovery_completed.emit(generation, False, message)
-            self.error_occurred.emit(message)
-            return
+        assert self._connection_lease is not None
         self.activity_state.emit("Disconnecting")
-        try:
-            if self._backend is not None and self._backend.is_connected():
-                try:
-                    self._backend.close()
-                except Exception as exc:  # noqa: BLE001 - operator confirmed recovery of an uncloseable handle.
-                    logger.warning(
-                        "PM5020 close retry failed during operator-confirmed recovery; discarding handle: %s",
-                        exc,
-                    )
-                    if isinstance(self._backend, TLPMXPM5020):
-                        self._backend.discard_after_operator_recovery(operator_confirmed=True)
-            self._lease_registry.confirm_recovery(lease, operator_confirmed=True)
-        except Exception as exc:
-            logger.exception("PM5020 operator recovery confirmation failed")
-            self._publish_state()
-            self.activity_state.emit(
-                "Recovery required" if (self._connected() or self._is_quarantined()) else "Disconnected"
+        from hardware.pm5020 import TLPMXPM5020
+
+        if (
+            err := _h.execute_operator_recovery(
+                self._backend, self._connection_lease, self._lease_registry, physical_cls=TLPMXPM5020
             )
-            message = f"PM5020 recovery failed: {exc}"
-            self.recovery_completed.emit(generation, False, message)
-            self.error_occurred.emit(message)
+        ) is not None:
+            self._emit_state(self._recovery_or_disconnected())
+            self._emit_recovery_done(generation, False, err, emit_error=True)
             return
-        self._connection_lease = None
-        self._backend = None
+        self._connection_lease = self._backend = None
         self._connection_generation = generation
-        logger.warning("Operator confirmed PM5020 recovery; quarantine cleared.")
-        self.connection_generation_changed.emit(self._connection_generation)
-        self._publish_state()
-        self.activity_state.emit("Disconnected")
-        self.recovery_completed.emit(generation, True, "")
+        self.connection_generation_changed.emit(generation)
+        self._emit_state("Disconnected")
+        self._emit_recovery_done(generation, True, "")
 
     @Slot()
     def shutdown(self) -> None:
         if self._sync_token is not None:
             self.cleanup_synchronized(self._sync_token, self._sync_generation)
         self._stop_timer()
-        if self._backend is not None:
-            try:
-                self._backend.close()
-            except Exception as exc:
-                logger.exception("PM5020 close failed during application shutdown")
-                self._quarantine_active_leases(f"PM5020 shutdown close failed: {exc}")
-        try:
-            if not self._connected():
-                self._release_connection_lease()
-            else:
-                self._quarantine_active_leases("PM5020 remained connected during shutdown")
-        except DeviceRecoveryRequired:
-            pass
-        except Exception:
-            logger.exception("PM5020 shutdown state could not be verified")
-            self._quarantine_active_leases("PM5020 shutdown state could not be verified")
+        self._connection_lease, _ = _h.close_and_reconcile_monitor_backend(
+            self._backend, self._lease_registry, self._connection_lease, self._sync_lease, _h.CLOSE_FOR_SHUTDOWN
+        )
         self._publish_state()
         self.shutdown_complete.emit()
         self.finished.emit()
 
     @Slot()
     def _poll(self) -> None:
-        if self._poll_in_progress or not self._monitoring or self._paused:
-            return
-        backend = self._ready_backend()
-        if backend is None:
+        if self._poll_in_progress or not self._monitoring or self._paused or (backend := self._ready_backend()) is None:
             return
         self._poll_in_progress = True
         self.activity_state.emit("Busy with acquisition")
         try:
-            for channel in self._channels:
-                if not self._monitoring or self._paused or not backend.is_ready:
-                    break
-                reading = backend.read_power(channel)
-                elapsed = time.monotonic() - self._monitor_started_at
-                self.reading_ready.emit(reading, elapsed)
+            active_cb = lambda: self._monitoring and not self._paused
+            read_cb = lambda r: (
+                self.reading_ready.emit(r, time.monotonic() - self._monitor_started_at),
+                self._publish_state(),
+            )
+            if (
+                err := _h.poll_monitor_channels(backend, self._channels, is_active=active_cb, on_reading=read_cb)
+            ) is not None:
+                self._stop_timer()
                 self._publish_state()
-            if self._monitoring and not self._paused:
+                if backend.state is not PM5020State.ERROR and not self._is_quarantined():
+                    self.activity_state.emit("Connected / idle")
+                self.error_occurred.emit(f"PM5020 measurement failed: {err}")
+            elif self._monitoring and not self._paused:
                 self.activity_state.emit("Monitoring")
-        except Exception as exc:
-            logger.exception("PM5020 monitoring read failed")
-            self._stop_timer()
-            self._publish_state()
-            if backend.state is not PM5020State.ERROR and not self._is_quarantined():
-                self.activity_state.emit("Connected / idle")
-            self.error_occurred.emit(f"PM5020 measurement failed: {exc}")
         finally:
             self._poll_in_progress = False
 
     def _ready_backend(self) -> AbstractPM5020 | None:
-        if self._connection_lease is None:
-            self.error_occurred.emit("PM5020 has no owner lease; refusing device access.")
+        err = _h.check_monitor_backend_access(self._connection_lease is not None, self._is_quarantined(), self._backend)
+        if err is not None:
+            self.error_occurred.emit(err)
             return None
-        if any(
-            item.resource is DeviceResource.PM5020 and item.state is LeaseState.UNCERTAIN
-            for item in self._lease_registry.snapshot()
-        ):
-            self.error_occurred.emit("PM5020 ownership is uncertain; refusing device access.")
-            return None
-        backend = self._backend
-        if backend is None or not backend.is_connected():
-            self.error_occurred.emit("Connect to a PM5020 before requesting this operation.")
-            return None
+        assert self._backend is not None
         self._publish_state()
-        if not backend.is_ready:
+        if not self._backend.is_ready:
             self._stop_timer()
-            self.activity_state.emit("Recovery required" if backend.state is PM5020State.ERROR else "Busy")
-            if backend.state is PM5020State.ERROR:
+            self.activity_state.emit("Recovery required" if self._backend.state is PM5020State.ERROR else "Busy")
+            if self._backend.state is PM5020State.ERROR:
                 self.error_occurred.emit("The PM5020 requires recovery. Disconnect it, then reconnect deliberately.")
             return None
-        return backend
+        return self._backend
 
     def _connected(self) -> bool:
         return self._backend is not None and self._backend.is_connected()
 
-    def _activity_for_state(self) -> str:
-        if self._is_quarantined():
-            return "Recovery required"
-        state = PM5020State.DISCONNECTED if self._backend is None else self._backend.state
-        return {
-            PM5020State.DISCONNECTED: "Disconnected",
-            PM5020State.IDLE: "Connected / idle",
-            PM5020State.ERROR: "Recovery required",
-            PM5020State.ARMED: "Busy with acquisition",
-            PM5020State.RETRIEVING: "Busy with acquisition",
-        }[state]
-
     def _stop_timer(self) -> None:
-        self._monitoring = False
-        self._paused = False
+        self._monitoring = self._paused = False
         if self._timer is not None:
             self._timer.stop()
+
+    def _emit_state(self, activity: str | None = None) -> None:
+        self._publish_state()
+        self.activity_state.emit(
+            activity or _h.activity_for_pm5020_state(self._backend, quarantined=self._is_quarantined())
+        )
 
     def _publish_state(self) -> None:
         state = PM5020State.DISCONNECTED if self._backend is None else self._backend.state

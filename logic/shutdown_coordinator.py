@@ -24,6 +24,7 @@ Key invariants encoded by :class:`ShutdownCoordinator`:
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum, auto
 
@@ -170,49 +171,98 @@ class ShutdownStageDecision:
     matlab_shutdown_failed: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class _ActiveWorkRule:
+    reason: ActiveWorkReason
+    predicate: Callable[[ActiveWorkSnapshot, str], bool]
+    flags: PendingCloseFlag | Callable[[ActiveWorkSnapshot], frozenset[PendingCloseFlag]] | None = None
+
+
+_CT400_CONN_STATES = frozenset({"CONNECTING", "DISCONNECTING"})
+_CT400_OP_FLAGS = frozenset({PendingCloseFlag.CT400_OPERATION})
+_SCAN_RUNNING_FLAGS = frozenset({PendingCloseFlag.CT400_OPERATION, PendingCloseFlag.SCAN})
+_R = ActiveWorkReason
+_F = PendingCloseFlag
+
+
+def _shg_msg(s: ActiveWorkSnapshot) -> str:
+    if s.shg_archiving:
+        return "Waiting for synchronized SHG background archive to finish…"
+    return "Cancelling synchronized simulation; waiting for both owner cleanups…"
+
+
+def _scan_flags(s: ActiveWorkSnapshot) -> frozenset[PendingCloseFlag]:
+    return _SCAN_RUNNING_FLAGS if s.scan_thread_running else _CT400_OP_FLAGS
+
+
+def _resolve_rule_flags(
+    spec: PendingCloseFlag | Callable[[ActiveWorkSnapshot], frozenset[PendingCloseFlag]] | None,
+    snapshot: ActiveWorkSnapshot,
+) -> frozenset[PendingCloseFlag]:
+    if spec is None:
+        return frozenset()
+    if callable(spec):
+        return spec(snapshot)
+    return frozenset({spec})
+
+
+_ACTIVE_WORK_MESSAGES: dict[ActiveWorkReason, str] = {
+    _R.CAMPAIGN: "Stopping CT400 ETA campaign and saving its final record…",
+    _R.EDFA: "Releasing EDFA session before application shutdown…",
+    _R.PM5020: "Closing PM5020 safely before application shutdown…",
+    _R.CAMERA_DISCOVERY: "Cancelling camera discovery before Vimba shutdown…",
+    _R.SCAN: "Stopping/waiting for CT400 scan to finish…",
+    _R.SCAN_IMPORT: "Waiting for the scan file reader to finish before closing…",
+    _R.SCAN_EXPORT: "Waiting for scan data file writing to complete before closing…",
+    _R.POWER_MONITOR_EXPORT: "Waiting for Power Monitor file writing to finish…",
+    _R.CAMERA_LIFECYCLE: "Waiting for camera operation to finish…",
+    _R.CT400_CONNECTION: "Waiting for CT400 connection operation to finish…",
+    _R.CT400_MONITORING: "Stopping power monitoring before CT400 shutdown…",
+    _R.CT400_ALIGNMENT: "Stopping/waiting for alignment CT400 cleanup…",
+    _R.INIT_TASKS: "Waiting for hardware initialization to finish…",
+    _R.PIEZO_OPERATIONS: "Waiting for piezo operation to finish…",
+}
+
+_ACTIVE_WORK_RULES: tuple[_ActiveWorkRule, ...] = (
+    _ActiveWorkRule(_R.CAMPAIGN, lambda s, _op: s.campaign_active),
+    _ActiveWorkRule(_R.SHG, lambda s, _op: s.shg_active),
+    _ActiveWorkRule(_R.EDFA, lambda s, _op: s.edfa_present and not s.edfa_shutdown_finished, _F.EDFA),
+    _ActiveWorkRule(_R.PM5020, lambda s, _op: s.pm5020_present and not s.pm5020_shutdown_finished, _F.PM5020),
+    _ActiveWorkRule(_R.CAMERA_DISCOVERY, lambda s, _op: s.camera_discovery_running, _F.CAMERA_DISCOVERY),
+    _ActiveWorkRule(_R.SCAN, lambda s, op: s.scan_in_progress or op == "SCANNING", _scan_flags),
+    _ActiveWorkRule(_R.SCAN_IMPORT, lambda s, _op: s.scan_import_active, _F.SCAN_IMPORT),
+    _ActiveWorkRule(_R.SCAN_EXPORT, lambda s, _op: s.scan_export_busy, _F.SCAN_EXPORT),
+    _ActiveWorkRule(_R.POWER_MONITOR_EXPORT, lambda s, _op: s.power_monitor_export_busy, _F.POWER_MONITOR_EXPORT),
+    _ActiveWorkRule(_R.CAMERA_LIFECYCLE, lambda s, _op: s.camera_lifecycle_busy, _F.CAMERA_LIFECYCLE),
+    _ActiveWorkRule(_R.CT400_CONNECTION, lambda _s, op: op in _CT400_CONN_STATES, _F.CT400_OPERATION),
+    _ActiveWorkRule(_R.CT400_MONITORING, lambda _s, op: op == "MONITORING", _F.CT400_OPERATION),
+    _ActiveWorkRule(_R.CT400_ALIGNMENT, lambda _s, op: op == "ALIGNMENT", _F.CT400_OPERATION),
+    _ActiveWorkRule(_R.INIT_TASKS, lambda s, _op: s.init_tasks_active, _F.INIT),
+    _ActiveWorkRule(_R.PIEZO_OPERATIONS, lambda s, _op: s.piezo_operations_active, _F.PIEZO_OPERATION),
+)
+
+
 class ShutdownCoordinator:
     """Pure state machine owning MainWindow's shutdown flags and stage ordering."""
 
     def __init__(self) -> None:
-        self.shutdown_requested: bool = False
-        self.shutdown_complete: bool = False
-        self.hardware_cleanup_complete: bool = False
-        self.in_close_event: bool = False
-        self.deferred_close_needed: bool = False
-        self.prompting_unsaved_on_close: bool = False
-        self.unsaved_close_confirmed: bool = False
-        self.shutdown_panels_requested: bool = False
-        self.close_resume_connected: bool = False
-        self.camera_cleanup_requested: bool = False
-        self.camera_cleanup_complete: bool = False
         self._pending_flags: set[PendingCloseFlag] = set()
         self._deferral_timeouts: dict[ActiveWorkReason, str] = {}
-        self._matlab_shutdown_failed: bool = False
-        self._matlab_shutdown_error: str = ""
         self._hardware_cleanup_errors: list[tuple[str, str]] = []
+        self.reset()
 
     def reset(self) -> None:
         """Restore the coordinator to a clean initial ``OPEN`` state."""
-        self.shutdown_requested = False
-        self.shutdown_complete = False
-        self.hardware_cleanup_complete = False
-        self.in_close_event = False
-        self.deferred_close_needed = False
-        self.prompting_unsaved_on_close = False
-        self.unsaved_close_confirmed = False
-        self.shutdown_panels_requested = False
-        self.close_resume_connected = False
-        self.camera_cleanup_requested = False
-        self.camera_cleanup_complete = False
+        self.shutdown_requested = self.shutdown_complete = self.hardware_cleanup_complete = False
+        self.in_close_event = self.deferred_close_needed = False
+        self.prompting_unsaved_on_close = self.unsaved_close_confirmed = False
+        self.shutdown_panels_requested = self.close_resume_connected = False
+        self.camera_cleanup_requested = self.camera_cleanup_complete = False
         self._pending_flags.clear()
         self._deferral_timeouts.clear()
         self._matlab_shutdown_failed = False
         self._matlab_shutdown_error = ""
         self._hardware_cleanup_errors.clear()
-
-    # ------------------------------------------------------------------
-    # Pending-flag accessors
-    # ------------------------------------------------------------------
 
     def is_pending(self, flag: PendingCloseFlag) -> bool:
         """Return whether *flag* is currently latched."""
@@ -277,23 +327,18 @@ class ShutdownCoordinator:
         """Whether ordinary UI/instrument operations may still start."""
         return not self.is_shutting_down
 
+    def _can_admit_without(self, flag: PendingCloseFlag) -> bool:
+        return not self.shutdown_requested and not self.shutdown_complete and flag not in self._pending_flags
+
     @property
     def can_admit_init(self) -> bool:
         """Whether asynchronous hardware initialization/retry tasks may start."""
-        return (
-            not self.shutdown_requested
-            and not self.shutdown_complete
-            and PendingCloseFlag.INIT not in self._pending_flags
-        )
+        return self._can_admit_without(PendingCloseFlag.INIT)
 
     @property
     def can_admit_piezo_operation(self) -> bool:
         """Whether piezo connect/disconnect workers may start."""
-        return (
-            not self.shutdown_requested
-            and not self.shutdown_complete
-            and PendingCloseFlag.PIEZO_OPERATION not in self._pending_flags
-        )
+        return self._can_admit_without(PendingCloseFlag.PIEZO_OPERATION)
 
     @property
     def can_admit_piezo_init(self) -> bool:
@@ -303,11 +348,7 @@ class ShutdownCoordinator:
     @property
     def can_admit_camera_recovery(self) -> bool:
         """Whether camera recovery workers may start."""
-        return (
-            not self.shutdown_requested
-            and not self.shutdown_complete
-            and PendingCloseFlag.CAMERA_LIFECYCLE not in self._pending_flags
-        )
+        return self._can_admit_without(PendingCloseFlag.CAMERA_LIFECYCLE)
 
     @property
     def can_admit_scan_import(self) -> bool:
@@ -398,131 +439,15 @@ class ShutdownCoordinator:
 
     def evaluate_active_work(self, snapshot: ActiveWorkSnapshot) -> ActiveWorkDecision:
         """Evaluate active work in strict ownership priority order and latch pending flags."""
-        if snapshot.campaign_active:
-            return ActiveWorkDecision(
-                should_defer=True,
-                reason=ActiveWorkReason.CAMPAIGN,
-                status_message="Stopping CT400 ETA campaign and saving its final record…",
-            )
-        if snapshot.shg_active:
-            status = (
-                "Waiting for synchronized SHG background archive to finish…"
-                if snapshot.shg_archiving
-                else "Cancelling synchronized simulation; waiting for both owner cleanups…"
-            )
-            return ActiveWorkDecision(
-                should_defer=True,
-                reason=ActiveWorkReason.SHG,
-                status_message=status,
-            )
-        if snapshot.edfa_present and not snapshot.edfa_shutdown_finished:
-            self._pending_flags.add(PendingCloseFlag.EDFA)
-            return ActiveWorkDecision(
-                should_defer=True,
-                reason=ActiveWorkReason.EDFA,
-                latched_flags=frozenset({PendingCloseFlag.EDFA}),
-                status_message="Releasing EDFA session before application shutdown…",
-            )
-        if snapshot.pm5020_present and not snapshot.pm5020_shutdown_finished:
-            self._pending_flags.add(PendingCloseFlag.PM5020)
-            return ActiveWorkDecision(
-                should_defer=True,
-                reason=ActiveWorkReason.PM5020,
-                latched_flags=frozenset({PendingCloseFlag.PM5020}),
-                status_message="Closing PM5020 safely before application shutdown…",
-            )
-        if snapshot.camera_discovery_running:
-            self._pending_flags.add(PendingCloseFlag.CAMERA_DISCOVERY)
-            return ActiveWorkDecision(
-                should_defer=True,
-                reason=ActiveWorkReason.CAMERA_DISCOVERY,
-                latched_flags=frozenset({PendingCloseFlag.CAMERA_DISCOVERY}),
-                status_message="Cancelling camera discovery before Vimba shutdown…",
-            )
         op_state = snapshot.ct400_operation_state_name.upper()
-        if snapshot.scan_in_progress or op_state == "SCANNING":
-            latched = {PendingCloseFlag.CT400_OPERATION}
-            if snapshot.scan_thread_running:
-                latched.add(PendingCloseFlag.SCAN)
-            self._pending_flags.update(latched)
-            return ActiveWorkDecision(
-                should_defer=True,
-                reason=ActiveWorkReason.SCAN,
-                latched_flags=frozenset(latched),
-                status_message="Stopping/waiting for CT400 scan to finish…",
-            )
-        if snapshot.scan_import_active:
-            self._pending_flags.add(PendingCloseFlag.SCAN_IMPORT)
-            return ActiveWorkDecision(
-                should_defer=True,
-                reason=ActiveWorkReason.SCAN_IMPORT,
-                latched_flags=frozenset({PendingCloseFlag.SCAN_IMPORT}),
-                status_message="Waiting for the scan file reader to finish before closing…",
-            )
-        if snapshot.scan_export_busy:
-            self._pending_flags.add(PendingCloseFlag.SCAN_EXPORT)
-            return ActiveWorkDecision(
-                should_defer=True,
-                reason=ActiveWorkReason.SCAN_EXPORT,
-                latched_flags=frozenset({PendingCloseFlag.SCAN_EXPORT}),
-                status_message="Waiting for scan data file writing to complete before closing…",
-            )
-        if snapshot.power_monitor_export_busy:
-            self._pending_flags.add(PendingCloseFlag.POWER_MONITOR_EXPORT)
-            return ActiveWorkDecision(
-                should_defer=True,
-                reason=ActiveWorkReason.POWER_MONITOR_EXPORT,
-                latched_flags=frozenset({PendingCloseFlag.POWER_MONITOR_EXPORT}),
-                status_message="Waiting for Power Monitor file writing to finish…",
-            )
-        if snapshot.camera_lifecycle_busy:
-            self._pending_flags.add(PendingCloseFlag.CAMERA_LIFECYCLE)
-            return ActiveWorkDecision(
-                should_defer=True,
-                reason=ActiveWorkReason.CAMERA_LIFECYCLE,
-                latched_flags=frozenset({PendingCloseFlag.CAMERA_LIFECYCLE}),
-                status_message="Waiting for camera operation to finish…",
-            )
-        if op_state in {"CONNECTING", "DISCONNECTING"}:
-            self._pending_flags.add(PendingCloseFlag.CT400_OPERATION)
-            return ActiveWorkDecision(
-                should_defer=True,
-                reason=ActiveWorkReason.CT400_CONNECTION,
-                latched_flags=frozenset({PendingCloseFlag.CT400_OPERATION}),
-                status_message="Waiting for CT400 connection operation to finish…",
-            )
-        if op_state == "MONITORING":
-            self._pending_flags.add(PendingCloseFlag.CT400_OPERATION)
-            return ActiveWorkDecision(
-                should_defer=True,
-                reason=ActiveWorkReason.CT400_MONITORING,
-                latched_flags=frozenset({PendingCloseFlag.CT400_OPERATION}),
-                status_message="Stopping power monitoring before CT400 shutdown…",
-            )
-        if op_state == "ALIGNMENT":
-            self._pending_flags.add(PendingCloseFlag.CT400_OPERATION)
-            return ActiveWorkDecision(
-                should_defer=True,
-                reason=ActiveWorkReason.CT400_ALIGNMENT,
-                latched_flags=frozenset({PendingCloseFlag.CT400_OPERATION}),
-                status_message="Stopping/waiting for alignment CT400 cleanup…",
-            )
-        if snapshot.init_tasks_active:
-            self._pending_flags.add(PendingCloseFlag.INIT)
-            return ActiveWorkDecision(
-                should_defer=True,
-                reason=ActiveWorkReason.INIT_TASKS,
-                latched_flags=frozenset({PendingCloseFlag.INIT}),
-                status_message="Waiting for hardware initialization to finish…",
-            )
-        if snapshot.piezo_operations_active:
-            self._pending_flags.add(PendingCloseFlag.PIEZO_OPERATION)
-            return ActiveWorkDecision(
-                should_defer=True,
-                reason=ActiveWorkReason.PIEZO_OPERATIONS,
-                latched_flags=frozenset({PendingCloseFlag.PIEZO_OPERATION}),
-                status_message="Waiting for piezo operation to finish…",
-            )
+        for rule in _ACTIVE_WORK_RULES:
+            if not rule.predicate(snapshot, op_state):
+                continue
+            latched = _resolve_rule_flags(rule.flags, snapshot)
+            if latched:
+                self._pending_flags.update(latched)
+            message = _shg_msg(snapshot) if rule.reason is ActiveWorkReason.SHG else _ACTIVE_WORK_MESSAGES[rule.reason]
+            return ActiveWorkDecision(True, rule.reason, latched, message)
         return ActiveWorkDecision(should_defer=False)
 
     def notify_work_finished(self, flag: PendingCloseFlag, *, still_busy: bool = False) -> bool:
@@ -584,50 +509,35 @@ class ShutdownCoordinator:
         ``stage.matlab_shutdown_finished`` or ``stage.matlab_shutdown_failed``.
         """
         if self.shutdown_complete:
-            return ShutdownStageDecision(action=ShutdownStageAction.ACCEPT_ALREADY_COMPLETE)
+            return ShutdownStageDecision(ShutdownStageAction.ACCEPT_ALREADY_COMPLETE)
         if not self.shutdown_panels_requested:
-            return ShutdownStageDecision(
-                action=ShutdownStageAction.INITIATE_PANEL_RETIREMENT,
-                status_message="Shutting down...",
-            )
+            return ShutdownStageDecision(ShutdownStageAction.INITIATE_PANEL_RETIREMENT, "Shutting down...")
         if not stage.power_monitor_shutdown_finished:
             return ShutdownStageDecision(
-                action=ShutdownStageAction.WAIT_POWER_MONITOR,
-                status_message="Waiting for power monitor worker retirement…",
+                ShutdownStageAction.WAIT_POWER_MONITOR, "Waiting for power monitor worker retirement…"
             )
         if not stage.alignment_shutdown_finished:
-            return ShutdownStageDecision(
-                action=ShutdownStageAction.WAIT_ALIGNMENT,
-                status_message="Waiting for alignment worker retirement…",
-            )
+            return ShutdownStageDecision(ShutdownStageAction.WAIT_ALIGNMENT, "Waiting for alignment worker retirement…")
         if not self.hardware_cleanup_complete:
-            cameras_done = self.camera_cleanup_complete and stage.camera_cleanup_complete
-            if not cameras_done:
-                if not self.camera_cleanup_requested:
-                    return ShutdownStageDecision(
-                        action=ShutdownStageAction.RUN_CAMERA_CLEANUP,
-                        status_message="Waiting for camera conversion to finish…",
-                    )
-                return ShutdownStageDecision(
-                    action=ShutdownStageAction.WAIT_CAMERA_CLEANUP,
-                    status_message="Waiting for camera conversion to finish…",
+            if not (self.camera_cleanup_complete and stage.camera_cleanup_complete):
+                action = (
+                    ShutdownStageAction.WAIT_CAMERA_CLEANUP
+                    if self.camera_cleanup_requested
+                    else ShutdownStageAction.RUN_CAMERA_CLEANUP
                 )
-            return ShutdownStageDecision(action=ShutdownStageAction.RUN_HARDWARE_CLEANUP)
+                return ShutdownStageDecision(action, "Waiting for camera conversion to finish…")
+            return ShutdownStageDecision(ShutdownStageAction.RUN_HARDWARE_CLEANUP)
         if stage.matlab_shutdown_failed:
             self._matlab_shutdown_failed = True
         if not stage.matlab_shutdown_finished:
             failed = stage.matlab_shutdown_failed or self._matlab_shutdown_failed
-            message = (
+            msg = (
                 "MATLAB shutdown failed; native ownership is retained."
                 if failed
                 else "Waiting for MATLAB export/startup and Engine cleanup…"
             )
-            return ShutdownStageDecision(
-                action=ShutdownStageAction.WAIT_MATLAB,
-                status_message=message,
-                matlab_shutdown_failed=failed,
-            )
-        return ShutdownStageDecision(action=ShutdownStageAction.COMPLETE_SHUTDOWN)
+            return ShutdownStageDecision(ShutdownStageAction.WAIT_MATLAB, msg, matlab_shutdown_failed=failed)
+        return ShutdownStageDecision(ShutdownStageAction.COMPLETE_SHUTDOWN)
 
     # ------------------------------------------------------------------
     # Failure & timeout diagnostics
