@@ -2,9 +2,9 @@
 
 ## Scope and evidence limits
 
-The tools/performance_baseline.py script is a **driver-free capture/comparison wrapper** around the existing tools/benchmark_scan_overlays.py, with a separate synthetic scan schema-v2 file I/O workload. It reuses that benchmark's deterministic synthetic schema-v2 CSV/MAT scan fixtures, 10k/50k/100k samples, 1/4 detectors, 0–8 overlays, PyQtGraph rendering timers, Qt event-loop callback timing, process CPU and Windows working-set measurements. It makes no new device calls and never starts instrument acquisition.
+The `tools/benchmarks/baseline.py` module (`python -m tools perf baseline`, with legacy shim `tools/performance_baseline.py`) is a **driver-free capture/comparison wrapper** around `tools/benchmarks/scan_overlays.py`, with a separate synthetic scan schema-v2 file I/O workload. It reuses that benchmark's deterministic synthetic schema-v2 CSV/MAT scan fixtures, 10k/50k/100k samples, 1/4 detectors, 0–8 overlays, PyQtGraph rendering timers, Qt event-loop callback timing, process CPU and Windows working-set measurements. It makes no new device calls and never starts instrument acquisition.
 
-The existing [scan-overlay performance report](scan-overlay-performance.md) explains the workload and its previous measurements. The one-off power monitor display script (`tools/benchmark_power_monitor_display.py`) was retired once Power Monitor display behavior was covered directly in `tests/test_power_monitor_core.py`. The *operator-supervised physical-camera* script tools/camera_display_characterize.py is intentionally **not** run by this harness. Physical CT400 timing calibration remains under Issue #140. Cold startup, camera controls, conversion/painting, file I/O responsiveness and piezo mock measurements are separate investigations #152–#157: this first tool does **not** claim to profile them yet.
+The existing [scan-overlay performance report](scan-overlay-performance.md) explains the workload and its previous measurements. The one-off power monitor display script (`tools/benchmark_power_monitor_display.py`) was retired once Power Monitor display behavior was covered directly in `tests/test_power_monitor_core.py`. The *operator-supervised physical-camera* script `tools/camera/display.py` (`python -m tools camera display`) is intentionally **not** run by this harness. Physical CT400 timing calibration remains under Issue #140. Cold startup, camera controls, conversion/painting, file I/O responsiveness and piezo mock measurements are separate investigations #152–#157: this first tool does **not** claim to profile them yet.
 
 ## Hardware-free commands
 
@@ -13,19 +13,19 @@ Use the supported Python 3.12 locked environment, preferably the same Windows ma
     uv sync --locked --extra test --extra lint --extra typecheck
 
     # Run from a clean, identified main revision:
-    uv run --no-sync python -m tools.performance_baseline capture --qt-platform offscreen --output baseline-main.json
+    uv run --no-sync python -m tools perf baseline capture --qt-platform offscreen --output baseline-main.json
 
     # Run again after switching to the candidate revision, same environment:
-    uv run --no-sync python -m tools.performance_baseline capture --qt-platform offscreen --output baseline-candidate.json
+    uv run --no-sync python -m tools perf baseline capture --qt-platform offscreen --output baseline-candidate.json
 
     # Compare, without overwriting source reports:
-    uv run --no-sync python -m tools.performance_baseline compare baseline-main.json baseline-candidate.json --output comparison.json
+    uv run --no-sync python -m tools perf baseline compare baseline-main.json baseline-candidate.json --output comparison.json
 
 The default complete matrix covers 10,000/50,000/100,000 points × 1/4 detectors × 0/1/2/4/8 overlays with mixed nonfinite samples. There are three **fresh subprocess repetitions** and one discarded warmup subprocess. Each subprocess starts a fresh Qt application and creates its own temporary CSV/MAT fixtures. Therefore warmup here does **not** mean maintaining a single continuously running warm GUI. Choose more repetitions when tail latency or system noise matters.
 
 For a quick sanity check, use:
 
-    uv run --no-sync python -m tools.performance_baseline capture --points 10000 --detectors 1 --overlays 0 4 --repetitions 3 --warmups 0 --output quick-baseline.json
+    uv run --no-sync python -m tools perf baseline capture --points 10000 --detectors 1 --overlays 0 4 --repetitions 3 --warmups 0 --output quick-baseline.json
 
 The optional --mouse-events flag adds mouse-event bursts. Use **identical** options for both runs. Use --qt-platform windows only in a suitable interactive Windows desktop; the default offscreen Qt plugin is a synthetic operation-level profiler. Remote desktop exposure and compositor conditions may change native results. Never describe its Qt callback, widget grab, or range-change proxies as a monitor refresh-rate measurement or as measured CT400 scan duration.
 
@@ -64,12 +64,12 @@ The workflow runs on pull requests that change its own definition or the benchma
 
 ## Scan CSV/MAT I/O and Qt pending-callback benchmark (Issue #151, next increment)
 
-The driver-free `tools/benchmark_scan_io.py` creates deterministic synthetic schema-v2 `ScanMeasurement` snapshots and measures eight separate operations: `build_payload`, staged `csv_export`, staged `mat_export`, standalone warm-cache `csv_file_read_decode`, `csv_import`, `mat_import`, malformed-fixture preparation, and malformed-CSV rejection. The read/decode sample isolates reading bytes and UTF-8-sig decoding on the just-written local temporary file; it is explicitly a warm-cache reference, not cold-disk latency or an additive subtraction from `csv_import`. The complete `csv_import` measurement includes the production file read, strict parser, validation, NumPy construction, and result validation. Together they distinguish the warm-cache filesystem/decode cost from end-to-end import while documenting the cache limitation. Exports use the application's current `_write_staged_format` path, including same-directory staging, flush/fsync, and atomic publication; CSV uses `np.savetxt(fmt="%.17g")` (`CSV_FLOAT_FORMAT` in `logic/export_file_io.py`) directly against the staged stream, without materializing an additional full CSV `StringIO`. Imports use the real strict `logic.scan_import.load_scan` and verify detector identities/order, dimensions, metadata comments, and round-trip detector samples. The I/O fixture includes long multiline comments and preserved NaN/Inf detector samples. The malformed operation must reject a corrupted row. Each child process creates independent temporary files and does not initialize devices.
+The driver-free `tools/benchmarks/scan_io.py` (`python -m tools perf io`) creates deterministic synthetic schema-v2 `ScanMeasurement` snapshots and measures eight separate operations: `build_payload`, staged `csv_export`, staged `mat_export`, standalone warm-cache `csv_file_read_decode`, `csv_import`, `mat_import`, malformed-fixture preparation, and malformed-CSV rejection. The read/decode sample isolates reading bytes and UTF-8-sig decoding on the just-written local temporary file; it is explicitly a warm-cache reference, not cold-disk latency or an additive subtraction from `csv_import`. The complete `csv_import` measurement includes the production file read, strict parser, validation, NumPy construction, and result validation. Together they distinguish the warm-cache filesystem/decode cost from end-to-end import while documenting the cache limitation. Exports use the application's current `_write_staged_format` path, including same-directory staging, flush/fsync, and atomic publication; CSV uses `np.savetxt(fmt="%.17g")` (`CSV_FLOAT_FORMAT` in `logic/export_file_io.py`) directly against the staged stream, without materializing an additional full CSV `StringIO`. Imports use the real strict `logic.scan_import.load_scan` and verify detector identities/order, dimensions, metadata comments, and round-trip detector samples. The I/O fixture includes long multiline comments and preserved NaN/Inf detector samples. The malformed operation must reject a corrupted row. Each child process creates independent temporary files and does not initialize devices.
 
 ```powershell
-uv run --no-sync python -m tools.performance_baseline capture-io --qt-platform offscreen --output scan-io-main.json
-uv run --no-sync python -m tools.performance_baseline capture-io --qt-platform offscreen --output scan-io-candidate.json
-uv run --no-sync python -m tools.performance_baseline compare scan-io-main.json scan-io-candidate.json --output scan-io-comparison.json
+uv run --no-sync python -m tools perf baseline capture-io --qt-platform offscreen --output scan-io-main.json
+uv run --no-sync python -m tools perf baseline capture-io --qt-platform offscreen --output scan-io-candidate.json
+uv run --no-sync python -m tools perf baseline compare scan-io-main.json scan-io-candidate.json --output scan-io-comparison.json
 ```
 
 By default this measures 10k/50k/100k points × one/four active optical detectors, with one warmup child and three recorded **fresh subprocess** repetitions. Every operation records wall and process CPU time, pending Qt callback delay, artifact byte size and throughput where applicable, Python `tracemalloc` current/peak bytes, and Windows current/peak process working set where obtainable. `tracemalloc` excludes native NumPy/SciPy/Qt allocations. Current working set after an operation is not its allocation peak; process peak working set is a subprocess-lifetime high-water mark, not a per-operation delta. A representative small run is `capture-io --points 10000 --detectors 1 --repetitions 2 --warmups 0 --output quick-io.json`. These are **not** safe file-saving performance predictions for an actual experiment: the benchmark uses local temporary disk and synthetic data. The schema-v2 importer enforces `MAX_SCAN_FILE_BYTES` (currently 64 MiB in `logic/scan_import.py`; 32 MiB when this baseline was first captured).
@@ -82,13 +82,13 @@ The existing optional Actions baseline workflow now archives **separate** scan-o
 
 ## Actual MainWindow / PlotWidget scan I/O handler characterization (#155)
 
-`tools/benchmark_scan_gui.py` exercises **the real** `MainWindow._open_scan_file`, `MainWindow._add_scan_to_plot` and `PlotWidget.save_scan_data` methods using deterministic `ScanMeasurement` inputs. The first-run code creates an ordinary MainWindow and PlotWidget, but substitutes only the file chooser, export chooser, modal message boxes and delayed hardware initialization. Every fixture uses the normal schema-v2 CSV/MAT export/import logic. No CT400/Vimba/piezo/MATLAB instance is opened or operated; requesting an unexpected confirmation is an error. Data preparation, dialogs and MainWindow construction are **excluded** from the measured handler time; parsing, plot application, serialization and disk writes remain inside the measured calls.
+`tools/benchmarks/scan_gui.py` (`python -m tools perf gui`) exercises **the real** `MainWindow._open_scan_file`, `MainWindow._add_scan_to_plot` and `PlotWidget.save_scan_data` methods using deterministic `ScanMeasurement` inputs. The first-run code creates an ordinary MainWindow and PlotWidget, but substitutes only the file chooser, export chooser, modal message boxes and delayed hardware initialization. Every fixture uses the normal schema-v2 CSV/MAT export/import logic. No CT400/Vimba/piezo/MATLAB instance is opened or operated; requesting an unexpected confirmation is an error. Data preparation, dialogs and MainWindow construction are **excluded** from the measured handler time; parsing, plot application, serialization and disk writes remain inside the measured calls.
 
 **Capture and compare:**
 
 ```powershell
-uv run --no-sync python -m tools.performance_baseline capture-gui --qt-platform offscreen --output scan-gui-main.json
-uv run --no-sync python -m tools.performance_baseline compare scan-gui-main.json scan-gui-candidate.json --output scan-gui-comparison.json
+uv run --no-sync python -m tools perf baseline capture-gui --qt-platform offscreen --output scan-gui-main.json
+uv run --no-sync python -m tools perf baseline compare scan-gui-main.json scan-gui-candidate.json --output scan-gui-comparison.json
 ```
 
 A separate optional Actions job retains `scan-gui-offscreen-<sha>` JSON (30 days). Its 10k/50k × 1/4-detector workload measures **four GUI handler actions per fixture**: `import_csv_foreground`, `import_mat_overlay`, `export_csv`, `export_mat`, for three fresh-process repetitions after a discarded warmup. The report uses the **unchanged v1 envelope**, `benchmark=scan_gui`, the same case keys as `scan_io` and the same comparability checks, but the comparator **rejects cross-benchmark comparisons**. File size is recorded; current/peak process working-set observations (when present) are not incremental per-operation allocations.
@@ -144,10 +144,10 @@ path executes.
 
 ```powershell
 uv sync --locked --extra test --extra typecheck --extra lint
-uv run --no-sync python -m tools.performance_baseline capture-startup --qt-platform offscreen --repetitions 5 --warmups 0 --output startup-main.json
+uv run --no-sync python -m tools perf baseline capture-startup --qt-platform offscreen --repetitions 5 --warmups 0 --output startup-main.json
 # After checking out a separately reviewed candidate revision on the same machine/session:
-uv run --no-sync python -m tools.performance_baseline capture-startup --qt-platform offscreen --repetitions 5 --warmups 0 --output startup-candidate.json
-uv run --no-sync python -m tools.performance_baseline compare startup-main.json startup-candidate.json --output startup-comparison.json
+uv run --no-sync python -m tools perf baseline capture-startup --qt-platform offscreen --repetitions 5 --warmups 0 --output startup-candidate.json
+uv run --no-sync python -m tools perf baseline compare startup-main.json startup-candidate.json --output startup-comparison.json
 ```
 
 The informational Windows

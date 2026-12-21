@@ -1,6 +1,6 @@
 """Measure the real IOPanel camera conversion and Qt presentation pipeline.
 
-This operator-supervised diagnostic requires one explicit physical camera ID.
+This operator-supervised diagnostic requires one or two explicit physical camera IDs.
 It uses the normal VimbaCam startup path, snapshots features that path may
 change, and restores them after the measurement. It never initializes lab
 motion/control hardware.
@@ -9,23 +9,24 @@ motion/control hardware.
 from __future__ import annotations
 
 import argparse
-import json
 import math
 import statistics
 import sys
 import threading
 import time
-from datetime import UTC, datetime
-from itertools import pairwise
 from pathlib import Path
-from typing import Any
+from typing import Any, override
 
 import numpy as np
 import shiboken6
 from PySide6.QtCore import QCoreApplication, QEvent, QObject, Qt, QTimer, Slot
-from PySide6.QtWidgets import QApplication, QHBoxLayout, QWidget
+from PySide6.QtGui import QCloseEvent, QImage
+from PySide6.QtWidgets import QHBoxLayout, QWidget
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+if __package__ in {None, ""}:
+    _repo_root = str(Path(__file__).resolve().parents[2])
+    if _repo_root not in sys.path:
+        sys.path.insert(0, _repo_root)
 
 from config_model import CameraConfig
 from hardware.camera import VimbaCam
@@ -40,33 +41,12 @@ from hardware.camera_capabilities import (
     report_value,
 )
 from hardware.camera_discovery import DISCOVERY_TIMEOUT_SECONDS, wait_for_cameras_by_id
-from ui.camera_widgets import CameraPanel
-
-
-def timing_stats(samples: list[float]) -> dict[str, float | int | None]:
-    """Summarize intervals between monotonic event timestamps in seconds."""
-    intervals = [b - a for a, b in pairwise(samples) if b >= a]
-    if not intervals:
-        return {
-            "count": len(samples),
-            "mean_seconds": None,
-            "median_seconds": None,
-            "p95_seconds": None,
-            "p99_seconds": None,
-            "max_seconds": None,
-        }
-    return {
-        "count": len(samples),
-        "mean_seconds": statistics.fmean(intervals),
-        "median_seconds": statistics.median(intervals),
-        "p95_seconds": float(np.percentile(intervals, 95)),
-        "p99_seconds": float(np.percentile(intervals, 99)),
-        "max_seconds": max(intervals),
-    }
-
-
-def rate_fps(samples: list[float]) -> float:
-    return (len(samples) - 1) / (samples[-1] - samples[0]) if len(samples) > 1 and samples[-1] > samples[0] else 0.0
+from tools._common.env_meta import git_revision, utc_now_iso
+from tools._common.json_io import write_json
+from tools._common.qt_cli import ensure_qapplication
+from tools._common.stats import coalescing_fraction, counter_delta, rate_fps, timing_stats
+from tools._common.vmbpy_runtime import import_vmbpy
+from ui.camera_widgets import CameraPanel, PinnedFrame
 
 
 def paint_metrics(timestamps: list[float], wall_seconds: float) -> dict[str, Any]:
@@ -86,35 +66,29 @@ def paint_metrics(timestamps: list[float], wall_seconds: float) -> dict[str, Any
     }
 
 
-def counter_delta(before: int, after: int) -> int:
-    return max(0, after - before)
-
-
-def coalescing_fraction(coalesced: int, submitted: int) -> float:
-    return coalesced / submitted if submitted else 0.0
-
-
 class InstrumentedCameraPanel(CameraPanel):
     """Count accepted images and production presentation calls."""
 
-    def __init__(self, *args: Any, **kwargs: Any):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
         self.presentation_timestamps: list[float] = []
         self.accepted_image_timestamps: list[float] = []
         super().__init__(*args, **kwargs)
 
-    def _accept_converted_image(self, q_img):
+    @override
+    def _accept_converted_image(self, payload: PinnedFrame | QImage) -> None:
         self.accepted_image_timestamps.append(time.monotonic())
-        super()._accept_converted_image(q_img)
+        super()._accept_converted_image(payload)
 
-    def _display_converted_image(self, q_img):
+    @override
+    def _display_converted_image(self, payload: PinnedFrame | QImage) -> None:
         self.presentation_timestamps.append(time.monotonic())
-        super()._display_converted_image(q_img)
+        super()._display_converted_image(payload)
 
 
 class DiagnosticCameraWindow(QWidget):
     """Own both diagnostic panels so closing the window shuts down converters."""
 
-    def __init__(self, panels: list[InstrumentedCameraPanel]):
+    def __init__(self, panels: list[InstrumentedCameraPanel]) -> None:
         super().__init__()
         self.close_errors: list[str] = []
         self._close_pending = False
@@ -127,7 +101,7 @@ class DiagnosticCameraWindow(QWidget):
     def _panel_shutdown_pending(panel: QWidget) -> bool:
         if not shiboken6.isValid(panel):
             return False
-        if hasattr(panel, "_conversion_shutdown_complete") and not panel._conversion_shutdown_complete:
+        if isinstance(panel, CameraPanel) and not panel.is_conversion_shutdown_complete:
             return True
         thread = getattr(panel, "conversion_thread", None)
         return thread is not None and shiboken6.isValid(thread) and thread.isRunning()
@@ -150,7 +124,8 @@ class DiagnosticCameraWindow(QWidget):
             return
         QTimer.singleShot(0, self, self.close)
 
-    def closeEvent(self, event) -> None:
+    @override
+    def closeEvent(self, event: QCloseEvent) -> None:
         any_pending = False
         for panel in self.findChildren(InstrumentedCameraPanel):
             if not shiboken6.isValid(panel):
@@ -174,13 +149,15 @@ class DiagnosticCameraWindow(QWidget):
 def _panel_conversion_stopped(panel: Any) -> bool:
     if not shiboken6.isValid(panel):
         return True
-    if hasattr(panel, "_conversion_shutdown_complete") and not panel._conversion_shutdown_complete:
+    if isinstance(panel, CameraPanel) and not panel.is_conversion_shutdown_complete:
+        return False
+    if hasattr(panel, "is_conversion_shutdown_complete") and not panel.is_conversion_shutdown_complete:
         return False
     thread = getattr(panel, "conversion_thread", None)
     return thread is None or not shiboken6.isValid(thread) or not thread.isRunning()
 
 
-def _shutdown_display_pipelines(
+def shutdown_display_pipelines(
     app: QCoreApplication,
     *,
     panels: dict[str, Any],
@@ -283,10 +260,11 @@ def _shutdown_display_pipelines(
 
 
 class PaintCounter(QObject):
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__()
         self.timestamps: list[float] = []
 
+    @override
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
         if event.type() == QEvent.Type.Paint:
             self.timestamps.append(time.monotonic())
@@ -296,7 +274,7 @@ class PaintCounter(QObject):
 class AcquisitionCounter(QObject):
     """Timestamp normal VimbaCam.new_frame signal delivery."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__()
         self._lock = threading.Lock()
         self.timestamps: list[float] = []
@@ -380,7 +358,7 @@ def validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> 
 
 def _set_feature(camera: Any, logical: str, value: Any) -> Any:
     name, feature = find_feature(camera, _aliases(logical))
-    if feature is None or not feature.is_writeable():
+    if name is None or feature is None or not feature.is_writeable():
         raise RuntimeError(f"Feature {logical} is not writable")
     feature.set(value)
     actual = feature.get()
@@ -414,6 +392,7 @@ def _enabled_feature_value(capability: Any) -> Any:
 
 
 def _centered_roi(camera: Any, size: tuple[int, int], original: ROI) -> ROI:
+    del original
     width, height = size
     x_cap = inspect_feature(camera, FEATURE_ALIASES["offset_x"])
     y_cap = inspect_feature(camera, FEATURE_ALIASES["offset_y"])
@@ -457,8 +436,6 @@ def _feature_snapshot(camera: Any, logical: str) -> dict[str, Any]:
             entry["readable"] = False
             return entry
     else:
-        # Store semantic GenICam values (for example, "Off" or "Mono8"), not
-        # native enum wrapper instances tied to the configuration handle.
         value = report_value(value)
     entry["value"] = value
     return entry
@@ -472,19 +449,12 @@ def _snapshot_settings(camera: Any) -> dict[str, Any]:
 
 
 def _restore_settings(camera: Any, snapshot: dict[str, Any], changed_rate: bool) -> dict[str, Any]:
-    """Restore all captured settings independently and verify each by readback.
-
-    Restore pixel format before ROI because the format can affect legal geometry
-    and rate ranges. If the requested run changed frame rate, first lower it to
-    a value legal in the current configuration; after restoring format and ROI,
-    apply the exact saved rate. Independent startup selectors and gamma follow.
-    The original frame-rate enable state is restored last.
-    """
+    """Restore all captured settings independently and verify each by readback."""
     errors: list[str] = []
     unavailable: list[str] = []
     fields: dict[str, bool | None] = {"roi_confirmed": False}
 
-    def attempt(label: str, operation) -> None:
+    def attempt(label: str, operation: Any) -> None:
         try:
             operation()
         except Exception as exc:  # noqa: BLE001 - keep attempting later restores
@@ -525,7 +495,7 @@ def _restore_settings(camera: Any, snapshot: dict[str, Any], changed_rate: bool)
             safe_rate = min(max(float(saved_rate), minimum), float(cap.maximum))
             increment = float(cap.increment or 0)
             if increment > 0:
-                safe_rate = minimum + np.floor((safe_rate - minimum) / increment) * increment
+                safe_rate = minimum + float(np.floor((safe_rate - minimum) / increment)) * increment
             current = cap.value
             if current is None or not np.isclose(float(current), safe_rate, rtol=1e-6, atol=1e-6):
                 _set_feature(camera, "frame_rate", safe_rate)
@@ -572,7 +542,6 @@ def _restore_settings(camera: Any, snapshot: dict[str, Any], changed_rate: bool)
         if changed_rate:
             attempt("exact frame-rate restoration", lambda: restore_feature("frame_rate", saved_rate))
         else:
-            # VimbaCam startup does not touch frame rate; confirm its unchanged value.
             attempt("frame-rate verification", lambda: restore_feature("frame_rate", saved_rate))
     for logical in PRODUCTION_OPEN_FEATURES:
         if logical == "pixel_format":
@@ -587,11 +556,8 @@ def _restore_settings(camera: Any, snapshot: dict[str, Any], changed_rate: bool)
         fields[flag] = len(errors) == before_errors
 
     if saved_enable is not None:
-        # A saved disabled state must not block the exact rate write; restore it last.
         attempt("frame-rate enable restoration", lambda: restore_feature("frame_rate_enable", saved_enable))
 
-    # Independent final readbacks make confirmations describe the final state,
-    # including when an earlier operation reported a write or readback error.
     fields["roi_confirmed"] = False
     attempt("final ROI verification", lambda: fields.__setitem__("roi_confirmed", read_roi(camera) == snapshot["roi"]))
     for logical, field in (
@@ -629,7 +595,7 @@ def verify_feature(camera: Any, logical: str, saved: Any) -> None:
         raise RuntimeError(f"readback {report_value(cap.value)!r} does not match saved {report_value(saved)!r}")
 
 
-def _collect_metrics(
+def collect_metrics(
     panel: CameraPanel,
     paint: PaintCounter,
     heartbeat: list[float],
@@ -641,11 +607,19 @@ def _collect_metrics(
     cpu: float,
     dims: dict[str, Any],
 ) -> dict[str, Any]:
+    del started
     worker = panel.conversion_worker
     submitted = counter_delta(before["submitted"], worker.submitted_frames if worker else before["submitted"])
     converted = counter_delta(before["converted"], worker.converted_frames if worker else before["converted"])
     conversion_fps = converted / wall if wall else 0.0
     presentation = panel.presentation_timestamps if isinstance(panel, InstrumentedCameraPanel) else []
+    accepted_images = counter_delta(
+        before["accepted_images"],
+        len(panel.accepted_image_timestamps)
+        if isinstance(panel, InstrumentedCameraPanel)
+        else before["accepted_images"],
+    )
+    coalesced_images = counter_delta(before["coalesced_images"], panel.coalesced_images)
     return {
         **dims,
         "acquisition": {
@@ -668,22 +642,9 @@ def _collect_metrics(
             "max_pending_frames_at_most_one": (worker.max_pending_frames <= 1) if worker else True,
         },
         "presentation": {
-            "accepted_images": counter_delta(
-                before["accepted_images"],
-                len(panel.accepted_image_timestamps)
-                if isinstance(panel, InstrumentedCameraPanel)
-                else before["accepted_images"],
-            ),
-            "coalesced_images": counter_delta(before["coalesced_images"], panel.coalesced_images),
-            "presentation_coalescing_fraction": coalescing_fraction(
-                counter_delta(before["coalesced_images"], panel.coalesced_images),
-                counter_delta(
-                    before["accepted_images"],
-                    len(panel.accepted_image_timestamps)
-                    if isinstance(panel, InstrumentedCameraPanel)
-                    else before["accepted_images"],
-                ),
-            ),
+            "accepted_images": accepted_images,
+            "coalesced_images": coalesced_images,
+            "presentation_coalescing_fraction": coalescing_fraction(coalesced_images, accepted_images),
             "presentation_calls": len(presentation),
             "presentation_call_fps": rate_fps(presentation),
             "max_pending_images": panel.max_pending_images,
@@ -706,20 +667,20 @@ def _main_single(argv: list[str] | None = None) -> int:
     args.camera_id = args.camera_id[0] if isinstance(args.camera_id, list) else args.camera_id
     validate_args(parser, args)
     try:
-        from vmbpy import VmbSystem
+        vmb_system_cls = import_vmbpy().VmbSystem
     except Exception as exc:  # noqa: BLE001
         print(f"VmbPy unavailable: {exc}", file=sys.stderr)
         return 2
-    app = QApplication.instance() or QApplication(sys.argv[:1])
+    app = ensure_qapplication(sys.argv[:1])
     camera: VimbaCam | None = None
     panel: InstrumentedCameraPanel | None = None
-    system = VmbSystem.get_instance()
+    system = vmb_system_cls.get_instance()
     system_entered = False
     camera_closed = False
     thread_stopped = False
     system_exited = False
-    snapshot = None
-    restoration = {
+    snapshot: dict[str, Any] | None = None
+    restoration: dict[str, Any] = {
         "roi_confirmed": None,
         "frame_rate_confirmed": None,
         "frame_rate_enable_confirmed": None,
@@ -734,13 +695,13 @@ def _main_single(argv: list[str] | None = None) -> int:
     }
     changed_rate = False
     result: dict[str, Any] = {
-        "repository_sha": _git_sha(),
-        "timestamp": datetime.now(UTC).isoformat(),
+        "repository_sha": git_revision(),
+        "timestamp": utc_now_iso(),
         "camera_id": args.camera_id,
         "measurement_error": None,
         "restoration": restoration,
     }
-    config_camera = None
+    config_camera: Any = None
     timer: QTimer | None = None
     try:
         system.__enter__()
@@ -846,7 +807,7 @@ def _main_single(argv: list[str] | None = None) -> int:
             "actual_video_label_size": [panel.video_label.width(), panel.video_label.height()],
             "acquired_image_dimensions": [configured_roi.width, configured_roi.height],
         }
-        result["metrics"] = _collect_metrics(
+        result["metrics"] = collect_metrics(
             panel,
             paint,
             heartbeat,
@@ -868,7 +829,7 @@ def _main_single(argv: list[str] | None = None) -> int:
     finally:
         if timer is not None:
             timer.stop()
-        cameras_closed, threads_stopped, shutdown_errors = _shutdown_display_pipelines(
+        cameras_closed, threads_stopped, shutdown_errors = shutdown_display_pipelines(
             app,
             panels={args.camera_id: panel} if panel is not None else {},
             cameras={args.camera_id: camera} if camera is not None else {},
@@ -907,8 +868,7 @@ def _main_single(argv: list[str] | None = None) -> int:
             "VmbSystem_exited": system_exited,
         }
         if args.output:
-            args.output.parent.mkdir(parents=True, exist_ok=True)
-            args.output.write_text(json.dumps(result, indent=2, default=report_value), encoding="utf-8")
+            write_json(args.output, result, indent=2, default=report_value)
     return diagnostic_exit_status(result)
 
 
@@ -925,16 +885,16 @@ def main(argv: list[str] | None = None) -> int:
 def _main_dual(args: argparse.Namespace) -> int:
     """Run both real camera pipelines against one window and measurement clock."""
     try:
-        from vmbpy import VmbSystem
+        vmb_system_cls = import_vmbpy().VmbSystem
     except Exception as exc:  # noqa: BLE001
         print(f"VmbPy unavailable: {exc}", file=sys.stderr)
         return 2
-    app = QApplication.instance() or QApplication(sys.argv[:1])
+    app = ensure_qapplication(sys.argv[:1])
     ids = list(args.camera_id)
-    system = VmbSystem.get_instance()
+    system = vmb_system_cls.get_instance()
     result: dict[str, Any] = {
-        "repository_sha": _git_sha(),
-        "timestamp": datetime.now(UTC).isoformat(),
+        "repository_sha": git_revision(),
+        "timestamp": utc_now_iso(),
         "camera_ids": ids,
         "measurement_error": None,
         "cameras": {},
@@ -944,7 +904,7 @@ def _main_dual(args: argparse.Namespace) -> int:
     }
     handles: dict[str, Any] = {}
     snapshots: dict[str, dict[str, Any]] = {}
-    changed_rates = {camera_id: False for camera_id in ids}
+    changed_rates = dict.fromkeys(ids, False)
     cameras: dict[str, VimbaCam] = {}
     panels: dict[str, InstrumentedCameraPanel] = {}
     paints: dict[str, PaintCounter] = {}
@@ -963,7 +923,6 @@ def _main_dual(args: argparse.Namespace) -> int:
                 f"Waiting up to {DISCOVERY_TIMEOUT_SECONDS:g}s for exact camera IDs {', '.join(ids)}", file=sys.stderr
             ),
         )
-        # Snapshot both devices before the first requested setting is changed.
         for camera_id in ids:
             handle = handles[camera_id]
             handle.__enter__()
@@ -996,7 +955,6 @@ def _main_dual(args: argparse.Namespace) -> int:
                                 raise RuntimeError(f"{camera_id}: frame-rate enable state is not readable")
                             if not _feature_is_enabled(enable.value):
                                 _set_feature(handle, "frame_rate_enable", _enabled_feature_value(enable))
-                        # Re-query independently after this camera's ROI write.
                         cap = inspect_feature(handle, FEATURE_ALIASES["frame_rate"])
                         if not cap.available or not cap.writable or cap.maximum is None:
                             raise RuntimeError(f"{camera_id}: ROI-dependent maximum frame rate unavailable")
@@ -1042,9 +1000,13 @@ def _main_dual(args: argparse.Namespace) -> int:
         timer.timeout.connect(lambda: heartbeat.append(time.monotonic()))
         timer.start()
 
-        def panel_has_valid_pixmap(panel: CameraPanel) -> bool:
-            pixmap = panel._latest_pixmap
-            return panel.isVisible() and pixmap is not None and (not hasattr(pixmap, "isNull") or not pixmap.isNull())
+        def panel_has_valid_pixmap(target_panel: CameraPanel) -> bool:
+            pixmap = target_panel._latest_pixmap
+            return (
+                target_panel.isVisible()
+                and pixmap is not None
+                and (not hasattr(pixmap, "isNull") or not pixmap.isNull())
+            )
 
         deadline = time.monotonic() + 30.0
         while time.monotonic() < deadline and any(
@@ -1064,7 +1026,10 @@ def _main_dual(args: argparse.Namespace) -> int:
                 raise RuntimeError(f"{camera_id}: warmup did not observe acquisition, converter, and pixmap")
         before: dict[str, dict[str, int]] = {}
         for camera_id in ids:
-            worker, panel = panels[camera_id].conversion_worker, panels[camera_id]
+            panel = panels[camera_id]
+            worker = panel.conversion_worker
+            if worker is None:
+                raise RuntimeError(f"{camera_id}: conversion worker unavailable after warmup")
             before[camera_id] = {
                 "submitted": worker.submitted_frames,
                 "converted": worker.converted_frames,
@@ -1093,7 +1058,7 @@ def _main_dual(args: argparse.Namespace) -> int:
                 "actual_video_label_size": [panel.video_label.width(), panel.video_label.height()],
                 "acquired_image_dimensions": [roi.width, roi.height],
             }
-            metrics = _collect_metrics(
+            metrics = collect_metrics(
                 panel,
                 paints[camera_id],
                 heartbeat,
@@ -1147,7 +1112,7 @@ def _main_dual(args: argparse.Namespace) -> int:
     finally:
         if timer is not None:
             timer.stop()
-        cameras_closed, threads_stopped, shutdown_errors = _shutdown_display_pipelines(
+        cameras_closed, threads_stopped, shutdown_errors = shutdown_display_pipelines(
             app,
             panels=panels,
             cameras=cameras,
@@ -1182,8 +1147,7 @@ def _main_dual(args: argparse.Namespace) -> int:
             except Exception as exc:  # noqa: BLE001
                 result.setdefault("cleanup_errors", []).append(f"VmbSystem exit: {exc}")
         if args.output:
-            args.output.parent.mkdir(parents=True, exist_ok=True)
-            args.output.write_text(json.dumps(result, indent=2, default=report_value), encoding="utf-8")
+            write_json(args.output, result, indent=2, default=report_value)
     return diagnostic_exit_status(result)
 
 
@@ -1236,15 +1200,6 @@ def restoration_failure(message: str) -> dict[str, Any]:
         "unavailable_features": [],
         "errors": [message],
     }
-
-
-def _git_sha() -> str | None:
-    import subprocess
-
-    try:
-        return subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
-    except (OSError, subprocess.CalledProcessError):
-        return None
 
 
 if __name__ == "__main__":

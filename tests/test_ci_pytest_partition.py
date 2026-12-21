@@ -815,9 +815,10 @@ def test_pyright_covers_all_production_modules_and_uses_active_venv() -> None:
 
     include = pyright_cfg["include"]
     exclude = pyright_cfg.get("exclude", [])
-    assert {"hardware", "logic", "ui"}.issubset(include), (
-        "Production packages must be included at directory level so new modules cannot escape Pyright."
+    assert {"hardware", "logic", "ui", "tools"}.issubset(include), (
+        "Production packages and maintained tools/ must be included at directory level so new modules cannot escape Pyright."
     )
+    assert "tools/icons" in exclude, "tools/icons must stay excluded from default Pyright checks."
 
     include_paths = [(repo / entry).resolve() for entry in include]
     for entry, path in zip(include, include_paths, strict=True):
@@ -843,22 +844,15 @@ def test_pyright_covers_all_production_modules_and_uses_active_venv() -> None:
     uncovered = [p.relative_to(repo).as_posix() for p in prod_files if not _is_covered(p)]
     assert not uncovered, f"Production modules escaped [tool.pyright]: {uncovered}"
 
-    expected_tools = {
-        "tools/audit_pm5020_sync_run.py",
-        "tools/benchmark_startup.py",
-        "tools/check_environment.py",
-        "tools/ci_pytest_partition.py",
-        "tools/edfa_readonly_probe.py",
-        "tools/inventory_frozen.py",
-        "tools/measure_frozen_startup.py",
-        "tools/performance_baseline.py",
-        "tools/qt_reliability_campaign.py",
-        "tools/qt_stall_stress_child.py",
-        "tools/qt_stall_stress_supervisor.py",
-        "tools/smoke_frozen.py",
-        "tools/smoke_frozen_opengl.py",
-    }
-    assert expected_tools.issubset(include)
+    tools_files = sorted(
+        p
+        for p in (repo / "tools").rglob("*.py")
+        if "__pycache__" not in p.parts and "icons" not in p.relative_to(repo / "tools").parts
+    )
+    assert len(tools_files) >= 20
+    uncovered_tools = [p.relative_to(repo).as_posix() for p in tools_files if not _is_covered(p)]
+    assert not uncovered_tools, f"Maintained tools modules escaped [tool.pyright]: {uncovered_tools}"
+
     assert {"app_smoke.py", "app_opengl_smoke.py"}.issubset(include)
     assert "tools/frozen_opengl_viewer.py" not in include
     assert "tools/qt_test_lifecycle.py" not in include
@@ -866,7 +860,7 @@ def test_pyright_covers_all_production_modules_and_uses_active_venv() -> None:
     bare_ignore_re = re.compile(r"#\s*pyright:\s*ignore(?!\[[^\]]+\])")
     bare_ignores = [
         f"{p.relative_to(repo).as_posix()}:{idx + 1}"
-        for p in prod_files
+        for p in (*prod_files, *tools_files)
         for idx, line in enumerate(p.read_text(encoding="utf-8").splitlines())
         if bare_ignore_re.search(line)
     ]

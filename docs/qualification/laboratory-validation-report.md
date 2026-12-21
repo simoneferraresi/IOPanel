@@ -170,12 +170,12 @@ The B4 private configuration used here is separate from the operational `config.
 
 ### Gate B4 post-run camera settings comparison (prepared; NOT RUN)
 
-`tools/vimba_b4_postrun_settings.py` is a read-only diagnostic prepared for separate authorization. It waits ten seconds after VmbSystem entry, verifies and opens only the exact approved camera IDs sequentially, and reads AcquisitionMode, TriggerMode, exposure, gain, auto modes, PixelFormat, Width, Height, frame rate, and Gamma value/range. It performs no writes, starts no stream, and acquires no frames. The report compares available values with B2 Top and B3 Side observations and marks settings without a recorded baseline as such; Gamma has no pre-run baseline. Its synchronous SDK calls have no guaranteed timeout. This diagnostic has not been run.
+`tools/camera/stream.py --postrun-check` (consolidated from the former `tools/vimba_b4_postrun_settings.py`) is a read-only diagnostic prepared for separate authorization. It waits ten seconds after VmbSystem entry, verifies and opens only the exact approved camera IDs sequentially, and reads AcquisitionMode, TriggerMode, exposure, gain, auto modes, PixelFormat, Width, Height, frame rate, and Gamma value/range. It performs no writes, starts no stream, and acquires no frames. The report compares available values with B2 Top and B3 Side observations and marks settings without a recorded baseline as such; Gamma has no pre-run baseline. Its synchronous SDK calls have no guaranteed timeout. This diagnostic has not been run.
 
 After separate authorization, run it from the repository directory in an ordinary Windows Command Prompt with the installed system Python:
 
 ```bat
-python tools\vimba_b4_postrun_settings.py
+python -m tools camera stream --postrun-check --camera-id <TOP_ID>=Top <SIDE_ID>=Side
 ```
 
 ### VmbPy and Vimba X compatibility (historical profile analysis)

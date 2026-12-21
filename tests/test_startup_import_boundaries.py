@@ -353,12 +353,12 @@ for forbidden in (
     assert forbidden not in sys.modules, f"{{forbidden}} imported eagerly during app import"
 assert "pyqtgraph" in sys.modules
 
-# Stage 3 + 4 combined on ONE MainWindow via tools.benchmark_startup.characterize():
+# Stage 3 + 4 combined on ONE MainWindow via tools.benchmarks.startup.characterize():
 # verifies first-paint + deferred init keep deferred modules unloaded, then exercises each lazy tab before close.
 from PySide6.QtCore import QCoreApplication, QEvent, QTimer
 from PySide6.QtWidgets import QApplication, QWidget
 import ui.main_window as mw_mod
-from tools.benchmark_startup import characterize
+from tools.benchmarks.startup import characterize
 
 panels = {{"ui.alignment_panel", "ui.pm5020_panel", "ui.edfa_panel", "ui.shg_synchronized_panel"}}
 

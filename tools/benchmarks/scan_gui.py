@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import argparse
 import io
-import json
 import sys
 import tempfile
 import time
@@ -22,13 +21,18 @@ from PySide6 import QtCore, QtWidgets
 from scipy.io import savemat
 
 from app_settings import AppSettings
-from config_model import AppConfig
+from config_model import AppConfig, InstrumentsConfig
+from hardware.ct400_types import Detector
 from logic.scan_export import build_scan_export_v2
 from logic.scan_import import load_scan
-from tools.benchmark_scan_io import _synthetic_scan, _timed_on_qt_thread
+from tools._common.json_io import write_json
+from tools._common.qt_cli import ensure_qapplication
+from tools._common.synthetic_scans import build_synthetic_io_scan
+from tools.benchmarks.scan_io import timed_on_qt_thread
 from ui import main_window as main_window_module
 from ui import plot_widgets
 from ui.scan_export_dialog import ScanExportRequest
+from ui.shell.app_services import AppServices, UiWidgetFactories
 
 
 class _AcceptedExportDialog:
@@ -45,7 +49,7 @@ def _unexpected_prompt(*_args: object, **_kwargs: object) -> None:
     raise AssertionError("Unexpected user confirmation or error during synthetic GUI benchmark")
 
 
-def _wait_for_background_import(window, app: QtWidgets.QApplication) -> None:
+def _wait_for_background_import(window: main_window_module.MainWindow, app: QtWidgets.QApplication) -> None:
     """Measure completed import+plot without starving the Qt event loop."""
     deadline = time.perf_counter() + 20
     while window.scan_import_busy:
@@ -73,10 +77,10 @@ def characterize(points: list[int], detectors: list[int], output: Path) -> list[
     if not detectors or any(value not in (1, 4) for value in detectors):
         raise ValueError("Active optical detector count must be 1 or 4")
 
-    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
-    app.setQuitOnLastWindowClosed(False)
+    app = ensure_qapplication(quit_on_last_window_closed=False)
     rows: list[dict[str, object]] = []
-    config = AppConfig(instruments={"ct400_backend": "simulation"})
+    config = AppConfig(instruments=InstrumentsConfig(ct400_backend="simulation"))
+    factories = UiWidgetFactories(enable_vimba_startup=False, enable_lazy_init_timer=False)
 
     with (
         tempfile.TemporaryDirectory(prefix="iopanel-mainwindow-io-") as temp,
@@ -90,10 +94,12 @@ def characterize(points: list[int], detectors: list[int], output: Path) -> list[
         folder = Path(temp)
         for count in points:
             for num_detectors in detectors:
-                measurement = _synthetic_scan(
-                    count, tuple(plot_widgets.Detector(index + 1) for index in range(num_detectors))
+                measurement = build_synthetic_io_scan(
+                    count, tuple(Detector(index + 1) for index in range(num_detectors))
                 )
                 payload = build_scan_export_v2(measurement, comment="synthetic benchmark")
+                if payload.csv_data is None:
+                    raise AssertionError("build_scan_export_v2 did not produce CSV data")
                 csv_path = folder / f"fixture-{count}-{num_detectors}.csv"
                 mat_path = folder / f"fixture-{count}-{num_detectors}.mat"
                 with io.StringIO() as buffer:
@@ -113,32 +119,33 @@ def characterize(points: list[int], detectors: list[int], output: Path) -> list[
                     QtCore.QSettings.Format.IniFormat,
                 )
                 settings = AppSettings(qsettings)
-                window = main_window_module.MainWindow(config, settings=settings)
+                services = AppServices.create(config, settings=settings, factories=factories)
+                window = main_window_module.MainWindow(config, settings=settings, services=services)
                 window.show()
                 app.processEvents()
 
-                def import_foreground(path: Path, *, window=window) -> None:
+                def import_foreground(path: Path, *, target_window: main_window_module.MainWindow = window) -> None:
                     with patch.object(
                         QtWidgets.QFileDialog,
                         "getOpenFileName",
                         return_value=(str(path), "IOPanel scan"),
                     ):
-                        window._open_scan_file()
-                    _wait_for_background_import(window, app)
-                    imported = window.plot_widget.current_imported_scan
+                        target_window._open_scan_file()
+                    _wait_for_background_import(target_window, app)
+                    imported = target_window.plot_widget.current_imported_scan
                     if imported is None or imported.source_path != path.resolve():
                         raise AssertionError("MainWindow foreground scan import did not complete")
 
-                def import_overlay(path: Path, *, window=window) -> None:
-                    before = len(window.plot_widget.scan_overlays)
+                def import_overlay(path: Path, *, target_window: main_window_module.MainWindow = window) -> None:
+                    before = len(target_window.plot_widget.scan_overlays)
                     with patch.object(
                         QtWidgets.QFileDialog,
                         "getOpenFileName",
                         return_value=(str(path), "IOPanel scan"),
                     ):
-                        window._add_scan_to_plot()
-                    _wait_for_background_import(window, app)
-                    if len(window.plot_widget.scan_overlays) != before + 1:
+                        target_window._add_scan_to_plot()
+                    _wait_for_background_import(target_window, app)
+                    if len(target_window.plot_widget.scan_overlays) != before + 1:
                         raise AssertionError("MainWindow scan overlay import did not complete")
 
                 try:
@@ -147,7 +154,7 @@ def characterize(points: list[int], detectors: list[int], output: Path) -> list[
                         ("import_mat_overlay", mat_path, lambda path=mat_path: import_overlay(path)),
                     )
                     for name, path, handler in tasks:
-                        _, timing = _timed_on_qt_thread(app, handler)
+                        _, timing = timed_on_qt_thread(app, handler)
                         rows.append(
                             {
                                 "points_per_scan": count,
@@ -179,7 +186,7 @@ def characterize(points: list[int], detectors: list[int], output: Path) -> list[
                                 request
                             ),
                         ):
-                            _, timing = _timed_on_qt_thread(
+                            _, timing = timed_on_qt_thread(
                                 app, lambda widget=window.plot_widget: _save_and_wait(widget, app)
                             )
                         target = folder / f"{export_request.base_name}.{kind}"
@@ -205,19 +212,20 @@ def characterize(points: list[int], detectors: list[int], output: Path) -> list[
                     window.close()
                     app.processEvents()
 
-    output.write_text(json.dumps(rows, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    write_json(output, rows, indent=2, allow_nan=False)
     return rows
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--points", type=int, nargs="+", default=[10_000, 50_000])
     parser.add_argument("--detectors", type=int, nargs="+", default=[1, 4])
     parser.add_argument("--output", type=Path, required=True)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     result = characterize(args.points, args.detectors, args.output)
     print(f"Measured {len(result)} real GUI handler cases with simulated fixtures")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

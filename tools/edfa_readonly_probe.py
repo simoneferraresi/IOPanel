@@ -156,7 +156,7 @@ def run(
             logger.warning("EDFA close failed after %s: %s", type(primary_error).__name__, close_exc)
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="IPG EAD-2K-C read-only GPIB validation (default: dry run)")
     parser.add_argument("--config", type=Path, default=Path("config.ini"))
     parser.add_argument("--connect-readonly", action="store_true", help="Explicitly open the configured GPIB device")
@@ -174,7 +174,7 @@ def main() -> int:
         action="store_true",
         help="Read all five new configuration queries, only AFTER individual lab qualification",
     )
-    arguments = parser.parse_args()
+    arguments = parser.parse_args(argv)
     try:
         result = run(
             read_configuration(arguments.config),

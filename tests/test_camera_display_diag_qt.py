@@ -14,8 +14,8 @@ from PySide6.QtWidgets import QLabel, QWidget
 from config_model import CameraConfig
 from hardware.simulated_camera import SimulatedCamera
 from tests.pure_helpers import FakeDevice, FakeFeature, make_gate
-from tools import camera_display_characterize as display_diagnostic
-from tools.camera_display_characterize import DiagnosticCameraWindow, InstrumentedCameraPanel, validate_args
+from tools.camera import display as display_diagnostic
+from tools.camera.display import DiagnosticCameraWindow, InstrumentedCameraPanel, validate_args
 
 
 class _DisplayEnum:
@@ -243,7 +243,7 @@ def test_bounded_shutdown_defers_diagnostic_window_and_orders_producers_before_c
     try:
         assert entered.wait(2.0), "conversion worker never started processing a frame"
         QTimer.singleShot(0, release.set)
-        cameras_closed, threads_stopped, cleanup_errors = display_diagnostic._shutdown_display_pipelines(
+        cameras_closed, threads_stopped, cleanup_errors = display_diagnostic.shutdown_display_pipelines(
             qapp, panels=panels, cameras=cameras, outer=outer, timeout_seconds=5.0
         )
     finally:

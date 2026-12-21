@@ -7,78 +7,78 @@ conversion, image presentation, QWidget paint, event-loop, CPU and memory scopes
 from __future__ import annotations
 
 import argparse
-import json
 import os
-import statistics
 import sys
 import time
 import tracemalloc
-from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any, override
 
-import numpy as np
-from PySide6.QtCore import QCoreApplication, QEvent, QTimer
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QTimer
+from PySide6.QtGui import QImage
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+if __package__ in {None, ""}:
+    _repo_root = str(Path(__file__).resolve().parents[2])
+    if _repo_root not in sys.path:
+        sys.path.insert(0, _repo_root)
 
 from config_model import CameraConfig
 from hardware.simulated_camera import SimulatedCamera
-from tools.benchmark_scan_io import _windows_memory
-from tools.camera_display_characterize import (
+from tools._common.env_meta import benchmark_environment, utc_now_iso
+from tools._common.json_io import write_json
+from tools._common.qt_cli import drain_deferred_deletes, ensure_qapplication
+from tools._common.stats import duration_summary_ms
+from tools._common.win32_mem import process_memory_mb
+from tools.camera.display import (
     AcquisitionCounter,
     InstrumentedCameraPanel,
     PaintCounter,
-    _collect_metrics,
+    collect_metrics,
 )
-from tools.performance_baseline import _environment
+from ui.camera_widgets import PinnedFrame
 
 
-def duration_summary(samples: list[float]) -> dict[str, float | int | None]:
-    if not samples:
-        return {"count": 0, "median_ms": None, "p95_ms": None, "max_ms": None, "samples_ms": []}
-    return {
-        "count": len(samples),
-        "median_ms": statistics.median(samples) * 1000,
-        "p95_ms": float(np.percentile(samples, 95)) * 1000,
-        "max_ms": max(samples) * 1000,
-        "samples_ms": [sample * 1000 for sample in samples],
-    }
+def duration_summary(samples: list[float]) -> dict[str, Any]:
+    return duration_summary_ms(samples)
 
 
 class MeasuredCameraPanel(InstrumentedCameraPanel):
     """Add diagnostic-only per-stage wall timing around existing production methods."""
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
         self.conversion_durations: list[float] = []
         self.presentation_durations: list[float] = []
         self.preview_scale_durations: list[float] = []
         super().__init__(*args, **kwargs)
 
-    def _start_conversion_worker(self):
+    @override
+    def _start_conversion_worker(self) -> None:
         super()._start_conversion_worker()
         worker = self.conversion_worker
         if worker is None:
             return
         process_frame = worker.process_frame
 
-        def measure_conversion(frame):
+        def measure_conversion(frame: Any) -> None:
             started = time.perf_counter()
             try:
                 process_frame(frame)
             finally:
                 self.conversion_durations.append(time.perf_counter() - started)
 
-        worker.process_frame = measure_conversion
+        worker_any: Any = worker
+        worker_any.process_frame = measure_conversion
 
-    def _display_converted_image(self, q_img):
+    @override
+    def _display_converted_image(self, payload: PinnedFrame | QImage) -> None:
         started = time.perf_counter()
         try:
-            super()._display_converted_image(q_img)
+            super()._display_converted_image(payload)
         finally:
             self.presentation_durations.append(time.perf_counter() - started)
 
-    def _delayed_display_update(self):
+    @override
+    def _delayed_display_update(self) -> None:
         started = time.perf_counter()
         try:
             super()._delayed_display_update()
@@ -86,20 +86,21 @@ class MeasuredCameraPanel(InstrumentedCameraPanel):
             self.preview_scale_durations.append(time.perf_counter() - started)
 
 
-def characterize(*, camera_count: int, duration: float, width: int, height: int, output: Path) -> dict:
+def characterize(*, camera_count: int, duration: float, width: int, height: int, output: Path) -> dict[str, Any]:
     if camera_count not in (1, 2) or duration <= 0 or width < 2 or height < 2:
         raise ValueError("Require one or two cameras, positive duration, and dimensions >= 2")
-    app = QApplication.instance() or QApplication(sys.argv[:1])
-    app.setQuitOnLastWindowClosed(False)
+    app = ensure_qapplication(sys.argv[:1], quit_on_last_window_closed=False)
     cameras: list[SimulatedCamera] = []
     panels: list[MeasuredCameraPanel] = []
-    result = {
+    result: dict[str, Any] = {
         "schema_version": 1,
         "kind": "iopanel-simulated-camera-display-characterization",
-        "recorded_utc": datetime.now(UTC).isoformat(),
+        "recorded_utc": utc_now_iso(),
         "evidence_scope": "SimulatedCamera through normal CameraPanel conversion/presentation; no physical camera or SDK",
         "environment": {
-            **_environment(Path(__file__).resolve().parents[1], os.environ.get("QT_QPA_PLATFORM", app.platformName())),
+            **benchmark_environment(
+                Path(__file__).resolve().parents[2], os.environ.get("QT_QPA_PLATFORM", app.platformName())
+            ),
             "qt_platform_in_use": app.platformName(),
         },
         "configuration": {"camera_count": camera_count, "duration_s": duration, "width": width, "height": height},
@@ -107,7 +108,7 @@ def characterize(*, camera_count: int, duration: float, width: int, height: int,
         "process": {},
     }
     # Install allocator hooks before any foreign Qt thread can acquire the
-    # GIL. CPython 3.12.8's tracemalloc can crash if hooks are removed while
+    # GIL. CPython 3.12's tracemalloc can crash if hooks are removed while
     # PyGILState_Ensure allocates a thread state (cpython#128679). Keep them
     # until every producer and conversion thread has joined, even on errors.
     owns_tracing = not tracemalloc.is_tracing()
@@ -141,12 +142,14 @@ def characterize(*, camera_count: int, duration: float, width: int, height: int,
         paints = [PaintCounter() for _ in panels]
         counters = [AcquisitionCounter() for _ in panels]
         heartbeats: list[list[float]] = [[] for _ in panels]
-        timers = []
-        before = []
+        timers: list[QTimer] = []
+        before: list[dict[str, int]] = []
         for panel, paint, counter, heartbeat, camera in zip(panels, paints, counters, heartbeats, cameras, strict=True):
             panel.video_label.installEventFilter(paint)
             camera.new_frame.connect(counter.record)
             worker = panel.conversion_worker
+            if worker is None:
+                raise RuntimeError("Conversion worker unavailable after warmup")
             before.append(
                 {
                     "submitted": worker.submitted_frames,
@@ -178,14 +181,13 @@ def characterize(*, camera_count: int, duration: float, width: int, height: int,
         traced_current, traced_peak = tracemalloc.get_traced_memory()
         for timer in timers:
             timer.stop()
-        for index, (panel, paint, heartbeat, camera, counter, snapshot) in enumerate(
-            zip(panels, paints, heartbeats, cameras, counters, before, strict=True)
+        for panel, paint, heartbeat, camera, counter, snapshot in zip(
+            panels, paints, heartbeats, cameras, counters, before, strict=True
         ):
-            worker = panel.conversion_worker
             result["cameras"].append(
                 {
                     "identifier": camera.identifier,
-                    "metrics": _collect_metrics(
+                    "metrics": collect_metrics(
                         panel,
                         paint,
                         heartbeat,
@@ -224,10 +226,10 @@ def characterize(*, camera_count: int, duration: float, width: int, height: int,
                     else "Caller-owned tracing and its existing peak preserved."
                 )
             ),
-            **_windows_memory(),
+            **process_memory_mb(),
         }
         probe = cameras[0]._make_frame(0)
-        copy_durations = []
+        copy_durations: list[float] = []
         for _ in range(100):
             copy_started = time.perf_counter()
             copied = probe.copy()
@@ -248,10 +250,6 @@ def characterize(*, camera_count: int, duration: float, width: int, height: int,
             camera.close()
         for panel in panels:
             panel.close()
-        # isRunning() can already be false while QThread.finished callbacks
-        # are acquiring Python thread state. Join native completion before
-        # removing allocator hooks; a GUI event pass alone is not a barrier.
-        # This simulation diagnostic runs in a bounded supervised process.
         for panel in panels:
             thread = panel.conversion_thread
             if thread is not None:
@@ -269,19 +267,19 @@ def characterize(*, camera_count: int, duration: float, width: int, height: int,
             panel.deleteLater()
         for camera in cameras:
             camera.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-        output.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+        drain_deferred_deletes(app)
+        write_json(output, result, indent=2, allow_nan=False)
     return result
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cameras", type=int, choices=(1, 2), default=1)
     parser.add_argument("--duration", type=float, default=10)
     parser.add_argument("--width", type=int, default=640)
     parser.add_argument("--height", type=int, default=480)
     parser.add_argument("--output", type=Path, required=True)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     result = characterize(
         camera_count=args.cameras, duration=args.duration, width=args.width, height=args.height, output=args.output
     )
@@ -290,7 +288,8 @@ def main() -> None:
     if not all(result["cleanup"].values()):
         raise SystemExit(f"Cleanup failed: {result['cleanup']}")
     print(f"Measured {args.cameras} simulated camera(s), {args.width}x{args.height}, {args.duration:g}s")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

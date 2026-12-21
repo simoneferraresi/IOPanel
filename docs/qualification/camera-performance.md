@@ -54,7 +54,7 @@ preview FPS overlay.
 
 ### Camera display pipeline characterization
 
-The standalone `tools/camera_display_characterize.py` diagnostic reports camera
+The standalone `tools/camera/display.py` (`python -m tools camera display`) diagnostic reports camera
 acquisition FPS, conversion throughput, `presentation_call_fps`, and Qt paint
 events as separate stages. `presentation_call_fps` measures calls into the
 production presentation method. Paint reporting preserves the event count and
@@ -151,14 +151,14 @@ process CPU and RSS as a process-wide high-water mark; per-camera acquisition,
 conversion, presentation, paint and heartbeat details remain in the JSON.
 
 ```powershell
-uv run python tools/camera_display_characterize.py --camera-id <CAMERA_ID> `
+uv run python -m tools camera display --camera-id <CAMERA_ID> `
   --window-size 960x720 --duration 30 --output display-characterization.json
 
-uv run python tools/camera_display_characterize.py --camera-id <CAMERA_ID> `
+uv run python -m tools camera display --camera-id <CAMERA_ID> `
   --roi 1292x480 --maximize-frame-rate-for-roi `
   --authorize-settings-changes --duration 30 --output display-roi.json
 
-uv run python tools/camera_display_characterize.py `
+uv run python -m tools camera display `
   --camera-id <TOP_ID> <SIDE_ID> `
   --camera-roi <TOP_ID>=1292x240 --camera-roi <SIDE_ID>=1292x480 `
   --maximize-frame-rate-for-roi --authorize-settings-changes `
@@ -177,7 +177,7 @@ independently per camera.
 
 ### Driver-free simulated display runs
 
-For development without VmbPy, `tools/simulated_camera_display_characterize.py`
+For development without VmbPy, `tools/camera/sim_display.py` (`python -m tools camera sim-display`)
 uses the same `CameraPanel`, conversion worker, one-slot latest-frame mailboxes,
 QImage/QPixmap presentation, and QWidget paint path with `SimulatedCamera`.
 It supports one or two Mono8 sources and records acquired signals, conversion,
@@ -185,10 +185,10 @@ presentation, paint and heartbeat timing, coalescing, process CPU/RSS, and Pytho
 traced allocations. Run it from a desktop/offscreen-capable Qt environment:
 
 ```powershell
-python -m tools.simulated_camera_display_characterize --cameras 1 --duration 10 `
+python -m tools camera sim-display --cameras 1 --duration 10 `
   --width 640 --height 480 --output simulated-display-single.json
 
-python -m tools.simulated_camera_display_characterize --cameras 2 --duration 10 `
+python -m tools camera sim-display --cameras 2 --duration 10 `
   --width 640 --height 480 --output simulated-display-dual.json
 ```
 
@@ -233,35 +233,36 @@ Physical GigE cameras can appear in Vimba after the system context has already
 been entered. Production camera opening and current diagnostic tools therefore
 poll for the exact requested camera ID for up to ten seconds, at 250 ms
 intervals, and stop as soon as it appears. The manual discovery dialog scans
-on a worker and updates its list as devices arrive. The older `vimba_b2`,
-`vimba_b3`, and `vimba_b4` qualification scripts retain their fixed ten-second
-wait because they are historical, manually operated lab records; current
+on a worker and updates its list as devices arrive. The consolidated
+`tools/camera/stream.py` (`python -m tools camera stream --camera top|side` and
+`--postrun-check`, replacing the former `vimba_b2`/`vimba_b3`/`vimba_b4` scripts)
+retains its fixed ten-second wait for those manually operated procedures; current
 application and diagnostic paths use bounded polling instead.
 
 Run the read-only capability report for one explicitly selected camera:
 
 ```powershell
-uv run python tools/camera_capabilities.py --camera-id <CAMERA_ID>
+uv run python -m tools camera capabilities --camera-id <CAMERA_ID>
 ```
 
 The report does not start acquisition or write camera features. A prepared
 operator-supervised timing test is:
 
 ```powershell
-uv run python tools/camera_characterize.py --camera-id <CAMERA_ID> --stream-test --duration 30
+uv run python -m tools camera characterize --camera-id <CAMERA_ID> --stream-test --duration 30
 ```
 
 For simultaneous timing, pass both explicitly selected IDs in one run:
 
 ```powershell
-uv run python tools/camera_characterize.py --camera-id <TOP_ID> <SIDE_ID> --stream-test --duration 30
+uv run python -m tools camera characterize --camera-id <TOP_ID> <SIDE_ID> --stream-test --duration 30
 ```
 
 A one-camera or simultaneous two-camera ROI timing comparison requires explicit
 authorization and restores each original ROI after the run:
 
 ```powershell
-uv run python tools/camera_characterize.py --camera-id <CAMERA_ID> --stream-test `
+uv run python -m tools camera characterize --camera-id <CAMERA_ID> --stream-test `
   --roi 1292x480 --authorize-settings-changes --duration 30
 ```
 
@@ -269,7 +270,7 @@ An exposure/gain sweep requires an explicit settings-change authorization and
 values valid for the queried camera range and increment:
 
 ```powershell
-uv run python tools/camera_characterize.py --camera-id <CAMERA_ID> --quality-sweep `
+uv run python -m tools camera characterize --camera-id <CAMERA_ID> --quality-sweep `
   --authorize-settings-changes --gain-values <QUERIED_VALUES> `
   --exposure-values-us <QUERIED_VALUES> --frames 200 --output results.json
 ```
@@ -278,7 +279,7 @@ The existing one-shot auto modes can be measured separately, with restoration
 of the original exposure, gain, and auto selectors:
 
 ```powershell
-uv run python tools/camera_characterize.py --camera-id <CAMERA_ID> --auto-once exposure `
+uv run python -m tools camera characterize --camera-id <CAMERA_ID> --auto-once exposure `
   --authorize-settings-changes --frames 200
 ```
 
@@ -335,9 +336,9 @@ noise, or preferred exposure/gain points.
 Run the complete baseline for explicitly named cameras with:
 
 ```powershell
-.\.venv\Scripts\python.exe tools\camera_lab_validate.py `
-  --camera DEV_000F315B9CE1=Top `
-  --camera DEV_000F315BA8F9=Side `
+.\.venv\Scripts\python.exe -m tools camera lab-validate `
+  --camera <TOP_ID>=Top `
+  --camera <SIDE_ID>=Side `
   --baseline --duration 30 --network-audit
 ```
 
@@ -360,7 +361,7 @@ numeric values numeric and representing enum values by their semantic names.
 
 ROI, exposure/gain sweeps, and Auto Once are later opt-in characterization
 stages and require `--authorize-settings-changes`. They are not part of a
-baseline run; see `camera_characterize.py` for the operator-supervised
+baseline run; see `tools/camera/characterize.py` (`python -m tools camera characterize`) for the operator-supervised
 restoration workflow.
 
 For a later settings-changing run, the lab runner requires explicit authorization
@@ -368,17 +369,17 @@ and delegates the operation to the existing characterized workflow. Examples
 (the commands below are not part of the baseline):
 
 ```powershell
-.\.venv\Scripts\python.exe tools\camera_lab_validate.py `
-  --camera DEV_000F315B9CE1=Top --roi 1292x480 `
+.\.venv\Scripts\python.exe -m tools camera lab-validate `
+  --camera <TOP_ID>=Top --roi 1292x480 `
   --authorize-settings-changes --duration 30
 
-.\.venv\Scripts\python.exe tools\camera_lab_validate.py `
-  --camera DEV_000F315B9CE1=Top --quality-sweep `
+.\.venv\Scripts\python.exe -m tools camera lab-validate `
+  --camera <TOP_ID>=Top --quality-sweep `
   --authorize-settings-changes --gain-values 0,6,12 `
   --exposure-values-us 1000,2000 --frames 200
 
-.\.venv\Scripts\python.exe tools\camera_lab_validate.py `
-  --camera DEV_000F315B9CE1=Top --auto-once exposure `
+.\.venv\Scripts\python.exe -m tools camera lab-validate `
+  --camera <TOP_ID>=Top --auto-once exposure `
   --authorize-settings-changes --frames 200
 ```
 

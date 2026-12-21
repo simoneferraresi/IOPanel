@@ -970,7 +970,7 @@ def run_parallel_shards(
     return 1 if failed else 0
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--verify", action="store_true", help="Compare exact pytest node IDs with full collection")
     parser.add_argument(
@@ -991,7 +991,7 @@ def main() -> int:
         default=None,
         help="Forward --shuffle-seed=N to each parallel shard to check order independence",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.verify == args.run_parallel:
         parser.error("Specify exactly one of --verify or --run-parallel")
     if args.reverse_order and args.shuffle_seed is not None:

@@ -14,12 +14,21 @@ import os
 import secrets
 import subprocess
 import sys
+import threading
 import time
 import traceback
 from collections.abc import Callable
-from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
+
+if __package__ in {None, ""}:
+    _repo_root = str(Path(__file__).resolve().parents[1])
+    if _repo_root not in sys.path:
+        sys.path.insert(0, _repo_root)
+
+from tools._common.env_meta import git_revision, package_version, utc_now_iso
+from tools._common.json_io import append_jsonl, write_json
+from tools._common.vmbpy_runtime import import_optional_module
 
 SCENARIOS = (
     "close-before-startup",
@@ -29,7 +38,8 @@ SCENARIOS = (
     "close-during-fig",
 )
 OPERATOR_CONFIRMATION = "I approve native MATLAB Engine acceptance on this workstation"
-EXPECTED_MATLAB_ROOT = r"C:\Program Files\MATLAB\R2024b"
+DEFAULT_MATLAB_ROOT = r"C:\Program Files\MATLAB\R2024b"
+EXPECTED_MATLAB_ROOT = DEFAULT_MATLAB_ROOT
 POST_CHILD_EXIT_OBSERVATION_SECONDS = 30.0
 POST_CHILD_EXIT_POLL_INTERVAL_SECONDS = 0.25
 EXCEPTION_CLEANUP_TIMEOUT_SECONDS = 30.0
@@ -98,11 +108,11 @@ def descendants(rows: list[dict[str, Any]], root_pid: int) -> set[int]:
         found = next_found
 
 
-def expected_matlab_path(path: object) -> bool:
+def expected_matlab_path(path: object, *, matlab_root: str = EXPECTED_MATLAB_ROOT) -> bool:
     if not isinstance(path, str) or not path:
         return False
     try:
-        root = os.path.normcase(os.path.abspath(EXPECTED_MATLAB_ROOT))
+        root = os.path.normcase(os.path.abspath(matlab_root))
         executable = os.path.normcase(os.path.abspath(path))
         return os.path.commonpath((root, executable)) == root
     except (OSError, ValueError):
@@ -113,7 +123,7 @@ def _owned_matlab_processes_still_running(
     seen_owned_matlab: dict[int, dict[str, Any]], rows: list[dict[str, Any]]
 ) -> list[int]:
     after_by_pid = {int(row["pid"]): row for row in rows if row.get("pid") is not None}
-    active = []
+    active: list[int] = []
     for pid, owned_row in seen_owned_matlab.items():
         after_row = after_by_pid.get(pid)
         if after_row is None:
@@ -151,14 +161,16 @@ def observe_owned_matlab_exit(
 
 
 def append_event(path: Path, event: str, **fields: object) -> None:
-    row = {"utc": datetime.now(UTC).isoformat(), "event": event, **fields}
-    with path.open("a", encoding="utf-8") as stream:
-        stream.write(json.dumps(row, sort_keys=True, default=str) + "\n")
-        stream.flush()
-        os.fsync(stream.fileno())
+    append_jsonl(path, {"utc": utc_now_iso(), "event": event, **fields}, fsync=True)
 
 
-def run_child(scenario: str, evidence: Path, *, deadline_seconds: float) -> int:
+def run_child(
+    scenario: str,
+    evidence: Path,
+    *,
+    deadline_seconds: float,
+    matlab_root: str = EXPECTED_MATLAB_ROOT,
+) -> int:
     child_token = secrets.token_urlsafe(32)
     command = [
         sys.executable,
@@ -168,12 +180,14 @@ def run_child(scenario: str, evidence: Path, *, deadline_seconds: float) -> int:
         child_token,
         "--scenario",
         scenario,
+        "--matlab-root",
+        matlab_root,
     ]
     command.extend(("--evidence-dir", str(evidence), "--deadline-seconds", str(deadline_seconds)))
     before = process_snapshot()
     environment = os.environ.copy()
     environment["IOPANEL_NATIVE_ACCEPTANCE_CHILD_TOKEN"] = child_token
-    child = subprocess.Popen(command, cwd=Path(__file__).resolve().parents[2], env=environment)
+    child = subprocess.Popen(command, cwd=Path(__file__).resolve().parents[1], env=environment)
     started = time.monotonic()
     seen_owned_matlab: dict[int, dict[str, Any]] = {}
     unexpected_matlab_paths: dict[int, dict[str, Any]] = {}
@@ -188,7 +202,7 @@ def run_child(scenario: str, evidence: Path, *, deadline_seconds: float) -> int:
                 continue
             if pid in child_descendants and str(row.get("name", "")).lower().startswith("matlab"):
                 seen_owned_matlab[pid] = row
-                if not expected_matlab_path(row.get("path")):
+                if not expected_matlab_path(row.get("path"), matlab_root=matlab_root):
                     unexpected_matlab_paths[pid] = row
         if time.monotonic() - started >= deadline_seconds:
             timed_out = True
@@ -207,7 +221,7 @@ def run_child(scenario: str, evidence: Path, *, deadline_seconds: float) -> int:
     after_by_pid = {int(row["pid"]): row for row in after if row.get("pid") is not None}
     immediate_by_pid = {int(row["pid"]): row for row in after_immediately if row.get("pid") is not None}
     before_by_pid = {int(row["pid"]): row for row in before if row.get("pid") is not None}
-    owned = []
+    owned: list[dict[str, Any]] = []
     for pid, row in sorted(seen_owned_matlab.items()):
         after_row = after_by_pid.get(pid)
         immediate_row = immediate_by_pid.get(pid)
@@ -243,6 +257,7 @@ def run_child(scenario: str, evidence: Path, *, deadline_seconds: float) -> int:
 
     report = {
         "scenario": scenario,
+        "matlab_root": matlab_root,
         "child_pid": child.pid,
         "child_returncode": child.poll(),
         "timed_out": timed_out,
@@ -270,7 +285,7 @@ def run_child(scenario: str, evidence: Path, *, deadline_seconds: float) -> int:
             and not has_confirmed_child_ancestry(row)
         ],
     }
-    (evidence / "supervisor.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    write_json(evidence / "supervisor.json", report, indent=2)
     if timed_out:
         print(
             f"NATIVE_ACCEPTANCE_PENDING: child {child.pid} is still running. "
@@ -287,7 +302,7 @@ def run_child(scenario: str, evidence: Path, *, deadline_seconds: float) -> int:
         return 3
     if unexpected_matlab_paths:
         print(
-            "NATIVE_ACCEPTANCE_STOP: test-owned MATLAB process path could not be verified under R2024b; "
+            f"NATIVE_ACCEPTANCE_STOP: test-owned MATLAB process path could not be verified under {matlab_root}; "
             "the next case will not start.",
             file=sys.stderr,
         )
@@ -306,28 +321,25 @@ def child_main(scenario: str, evidence: Path, deadline_seconds: float) -> int:
     if sys.platform != "win32":
         raise RuntimeError("Native MATLAB acceptance runner supports Windows only")
 
-    project_root = Path(__file__).resolve().parents[2]
+    project_root = Path(__file__).resolve().parents[1]
     if str(project_root) not in sys.path:
         sys.path.insert(0, str(project_root))
 
-    import matlab  # type: ignore[reportMissingImports]
-    import matlab.engine  # type: ignore[reportMissingImports]
+    matlab_mod = import_optional_module("matlab")
+    matlab_engine_mod = import_optional_module("matlab.engine")
     import numpy as np
-    from PySide6.QtCore import QSettings
-    from PySide6.QtWidgets import QApplication
+    from PySide6.QtCore import QSettings, QTimer
 
     from app_settings import AppSettings
     from logic.matlab_engine_manager import MatlabEngineState
-    from ui.control_panel import ScanSettings
+    from logic.scan_settings import ScanSettings
+    from tools._common.qt_cli import ensure_qapplication
     from ui.plot_widgets import PlotWidget, PreparedMatlabFigPayload, PreparedMatlabFigTrace
 
-    if matlab.engine is None:
+    if matlab_engine_mod is None:
         raise RuntimeError("MATLAB Engine import is unavailable")
 
-    app = cast(QApplication | None, QApplication.instance())
-    if app is None:
-        app = QApplication([])
-    app.setQuitOnLastWindowClosed(False)
+    app = ensure_qapplication(quit_on_last_window_closed=False)
     settings = AppSettings(QSettings(str(evidence / "isolated-settings.ini"), QSettings.Format.IniFormat))
     widget = PlotWidget(ScanSettings(), settings=settings)
     widget.hide()
@@ -346,7 +358,7 @@ def child_main(scenario: str, evidence: Path, deadline_seconds: float) -> int:
         ),
     )
     request = (payload, str(fig_path), "Native acceptance", "Wavelength (nm)", "Power (mW)")
-    manager = widget.matlab_engine_manager
+    manager: Any = widget.matlab_engine_manager
 
     class QuitObservedEngine:
         def __init__(self, engine: Any) -> None:
@@ -421,10 +433,10 @@ def child_main(scenario: str, evidence: Path, deadline_seconds: float) -> int:
         "runner_started",
         scenario=scenario,
         python_pid=os.getpid(),
-        matlab_engine_version=__import__("importlib.metadata", fromlist=["version"]).version("matlabengine"),
+        matlab_engine_version=package_version("matlabengine"),
     )
 
-    def pump_until(predicate, timeout_seconds: float, label: str) -> bool:
+    def pump_until(predicate: Callable[[], bool], timeout_seconds: float, label: str) -> bool:
         deadline = time.monotonic() + timeout_seconds
         while time.monotonic() < deadline:
             app.processEvents()
@@ -437,7 +449,7 @@ def child_main(scenario: str, evidence: Path, deadline_seconds: float) -> int:
     scenario_exception: Exception | None = None
     try:
         if scenario == "close-before-startup":
-            startup_attempts = []
+            startup_attempts: list[bool] = []
             original_start = manager._start_engine
 
             def count_start(**kwargs: Any) -> Any:
@@ -490,6 +502,9 @@ def child_main(scenario: str, evidence: Path, deadline_seconds: float) -> int:
             append_event(event_path, "close_requested_after_forced_cancel_rejection", close_accepted=accepted)
 
         elif scenario in ("normal-fig", "close-during-fig"):
+            entered_save = threading.Event()
+            save_returned = threading.Event()
+            quit_after_save: list[bool] = []
             if scenario == "close-during-fig":
                 manager.request_engine()
                 if not pump_until(lambda: manager.state is MatlabEngineState.READY, deadline_seconds, "engine_ready"):
@@ -497,9 +512,6 @@ def child_main(scenario: str, evidence: Path, deadline_seconds: float) -> int:
                 if manager._engine is None:
                     raise AssertionError("MATLAB Engine was not retained after READY")
                 engine: Any = manager._engine
-                entered_save = __import__("threading").Event()
-                save_returned = __import__("threading").Event()
-                quit_after_save = []
 
                 class DelayedEngine:
                     def __getattr__(self, name: str) -> object:
@@ -525,8 +537,6 @@ def child_main(scenario: str, evidence: Path, deadline_seconds: float) -> int:
                 if not pump_until(entered_save.is_set, deadline_seconds, "native_fig_save_entry"):
                     return 5
                 heartbeats = [0]
-                from PySide6.QtCore import QTimer
-
                 heartbeat = QTimer()
                 heartbeat.setInterval(100)
                 heartbeat.timeout.connect(lambda: heartbeats.__setitem__(0, heartbeats[0] + 1))
@@ -554,9 +564,9 @@ def child_main(scenario: str, evidence: Path, deadline_seconds: float) -> int:
                 if engine is None:
                     raise AssertionError("Engine was not ready to reopen the FIG")
                 engine.workspace["iopanel_native_fig_path"] = str(fig_path)
-                engine.workspace["iopanel_expected_x"] = matlab.double(wavelengths.tolist())
-                engine.workspace["iopanel_expected_det1"] = matlab.double(detector_1.tolist())
-                engine.workspace["iopanel_expected_det2"] = matlab.double(detector_2.tolist())
+                engine.workspace["iopanel_expected_x"] = matlab_mod.double(wavelengths.tolist())
+                engine.workspace["iopanel_expected_det1"] = matlab_mod.double(detector_1.tolist())
+                engine.workspace["iopanel_expected_det2"] = matlab_mod.double(detector_2.tolist())
                 engine.eval(MATLAB_FIG_REOPEN_VERIFICATION, nargout=0)
                 append_event(event_path, "native_fig_reopened_and_verified", fig_path=str(fig_path))
                 widget.close()
@@ -666,17 +676,22 @@ def print_plan() -> None:
     print("The parent observes only process metadata; it never terminates processes.")
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scenario", choices=(*SCENARIOS, "all"), default="all")
     parser.add_argument("--evidence-dir", type=Path)
     parser.add_argument("--deadline-minutes", type=float, default=20.0)
+    parser.add_argument(
+        "--matlab-root",
+        default=DEFAULT_MATLAB_ROOT,
+        help="Expected MATLAB installation root directory for process-path verification.",
+    )
     parser.add_argument("--execute", action="store_true", help="Start real MATLAB Engine sessions")
     parser.add_argument("--confirm-native-matlab", action="store_true")
     parser.add_argument("--_child", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--_child-token", help=argparse.SUPPRESS)
     parser.add_argument("--deadline-seconds", type=float, default=1200.0, help=argparse.SUPPRESS)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args._child:
         inherited_token = os.environ.pop("IOPANEL_NATIVE_ACCEPTANCE_CHILD_TOKEN", None)
         if not inherited_token or not secrets.compare_digest(args._child_token or "", inherited_token):
@@ -698,10 +713,9 @@ def main() -> int:
     args.evidence_dir.mkdir(parents=True)
     scenarios = SCENARIOS if args.scenario == "all" else (args.scenario,)
     manifest: dict[str, Any] = {
-        "source_commit": subprocess.run(
-            ["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=False
-        ).stdout.strip(),
-        "started_utc": datetime.now(UTC).isoformat(),
+        "source_commit": git_revision() or "",
+        "started_utc": utc_now_iso(),
+        "matlab_root": args.matlab_root,
         "scenario_order": list(scenarios),
         "deadline_minutes_per_scenario": args.deadline_minutes,
         "process_policy": "observe only; never terminate MATLAB or Python processes",
@@ -710,16 +724,18 @@ def main() -> int:
     for scenario in scenarios:
         case_dir = args.evidence_dir / scenario
         case_dir.mkdir()
-        if args._child:
-            code = child_main(scenario, case_dir, args.deadline_seconds)
-        else:
-            code = run_child(scenario, case_dir, deadline_seconds=args.deadline_minutes * 60)
+        code = run_child(
+            scenario,
+            case_dir,
+            deadline_seconds=args.deadline_minutes * 60,
+            matlab_root=args.matlab_root,
+        )
         manifest["results"].append({"scenario": scenario, "returncode": code})
-        (args.evidence_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        write_json(args.evidence_dir / "manifest.json", manifest, indent=2)
         if code:
             return code
-    manifest["finished_utc"] = datetime.now(UTC).isoformat()
-    (args.evidence_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    manifest["finished_utc"] = utc_now_iso()
+    write_json(args.evidence_dir / "manifest.json", manifest, indent=2)
     return 0
 
 

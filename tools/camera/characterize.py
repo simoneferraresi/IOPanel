@@ -19,7 +19,10 @@ from typing import Any
 
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+if __package__ in {None, ""}:
+    _repo_root = str(Path(__file__).resolve().parents[2])
+    if _repo_root not in sys.path:
+        sys.path.insert(0, _repo_root)
 
 from hardware.camera_analysis import analyze_frames, frame_timing_metrics
 from hardware.camera_capabilities import (
@@ -34,11 +37,13 @@ from hardware.camera_capabilities import (
     report_value,
 )
 from hardware.camera_discovery import DISCOVERY_TIMEOUT_SECONDS, CameraNotFoundError, wait_for_cameras_by_id
+from tools._common.json_io import write_json
+from tools._common.vmbpy_runtime import import_vmbpy
 
 
 def _read(camera: Any, logical_name: str) -> tuple[str, Any]:
     name, feature = find_feature(camera, FEATURE_ALIASES[logical_name])
-    if feature is None or not feature.is_readable():
+    if name is None or feature is None or not feature.is_readable():
         raise RuntimeError(f"Required feature {logical_name} is unavailable/read-only")
     return name, feature.get()
 
@@ -57,7 +62,7 @@ def _verify_continuous_untriggered(camera: Any) -> None:
 
 def _set(camera: Any, logical_name: str, value: Any) -> None:
     name, feature = find_feature(camera, FEATURE_ALIASES[logical_name])
-    if feature is None or not feature.is_writeable():
+    if name is None or feature is None or not feature.is_writeable():
         raise RuntimeError(f"Feature {logical_name} is not writable")
     feature.set(value)
     actual = feature.get()
@@ -105,7 +110,7 @@ def _capture(
     duration_s: float | None = None,
     collect_images: bool = True,
 ) -> tuple[list[np.ndarray], list[float], list[int], int]:
-    from vmbpy import FrameStatus
+    frame_status_enum = import_vmbpy().FrameStatus
 
     done = threading.Event()
     frames: list[np.ndarray] = []
@@ -116,10 +121,10 @@ def _capture(
     start = time.monotonic()
     errors: list[Exception] = []
 
-    def handler(cam, _stream, frame):
+    def handler(cam: Any, _stream: Any, frame: Any) -> None:
         nonlocal complete_count, incomplete
         try:
-            if frame.get_status() == FrameStatus.Complete:
+            if frame.get_status() == frame_status_enum.Complete:
                 if collect_images:
                     frames.append(np.array(frame.as_numpy_ndarray(), copy=True))
                 times.append(time.monotonic())
@@ -154,19 +159,19 @@ def _capture(
 
 def _capture_simultaneous(cameras: list[Any], duration_s: float) -> dict[str, Any]:
     """Measure two selected cameras concurrently without retaining image buffers."""
-    from vmbpy import FrameStatus
+    frame_status_enum = import_vmbpy().FrameStatus
 
-    states = {
+    states: dict[str, dict[str, Any]] = {
         camera.get_id(): {"timestamps": [], "frame_ids": [], "incomplete_frames": 0, "errors": []} for camera in cameras
     }
     start = time.monotonic()
     done = threading.Event()
 
-    def make_handler(camera_id: str):
-        def handler(cam, _stream, frame):
+    def make_handler(camera_id: str) -> Any:
+        def handler(cam: Any, _stream: Any, frame: Any) -> None:
             try:
                 state = states[camera_id]
-                if frame.get_status() == FrameStatus.Complete:
+                if frame.get_status() == frame_status_enum.Complete:
                     state["timestamps"].append(time.monotonic())
                     state["frame_ids"].append(int(frame.get_id()))
                     if time.monotonic() - start >= duration_s:
@@ -185,7 +190,7 @@ def _capture_simultaneous(cameras: list[Any], duration_s: float) -> dict[str, An
 
         return handler
 
-    started = []
+    started: list[Any] = []
     stop_errors: list[tuple[str, Exception]] = []
     try:
         for camera in cameras:
@@ -204,7 +209,7 @@ def _capture_simultaneous(cameras: list[Any], duration_s: float) -> dict[str, An
     if stop_errors:
         raise stop_errors[0][1]
 
-    results = {}
+    results: dict[str, Any] = {}
     camera_by_id = {camera.get_id(): camera for camera in cameras}
     for camera_id, state in states.items():
         timing = frame_timing_metrics(state["timestamps"], state["frame_ids"])
@@ -226,40 +231,24 @@ def _capture_simultaneous(cameras: list[Any], duration_s: float) -> dict[str, An
 def _single_stream_test(camera: Any, args: argparse.Namespace) -> dict[str, Any]:
     if args.roi:
         return _roi_stream_test(camera, args)
-    original_roi = None
     result: dict[str, Any] = {}
+    _frames, timestamps, ids, incomplete = _capture(
+        camera, None, args.duration + 10, duration_s=args.duration, collect_images=False
+    )
+    timing = frame_timing_metrics(timestamps, ids)
     try:
-        if args.roi:
-            width, height = _parse_roi_size(args.roi)
-            original_roi = read_roi(camera)
-            proposed = _centered_roi(camera, original_roi, width, height)
-            print(f"Planned ROI write: {proposed}; original ROI: {original_roi}")
-            apply_roi(camera, proposed)
-        _frames, timestamps, ids, incomplete = _capture(
-            camera, None, args.duration + 10, duration_s=args.duration, collect_images=False
-        )
-        timing = frame_timing_metrics(timestamps, ids)
-        try:
-            current_roi = read_roi(camera).__dict__
-        except Exception:  # noqa: BLE001 - ROI fields are optional for non-camera device adapters.
-            current_roi = None
-        result["measurements"] = [
-            {
-                "roi": current_roi,
-                "complete_frames": len(timestamps),
-                "incomplete_frames": incomplete,
-                "reported_frame_rate": inspect_feature(camera, FEATURE_ALIASES["frame_rate"]).value,
-                **timing.__dict__,
-            }
-        ]
-    finally:
-        if original_roi is not None:
-            try:
-                apply_roi(camera, original_roi)
-                result["roi_restoration_confirmed"] = read_roi(camera) == original_roi
-            except Exception as exc:  # noqa: BLE001 - explicit restoration status is required.
-                result["roi_restoration_confirmed"] = False
-                result["roi_restoration_error"] = str(exc)
+        current_roi = read_roi(camera).__dict__
+    except Exception:  # noqa: BLE001 - ROI fields are optional for non-camera device adapters.
+        current_roi = None
+    result["measurements"] = [
+        {
+            "roi": current_roi,
+            "complete_frames": len(timestamps),
+            "incomplete_frames": incomplete,
+            "reported_frame_rate": inspect_feature(camera, FEATURE_ALIASES["frame_rate"]).value,
+            **timing.__dict__,
+        }
+    ]
     return result
 
 
@@ -320,19 +309,16 @@ def _enabled_feature_value(capability: Any) -> Any:
 def _restore_exposure_and_gain(camera: Any, snapshot: dict[str, Any]) -> dict[str, Any]:
     """Disable auto modes first so manual exposure/gain are writable, then restore auto modes."""
     errors: list[str] = []
-    # Step 1: ensure auto modes are Off before writing manual exposure/gain values.
     for auto_logical in ("exposure_auto", "gain_auto"):
         try:
             _set(camera, auto_logical, "Off")
         except Exception as exc:  # noqa: BLE001 - continue attempting remaining restorations.
             errors.append(f"{auto_logical} (disable before manual restore): {exc}")
-    # Step 2: restore saved manual exposure/gain values.
     for value_logical in ("exposure", "gain"):
         try:
             _set(camera, value_logical, snapshot[value_logical])
         except Exception as exc:  # noqa: BLE001 - report each restoration failure.
             errors.append(f"{value_logical}: {exc}")
-    # Step 3: restore original auto modes when they were not Off.
     for auto_logical in ("exposure_auto", "gain_auto"):
         saved_mode = snapshot[auto_logical]
         if str(report_value(saved_mode)).casefold() == "off":
@@ -352,7 +338,7 @@ def _roi_stream_test(camera: Any, args: argparse.Namespace) -> dict[str, Any]:
     original_enable = inspect_feature(camera, FEATURE_ALIASES["frame_rate_enable"])
     original_rate_value = _numeric_frame_rate(original_rate) if original_rate.available else None
     original_enable_value = original_enable.value if original_enable.available and original_enable.readable else None
-    requested_roi = _centered_roi(camera, original_roi, width, height)
+    requested_roi = centered_roi(camera, original_roi, width, height)
     results: dict[str, Any] = {
         "requested_roi": requested_roi.__dict__,
         "original_roi": original_roi.__dict__,
@@ -378,6 +364,7 @@ def _roi_stream_test(camera: Any, args: argparse.Namespace) -> dict[str, Any]:
                 # Some cameras expose the writable frame-rate range only while enabled.
                 reduced_rate = inspect_feature(camera, FEATURE_ALIASES["frame_rate"])
             _numeric_frame_rate(reduced_rate, writable=True)
+            assert reduced_rate.maximum is not None
             maximum = float(reduced_rate.maximum)
             print(f"Planned frame-rate write after ROI re-query: {maximum:g} FPS")
             restore_rate = True
@@ -406,9 +393,6 @@ def _roi_stream_test(camera: Any, args: argparse.Namespace) -> dict[str, Any]:
             }
         ]
     finally:
-        # Enable rate control before restoring a rate, lower it to a value legal
-        # for the reduced ROI, restore the original ROI, then restore the exact
-        # original rate and finally its original enable state.
         if (
             args.maximize_frame_rate_for_roi
             and original_enable.available
@@ -422,12 +406,14 @@ def _roi_stream_test(camera: Any, args: argparse.Namespace) -> dict[str, Any]:
         if restore_rate and original_rate_value is not None:
             try:
                 current_rate = inspect_feature(camera, FEATURE_ALIASES["frame_rate"])
+                if current_rate.maximum is None or current_rate.minimum is None:
+                    raise RuntimeError("current frame-rate range unavailable")
                 current_max = float(current_rate.maximum)
                 current_min = float(current_rate.minimum)
                 increment = float(current_rate.increment or 0)
                 safe_rate = min(max(original_rate_value, current_min), current_max)
                 if increment > 0:
-                    safe_rate = current_min + np.floor((safe_rate - current_min) / increment) * increment
+                    safe_rate = current_min + float(np.floor((safe_rate - current_min) / increment)) * increment
                 _set(camera, "frame_rate", safe_rate)
             except Exception as exc:  # noqa: BLE001 - continue with ROI restoration.
                 errors.append(f"safe frame-rate restore before ROI: {exc}")
@@ -487,7 +473,8 @@ def _sensor_extent(camera: Any, max_logical: str, dim_logical: str, fallback: in
     return fallback, False
 
 
-def _centered_roi(camera: Any, original: ROI, width: int, height: int) -> ROI:
+def centered_roi(camera: Any, original: ROI, width: int, height: int) -> ROI:
+    """Compute a centered acquisition ROI respecting sensor extents and feature increments."""
     for logical in ("binning_horizontal", "binning_vertical"):
         cap = inspect_feature(camera, FEATURE_ALIASES[logical])
         if cap.available and (not cap.readable or str(cap.value) != "1"):
@@ -508,7 +495,7 @@ def _centered_roi(camera: Any, original: ROI, width: int, height: int) -> ROI:
     )
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--camera-id",
@@ -542,7 +529,7 @@ def main() -> int:
     parser.add_argument("--background-roi", help="Optional analysis rectangle x,y,width,height")
     parser.add_argument("--centroid", action="store_true", help="Enable intensity-weighted centroid metrics")
     parser.add_argument("--output", help="Optional JSON output path")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if not math.isfinite(args.duration) or args.duration <= 0 or not 1 <= args.frames <= 500:
         parser.error("duration must be positive and frames must be between 1 and 500")
     if args.saturation_threshold is not None and not math.isfinite(args.saturation_threshold):
@@ -573,7 +560,7 @@ def main() -> int:
         parser.error("at most two camera IDs may be supplied")
 
     try:
-        from vmbpy import VmbSystem
+        vmb_system_cls = import_vmbpy().VmbSystem
     except Exception as exc:  # noqa: BLE001 - SDK binding/runtime import failures vary by install.
         print(f"VmbPy unavailable: {exc}", file=sys.stderr)
         return 2
@@ -591,7 +578,7 @@ def main() -> int:
     }
     gains = _parse_values(args.gain_values, "gain-values") if args.quality_sweep else []
     exposures = _parse_values(args.exposure_values_us, "exposure-values-us") if args.quality_sweep else []
-    with VmbSystem.get_instance() as system, ExitStack() as stack:
+    with vmb_system_cls.get_instance() as system, ExitStack() as stack:
         try:
             selected = wait_for_cameras_by_id(
                 system,
@@ -620,10 +607,10 @@ def main() -> int:
                     try:
                         if args.roi:
                             width, height = _parse_roi_size(args.roi)
-                            planned = []
+                            planned: list[tuple[Any, ROI]] = []
                             for candidate in cameras:
                                 original = read_roi(candidate)
-                                proposed = _centered_roi(candidate, original, width, height)
+                                proposed = centered_roi(candidate, original, width, height)
                                 original_rois[candidate.get_id()] = (candidate, original)
                                 planned.append((candidate, proposed))
                             for candidate, proposed in planned:
@@ -633,7 +620,7 @@ def main() -> int:
                         results["simultaneous_measurements"] = _capture_simultaneous(cameras, args.duration)
                     finally:
                         if original_rois:
-                            restore_errors = []
+                            restore_errors: list[str] = []
                             for camera_id, (candidate, original) in original_rois.items():
                                 try:
                                     apply_roi(candidate, original)
@@ -653,8 +640,8 @@ def main() -> int:
                     _validate_requested(camera, "gain", value)
                 for value in exposures:
                     _validate_requested(camera, "exposure", value)
-                names = {}
-                snapshot = {}
+                names: dict[str, str] = {}
+                snapshot: dict[str, Any] = {}
                 for logical in ("gain", "exposure", "gain_auto", "exposure_auto"):
                     names[logical], value = _read(camera, logical)
                     snapshot[logical] = _restorable_value(value)
@@ -729,15 +716,11 @@ def main() -> int:
         except Exception as exc:
             results["error"] = str(exc)
             if args.output:
-                Path(args.output).parent.mkdir(parents=True, exist_ok=True)
-                Path(args.output).write_text(json.dumps(results, indent=2, default=str) + "\n", encoding="utf-8")
+                write_json(Path(args.output), results, indent=2, default=str)
             raise
-    output = json.dumps(results, indent=2, default=str)
-    print(output)
+    print(json.dumps(results, indent=2, default=str))
     if args.output:
-        output_path = Path(args.output)
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        output_path.write_text(output + "\n", encoding="utf-8")
+        write_json(Path(args.output), results, indent=2, default=str)
     restoration = results.get("restoration", {})
     restoration_confirmed = restoration.get(
         "confirmed",

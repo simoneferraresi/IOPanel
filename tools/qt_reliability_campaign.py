@@ -152,7 +152,7 @@ def run_campaign(
     return 0
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repository", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--python", type=Path, default=Path(sys.executable))
@@ -160,7 +160,7 @@ def main() -> int:
     for group in GROUPS:
         parser.add_argument(f"--{group}-runs", type=int, default=_DEFAULT_GROUP_RUNS.get(group, 3))
     parser.add_argument("--stress-cycles", type=int, default=100)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     counts = {group: int(getattr(args, f"{group}_runs")) for group in GROUPS}
     return run_campaign(
         args.repository,
