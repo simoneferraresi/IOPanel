@@ -6,11 +6,11 @@ import inspect
 import json
 import logging
 import threading
+from pathlib import Path
 
 import pytest
 from PySide6.QtWidgets import QMessageBox
 
-from config_model import AppConfig
 from hardware.ct400_types import Detector, Enable, LaserInput, ScanWaitResult
 from hardware.dummy_ct400 import DummyCT400
 from logic.scan_export import build_scan_export_v2
@@ -32,7 +32,7 @@ from ui.constants import (
     MSG_SCAN_SCANNING,
     MSG_SCAN_STOPPING,
 )
-from ui.control_panel import BaseControlPanel, CT400ControlPanel, HistogramControlPanel
+from ui.control_panel import CT400CommonLaserGroup, CT400ControlPanel, HistogramControlPanel
 from ui.plot_widgets import PlotWidget
 
 
@@ -80,21 +80,63 @@ def _assert_activity_reset(panel):
     assert panel.scan_elapsed_label.text() == "Elapsed: 00:00"
 
 
-def test_abstract_base_control_panel_metaclass_and_concrete_subclasses(scan_panel):
-    assert inspect.isabstract(BaseControlPanel)
+def test_ct400_panels_compose_common_laser_group_without_qabcmeta_or_pyright_ignores(qtbot, scan_panel):
+    assert not inspect.isabstract(CT400CommonLaserGroup)
     assert not inspect.isabstract(CT400ControlPanel) and not inspect.isabstract(HistogramControlPanel)
-    with pytest.raises(TypeError, match="BaseControlPanel") as exc_info:
-        BaseControlPanel(None, AppConfig())
-    msg = str(exc_info.value)
-    for member in (
-        "_force_stop",
-        "_get_configurable_widgets",
-        "_get_main_action_button",
-        "_init_subclass_ui",
-        "is_busy",
+    assert isinstance(scan_panel.common_laser_group, CT400CommonLaserGroup)
+    assert scan_panel.laser_power is scan_panel.common_laser_group.laser_power
+    assert scan_panel.power_unit is scan_panel.common_laser_group.power_unit
+    assert scan_panel.input_port is scan_panel.common_laser_group.input_port
+
+    monitor = _no_thread_histogram_panel_cls()(None, make_in_memory_config())
+    qtbot.addWidget(monitor)
+    try:
+        assert isinstance(monitor.common_laser_group, CT400CommonLaserGroup)
+        assert monitor.laser_power is monitor.common_laser_group.laser_power
+        assert monitor.power_unit is monitor.common_laser_group.power_unit
+        assert monitor.input_port is monitor.common_laser_group.input_port
+    finally:
+        monitor.cleanup_worker_thread()
+
+    ui_dir = Path(control_panel_module.__file__).resolve().parent
+    for filename in (
+        "control_panel.py",
+        "ct400_common_controls.py",
+        "ct400_monitor_recording.py",
+        "ct400_scan_panel.py",
+        "ct400_monitor_panel.py",
     ):
-        assert member in msg
-    assert not inspect.isabstract(type(scan_panel))
+        source = (ui_dir / filename).read_text(encoding="utf-8")
+        assert "QABCMeta" not in source, filename
+        assert "pyright: ignore" not in source, filename
+
+
+def test_shutdown_suppresses_validation_and_connection_modals_on_both_ct400_panels(qtbot, monkeypatch):
+    modals: list[tuple[str, str]] = []
+    for severity in ("information", "warning", "critical"):
+        monkeypatch.setattr(
+            QMessageBox,
+            severity,
+            lambda _parent, title, _msg, *_a, _sev=severity: modals.append((_sev, title)),
+        )
+
+    scan = CT400ControlPanel(ScanSettings(), None, make_in_memory_config())
+    monitor = _no_thread_histogram_panel_cls()(None, make_in_memory_config())
+    qtbot.addWidget(scan)
+    qtbot.addWidget(monitor)
+    try:
+        scan.prepare_shutdown()
+        monitor.prepare_shutdown()
+        assert scan.is_shutting_down() and monitor.is_shutting_down()
+        assert not scan.scan_btn.isEnabled() and not monitor.monitor_btn.isEnabled()
+        assert "shutting down" in scan.scan_btn.toolTip().lower()
+        assert "shutting down" in monitor.monitor_btn.toolTip().lower()
+
+        scan.scan_btn.click()
+        monitor.monitor_btn.click()
+        assert modals == []
+    finally:
+        monitor.cleanup_worker_thread()
 
 
 def test_scan_settings_contract_reexports_and_shared_mutation(qtbot, scan_panel):

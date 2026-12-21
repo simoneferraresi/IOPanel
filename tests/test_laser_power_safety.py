@@ -19,7 +19,13 @@ from logic.scan_settings import ScanSettings
 from tests.qt_helpers import build_test_mainwindow, cleanup_module_widget, native_window_roots
 from ui.alignment_panel import AlignmentPanel
 from ui.camera_widgets import ParameterControl
-from ui.control_panel import CT400ConnectionWorker, CT400ControlPanel, HistogramControlPanel, ScanWorker
+from ui.control_panel import (
+    CT400ConnectionWorker,
+    CT400ControlPanel,
+    HistogramControlPanel,
+    ScanRequest,
+    ScanWorker,
+)
 
 
 class _RecordingCT400(DummyCT400):
@@ -405,7 +411,10 @@ def test_disable_paths_and_connection_worker_fail_closed(qtbot, monkeypatch, tmp
         disables = [c for c in spy.recorded_cmd_lasers if c[1] is Enable.DISABLE]
         assert len(disables) == 2 and all(wl == 1530.0 and p == pytest.approx(0.1) for _i, _e, wl, p in disables)
         with pytest.raises(ValueError):
-            ScanWorker(spy, 1550.0, 1551.0, 10, 1.0, LaserInput.LI_1, disable_wl=1530.0, disable_power=-10.0)
+            ScanWorker(
+                spy,
+                ScanRequest(1550.0, 1551.0, 10, 1.0, LaserInput.LI_1, disable_wl=1530.0, disable_power=-10.0),
+            )
 
         spy2 = _RecordingCT400()
         window.histogram_control.set_instrument(spy2, simulated=True)
