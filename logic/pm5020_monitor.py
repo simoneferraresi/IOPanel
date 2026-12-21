@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import logging
-import math
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
 
 from PySide6.QtCore import QTimer, Signal, Slot
 
@@ -28,45 +26,18 @@ from logic.device_lease_registry import (
     LeaseState,
     ResourceSnapshot,
 )
+from logic.pm5020_units import DISPLAY_UNITS, ConfigurationRequest, convert_power, format_power
 from logic.task_runner import BaseWorker
 
 logger = logging.getLogger("LabApp.pm5020_monitor")
 
-
-@dataclass(frozen=True)
-class ConfigurationRequest:
-    generation: int
-    request_id: int
-    settings_revision: int
-    channel_configs: tuple[tuple[PowerChannel, ChannelConfig], ...]
-
-
-DISPLAY_UNITS = ("W", "mW", "µW", "nW", "dBm")
-_UNIT_SCALE = {"W": 1.0, "mW": 1e3, "µW": 1e6, "nW": 1e9}
-
-
-def convert_power(power_w: float, unit: str) -> float | None:
-    """Convert raw watts for presentation; nonpositive values have no dBm value."""
-    try:
-        value = float(power_w)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if not math.isfinite(value) or unit not in DISPLAY_UNITS:
-        return None
-    if unit == "dBm":
-        return 10.0 * math.log10(value / 1e-3) if value > 0 else None
-    return value * _UNIT_SCALE[unit]
-
-
-def format_power(power_w: float, unit: str) -> str:
-    value = convert_power(power_w, unit)
-    if value is None:
-        return "—"
-    if unit == "dBm":
-        return f"{value:.3f} dBm"
-    magnitude = abs(value)
-    precision = 3 if magnitude == 0 or magnitude >= 0.01 else 4
-    return f"{value:.{precision}g} {unit}"
+__all__ = [
+    "DISPLAY_UNITS",
+    "ConfigurationRequest",
+    "PM5020MonitorWorker",
+    "convert_power",
+    "format_power",
+]
 
 
 class PM5020MonitorWorker(BaseWorker):

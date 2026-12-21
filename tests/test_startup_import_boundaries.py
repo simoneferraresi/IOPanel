@@ -190,7 +190,8 @@ def test_static_production_import_closures_preserve_architectural_boundaries() -
 
     for module_name in default_pure_modules:
         closure = _transitive_closure(module_name, graph)
-        roots = {item.split(".")[0] for item in closure}
+        ancestors = {".".join(module_name.split(".")[:i]) for i in range(1, len(module_name.split(".")))}
+        roots = {item.split(".")[0] for item in (closure - ancestors)}
         forbidden = roots & {"PySide6", "pyqtgraph", "shiboken6", "OpenGL", "ui", "app", "app_settings", "vmbpy"}
         assert not forbidden, f"{module_name} transitively imports forbidden packages: {sorted(forbidden)}"
         assert "matlab.engine" not in closure and "matlab" not in roots, f"{module_name} eagerly imports MATLAB"

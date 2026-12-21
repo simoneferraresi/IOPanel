@@ -5,9 +5,7 @@ limited to presentation preferences and paths used by file dialogs.
 """
 
 import math
-import os
 import sys
-import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +13,7 @@ from PySide6.QtCore import QByteArray, QSettings
 
 from application_icon_registry import APPLICATION_ICON_IDS as _APPLICATION_ICON_IDS
 from application_icon_registry import DEFAULT_APPLICATION_ICON_ID
+from logic.app_paths import frozen_output_dir
 
 
 class AppSettings:
@@ -313,13 +312,7 @@ class AppSettings:
     def directory(self, key: str, fallback: Path | None = None) -> Path:
         default = fallback or Path.cwd()
         if fallback is None and getattr(sys, "frozen", False):
-            root = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
-            default = root / "IOPanel" / "output"
-            try:
-                default.mkdir(parents=True, exist_ok=True)
-            except OSError:
-                default = Path(tempfile.gettempdir()) / "IOPanel" / "output"
-                default.mkdir(parents=True, exist_ok=True)
+            default = frozen_output_dir()
         value = self._read(key, None)
         if not isinstance(value, str) or not value.strip():
             return default
@@ -342,6 +335,12 @@ class AppSettings:
 
     def set_scan_export_directory(self, directory: Path | str) -> None:
         self.set_directory("Paths/scan_export", directory)
+
+    def scan_import_directory(self) -> Path:
+        return self.directory("Paths/scan_import")
+
+    def set_scan_import_directory(self, directory: Path | str) -> None:
+        self.set_directory("Paths/scan_import", directory)
 
     def scan_export_formats(self) -> tuple[bool, bool, bool]:
         """Return the preferred CSV, MAT, and FIG export selections."""

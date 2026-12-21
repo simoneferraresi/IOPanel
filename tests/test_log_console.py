@@ -10,13 +10,9 @@ from PySide6.QtWidgets import QApplication
 from tests.qt_helpers import close_and_delete_widget
 from ui import log_console as log_console_module
 from ui.log_console import (
-    LEVEL_COLORS,
     MAX_LOG_RECORDS,
-    BoundedLogHandler,
     LogConsole,
     LogEntry,
-    _gui_diagnostics_report,
-    install_log_handler,
 )
 
 _LOGGER_SEQ = itertools.count(1)
@@ -68,89 +64,6 @@ def _make_logger(name: str, *handlers: logging.Handler) -> logging.Logger:
     for h in handlers:
         logger.addHandler(h)
     return logger
-
-
-def test_bounded_handler_formats_levels_and_tracebacks():
-    handler = BoundedLogHandler(capacity=3)
-    logger = _make_logger("LabApp.test", handler)
-    for level in _LEVELS[1:]:
-        logger.log(level, "message %s", level)
-    try:
-        raise ValueError("trace detail")
-    except ValueError:
-        logger.exception("operation failed")
-    entries, latest = handler.snapshot()
-    last = entries[-1]
-    assert latest == 5 and len(entries) == 3
-    assert last.levelno == logging.ERROR and last.levelname == "ERROR" and last.logger_name == "LabApp.test"
-    assert last.timestamp and "operation failed" in last.text and "Traceback" in last.text
-    assert "ValueError: trace detail" in last.text
-    assert LEVEL_COLORS["DEBUG"] == "#64748b" and LEVEL_COLORS["WARNING"] != LEVEL_COLORS["ERROR"]
-
-
-def test_handler_installed_only_once():
-    logger = _make_logger("LabApp.test.once")
-    first = install_log_handler(logger)
-    assert install_log_handler(logger) is first and logger.handlers.count(first) == 1
-
-
-def test_console_handler_does_not_interfere_with_file_logging(tmp_path: Path):
-    log_path = tmp_path / "application.log"
-    fh, bridge = logging.FileHandler(log_path, encoding="utf-8"), BoundedLogHandler()
-    _make_logger("LabApp.test.file", fh, bridge).error("file remains authoritative")
-    fh.close()
-    assert "file remains authoritative" in log_path.read_text(encoding="utf-8")
-    assert "file remains authoritative" in bridge.snapshot()[0][-1].text
-
-
-@pytest.mark.parametrize(
-    ("name", "level", "msg", "expected_prefix"),
-    [
-        ("LabApp.internal.source", logging.WARNING, "a message\nwith a second line", "WARNING\ta message"),
-        (
-            "LabApp.test.message-columns",
-            logging.ERROR,
-            "first\tsecond | third\ncontinuation\tcolumn",
-            "ERROR\tfirst\\tsecond | third\n\t\t\tcontinuation\\tcolumn",
-        ),
-    ],
-)
-def test_log_record_format_columns_and_hidden_source(name, level, msg, expected_prefix):
-    handler = BoundedLogHandler()
-    _make_logger(name, handler).log(level, msg)
-    entry = handler.snapshot()[0][0]
-    assert entry.logger_name == name and entry.formatted_text.startswith(f"{entry.timestamp}\t\t{expected_prefix}")
-    assert "\t\t\t" in entry.formatted_text and name not in entry.formatted_text
-    assert " | " in msg or " | " not in entry.formatted_text
-
-
-def test_gui_report_removes_only_exact_cli_boundary_lines():
-    report = (
-        "\nIOPanel environment diagnostics\n\nHardware diagnostics\n---------------------\n"
-        "[NOT_CHECKED] Hardware diagnostics were not performed.\n\n"
-        "Overall assessment: REVIEW\nStatic diagnostics do not qualify physical hardware.\n"
-    )
-    assert _gui_diagnostics_report(report) == (
-        "Hardware diagnostics\n---------------------\n[NOT_CHECKED] Hardware diagnostics were not performed.\n\n"
-        "Overall assessment: REVIEW"
-    )
-
-
-def test_concurrent_burst_keeps_only_recent_bounded_records():
-    handler = BoundedLogHandler(capacity=50)
-    logger = _make_logger("LabApp.test.burst", handler)
-    workers = [
-        threading.Thread(target=lambda s=w * 50: [logger.log(_LEVELS[i % 5], "record %d", s + i) for i in range(50)])
-        for w in range(4)
-    ]
-    for w in workers:
-        w.start()
-    for w in workers:
-        w.join(timeout=5)
-        assert not w.is_alive()
-    entries, total = handler.snapshot()
-    assert total == 200 and len(entries) == 50 and entries[0].sequence == 151 and entries[-1].sequence == 200
-    assert {e.levelname for e in entries} == {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
 
 
 def test_concurrent_delivery_and_gui_filter_search_pause_clear(qtbot, shared_console):

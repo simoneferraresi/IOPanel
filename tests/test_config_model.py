@@ -12,12 +12,20 @@ from pydantic import ValidationError
 from config_model import (
     AppConfig,
     CameraConfig,
+    ConfigLoadError,
     ConfigSemanticError,
+    CT400Profile,
+    EDFAProfile,
     HistogramDefaults,
     InstrumentsConfig,
     LoggingConfig,
+    PiezoProfile,
+    PM5020Profile,
     ScanDefaults,
+    StrictConfigFloat,
+    StrictConfigInt,
     UIConfig,
+    load_raw_config_from_ini,
 )
 from hardware.ct400_types import LaserSource
 
@@ -315,3 +323,88 @@ def test_committed_config_ini_is_sanitized_valid_and_simulation_default() -> Non
     assert cfg.instruments.piezo_left_usb_serial == ""
     assert cfg.instruments.piezo_right_usb_serial == ""
     assert all(not cam.enabled or cam.backend == "simulation" for cam in cfg.cameras.values())
+    assert cfg.is_simulation_only_profile() is True
+
+
+def test_ini_file_loader_strict_types_typed_views_and_simulation_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pydantic import TypeAdapter
+
+    int_adapter = TypeAdapter(StrictConfigInt)
+    float_adapter = TypeAdapter(StrictConfigFloat)
+    assert int_adapter.validate_python("42") == 42
+    assert float_adapter.validate_python("1.25") == 1.25
+    for bad_int in (True, False, "1_000", "1,000"):
+        with pytest.raises(ValidationError):
+            int_adapter.validate_python(bad_int)
+    for bad_float in (True, False, "1_5.0", "1,5"):
+        with pytest.raises(ValidationError):
+            float_adapter.validate_python(bad_float)
+
+    ini_path = tmp_path / "sim.ini"
+    ini_path.write_text(
+        "[App]\nname = Lab Sim\n"
+        "[Instruments]\n"
+        "ct400_backend = simulation\n"
+        "pm5020_backend = simulation\n"
+        "edfa_backend = simulation\n"
+        "tunics_gpib_address = 12\n"
+        "[Camera:Top]\n"
+        "identifier = SIM-TOP\n"
+        "name = Top\n"
+        "enabled = true\n"
+        "backend = simulation\n",
+        encoding="utf-8",
+    )
+    raw = load_raw_config_from_ini(ini_path)
+    assert raw["App"] == {"name": "Lab Sim"}
+    cfg = AppConfig.from_ini_file(ini_path)
+    assert cfg.app_name == "Lab Sim" and cfg.is_simulation_only_profile() is True
+
+    # Typed read-only instrument profile views match InstrumentsConfig fields and are frozen.
+    ct400_view = cfg.instruments.ct400_profile
+    pm_view = cfg.instruments.pm5020_profile
+    edfa_view = cfg.instruments.edfa_profile
+    piezo_view = cfg.instruments.piezo_profile
+    assert isinstance(ct400_view, CT400Profile) and ct400_view.tunics_gpib_address == 12
+    assert isinstance(pm_view, PM5020Profile) and pm_view.backend == "simulation"
+    assert isinstance(edfa_view, EDFAProfile) and edfa_view.gpib_timeout_ms == 3000
+    assert isinstance(piezo_view, PiezoProfile) and not piezo_view.has_any_binding
+
+    # Any physical instrument, enabled vimba camera, or non-empty piezo binding flips is_simulation_only_profile().
+    cfg.instruments.piezo_left_serial = "   "
+    assert cfg.is_simulation_only_profile() is False
+    cfg.instruments.piezo_left_serial = ""
+    assert cfg.is_simulation_only_profile() is True
+    assert not AppConfig.from_ini_dict({"Instruments": {"ct400_backend": "physical"}}).is_simulation_only_profile()
+    assert not AppConfig.from_ini_dict(
+        {
+            "Instruments": {"ct400_backend": "simulation"},
+            "Camera:Real": {"identifier": "cam-1", "name": "Real", "enabled": "true", "backend": "vimba"},
+        }
+    ).is_simulation_only_profile()
+
+    # ConfigLoadError semantics on missing, malformed, and unreadable files.
+    missing = tmp_path / "missing.ini"
+    with pytest.raises(ConfigLoadError, match="File does not exist") as err_missing:
+        load_raw_config_from_ini(missing)
+    assert isinstance(err_missing.value.__cause__, FileNotFoundError)
+
+    malformed = tmp_path / "bad.ini"
+    malformed.write_text("[App\nname = broken\n", encoding="utf-8")
+    with pytest.raises(ConfigLoadError, match="INI parsing failed"):
+        AppConfig.from_ini_file(malformed)
+
+    unreadable = tmp_path / "unreadable.ini"
+    orig_read = Path.read_text
+    monkeypatch.setattr(
+        Path,
+        "read_text",
+        lambda self, *a, **kw: (
+            (_ for _ in ()).throw(OSError("permission denied")) if self == unreadable else orig_read(self, *a, **kw)
+        ),
+    )
+    with pytest.raises(ConfigLoadError, match="Could not read file: permission denied") as err_io:
+        load_raw_config_from_ini(unreadable)
+    assert isinstance(err_io.value.__cause__, OSError)

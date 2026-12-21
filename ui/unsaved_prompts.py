@@ -10,6 +10,8 @@ from typing import Any
 
 from PySide6.QtWidgets import QMessageBox, QWidget
 
+from ui.primitives.lifecycle import is_widget_shutting_down
+
 logger = logging.getLogger("LabApp.unsaved_prompts")
 
 ENV_SUPPRESS_UNSAVED_PROMPTS = "IOPANEL_SUPPRESS_UNSAVED_PROMPTS"
@@ -39,6 +41,8 @@ def unsaved_prompts_suppressed(widget: QWidget | None = None) -> bool:
     if env_flag in {"1", "true", "yes"}:
         return True
     if widget is not None:
+        if is_widget_shutting_down(widget):
+            return True
         if getattr(widget, "_suppress_unsaved_prompts", False):
             return True
         if getattr(widget, "_shutdown_requested", False):

@@ -7,7 +7,6 @@ use the normal CT400 scan panel after the connection-state safety gate is ready.
 from __future__ import annotations
 
 import csv
-import decimal
 import json
 import logging
 import math
@@ -15,12 +14,12 @@ import os
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
-from decimal import Decimal
 from io import StringIO
 from pathlib import Path
 from statistics import median, stdev
 from typing import Any, TypeGuard
 
+from hardware.ct400_types import predicted_sample_count
 from logic.io.atomic_io import atomic_write_bytes, read_bounded_bytes
 from logic.io.encoding import dumps_strict_json, loads_strict_json
 from logic.io.schemas import MAX_CALIBRATION_JOURNAL_BYTES, MAX_CALIBRATION_MANIFEST_BYTES
@@ -28,43 +27,18 @@ from logic.scan_eta import estimate_sweep_seconds
 
 logger = logging.getLogger("LabApp.ct400_calibration")
 
-
-def _to_finite_decimal(value: float | Decimal, field_name: str) -> Decimal:
-    if isinstance(value, bool):
-        raise ValueError(f"{field_name} must be a finite number, not bool")  # noqa: TRY004
-    if isinstance(value, Decimal):
-        if not value.is_finite():
-            raise ValueError(f"{field_name} must be finite")
-        return value
-    if isinstance(value, (int, float)):
-        if not math.isfinite(value):
-            raise ValueError(f"{field_name} must be finite")
-        return Decimal(str(value))
-    raise ValueError(f"{field_name} must be a finite number")
-
-
-def predicted_sample_count(
-    start_wavelength_nm: float | Decimal,
-    end_wavelength_nm: float | Decimal,
-    resolution_pm: int,
-) -> int:
-    """Return inclusive resampled CT400 point count using exact Decimal picometer math.
-
-    Uses ``floor(span_pm / resolution_pm) + 1`` so the generated wavelength grid
-    never exceeds ``end_wavelength_nm`` and matches ``DummyCT400.get_data_points()``.
-    Physical CT400 rounding on non-divisible spans is tracked under lab Gate Q1-D.
-    """
-    start_nm = _to_finite_decimal(start_wavelength_nm, "start_wavelength_nm")
-    end_nm = _to_finite_decimal(end_wavelength_nm, "end_wavelength_nm")
-    if start_nm >= end_nm:
-        raise ValueError("start_wavelength_nm must be less than end_wavelength_nm")
-    if isinstance(resolution_pm, bool) or not isinstance(resolution_pm, int) or resolution_pm <= 0:
-        raise ValueError("resolution_pm must be a positive integer")
-    with decimal.localcontext() as ctx:
-        ctx.prec = 50
-        span_pm = (end_nm - start_nm) * Decimal(1000)
-        num_intervals = int(span_pm // Decimal(resolution_pm))
-    return num_intervals + 1
+__all__ = [
+    "ISSUE_140_CASES",
+    "CalibrationCampaign",
+    "CalibrationCase",
+    "CalibrationRun",
+    "append_calibration_record",
+    "build_calibration_matrix",
+    "load_calibration_campaign",
+    "predicted_sample_count",
+    "restore_campaign_journal",
+    "summarize_calibration",
+]
 
 
 def _is_finite_number(value: Any) -> TypeGuard[int | float]:

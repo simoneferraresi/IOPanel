@@ -46,11 +46,7 @@ EXPLICIT_QT_BACKEND_MODULES = frozenset(
 EXPLICIT_QT_ROOT_MODULES = frozenset({"app", "app_settings"})
 
 # Legacy boundary allowlists (monotonic: may only shrink; new violations fail immediately).
-LEGACY_PURE_HARDWARE_TO_LOGIC_ALLOWLIST = frozenset(
-    {
-        ("hardware/dummy_ct400.py", "logic.ct400_calibration"),
-    }
-)
+LEGACY_PURE_HARDWARE_TO_LOGIC_ALLOWLIST: frozenset[tuple[str, str]] = frozenset()
 LEGACY_PROD_TO_TOOLS_ALLOWLIST = frozenset(
     {
         ("app.py", "tools.frozen_opengl_viewer"),
@@ -200,7 +196,7 @@ LEGACY_TEST_PRIVATE_POKE_ALLOWLIST: dict[str, int] = {
     "tests/test_windows_packaging.py": 10,
 }
 
-# Monotonic <= ratchet: default production file LOC <= 600; 19 legacy monoliths allowlisted.
+# Monotonic <= ratchet: default production file LOC <= 600; 18 legacy monoliths allowlisted.
 DEFAULT_MAX_PROD_FILE_LOC = 600
 LEGACY_LARGE_FILE_ALLOWLIST: dict[str, int] = {
     "app.py": 748,
@@ -208,7 +204,7 @@ LEGACY_LARGE_FILE_ALLOWLIST: dict[str, int] = {
     "hardware/camera.py": 1546,  # Post-R-04 surgical lock hotfix; shrinks to <=500 in R-24
     "hardware/ct400.py": 754,
     "hardware/pm5020.py": 610,
-    "logic/pm5020_monitor.py": 719,
+    "logic/pm5020_monitor.py": 690,
     "logic/scan_import.py": 1197,
     "logic/shutdown_coordinator.py": 667,
     "logic/simulated_synchronized_acquisition.py": 655,
@@ -217,8 +213,7 @@ LEGACY_LARGE_FILE_ALLOWLIST: dict[str, int] = {
     "ui/control_panel.py": 2790,
     "ui/ct400_calibration_campaign.py": 715,
     "ui/edfa_panel.py": 672,
-    "ui/log_console.py": 644,
-    "ui/main_window.py": 4551,
+    "ui/main_window.py": 4513,
     "ui/plot_widgets.py": 3338,
     "ui/pm5020_panel.py": 1947,
     "ui/shg_synchronized_panel.py": 828,
@@ -228,7 +223,6 @@ LEGACY_LARGE_FILE_ALLOWLIST: dict[str, int] = {
 DEFAULT_COMPLEXITY_LIMITS: tuple[int, int, int, int] = (15, 25, 4, 6)
 LEGACY_COMPLEX_FUNC_ALLOWLIST: dict[str, tuple[int, int, int, int]] = {
     "app.py::main": (31, 65, 3, 0),
-    "config_model.py::AppConfig.from_ini_dict": (19, 35, 3, 1),
     "hardware/alignment_worker.py::AlignmentWorker._climb_hill": (15, 27, 3, 4),
     "hardware/alignment_worker.py::AlignmentWorker._find_coarse_peak_spiral": (18, 28, 2, 7),
     "hardware/alignment_worker.py::AlignmentWorker.run_mapping": (21, 24, 5, 1),

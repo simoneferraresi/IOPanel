@@ -1,4 +1,7 @@
+import decimal
+import math
 from dataclasses import dataclass
+from decimal import Decimal
 from enum import Enum, IntEnum, auto
 
 
@@ -143,3 +146,41 @@ class InstrumentError:
             return CT400ScanCode(self.code).name
         except ValueError:
             return str(self.code)
+
+
+def _to_finite_decimal(value: float | Decimal, field_name: str) -> Decimal:
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} must be a finite number, not bool")  # noqa: TRY004
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise ValueError(f"{field_name} must be finite")
+        return value
+    if isinstance(value, (int, float)):
+        if not math.isfinite(value):
+            raise ValueError(f"{field_name} must be finite")
+        return Decimal(str(value))
+    raise ValueError(f"{field_name} must be a finite number")
+
+
+def predicted_sample_count(
+    start_wavelength_nm: float | Decimal,
+    end_wavelength_nm: float | Decimal,
+    resolution_pm: int,
+) -> int:
+    """Return inclusive resampled CT400 point count using exact Decimal picometer math.
+
+    Uses ``floor(span_pm / resolution_pm) + 1`` so the generated wavelength grid
+    never exceeds ``end_wavelength_nm`` and matches ``DummyCT400.get_data_points()``.
+    Physical CT400 rounding on non-divisible spans is tracked under lab Gate Q1-D.
+    """
+    start_nm = _to_finite_decimal(start_wavelength_nm, "start_wavelength_nm")
+    end_nm = _to_finite_decimal(end_wavelength_nm, "end_wavelength_nm")
+    if start_nm >= end_nm:
+        raise ValueError("start_wavelength_nm must be less than end_wavelength_nm")
+    if isinstance(resolution_pm, bool) or not isinstance(resolution_pm, int) or resolution_pm <= 0:
+        raise ValueError("resolution_pm must be a positive integer")
+    with decimal.localcontext() as ctx:
+        ctx.prec = 50
+        span_pm = (end_nm - start_nm) * Decimal(1000)
+        num_intervals = int(span_pm // Decimal(resolution_pm))
+    return num_intervals + 1

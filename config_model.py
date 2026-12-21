@@ -1,26 +1,21 @@
-"""Defines the type-safe configuration models for the application.
+"""Defines the type-safe configuration models and INI loader for the application.
 
-This module uses Pydantic to create strongly-typed data models that represent
-the structure of the `config.ini` file. This approach provides several key
-benefits:
-1.  **Validation:** Automatically validates the configuration on load,
-    preventing runtime errors from typos or incorrect data types.
-2.  **Type-Safety:** Enables static analysis and autocompletion in IDEs.
-3.  **Default Values:** Provides a single source of truth for default settings.
-4.  **Clear Schema:** The models themselves serve as clear, enforceable
-    documentation for the application's configuration structure.
-
-The main class, `AppConfig`, aggregates all other configuration models and
-includes a class method `from_ini_dict` to adapt the structure read by
-Python's `configparser` into a format Pydantic can validate.
+Uses Pydantic v2 models to validate ``config.ini`` strictly (``extra="forbid"``)
+and provides typed read-only instrument profile views without altering the INI
+schema or error semantics.
 """
 
+from __future__ import annotations
+
+import configparser
 import logging
 import re
 from collections.abc import Mapping
-from typing import Any, ClassVar, Literal
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Annotated, Any, ClassVar, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator, model_validator
 
 from logic.laser_power import (
     DEFAULT_MAX_WAVELENGTH_NM,
@@ -47,6 +42,11 @@ def _reject_bool_and_underscore_numeric(value: object) -> object:
     return value
 
 
+StrictConfigInt = Annotated[int, BeforeValidator(_reject_bool_and_underscore_numeric)]
+StrictConfigFloat = Annotated[float, BeforeValidator(_reject_bool_and_underscore_numeric)]
+_StrictLaserPort = Annotated[Literal[1, 2, 3, 4], BeforeValidator(_reject_bool_and_underscore_numeric)]
+
+
 def _require_non_empty_text(value: object, *, field_name: str) -> object:
     """Strip string values and reject empty or whitespace-only configuration strings."""
     if isinstance(value, str):
@@ -57,8 +57,81 @@ def _require_non_empty_text(value: object, *, field_name: str) -> object:
     return value
 
 
+class ConfigLoadError(Exception):
+    """Raised when the requested configuration file cannot be loaded."""
+
+
 class ConfigSemanticError(ValueError):
     """Raised when parsed INI structure would silently lose user intent."""
+
+
+def load_raw_config_from_ini(config_file: Path | str) -> dict[str, dict[str, str]]:
+    """Load an INI file into a raw section dictionary without schema validation.
+
+    Raises:
+        ConfigLoadError: If the file is missing, unreadable, or invalid INI.
+    """
+    path = Path(config_file)
+    config = configparser.ConfigParser()
+    try:
+        contents = path.read_text(encoding="utf-8")
+    except FileNotFoundError as exc:
+        raise ConfigLoadError(f"File does not exist: {path}") from exc
+    except (OSError, UnicodeError) as exc:
+        raise ConfigLoadError(f"Could not read file: {exc}") from exc
+
+    try:
+        config.read_string(contents)
+        return {section: dict(config.items(section)) for section in config.sections()}
+    except configparser.Error as exc:
+        raise ConfigLoadError(f"INI parsing failed: {exc}") from exc
+
+
+@dataclass(frozen=True, slots=True)
+class CT400Profile:
+    """Read-only typed view of CT400 instrument settings."""
+
+    backend: Literal["physical", "simulation"]
+    dll_path: str
+    tunics_gpib_address: int
+    tunics_laser_type: str
+
+
+@dataclass(frozen=True, slots=True)
+class PM5020Profile:
+    """Read-only typed view of PM5020 power-meter settings."""
+
+    backend: Literal["physical", "simulation"]
+    resource_name: str
+    wrapper_path: str
+    wrapper_sha256: str
+    dll_path: str
+
+
+@dataclass(frozen=True, slots=True)
+class EDFAProfile:
+    """Read-only typed view of read-only IPG EDFA settings."""
+
+    backend: Literal["simulation", "physical"]
+    gpib_resource_name: str
+    gpib_timeout_ms: int
+    gpib_write_termination: Literal["none", "lf", "cr", "crlf"]
+    gpib_read_termination: Literal["none", "lf", "cr", "crlf"]
+
+
+@dataclass(frozen=True, slots=True)
+class PiezoProfile:
+    """Read-only typed view of Piezo controller binding settings."""
+
+    dll_path: str
+    left_serial: str
+    right_serial: str
+    left_usb_serial: str
+    right_usb_serial: str
+
+    @property
+    def has_any_binding(self) -> bool:
+        return any((self.dll_path, self.left_serial, self.right_serial, self.left_usb_serial, self.right_usb_serial))
 
 
 class _AppSectionConfig(BaseModel):
@@ -85,18 +158,17 @@ class LoggingConfig(BaseModel):
         default="INFO", description="The minimum level of log messages to record."
     )
     file: str = Field(default="lab_app.log", min_length=1, description="The path to the log file.")
-    max_bytes: int = Field(default=5 * 1024 * 1024, gt=0, description="Maximum log file size in bytes before rotation.")
-    backup_count: int = Field(default=3, ge=0, description="Number of old log files to keep after rotation.")
+    max_bytes: StrictConfigInt = Field(
+        default=5 * 1024 * 1024, gt=0, description="Maximum log file size in bytes before rotation."
+    )
+    backup_count: StrictConfigInt = Field(
+        default=3, ge=0, description="Number of old log files to keep after rotation."
+    )
 
     @field_validator("file", mode="before")
     @classmethod
     def _validate_file(cls, value: object) -> object:
         return _require_non_empty_text(value, field_name="Log file path")
-
-    @field_validator("max_bytes", "backup_count", mode="before")
-    @classmethod
-    def _validate_numeric_inputs(cls, value: object) -> object:
-        return _reject_bool_and_underscore_numeric(value)
 
     @model_validator(mode="before")
     @classmethod
@@ -139,14 +211,25 @@ class InstrumentsConfig(BaseModel):
     edfa_gpib_resource_name: str = Field(
         default="", description="Explicit EDFA GPIB address, e.g. GPIB0::12::INSTR (no bus discovery)."
     )
-    edfa_gpib_timeout_ms: int = Field(default=3000, ge=100, le=60000)
+    edfa_gpib_timeout_ms: StrictConfigInt = Field(default=3000, ge=100, le=60000)
     edfa_gpib_write_termination: Literal["none", "lf", "cr", "crlf"] = Field(default="none")
     edfa_gpib_read_termination: Literal["none", "lf", "cr", "crlf"] = Field(default="none")
-
-    @field_validator("edfa_gpib_timeout_ms", "tunics_gpib_address", mode="before")
-    @classmethod
-    def _validate_numeric_inputs(cls, value: object) -> object:
-        return _reject_bool_and_underscore_numeric(value)
+    tunics_gpib_address: StrictConfigInt = Field(
+        default=10, ge=0, le=30, description="The GPIB address of the Tunics laser source (0-30)."
+    )
+    tunics_laser_type: str = Field(
+        default="LS_TunicsT100s_HP",
+        description="The model type of the Tunics laser, corresponding to a LaserSource enum member.",
+    )
+    piezo_dll_path: str = Field(default="", description="Path to the Thorlabs MDT_COMMAND_LIB.dll file.")
+    piezo_left_serial: str = Field(default="", description="Legacy COM port / vendor identifier for left piezo.")
+    piezo_right_serial: str = Field(default="", description="Legacy COM port / vendor identifier for right piezo.")
+    piezo_left_usb_serial: str = Field(
+        default="", description="Optional unique USB-interface serial for port-independent left piezo selection."
+    )
+    piezo_right_usb_serial: str = Field(
+        default="", description="Optional unique USB-interface serial for port-independent right piezo selection."
+    )
 
     @field_validator("pm5020_wrapper_sha256")
     @classmethod
@@ -163,29 +246,11 @@ class InstrumentsConfig(BaseModel):
             raise ValueError("Expected an explicit EDFA GPIB primary address, e.g. GPIB0::12::INSTR")
         return resource
 
-    tunics_gpib_address: int = Field(
-        default=10, ge=0, le=30, description="The GPIB address of the Tunics laser source (0-30)."
-    )
-    tunics_laser_type: str = Field(
-        default="LS_TunicsT100s_HP",
-        description="The model type of the Tunics laser, corresponding to a LaserSource enum member.",
-    )
-
     @field_validator("tunics_laser_type")
     @classmethod
     def validate_tunics_laser_type(cls, laser_type: str) -> str:
         resolve_laser_source(laser_type)
         return laser_type
-
-    piezo_dll_path: str = Field(default="", description="Path to the Thorlabs MDT_COMMAND_LIB.dll file.")
-    piezo_left_serial: str = Field(default="", description="Legacy COM port / vendor identifier for left piezo.")
-    piezo_right_serial: str = Field(default="", description="Legacy COM port / vendor identifier for right piezo.")
-    piezo_left_usb_serial: str = Field(
-        default="", description="Optional unique USB-interface serial for port-independent left piezo selection."
-    )
-    piezo_right_usb_serial: str = Field(
-        default="", description="Optional unique USB-interface serial for port-independent right piezo selection."
-    )
 
     @field_validator(
         "piezo_dll_path",
@@ -198,19 +263,54 @@ class InstrumentsConfig(BaseModel):
     def _strip_piezo_binding(cls, value: str) -> str:
         return value.strip()
 
+    @property
+    def ct400_profile(self) -> CT400Profile:
+        return CT400Profile(
+            backend=self.ct400_backend,
+            dll_path=self.ct400_dll_path,
+            tunics_gpib_address=self.tunics_gpib_address,
+            tunics_laser_type=self.tunics_laser_type,
+        )
+
+    @property
+    def pm5020_profile(self) -> PM5020Profile:
+        return PM5020Profile(
+            backend=self.pm5020_backend,
+            resource_name=self.pm5020_resource_name,
+            wrapper_path=self.pm5020_wrapper_path,
+            wrapper_sha256=self.pm5020_wrapper_sha256,
+            dll_path=self.pm5020_dll_path,
+        )
+
+    @property
+    def edfa_profile(self) -> EDFAProfile:
+        return EDFAProfile(
+            backend=self.edfa_backend,
+            gpib_resource_name=self.edfa_gpib_resource_name,
+            gpib_timeout_ms=self.edfa_gpib_timeout_ms,
+            gpib_write_termination=self.edfa_gpib_write_termination,
+            gpib_read_termination=self.edfa_gpib_read_termination,
+        )
+
+    @property
+    def piezo_profile(self) -> PiezoProfile:
+        return PiezoProfile(
+            dll_path=self.piezo_dll_path,
+            left_serial=self.piezo_left_serial,
+            right_serial=self.piezo_right_serial,
+            left_usb_serial=self.piezo_left_usb_serial,
+            right_usb_serial=self.piezo_right_usb_serial,
+        )
+
 
 class CameraConfig(BaseModel):
-    """Configuration for a single camera instance.
-
-    Each camera to be used by the application should have its own corresponding
-    `[Camera:Name]` section in the `config.ini` file.
-    """
+    """Configuration for a single camera instance from a ``[Camera:Name]`` INI section."""
 
     model_config = ConfigDict(extra="forbid")
 
     identifier: str = Field(
         min_length=1,
-        description="Unique Vimba ID for the camera (e.g., 'DEV_...'). This is the primary key used to open the device.",
+        description="Unique Vimba ID for the camera (e.g., 'DEV_...'). Primary key used to open the device.",
     )
     enabled: bool = Field(
         default=False, description="If True, the application will attempt to initialize this camera on startup."
@@ -222,8 +322,8 @@ class CameraConfig(BaseModel):
     backend: Literal["vimba", "simulation"] = Field(
         default="vimba", description="Explicit camera backend; simulation never acts as a Vimba fallback."
     )
-    simulation_width: int = Field(default=64, gt=1, description="Simulated mono8 frame width in pixels.")
-    simulation_height: int = Field(default=48, gt=1, description="Simulated mono8 frame height in pixels.")
+    simulation_width: StrictConfigInt = Field(default=64, gt=1, description="Simulated mono8 frame width in pixels.")
+    simulation_height: StrictConfigInt = Field(default=48, gt=1, description="Simulated mono8 frame height in pixels.")
 
     @field_validator("identifier", mode="before")
     @classmethod
@@ -235,53 +335,42 @@ class CameraConfig(BaseModel):
     def _validate_name(cls, value: object) -> object:
         return _require_non_empty_text(value, field_name="Camera name")
 
-    @field_validator("simulation_width", "simulation_height", mode="before")
-    @classmethod
-    def _validate_numeric_inputs(cls, value: object) -> object:
-        return _reject_bool_and_underscore_numeric(value)
-
 
 class ScanDefaults(BaseModel):
     """Default parameters for the CT400 Wavelength Scan panel."""
 
     model_config = ConfigDict(extra="forbid")
 
-    start_wavelength_nm: float = Field(
-        default=1550.0,
-        allow_inf_nan=False,
-        gt=0.0,
-        le=5000.0,
-        description="Default starting wavelength for a scan, in nanometers.",
+    start_wavelength_nm: StrictConfigFloat = Field(
+        default=1550.0, allow_inf_nan=False, gt=0.0, le=5000.0, description="Default starting wavelength in nanometers."
     )
-    end_wavelength_nm: float = Field(
-        default=1560.0,
-        allow_inf_nan=False,
-        gt=0.0,
-        le=5000.0,
-        description="Default ending wavelength for a scan, in nanometers.",
+    end_wavelength_nm: StrictConfigFloat = Field(
+        default=1560.0, allow_inf_nan=False, gt=0.0, le=5000.0, description="Default ending wavelength in nanometers."
     )
-    resolution_pm: int = Field(default=1, gt=0, le=1000, description="Default scan resolution step, in picometers.")
-    speed_nm_s: int = Field(
-        default=10, gt=0, le=100, description="Default laser sweep speed, in nanometers per second."
+    resolution_pm: StrictConfigInt = Field(
+        default=1, gt=0, le=1000, description="Default scan resolution step in picometers."
     )
-    laser_power: float = Field(default=1.0, allow_inf_nan=False, description="Default laser power value.")
+    speed_nm_s: StrictConfigInt = Field(
+        default=10, gt=0, le=100, description="Default laser sweep speed in nanometers per second."
+    )
+    laser_power: StrictConfigFloat = Field(default=1.0, allow_inf_nan=False, description="Default laser power value.")
     power_unit: Literal["mW", "dBm"] = Field(default="mW", description="Default unit for laser power ('mW' or 'dBm').")
-    input_port: Literal[1, 2, 3, 4] = Field(default=1, description="Default laser input port on the CT400 (1-4).")
-    min_wavelength_nm: float = Field(
+    input_port: _StrictLaserPort = Field(default=1, description="Default laser input port on the CT400 (1-4).")
+    min_wavelength_nm: StrictConfigFloat = Field(
         default=DEFAULT_MIN_WAVELENGTH_NM,
         allow_inf_nan=False,
         gt=0.0,
         le=5000.0,
         description="The minimum wavelength boundary for the connected laser.",
     )
-    max_wavelength_nm: float = Field(
+    max_wavelength_nm: StrictConfigFloat = Field(
         default=DEFAULT_MAX_WAVELENGTH_NM,
         allow_inf_nan=False,
         gt=0.0,
         le=5000.0,
         description="The maximum wavelength boundary for the connected laser.",
     )
-    safe_parking_wavelength: float = Field(
+    safe_parking_wavelength: StrictConfigFloat = Field(
         default=DEFAULT_SAFE_PARKING_WAVELENGTH_NM,
         allow_inf_nan=False,
         gt=0.0,
@@ -289,24 +378,8 @@ class ScanDefaults(BaseModel):
         description="Wavelength to set the laser to when disabling or stopping operations.",
     )
 
-    @field_validator(
-        "start_wavelength_nm",
-        "end_wavelength_nm",
-        "resolution_pm",
-        "speed_nm_s",
-        "laser_power",
-        "input_port",
-        "min_wavelength_nm",
-        "max_wavelength_nm",
-        "safe_parking_wavelength",
-        mode="before",
-    )
-    @classmethod
-    def _validate_numeric_inputs(cls, value: object) -> object:
-        return _reject_bool_and_underscore_numeric(value)
-
     @model_validator(mode="after")
-    def _validate_physical_bounds(self) -> "ScanDefaults":
+    def _validate_physical_bounds(self) -> ScanDefaults:
         validate_scan_wavelength_range(
             self.start_wavelength_nm,
             self.end_wavelength_nm,
@@ -328,18 +401,18 @@ class HistogramDefaults(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    wavelength_nm: float = Field(
+    wavelength_nm: StrictConfigFloat = Field(
         default=1550.0,
         allow_inf_nan=False,
         gt=0.0,
         le=5000.0,
-        description="Default wavelength for monitoring, in nanometers.",
+        description="Default wavelength for monitoring in nanometers.",
     )
-    laser_power: float = Field(
+    laser_power: StrictConfigFloat = Field(
         default=1.0, allow_inf_nan=False, description="Default laser power value for monitoring."
     )
     power_unit: Literal["mW", "dBm"] = Field(default="mW", description="Default unit for laser power ('mW' or 'dBm').")
-    input_port: Literal[1, 2, 3, 4] = Field(
+    input_port: _StrictLaserPort = Field(
         default=1, description="Default laser input port on the CT400 for monitoring (1-4)."
     )
     detector_1_enabled: bool = Field(default=True, description="Default state for detector 1 checkbox.")
@@ -347,13 +420,8 @@ class HistogramDefaults(BaseModel):
     detector_3_enabled: bool = Field(default=True, description="Default state for detector 3 checkbox.")
     detector_4_enabled: bool = Field(default=True, description="Default state for detector 4 checkbox.")
 
-    @field_validator("wavelength_nm", "laser_power", "input_port", mode="before")
-    @classmethod
-    def _validate_numeric_inputs(cls, value: object) -> object:
-        return _reject_bool_and_underscore_numeric(value)
-
     @model_validator(mode="after")
-    def _validate_physical_bounds(self) -> "HistogramDefaults":
+    def _validate_physical_bounds(self) -> HistogramDefaults:
         laser_power_to_mw(self.laser_power, self.power_unit)
         return self
 
@@ -363,14 +431,14 @@ class UIConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    initial_width_ratio: float = Field(
+    initial_width_ratio: StrictConfigFloat = Field(
         default=0.8,
         allow_inf_nan=False,
         gt=0.1,
         le=1.0,
         description="Initial window width as a ratio of the screen's available width (0.1 to 1.0).",
     )
-    initial_height_ratio: float = Field(
+    initial_height_ratio: StrictConfigFloat = Field(
         default=0.8,
         allow_inf_nan=False,
         gt=0.1,
@@ -378,19 +446,61 @@ class UIConfig(BaseModel):
         description="Initial window height as a ratio of the screen's available height (0.1 to 1.0).",
     )
 
-    @field_validator("initial_width_ratio", "initial_height_ratio", mode="before")
-    @classmethod
-    def _validate_numeric_inputs(cls, value: object) -> object:
-        return _reject_bool_and_underscore_numeric(value)
+
+def _record_unique_section(
+    seen: dict[str, str],
+    key: str,
+    section_name: str,
+    *,
+    label: str = "configuration",
+) -> None:
+    if key in seen:
+        previous_section = seen[key]
+        raise ConfigSemanticError(f"Duplicate {label} section '{section_name}' (conflicts with '{previous_section}').")
+    seen[key] = section_name
+
+
+def _parse_camera_section(
+    section_name: str,
+    section_data: Mapping[str, Any],
+    seen_camera_sections: dict[str, str],
+    camera_identifier_sections: dict[str, str],
+) -> tuple[str, CameraConfig]:
+    camera_suffix = section_name.split(":", 1)[1].strip()
+    if not camera_suffix:
+        raise ConfigSemanticError(f"Camera section '{section_name}' must provide a non-empty suffix after 'Camera:'.")
+    normalized_camera_section = f"camera:{camera_suffix.lower()}"
+    _record_unique_section(seen_camera_sections, normalized_camera_section, section_name, label="camera")
+    section_copy = dict(section_data)
+    identifier = section_copy.get("identifier")
+    if not isinstance(identifier, str) or not identifier.strip():
+        raise ConfigSemanticError(f"Camera section '{section_name}' must provide a non-empty 'identifier'.")
+    normalized_identifier = identifier.strip()
+    if normalized_identifier in camera_identifier_sections:
+        previous_section = camera_identifier_sections[normalized_identifier]
+        raise ConfigSemanticError(
+            f"Duplicate camera identifier '{normalized_identifier}' in sections "
+            f"'{previous_section}' and '{section_name}'."
+        )
+    camera_identifier_sections[normalized_identifier] = section_name
+    section_copy["identifier"] = normalized_identifier
+    return normalized_identifier, CameraConfig(**section_copy)
+
+
+def _coerce_ini_input_port(field_name: str, section_copy: dict[str, Any]) -> None:
+    """Convert ASCII decimal string input_port values for Pydantic Literal[1, 2, 3, 4] fields."""
+    if field_name not in ("scan_defaults", "histogram_defaults"):
+        return
+    raw_value = section_copy.get("input_port")
+    if not isinstance(raw_value, str):
+        return
+    raw_port = raw_value.strip()
+    if "_" not in raw_port and raw_port.isascii() and raw_port.isdecimal():
+        section_copy["input_port"] = int(raw_port)
 
 
 class AppConfig(BaseModel):
-    """The main typed configuration class for the entire application.
-
-    This model aggregates all other configuration sections into a single,
-    validated object. It is the primary configuration object used throughout
-    the application.
-    """
+    """The main typed configuration class aggregating all validated config sections."""
 
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
@@ -405,10 +515,7 @@ class AppConfig(BaseModel):
     }
 
     app_name: str = Field(
-        default="IOPanel",
-        alias="name",
-        min_length=1,
-        description="The application name, read from [App] section.",
+        default="IOPanel", alias="name", min_length=1, description="The application name, read from [App] section."
     )
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
     instruments: InstrumentsConfig = Field(default_factory=InstrumentsConfig)
@@ -423,7 +530,7 @@ class AppConfig(BaseModel):
         return _require_non_empty_text(value, field_name="Application name")
 
     @model_validator(mode="after")
-    def _validate_cross_section_bounds(self) -> "AppConfig":
+    def _validate_cross_section_bounds(self) -> AppConfig:
         validate_wavelength_nm(
             self.histogram_defaults.wavelength_nm,
             min_wavelength_nm=self.scan_defaults.min_wavelength_nm,
@@ -432,30 +539,25 @@ class AppConfig(BaseModel):
         )
         return self
 
+    def is_simulation_only_profile(self) -> bool:
+        """Return True only when all configured backends and enabled cameras are simulated with no piezo bindings."""
+        instruments = self.instruments
+        return (
+            instruments.ct400_backend == "simulation"
+            and instruments.pm5020_backend == "simulation"
+            and instruments.edfa_backend == "simulation"
+            and not instruments.piezo_profile.has_any_binding
+            and all(not camera.enabled or camera.backend == "simulation" for camera in self.cameras.values())
+        )
+
     @classmethod
-    def from_ini_dict(cls, config_dict: dict) -> "AppConfig":
-        """Creates an AppConfig instance from a raw dictionary from config.ini.
+    def from_ini_file(cls, config_file: Path | str) -> AppConfig:
+        """Load, parse, and validate an INI configuration file."""
+        return cls.from_ini_dict(load_raw_config_from_ini(config_file))
 
-        This method acts as an adapter, transforming the dictionary structure
-        produced by Python's `configparser` into the nested structure that
-        Pydantic expects for validation. It specifically handles the mapping of
-        `[section]` names to model field names and parses the dynamic
-        `[Camera:...]` sections into a dictionary of CameraConfig objects.
-
-        Args:
-            config_dict: A dictionary where keys are section names from the INI
-                file and values are dictionaries of key-value pairs within
-                that section.
-
-        Returns:
-            A fully validated AppConfig instance.
-
-        Raises:
-            ConfigSemanticError: If the parsed INI has no sections or contains
-                an unrecognized top-level section or invalid camera structure.
-            pydantic.ValidationError: If the provided configuration data
-                does not conform to the model schema.
-        """
+    @classmethod
+    def from_ini_dict(cls, config_dict: Mapping[str, Any]) -> AppConfig:
+        """Adapt a configparser section mapping into a validated ``AppConfig``."""
         if not config_dict:
             raise ConfigSemanticError("The parsed configuration contains no sections.")
 
@@ -468,72 +570,23 @@ class AppConfig(BaseModel):
         for section_name, section_data in config_dict.items():
             if not isinstance(section_data, Mapping):
                 raise ConfigSemanticError(f"Configuration section '{section_name}' must map keys to values.")
-
             section_lower = section_name.lower()
-
             if section_lower.startswith("camera:"):
-                camera_suffix = section_name.split(":", 1)[1].strip()
-                if not camera_suffix:
-                    raise ConfigSemanticError(
-                        f"Camera section '{section_name}' must provide a non-empty suffix after 'Camera:'."
-                    )
-                normalized_camera_section = f"camera:{camera_suffix.lower()}"
-                if normalized_camera_section in seen_camera_sections:
-                    previous_section = seen_camera_sections[normalized_camera_section]
-                    raise ConfigSemanticError(
-                        f"Duplicate camera section '{section_name}' (conflicts with '{previous_section}')."
-                    )
-                seen_camera_sections[normalized_camera_section] = section_name
-                section_copy = dict(section_data)
-                identifier = section_copy.get("identifier")
-                if not isinstance(identifier, str) or not identifier.strip():
-                    raise ConfigSemanticError(f"Camera section '{section_name}' must provide a non-empty 'identifier'.")
-                normalized_identifier = identifier.strip()
-                if normalized_identifier in camera_identifier_sections:
-                    previous_section = camera_identifier_sections[normalized_identifier]
-                    raise ConfigSemanticError(
-                        f"Duplicate camera identifier '{normalized_identifier}' in sections "
-                        f"'{previous_section}' and '{section_name}'."
-                    )
-                camera_identifier_sections[normalized_identifier] = section_name
-                section_copy["identifier"] = normalized_identifier
-                cameras_data[normalized_identifier] = CameraConfig(**section_copy)
+                cam_id, cam_cfg = _parse_camera_section(
+                    section_name, section_data, seen_camera_sections, camera_identifier_sections
+                )
+                cameras_data[cam_id] = cam_cfg
                 continue
-
             if section_lower == "app":
-                if "app" in seen_sections:
-                    previous_section = seen_sections["app"]
-                    raise ConfigSemanticError(
-                        f"Duplicate configuration section '{section_name}' (conflicts with '{previous_section}')."
-                    )
-                seen_sections["app"] = section_name
-                app_section = _AppSectionConfig(**dict(section_data))
-                init_data["app_name"] = app_section.name
+                _record_unique_section(seen_sections, "app", section_name)
+                init_data["app_name"] = _AppSectionConfig(**dict(section_data)).name
                 continue
-
             field_name = cls._INI_SECTION_TO_FIELD.get(section_lower)
             if field_name is None:
                 raise ConfigSemanticError(f"Unrecognized configuration section '{section_name}'.")
-
-            if field_name in seen_sections:
-                previous_section = seen_sections[field_name]
-                raise ConfigSemanticError(
-                    f"Duplicate configuration section '{section_name}' (conflicts with '{previous_section}')."
-                )
-            seen_sections[field_name] = section_name
-
+            _record_unique_section(seen_sections, field_name, section_name)
             section_copy = dict(section_data)
-            # configparser returns every INI value as a string. Pydantic v2 does not
-            # coerce strings to values inside Literal[int, ...], so convert only
-            # ASCII integer-shaped input_port values on our local copy and leave
-            # invalid values for normal Pydantic validation.
-            if field_name in ("scan_defaults", "histogram_defaults") and isinstance(
-                section_copy.get("input_port"), str
-            ):
-                raw_port = section_copy["input_port"].strip()
-                if "_" not in raw_port and raw_port.isascii() and raw_port.isdecimal():
-                    section_copy["input_port"] = int(raw_port)
-
+            _coerce_ini_input_port(field_name, section_copy)
             init_data[field_name] = section_copy
 
         init_data["cameras"] = cameras_data

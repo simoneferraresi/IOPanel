@@ -1,6 +1,6 @@
 from hardware.pm5020_types import PM5020State
-from logic.matlab_engine_manager import MatlabEngineState
-from ui.global_status import (
+from logic.ct400_state_machine import CT400OperationState, CT400Status
+from logic.global_status import (
     CameraStatus,
     format_activity_status,
     format_cameras_status,
@@ -8,7 +8,7 @@ from ui.global_status import (
     format_matlab_status,
     format_pm5020_status,
 )
-from ui.main_window import CT400OperationState, CT400Status
+from logic.matlab_types import MatlabEngineState
 
 
 def test_ct400_status_separates_physical_simulated_and_uncertain_states():
