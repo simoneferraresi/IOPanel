@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import builtins
 import functools
 import io
 import math
 import struct
+import tracemalloc
 import zlib
 from datetime import UTC, datetime
 from pathlib import Path
@@ -371,12 +373,11 @@ def test_mat_budget_struct_bombs_variable_filtering_and_logical_flags(
         _reject_bytes(tmp_path / name, raw, "uncompressed")
 
     monkeypatch.undo()
-    observed_var_names: list[object] = []
-    real_loadmat = sio.loadmat
-    monkeypatch.setattr(
-        sio,
-        "loadmat",
-        lambda fn, *a, **kw: (observed_var_names.append(kw.get("variable_names")), real_loadmat(fn, *a, **kw))[1],
+    _forbid_scipy(
+        monkeypatch,
+        whosmat=True,
+        loadmat=True,
+        message="schema-v2 MAT-v5 fast path ignores benign extras without SciPy",
     )
     for sim_flag in (True, False):
         payload = build_scan_export_v2(_measurement(simulated=sim_flag), comment="ok")
@@ -391,10 +392,29 @@ def test_mat_budget_struct_bombs_variable_filtering_and_logical_flags(
         imported = load_scan(p)
         assert imported.simulated is sim_flag and imported.comment == "ok"
         _assert_valid_dropouts(imported)
-    assert len(observed_var_names) == 2 and all(
-        isinstance(v, list) and "benign_extra_struct" not in v and "wl_nm" in v for v in observed_var_names
-    )
 
+    monkeypatch.undo()
+    observed_var_names: list[object] = []
+    real_loadmat = sio.loadmat
+    _forbid_scipy(monkeypatch, whosmat=True, loadmat=False, message="MAT-v4 fallback must not call whosmat")
+    monkeypatch.setattr(
+        sio,
+        "loadmat",
+        lambda fn, *a, **kw: (observed_var_names.append(kw.get("variable_names")), real_loadmat(fn, *a, **kw))[1],
+    )
+    v4_buf = io.BytesIO(_build_schema_v2_mat_v4(endian="<", comment="v4 filtered"))
+    v4_buf.seek(0, io.SEEK_END)
+    _write_mat_v4_var(v4_buf, "benign_extra_v4", np.array([1.0, 2.0]))
+    p_v4_filt = tmp_path / "valid_v4_filtered.mat"
+    p_v4_filt.write_bytes(v4_buf.getvalue())
+    imp_v4 = load_scan(p_v4_filt)
+    assert imp_v4.comment == "v4 filtered"
+    _assert_valid_dropouts(imp_v4)
+    assert len(observed_var_names) == 1
+    assert isinstance(observed_var_names[0], list)
+    assert "benign_extra_v4" not in observed_var_names[0] and "wl_nm" in observed_var_names[0]
+
+    monkeypatch.undo()
     _reject_mat(
         tmp_path / "complex_trace.mat",
         {**base_payload.mat_data, "transfer_function_det_1_dB": np.array([1.0 + 2.0j, 3.0, 4.0 - 1.0j])},
@@ -826,19 +846,28 @@ def test_csv_r8_r9_data_limits_early_reject_and_quoted_dfa(tmp_path: Path, monke
     ):
         _reject_text(tmp_path / f"{name}.csv", base_hdr + "\n" + body, "unterminated or oversized quoted field")
 
-    yielded = _spy_iter_fn(monkeypatch, scan_import.np, "loadtxt")
+    fromstring_calls = [0]
+    real_fromstring = scan_import.np.fromstring
+
+    def _spy_fromstring(*args: Any, **kwargs: Any) -> Any:
+        fromstring_calls[0] += 1
+        return real_fromstring(*args, **kwargs)
+
+    monkeypatch.setattr(scan_import.np, "fromstring", _spy_fromstring)
     monkeypatch.setattr(
         scan_import.csv, "reader", lambda *_a, **_kw: pytest.fail("csv.reader must not run for unquoted invalid data")
     )
-    for name, body, match, expected_yield in (
+    for name, body, match, max_fromstring in (
         ("r8b_1", "0\n" * 10, "unexpected number of columns", 0),
         ("r8b_6", "0,0,0,0,0,0\n" * 10, "unexpected number of columns", 0),
         ("r8c_z0", "0,0,0,0,0\n" * 10, "finite and positive", 0),
-        ("r8c_z1", _VALID_CSV_ROW + ("0,0,0,0,0\n" * 10), "finite and positive", 1),
+        ("r8c_z1", _VALID_CSV_ROW + ("0,0,0,0,0\n" * 10), "finite and positive", 0),
+        ("r8c_20k_zero", "0,0,0,0,0\n" + (_VALID_CSV_ROW * 19_999), "finite and positive", 0),
+        ("r8c_20k_ovf", "1e999,0,0,0,0\n" + (_VALID_CSV_ROW * 19_999), "finite and positive", 1),
     ):
-        yielded[0] = 0
+        fromstring_calls[0] = 0
         _reject_text(tmp_path / f"{name}.csv", base_hdr + "\n" + body, match)
-        assert yielded[0] == expected_yield
+        assert fromstring_calls[0] <= max_fromstring
     _reject_text(
         tmp_path / "r8c_late.csv", base_hdr + "\n" + (_VALID_CSV_ROW * 5) + "bad,0,0,0,0\n", "invalid numeric scan data"
     )
@@ -926,3 +955,458 @@ def test_csv_r8_r9_data_limits_early_reject_and_quoted_dfa(tmp_path: Path, monke
     _reject_text(
         tmp_path / "r9a_escaped_quote.csv", base_hdr + '\n"1500""5",-2.5,nan,1.25,nan\n', "invalid numeric scan data"
     )
+
+
+def _mat_v5_sde(mdtype: int, payload: bytes, *, endian: str = "<") -> bytes:
+    assert len(payload) <= 4
+    return struct.pack(f"{endian}I", (len(payload) << 16) | mdtype) + payload.ljust(4, b"\x00")
+
+
+def _build_synthetic_schema_v2_v5(
+    *,
+    endian: str = "<",
+    use_sde: bool = False,
+    downcast_numeric: bool = False,
+    comment_text: str = "ok",
+    comment_mdtype: int = 16,
+    wl_dims: tuple[int, ...] = (1, 3),
+    trace_dims: tuple[int, ...] = (1, 3),
+    extra_elements: bytes = b"",
+    compressed: bool = False,
+) -> bytes:
+    """Build a complete schema-v2 MAT-v5 binary payload directly without SciPy."""
+    wl_vals = np.array([1500.0, 1501.0, 1502.0], dtype=np.dtype(f"{endian}f8"))
+    det1 = np.array([-1.5, 2.0, -np.inf], dtype=np.dtype(f"{endian}f8"))
+    det3 = np.array([3.25, np.nan, np.inf], dtype=np.dtype(f"{endian}f8"))
+    inactive = np.array([np.nan, np.nan, np.nan], dtype=np.dtype(f"{endian}f8"))
+
+    def _str_elem(name: str, text: str, mdtype: int = 16) -> bytes:
+        if mdtype == 17:
+            codec = "utf-16-le" if endian == "<" else "utf-16-be"
+            raw = text.encode(codec)
+            ncols = len(raw) // 2
+        elif mdtype == 18:
+            codec = "utf-32-le" if endian == "<" else "utf-32-be"
+            raw = text.encode(codec)
+            ncols = len(text)
+        else:
+            raw = text.encode("utf-8")
+            ncols = len(text)
+        dims = (1, ncols) if raw else (0, 0)
+        dsub = (
+            _mat_v5_sde(mdtype, raw, endian=endian)
+            if use_sde and len(raw) <= 4
+            else _mat_v5_sub(mdtype, raw, endian=endian)
+        )
+        return _mat_v5_elem(name=name, flags_class=4, dims=dims, data_sub=dsub, endian=endian, compressed=compressed)
+
+    def _int_elem(name: str, val: int, mdtype: int = 5, *, mclass: int = 6) -> bytes:
+        fmt_map = {1: "b", 2: "B", 4: "H", 5: "i"}
+        raw = struct.pack(f"{endian}{fmt_map[mdtype]}", val)
+        dsub = _mat_v5_sde(mdtype, raw, endian=endian) if use_sde else _mat_v5_sub(mdtype, raw, endian=endian)
+        return _mat_v5_elem(
+            name=name, flags_class=mclass, dims=(1, 1), data_sub=dsub, endian=endian, compressed=compressed
+        )
+
+    def _vec_elem(name: str, arr: np.ndarray, dims: tuple[int, ...]) -> bytes:
+        return _mat_v5_elem(
+            name=name,
+            flags_class=6,
+            dims=dims,
+            data_sub=_mat_v5_sub(9, arr.tobytes(), endian=endian),
+            endian=endian,
+            compressed=compressed,
+        )
+
+    ids_raw = struct.pack(f"{endian}2B", 3, 1) if downcast_numeric else struct.pack(f"{endian}2i", 3, 1)
+    ids_md = 2 if downcast_numeric else 5
+    mask_raw = struct.pack(f"{endian}4b", 1, 0, 1, 0) if downcast_numeric else struct.pack(f"{endian}4i", 1, 0, 1, 0)
+    mask_md = 1 if downcast_numeric else 5
+    res_md = 4 if downcast_numeric else 5
+    schema_md = 2 if downcast_numeric else 5
+    cnt_md = 1 if downcast_numeric else 5
+
+    elems = [
+        _int_elem("schema_version", 2, schema_md),
+        _vec_elem("wl_nm", wl_vals, wl_dims),
+        _vec_elem("transfer_function_det_1_dB", det1, trace_dims),
+        _vec_elem("transfer_function_det_2_dB", inactive, trace_dims),
+        _vec_elem("transfer_function_det_3_dB", det3, trace_dims),
+        _vec_elem("transfer_function_det_4_dB", inactive, trace_dims),
+        _int_elem("active_detector_count", 2, cnt_md),
+        _mat_v5_elem(
+            name="active_detector_ids",
+            flags_class=6,
+            dims=(1, 2),
+            data_sub=_mat_v5_sde(ids_md, ids_raw, endian=endian)
+            if use_sde and len(ids_raw) <= 4
+            else _mat_v5_sub(ids_md, ids_raw, endian=endian),
+            endian=endian,
+            compressed=compressed,
+        ),
+        _mat_v5_elem(
+            name="active_detector_mask",
+            flags_class=6,
+            dims=(1, 4),
+            data_sub=_mat_v5_sde(mask_md, mask_raw, endian=endian)
+            if use_sde and len(mask_raw) <= 4
+            else _mat_v5_sub(mask_md, mask_raw, endian=endian),
+            endian=endian,
+            compressed=compressed,
+        ),
+        _str_elem("completed_at_utc", "2026-10-01T12:30:00Z"),
+        _int_elem("res_pm", 20, res_md),
+        _str_elem("speed_nms", "5"),
+        _str_elem("lp_set", "2.5"),
+        _str_elem("lp_unit", "mW"),
+        _str_elem("laser_input", "LI_2"),
+        _str_elem("backend", "fixture.backend"),
+        _int_elem("simulated", 1, 2, mclass=0x0209),
+        _str_elem("result_kind", "SUCCESS"),
+        _int_elem("raw_result_code", 0, 1 if downcast_numeric else 5),
+        _str_elem("comment", comment_text, mdtype=comment_mdtype),
+        _str_elem("detector_unit", "dB"),
+    ]
+    if extra_elements:
+        elems.append(extra_elements)
+    return _wrap_mat_v5(b"".join(elems), endian=endian)
+
+
+def test_mat_v5_unallowed_large_var_ram_guard_compressed_and_uncompressed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S-MAJOR-4: Pass-1 discards unallowed large compressed/uncompressed MAT-v5 vars with bounded peak RAM."""
+    _, _, _, _, base_mat_bytes, _ = _base()
+    _forbid_scipy(monkeypatch, whosmat=True, loadmat=True, message="MAT-v5 Pass-1 RAM guard must never load SciPy")
+
+    # 20 MiB compressed unallowed var (compresses to ~20 KiB of zlib data) + valid schema-v2 scan.
+    big_n = 2_621_440  # 20 MiB float64 zeros
+    big_uncomp_body = (
+        _mat_v5_sub(6, struct.pack("<2I", 6, 0))
+        + _mat_v5_sub(5, struct.pack("<2i", 1, big_n))
+        + _mat_v5_sub(1, b"huge_ignored_var")
+        + struct.pack("<II", 9, big_n * 8)
+    )
+    comp = zlib.compressobj()
+    z_parts = [comp.compress(struct.pack("<II", 14, len(big_uncomp_body) + big_n * 8) + big_uncomp_body)]
+    zero_block = b"\x00" * (1024 * 1024)
+    for _ in range(20):
+        z_parts.append(comp.compress(zero_block))
+    z_parts.append(comp.flush())
+    z_payload = b"".join(z_parts)
+    comp_elem = struct.pack("<II", 15, len(z_payload)) + z_payload
+
+    p_comp = tmp_path / "unallowed_20mib_comp.mat"
+    p_comp.write_bytes(_wrap_mat_v5(comp_elem + base_mat_bytes[128:]))
+
+    tracemalloc.start()
+    try:
+        imported = load_scan(p_comp)
+        _cur, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert imported.detectors == (Detector.DE_3, Detector.DE_1)
+    assert peak_bytes < 5 * 1024 * 1024, f"Expected < 5 MiB peak RAM, got {peak_bytes / (1024 * 1024):.2f} MiB"
+
+    # Must still enforce MAX_MAT_UNCOMPRESSED_BYTES against unallowed vars.
+    monkeypatch.setattr(scan_import, "MAX_MAT_UNCOMPRESSED_BYTES", 10 * 1024 * 1024)
+    with pytest.raises(ScanImportError, match="uncompressed"):
+        load_scan(p_comp)
+
+    monkeypatch.undo()
+    _forbid_scipy(monkeypatch, whosmat=True, loadmat=True, message="Uncompressed unallowed MAT-v5 skips payload read")
+    uncomp_n = 262_144  # 2 MiB float64 zeros
+    uncomp_body = (
+        _mat_v5_sub(6, struct.pack("<2I", 6, 0))
+        + _mat_v5_sub(5, struct.pack("<2i", 1, uncomp_n))
+        + _mat_v5_sub(1, b"uncomp_ignored_var")
+        + struct.pack("<II", 9, uncomp_n * 8)
+        + (b"\x00" * (uncomp_n * 8))
+    )
+    uncomp_elem = struct.pack("<II", 14, len(uncomp_body)) + uncomp_body
+    p_uncomp = tmp_path / "unallowed_2mib_uncomp.mat"
+    p_uncomp.write_bytes(_wrap_mat_v5(uncomp_elem + base_mat_bytes[128:]))
+
+    tracemalloc.start()
+    try:
+        imp_u = load_scan(p_uncomp)
+        _cur_u, peak_u = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert imp_u.detectors == (Detector.DE_3, Detector.DE_1)
+    assert peak_u < 1 * 1024 * 1024, f"Expected < 1 MiB peak RAM, got {peak_u / (1024 * 1024):.2f} MiB"
+
+    # Allowed small var + 10 MiB compressed trailing zeros inside the SAME zlib entry:
+    # kept_chunks must stop buffering at 8 + inner_num_bytes while still enforcing MAX_MAT_UNCOMPRESSED_BYTES.
+    wl_override = np.array([1550.0, 1551.0, 1552.0], dtype="<f8")
+    small_wl_matrix = _mat_v5_elem(
+        name="wl_nm",
+        flags_class=6,
+        dims=(1, 3),
+        data_sub=_mat_v5_sub(9, wl_override.tobytes()),
+        compressed=False,
+    )
+    trail_comp = zlib.compressobj()
+    trail_parts = [trail_comp.compress(small_wl_matrix)]
+    for _ in range(10):
+        trail_parts.append(trail_comp.compress(zero_block))
+    trail_parts.append(trail_comp.flush())
+    trail_payload = b"".join(trail_parts)
+    trail_elem = struct.pack("<II", 15, len(trail_payload)) + trail_payload
+    p_trail = tmp_path / "allowed_with_10mib_trailing_zeros.mat"
+    p_trail.write_bytes(_wrap_mat_v5(base_mat_bytes[128:] + trail_elem))
+
+    tracemalloc.start()
+    try:
+        imp_trail = load_scan(p_trail)
+        _cur_t, peak_t = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    np.testing.assert_array_equal(imp_trail.wavelengths_nm, wl_override)
+    assert peak_t < 2 * 1024 * 1024, (
+        f"Expected < 2 MiB peak RAM for trailing zeros, got {peak_t / (1024 * 1024):.2f} MiB"
+    )
+
+    monkeypatch.setattr(scan_import, "MAX_MAT_UNCOMPRESSED_BYTES", 5 * 1024 * 1024)
+    with pytest.raises(ScanImportError, match="uncompressed"):
+        load_scan(p_trail)
+
+
+def test_mat_v5_sde_downcast_endian_duplicates_mismatch_and_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify MAT-v5 fast-path SDEs, downcast mdtypes, data_nbytes mismatch, duplicates, BE/Fortran, and SciPy fallback."""
+    import scipy.io as sio
+
+    _forbid_scipy(monkeypatch, whosmat=True, loadmat=True, message="MAT-v5 fast path must not invoke SciPy")
+
+    # 1. SDEs + downcast integer mdtypes (miUINT8, miINT8, miUINT16 on mclass=6).
+    p_sde = tmp_path / "v5_sde_downcast.mat"
+    p_sde.write_bytes(_build_synthetic_schema_v2_v5(use_sde=True, downcast_numeric=True, comment_text="ok"))
+    imp_sde = load_scan(p_sde)
+    assert imp_sde.schema_version == 2 and imp_sde.resolution_pm == 20 and imp_sde.comment == "ok"
+    assert imp_sde.detectors == (Detector.DE_3, Detector.DE_1) and imp_sde.simulated is True
+    _assert_valid_dropouts(imp_sde)
+
+    # 2. Numeric data_nbytes mismatch (< expected, > expected, non-multiple) rejected without SciPy.
+    for label, bad_payload in (
+        ("short", b"\x00" * 16),
+        ("long", b"\x00" * 32),
+        ("non_multiple", b"\x00" * 20),
+    ):
+        bad_wl = _mat_v5_elem(name="wl_nm", flags_class=6, dims=(1, 3), data_sub=_mat_v5_sub(9, bad_payload))
+        p_bad = tmp_path / f"v5_mismatch_{label}.mat"
+        p_bad.write_bytes(_build_synthetic_schema_v2_v5(extra_elements=bad_wl))
+        with pytest.raises(ScanImportError, match="data length mismatch"):
+            load_scan(p_bad)
+
+    # 3. Duplicate variable last-wins + cumulative budget sum.
+    dup_comment = _mat_v5_elem(name="comment", flags_class=4, dims=(1, 6), data_sub=_mat_v5_sub(16, b"winner"))
+    dup_wl = _mat_v5_elem(
+        name="wl_nm",
+        flags_class=6,
+        dims=(1, 3),
+        data_sub=_mat_v5_sub(9, np.array([1550.0, 1551.0, 1552.0], dtype="<f8").tobytes()),
+    )
+    p_dup = tmp_path / "v5_dup_last_wins.mat"
+    p_dup.write_bytes(_build_synthetic_schema_v2_v5(comment_text="old", extra_elements=dup_comment + dup_wl))
+    imp_dup = load_scan(p_dup)
+    assert imp_dup.comment == "winner"
+    np.testing.assert_array_equal(imp_dup.wavelengths_nm, [1550.0, 1551.0, 1552.0])
+
+    big_wl_dup = _mat_v5_elem(
+        name="wl_nm",
+        flags_class=6,
+        dims=(1, 300),
+        data_sub=_mat_v5_sub(9, np.arange(1500.0, 1800.0, dtype="<f8").tobytes()),
+    )
+    monkeypatch.setattr(scan_import, "MAX_MAT_UNCOMPRESSED_BYTES", 4096)
+    _reject_bytes(tmp_path / "v5_dup_over_budget.mat", _wrap_mat_v5(big_wl_dup + big_wl_dup), "uncompressed")
+    monkeypatch.undo()
+
+    # 4. Big-Endian (MI) + Fortran 2D column/row vectors + BE miUTF16 comment + (2, 2) rejection.
+    _forbid_scipy(monkeypatch, whosmat=True, loadmat=True, message="Big-Endian MAT-v5 must decode on fast path")
+    p_be = tmp_path / "v5_be_valid.mat"
+    p_be.write_bytes(
+        _build_synthetic_schema_v2_v5(
+            endian=">",
+            use_sde=True,
+            comment_text="café BE",
+            comment_mdtype=17,
+            wl_dims=(3, 1),
+            trace_dims=(1, 3),
+        )
+    )
+    imp_be = load_scan(p_be)
+    assert imp_be.comment == "café BE" and imp_be.detectors == (Detector.DE_3, Detector.DE_1)
+    np.testing.assert_array_equal(imp_be.wavelengths_nm, [1500.0, 1501.0, 1502.0])
+    _assert_valid_dropouts(imp_be)
+
+    be_2x2 = _mat_v5_elem(
+        name="wl_nm",
+        flags_class=6,
+        dims=(2, 2),
+        data_sub=_mat_v5_sub(9, np.array([1500.0, 1501.0, 1502.0, 1503.0], dtype=">f8").tobytes(), endian=">"),
+        endian=">",
+    )
+    _reject_bytes(
+        tmp_path / "v5_be_2x2.mat",
+        _build_synthetic_schema_v2_v5(endian=">", extra_elements=be_2x2),
+        r"must be a vector, got shape \(2, 2\)",
+    )
+
+    # 5. Transparent SciPy fallback for MAT-v5 miUTF32 non-BMP comment + benign_extra_struct.
+    monkeypatch.undo()
+    observed_fallback_vars: list[object] = []
+    real_loadmat = sio.loadmat
+    _forbid_scipy(monkeypatch, whosmat=True, loadmat=False, message="MAT-v5 SciPy fallback must not call whosmat")
+    monkeypatch.setattr(
+        sio,
+        "loadmat",
+        lambda fn, *a, **kw: (observed_fallback_vars.append(kw.get("variable_names")), real_loadmat(fn, *a, **kw))[1],
+    )
+    extra_struct = mat_bytes_from_dict({"benign_extra_struct": {"note": "ignored"}})[128:]
+    p_u32 = tmp_path / "v5_utf32_fallback.mat"
+    p_u32.write_bytes(
+        _build_synthetic_schema_v2_v5(
+            comment_text="café 😀 utf32",
+            comment_mdtype=18,
+            extra_elements=extra_struct,
+        )
+    )
+    imp_u32 = load_scan(p_u32)
+    assert imp_u32.comment == "café 😀 utf32" and imp_u32.detectors == (Detector.DE_3, Detector.DE_1)
+    assert observed_fallback_vars == [["comment"]]
+
+    # 6. Mixed fast-path + fallback (miUTF32) duplicate variable in both orders (strict last-wins).
+    utf32_winner = _mat_v5_elem(
+        name="comment",
+        flags_class=4,
+        dims=(1, len("fallback 😀 wins")),
+        data_sub=_mat_v5_sub(18, "fallback 😀 wins".encode("utf-32-le")),
+    )
+    observed_fallback_vars.clear()
+    p_fast_then_fb = tmp_path / "v5_dup_fast_then_utf32.mat"
+    p_fast_then_fb.write_bytes(_build_synthetic_schema_v2_v5(comment_text="fast old", extra_elements=utf32_winner))
+    imp_fast_then_fb = load_scan(p_fast_then_fb)
+    assert imp_fast_then_fb.comment == "fallback 😀 wins"
+    assert observed_fallback_vars == [["comment"]]
+
+    monkeypatch.undo()
+    _forbid_scipy(
+        monkeypatch,
+        whosmat=True,
+        loadmat=True,
+        message="fast-path duplicate after miUTF32 must overwrite before SciPy fallback",
+    )
+    fast_winner = _mat_v5_elem(
+        name="comment",
+        flags_class=4,
+        dims=(1, len("fast wins")),
+        data_sub=_mat_v5_sub(16, b"fast wins"),
+    )
+    p_fb_then_fast = tmp_path / "v5_dup_utf32_then_fast.mat"
+    p_fb_then_fast.write_bytes(
+        _build_synthetic_schema_v2_v5(comment_text="utf32 😀 old", comment_mdtype=18, extra_elements=fast_winner)
+    )
+    imp_fb_then_fast = load_scan(p_fb_then_fast)
+    assert imp_fb_then_fast.comment == "fast wins"
+
+
+def test_mat_v5_fast_path_executes_zero_scipy_imports(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prove loading a savemat-generated schema-v2 MAT-v5 file triggers zero scipy imports."""
+    m, *_ = _base()
+    payload = build_scan_export_v2(m, comment="  café, 測定 😀\n\tsecond  ")
+    path = _write_mat(tmp_path / "zero_scipy_import.mat", payload.mat_data, do_compression=True)
+
+    real_import = builtins.__import__
+
+    def _block_scipy(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "scipy" or name.startswith("scipy."):
+            raise AssertionError(f"Forbidden scipy import on MAT-v5 fast path: {name}")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _block_scipy)
+    imported = load_scan(path)
+    assert imported.comment == "  café, 測定 😀\n\tsecond  "
+    np.testing.assert_equal(imported.wavelengths_nm, m.wavelengths_nm)
+    np.testing.assert_equal(imported.detector_data, m.detector_data)
+
+
+def test_csv_column_shift_nan_exponent_and_multichunk_parity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify possessive regex blocks column-shift/nanE1 and multi-chunk >8,192-row CSV stays bit-exact & low-RAM."""
+    _, _, base_hdr, *_ = _base()
+    fromstring_calls = [0]
+    real_fromstring = scan_import.np.fromstring
+
+    def _spy_fromstring(*args: Any, **kwargs: Any) -> Any:
+        fromstring_calls[0] += 1
+        return real_fromstring(*args, **kwargs)
+
+    monkeypatch.setattr(scan_import.np, "fromstring", _spy_fromstring)
+    monkeypatch.setattr(
+        scan_import.csv, "reader", lambda *_a, **_kw: pytest.fail("csv.reader must not run on unquoted CSV")
+    )
+
+    fromstring_calls[0] = 0
+    _reject_text(
+        tmp_path / "col_shift.csv",
+        base_hdr + "\n1500.0,1,2,3\n1501.0,1,2,3,4,5\n",
+        "unexpected number of columns",
+    )
+    assert fromstring_calls[0] == 0
+
+    _reject_text(
+        tmp_path / "nan_exp.csv",
+        base_hdr + "\n1500.0,nanE1,2,3,4\n",
+        "invalid numeric scan data",
+    )
+    for tag, bad_row in (("nan_payload", "1500.0,nan(1),2,3,4\n"), ("nan_payload_upper", "1500.0,NAN(foo),2,3,4\n")):
+        fromstring_calls[0] = 0
+        _reject_text(
+            tmp_path / f"{tag}.csv",
+            base_hdr + "\n" + bad_row,
+            "invalid numeric scan data",
+        )
+        assert fromstring_calls[0] == 0
+
+    # Multi-chunk (>8,192 rows, 6 columns with output power) round-trip parity & peak RAM check.
+    nrows = 12_000
+    wl = np.linspace(1500.0, 1620.0, nrows, dtype=np.float64)
+    det3 = np.sin(wl) * 10.0
+    det1 = np.cos(wl) * -5.0
+    det3[10] = np.nan
+    det1[20] = -np.inf
+    power = np.linspace(1.0, 3.0, nrows, dtype=np.float64)
+    measurement = make_scan_measurement(
+        wl,
+        np.vstack([det3, det1]),
+        (Detector.DE_3, Detector.DE_1),
+        laser_output_power_dbm=power,
+        completed_at_utc=datetime(2026, 10, 1, 12, 30, tzinfo=UTC),
+    )
+    payload = build_scan_export_v2(measurement, comment="multichunk")
+    assert payload.csv_data is not None
+    csv_path = tmp_path / "multichunk_12k.csv"
+    lines = [payload.csv_header]
+    for row in payload.csv_data:
+        lines.append(f"{row[0]:.17g},{row[1]:.17g},{row[2]:.17g},{row[3]:.17g},{row[4]:.17g},{row[5]:.17g}")
+    csv_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    fromstring_calls[0] = 0
+    tracemalloc.start()
+    try:
+        imported = load_scan(csv_path)
+        _cur, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert fromstring_calls[0] >= 2, f"Expected multi-chunk fromstring calls >= 2, got {fromstring_calls[0]}"
+    assert peak < 5 * 1024 * 1024, f"Expected < 5 MiB peak RAM for 12k CSV, got {peak / (1024 * 1024):.2f} MiB"
+    np.testing.assert_array_equal(imported.wavelengths_nm, wl)
+    np.testing.assert_array_equal(imported.detector_data[0], det3)
+    np.testing.assert_array_equal(imported.detector_data[1], det1)
+    assert imported.laser_output_power_dbm is not None
+    np.testing.assert_array_equal(imported.laser_output_power_dbm, power)
+    assert not imported.wavelengths_nm.flags.writeable
+    assert not imported.detector_data.flags.writeable
+    assert not imported.laser_output_power_dbm.flags.writeable
