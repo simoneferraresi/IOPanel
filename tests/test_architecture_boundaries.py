@@ -206,7 +206,7 @@ DEFAULT_MAX_PROD_FILE_LOC = 600
 LEGACY_LARGE_FILE_ALLOWLIST: dict[str, int] = {
     "app.py": 748,
     "hardware/alignment_worker.py": 1006,
-    "hardware/camera.py": 1580,  # Baseline 1445; temporary R-04 lock-hardening headroom (tightened on R-04 integration)
+    "hardware/camera.py": 1546,  # Post-R-04 surgical lock hotfix; shrinks to <=500 in R-24
     "hardware/ct400.py": 754,
     "hardware/pm5020.py": 610,
     "logic/pm5020_monitor.py": 719,
@@ -234,8 +234,7 @@ LEGACY_COMPLEX_FUNC_ALLOWLIST: dict[str, tuple[int, int, int, int]] = {
     "hardware/alignment_worker.py::AlignmentWorker._find_coarse_peak_spiral": (18, 28, 2, 7),
     "hardware/alignment_worker.py::AlignmentWorker.run_mapping": (21, 24, 5, 1),
     "hardware/camera.py::VimbaCam._frame_handler": (17, 23, 5, 3),
-    "hardware/camera.py::VimbaCam.apply_view_mode": (36, 65, 5, 3),
-    "hardware/camera.py::VimbaCam.restore_view_mode_baseline": (22, 25, 4, 2),
+    "hardware/camera.py::VimbaCam.apply_view_mode": (28, 27, 4, 3),
     "hardware/camera.py::VimbaCam.set_frame_rate": (3, 47, 2, 1),
     "hardware/camera_analysis.py::analyze_frames": (30, 34, 3, 7),
     "hardware/camera_capabilities.py::inspect_feature": (28, 36, 3, 2),
