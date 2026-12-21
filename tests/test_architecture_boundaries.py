@@ -188,7 +188,7 @@ LEGACY_TEST_PRIVATE_POKE_ALLOWLIST: dict[str, int] = {
     "tests/test_windows_packaging.py": 10,
 }
 
-# Monotonic <= ratchet: default production file LOC <= 600; 17 legacy monoliths allowlisted.
+# Monotonic <= ratchet: default production file LOC <= 600; 16 legacy monoliths allowlisted.
 DEFAULT_MAX_PROD_FILE_LOC = 600
 LEGACY_LARGE_FILE_ALLOWLIST: dict[str, int] = {
     "hardware/alignment_worker.py": 1006,
@@ -196,7 +196,6 @@ LEGACY_LARGE_FILE_ALLOWLIST: dict[str, int] = {
     "hardware/ct400.py": 754,
     "hardware/pm5020.py": 610,
     "logic/pm5020_monitor.py": 690,
-    "logic/scan_import.py": 1197,
     "logic/shutdown_coordinator.py": 667,
     "logic/simulated_synchronized_acquisition.py": 655,
     "ui/alignment_panel.py": 1299,
@@ -243,14 +242,6 @@ LEGACY_COMPLEX_FUNC_ALLOWLIST: dict[str, tuple[int, int, int, int]] = {
     "logic/pm5020_trace_export.py::validate_pm5020_trace_metadata": (13, 9, 1, 9),
     "logic/power_monitor_recording.py::PowerMonitorRecording.__post_init__": (17, 15, 1, 0),
     "logic/scan_export.py::build_scan_export_v2": (22, 24, 2, 4),
-    "logic/scan_import.py::_check_mat_v4_stream_budget": (31, 60, 3, 5),
-    "logic/scan_import.py::_check_mat_v5_stream_budget": (32, 68, 7, 2),
-    "logic/scan_import.py::_fast_csv_data_lines": (23, 47, 4, 2),
-    "logic/scan_import.py::_inspect_mat_v5_matrix_prefix": (28, 33, 2, 8),
-    "logic/scan_import.py::_load_csv": (21, 35, 4, 1),
-    "logic/scan_import.py::_load_mat": (18, 18, 2, 1),
-    "logic/scan_import.py::_metadata": (28, 27, 2, 2),
-    "logic/scan_import.py::_read_csv_numeric_data": (9, 134, 2, 2),
     "logic/shutdown_coordinator.py::ShutdownCoordinator.evaluate_active_work": (21, 22, 2, 1),
     "logic/simulated_synchronized_acquisition.py::SimulatedSyncSettings.__post_init__": (32, 32, 2, 0),
     "logic/simulated_synchronized_acquisition.py::_AbstractSynchronizedCoordinator.run": (39, 48, 4, 0),
