@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import gc
+import sys
+import weakref
 from pathlib import Path
 
 import numpy as np
 import pytest
 import shiboken6
-from PySide6.QtCore import QCoreApplication, QObject, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QImage, QPixmap
+from PySide6.QtCore import QCoreApplication, QMetaMethod, QObject, QRect, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
 from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
 
@@ -19,7 +22,16 @@ from hardware.simulated_camera import SimulatedCamera
 from tests.pure_helpers import CountingDevice, CountingFeature, FakeDevice, FakeFeature
 from tests.qt_helpers import FastSimulatedCamera, cleanup_module_widget, make_settings, native_window_roots
 from ui import camera_widgets
-from ui.camera_widgets import VIEW_MODES, AutoOpWorker, CameraPanel, ImageConversionWorker, ParameterControl
+from ui.camera_widgets import (
+    VIEW_MODES,
+    AutoOpWorker,
+    CameraPanel,
+    CameraViewportWidget,
+    ImageConversionWorker,
+    ParameterControl,
+    ParameterControlSpec,
+    PinnedFrame,
+)
 
 
 def _reset_panel_flags(panel: CameraPanel) -> None:
@@ -164,20 +176,20 @@ def test_image_conversion_worker_supports_all_pixel_formats_and_rejects_invalid(
     bgr8 = np.zeros((2, 3, 3), dtype=np.uint8)
     bgr8[:, :, 0] = 255
     color_worker.process_frame(bgr8)
-    assert c_out[-1].format() == QImage.Format.Format_RGB888 and c_out[-1].pixelColor(1, 1).blue() == 255
+    assert c_out[-1].format() == QImage.Format.Format_BGR888 and c_out[-1].pixelColor(1, 1).blue() == 255
     assert c_out[-1].pixelColor(1, 1).red() == 0
 
     bgr16 = np.zeros((4, 6, 3), dtype=np.uint16)
     bgr16[:, :, 0], bgr16[:, :, 1], bgr16[:, :, 2] = 0x1000, 0x8000, 0xF000
     color_worker.process_frame(bgr16)
     px = c_out[-1].pixelColor(2, 2)
-    assert c_out[-1].format() == QImage.Format.Format_RGB888 and (px.red(), px.green(), px.blue()) == (0xF0, 0x80, 0x10)
+    assert c_out[-1].format() == QImage.Format.Format_BGR888 and (px.red(), px.green(), px.blue()) == (0xF0, 0x80, 0x10)
 
     bgra8 = np.zeros((4, 6, 4), dtype=np.uint8)
     bgra8[:, :, 0], bgra8[:, :, 1], bgra8[:, :, 2], bgra8[:, :, 3] = 20, 100, 220, 255
     color_worker.process_frame(bgra8)
     px_a = c_out[-1].pixelColor(2, 2)
-    assert c_out[-1].format() == QImage.Format.Format_RGBA8888 and (
+    assert c_out[-1].format() == QImage.Format.Format_RGB32 and (
         px_a.red(),
         px_a.green(),
         px_a.blue(),
@@ -195,9 +207,9 @@ def test_image_conversion_worker_supports_all_pixel_formats_and_rejects_invalid(
     [
         ("Mono8_3D", QImage.Format.Format_Grayscale8),
         ("Mono16", QImage.Format.Format_Grayscale16),
-        ("Bgr8", QImage.Format.Format_RGB888),
-        ("Bgr16", QImage.Format.Format_RGB888),
-        ("Bgra8", QImage.Format.Format_RGBA8888),
+        ("Bgr8", QImage.Format.Format_BGR888),
+        ("Bgr16", QImage.Format.Format_BGR888),
+        ("Bgra8", QImage.Format.Format_RGB32),
     ],
 )
 def test_simulated_camera_pixel_formats_end_to_end(pixel_format, expected_qt_format):
@@ -241,30 +253,18 @@ def test_display_pixmap_orientation_style_once_fast_scaling_and_aspect_ratio(mon
     img_full = QImage(1292, 964, QImage.Format.Format_Grayscale8)
     img_full.fill(100)
     panel._display_converted_image(img_full)
-    assert panel.video_label._aspect_ratio == pytest.approx(1292 / 964)
+    assert panel.viewport.aspect_ratio == pytest.approx(1292 / 964)
     img_roi = QImage(1292, 240, QImage.Format.Format_Grayscale8)
     img_roi.fill(140)
     panel._display_converted_image(img_roi)
-    assert panel.video_label._aspect_ratio == pytest.approx(1292 / 240)
+    assert panel.viewport.aspect_ratio == pytest.approx(1292 / 240)
 
-    recorded_modes: list[Qt.TransformationMode] = []
-    orig_pm = panel._latest_pixmap
-    assert orig_pm is not None
-
-    class _SpyPixmap:
-        def isNull(self):
-            return orig_pm.isNull()
-
-        def scaled(self, size, aspect_mode, transform_mode):
-            recorded_modes.append(transform_mode)
-            return orig_pm.scaled(size, aspect_mode, transform_mode)
-
-    panel._latest_pixmap = _SpyPixmap()  # type: ignore[assignment]
-    panel._current_fps = 25.0
-    panel._delayed_display_update()
-    panel._current_fps = 60.0
-    panel._delayed_display_update()
-    assert recorded_modes == [Qt.TransformationMode.SmoothTransformation, Qt.TransformationMode.FastTransformation]
+    panel.update_fps(25.0)
+    assert panel.viewport.uses_smooth_transform is True
+    panel.update_fps(30.0)
+    assert panel.viewport.uses_smooth_transform is True
+    panel.update_fps(60.0)
+    assert panel.viewport.uses_smooth_transform is False
 
 
 def test_screenshots_native_roi_atomic_tag_failure_and_recovery_snapshot(monkeypatch, tmp_path, shared_display_panel):
@@ -319,8 +319,16 @@ def test_camera_take_screenshot_guards_closing_and_window_shutdown_before_and_af
     qtbot, monkeypatch, tmp_path
 ):
     """W2-04: take_screenshot bails out before and after QFileDialog when panel/window is shutting down."""
-    host = QWidget()
-    host._shutdown_requested = False  # type: ignore[attr-defined]
+
+    class _ShutdownHost(QWidget):
+        def __init__(self) -> None:
+            super().__init__()
+            self.shutdown_requested = False
+
+        def is_shutdown_requested(self) -> bool:
+            return self.shutdown_requested
+
+    host = _ShutdownHost()
     qtbot.addWidget(host)
     panel = CameraPanel(
         None,
@@ -341,16 +349,16 @@ def test_camera_take_screenshot_guards_closing_and_window_shutdown_before_and_af
     )
     panel._panel_closing = True
     panel.take_screenshot()
-    panel._panel_closing, host._shutdown_requested = False, True  # type: ignore[attr-defined]
+    panel._panel_closing, host.shutdown_requested = False, True
     panel.take_screenshot()
     assert calls[0] == 0
 
-    host._shutdown_requested = False  # type: ignore[attr-defined]
+    host.shutdown_requested = False
     for post_action in (
         lambda: setattr(panel, "_panel_closing", True),
-        lambda: setattr(host, "_shutdown_requested", True),
+        lambda: setattr(host, "shutdown_requested", True),
     ):
-        panel._panel_closing = host._shutdown_requested = False  # type: ignore[attr-defined]
+        panel._panel_closing = host.shutdown_requested = False
         monkeypatch.setattr(
             camera_widgets.QFileDialog,
             "getSaveFileName",
@@ -789,7 +797,9 @@ def test_camera_panel_gamma_range_before_value_none_gain_flash_and_zero_sdk_stor
 
 def test_parameter_control_endpoints_non_finite_validator_and_rapid_feedback(qtbot):
     """NEW-005 / BLIND-002 / IOP-037: Linear/log round-trip, NaN/Inf/bool rejection, setRange validator & stylesheet restore."""
-    lin = ParameterControl(name="Zero-based", min_val=0.0, max_val=100.0, initial_val=50.0, scale="linear")
+    lin = ParameterControl(
+        ParameterControlSpec(name="Zero-based", min_val=0.0, max_val=100.0, initial_val=50.0, scale="linear")
+    )
     qtbot.addWidget(lin)
     assert lin.slider.value() == 500 and lin.value() == 50.0 and lin.edit.text() == "50"
     for val, pos in ((0.0, 0), (100.0, 1000)):
@@ -810,7 +820,9 @@ def test_parameter_control_endpoints_non_finite_validator_and_rapid_feedback(qtb
     lin.setValue(3.5)
     assert abs(lin.value() - 3.5) < 0.005
 
-    log = ParameterControl(name="Log", min_val=10.0, max_val=1000.0, initial_val=100.0, scale="log")
+    log = ParameterControl(
+        ParameterControlSpec(name="Log", min_val=10.0, max_val=1000.0, initial_val=100.0, scale="log")
+    )
     qtbot.addWidget(log)
     assert log.slider.value() == 500 and log.value() == 100.0
     for val, pos in ((10.0, 0), (1000.0, 1000)):
@@ -860,3 +872,220 @@ def test_auto_op_worker_deleted_panel_and_prestart_conversion_teardown(qtbot):
     fake_t.finished.emit()
     assert p2._conversion_shutdown_complete
     p2.close()
+
+
+def test_perf_a6_zero_copy_pinned_frame_formats_hflip_weakref_and_zero_cv2(qtbot, tmp_path, monkeypatch):
+    """PERF-A6: Zero-copy PinnedFrame parity across all formats, opaque alpha=0, H-flip, weakref lifetime & zero cv2."""
+    # Block any cv2 import throughout PERF-A6 even if an earlier hardware.camera test loaded cv2 in the same partition.
+    monkeypatch.setitem(sys.modules, "cv2", None)
+    # 1. Zero-copy format parity including Mono8_3D, alpha=0x00 Bgra8/Rgba8, Rgb8, 16-bit, and non-contiguous slices.
+    cases: list[tuple[bool, str, np.ndarray, QImage.Format, tuple[int, int, int, int]]] = [
+        (True, "Mono8", np.full((3, 5), 173, dtype=np.uint8), QImage.Format.Format_Grayscale8, (173, 173, 173, 255)),
+        (
+            True,
+            "Mono8_3D",
+            np.full((3, 5, 1), 91, dtype=np.uint8),
+            QImage.Format.Format_Grayscale8,
+            (91, 91, 91, 255),
+        ),
+        (
+            True,
+            "Mono16",
+            np.full((3, 5), 0x7A7A, dtype=np.uint16),
+            QImage.Format.Format_Grayscale16,
+            (0x7A, 0x7A, 0x7A, 255),
+        ),
+        (
+            False,
+            "Bgr8",
+            np.broadcast_to(np.array([20, 100, 220], dtype=np.uint8), (3, 5, 3)).copy(),
+            QImage.Format.Format_BGR888,
+            (220, 100, 20, 255),
+        ),
+        (
+            False,
+            "Rgb8",
+            np.broadcast_to(np.array([220, 100, 20], dtype=np.uint8), (3, 5, 3)).copy(),
+            QImage.Format.Format_RGB888,
+            (220, 100, 20, 255),
+        ),
+        (
+            False,
+            "Bgra8",
+            np.broadcast_to(np.array([20, 100, 220, 0], dtype=np.uint8), (3, 5, 4)).copy(),
+            QImage.Format.Format_RGB32,
+            (220, 100, 20, 255),
+        ),
+        (
+            False,
+            "Rgba8",
+            np.broadcast_to(np.array([220, 100, 20, 0], dtype=np.uint8), (3, 5, 4)).copy(),
+            QImage.Format.Format_RGBX8888,
+            (220, 100, 20, 255),
+        ),
+        (
+            False,
+            "Bgr16",
+            np.broadcast_to(np.array([0x1400, 0x6400, 0xDC00], dtype=np.uint16), (3, 5, 3)).copy(),
+            QImage.Format.Format_BGR888,
+            (0xDC, 0x64, 0x14, 255),
+        ),
+        (
+            False,
+            "Bgra16",
+            np.broadcast_to(np.array([0x1400, 0x6400, 0xDC00, 0x0000], dtype=np.uint16), (3, 5, 4)).copy(),
+            QImage.Format.Format_RGB32,
+            (0xDC, 0x64, 0x14, 255),
+        ),
+    ]
+    for is_mono, fmt_name, arr, expected_qt_fmt, expected_rgba in cases:
+        worker = ImageConversionWorker(is_mono=is_mono, camera_name=f"perf-{fmt_name}", pixel_format=fmt_name)
+        frames: list[PinnedFrame] = []
+        errors: list[str] = []
+        worker.frame_ready.connect(frames.append, Qt.ConnectionType.DirectConnection)
+        worker.conversion_error.connect(errors.append, Qt.ConnectionType.DirectConnection)
+        worker.process_frame(arr)
+        assert errors == [] and len(frames) == 1
+        pinned = frames[0]
+        assert pinned.image.format() == expected_qt_fmt
+        px = pinned.image.pixelColor(2, 1)
+        assert (px.red(), px.green(), px.blue(), px.alpha()) == expected_rgba
+
+    # Non-contiguous strided slice must still render pixel-exact via C_CONTIGUOUS guard.
+    strided_base = np.zeros((4, 8, 3), dtype=np.uint8)
+    strided_base[:, ::2, :] = [15, 85, 240]
+    strided_slice = strided_base[:, ::2, :]
+    assert not strided_slice.flags["C_CONTIGUOUS"]
+    strided_worker = ImageConversionWorker(is_mono=False, camera_name="strided", pixel_format="Bgr8")
+    strided_frames: list[PinnedFrame] = []
+    strided_worker.frame_ready.connect(strided_frames.append, Qt.ConnectionType.DirectConnection)
+    strided_worker.process_frame(strided_slice)
+    assert len(strided_frames) == 1 and strided_frames[0].backing_owner is not None
+    assert strided_frames[0].backing_owner.flags["C_CONTIGUOUS"]
+    spx = strided_frames[0].image.pixelColor(1, 1)
+    assert (spx.red(), spx.green(), spx.blue()) == (240, 85, 15)
+
+    # 2. QPainter H-flip maps 4x1 source into exact QRect(2, 0, 4, 1) columns [2, 3, 4, 5] and keeps FPS unflipped.
+    viewport = CameraViewportWidget()
+    qtbot.addWidget(viewport)
+    viewport.show_fps = False
+    viewport.set_fps(60.0)
+    assert viewport.uses_smooth_transform is False
+    strip = np.array(
+        [[[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255]]],
+        dtype=np.uint8,
+    )
+    strip_img = QImage(strip.data, 4, 1, int(strip.strides[0]), QImage.Format.Format_RGB888)
+    flipped_frame = PinnedFrame(image=strip_img, backing_owner=strip, pixel_format="Rgb8", flip_horizontal=True)
+    canvas = QImage(8, 1, QImage.Format.Format_RGB888)
+    canvas.fill(QColor(0, 0, 0))
+    painter = QPainter(canvas)
+    try:
+        dst_rect = viewport.paint_frame_to(painter, QRect(0, 0, 8, 1), flipped_frame)
+    finally:
+        painter.end()
+    assert dst_rect == QRect(2, 0, 4, 1)
+    observed_cols = [
+        (canvas.pixelColor(x, 0).red(), canvas.pixelColor(x, 0).green(), canvas.pixelColor(x, 0).blue())
+        for x in range(8)
+    ]
+    assert observed_cols == [
+        (0, 0, 0),
+        (0, 0, 0),
+        (255, 255, 255),
+        (0, 0, 255),
+        (0, 255, 0),
+        (255, 0, 0),
+        (0, 0, 0),
+        (0, 0, 0),
+    ]
+
+    # FPS overlay painted after painter.restore() must match an unflipped canvas pixel-for-pixel.
+    viewport.show_fps = True
+    viewport.set_fps(24.0)
+    blank = np.zeros((32, 120, 3), dtype=np.uint8)
+    blank_img = QImage(blank.data, 120, 32, int(blank.strides[0]), QImage.Format.Format_RGB888)
+    ref_canvas = QImage(120, 32, QImage.Format.Format_RGB888)
+    flip_canvas = QImage(120, 32, QImage.Format.Format_RGB888)
+    for target_canvas, do_flip in ((ref_canvas, False), (flip_canvas, True)):
+        target_canvas.fill(QColor(0, 0, 0))
+        p = QPainter(target_canvas)
+        try:
+            viewport.paint_frame_to(
+                p,
+                QRect(0, 0, 120, 32),
+                PinnedFrame(image=blank_img, backing_owner=blank, pixel_format="Rgb8", flip_horizontal=do_flip),
+            )
+        finally:
+            p.end()
+    assert flip_canvas == ref_canvas
+
+    # 3. save_latest_frame() applies horizontal flip to match viewport AND live CameraPanel leaves image_ready unconnected.
+    class _ProtocolViewportFlipCam(QObject):
+        new_frame = Signal(np.ndarray)
+        disconnected = Signal()
+        identifier = "proto-flip"
+        camera_name = "Protocol Flip"
+        is_mono = False
+        is_streaming = True
+        is_simulated = True
+        pixel_format = "Rgb8"
+        flip_horizontal = True
+        flip_handled_by_viewport = True
+        exposure_us = 10000.0
+        gamma = 1.0
+        gain_db = 0.0
+
+        def get_feature_range(self, _name: str):
+            return None
+
+        def get_gain(self) -> float:
+            return 0.0
+
+    proto_cam = _ProtocolViewportFlipCam()
+    panel = CameraPanel(
+        None, "Proto Flip", CameraConfig(identifier="proto-flip", name="Proto Flip", backend="simulation")
+    )
+    qtbot.addWidget(panel)
+    panel.show()
+    panel.set_camera(proto_cam)
+    assert panel.conversion_worker is not None
+    assert not panel.conversion_worker.isSignalConnected(QMetaMethod.fromSignal(panel.conversion_worker.image_ready))
+    proto_cam.new_frame.emit(strip.copy())
+    qtbot.waitUntil(panel.has_rendered_frame, timeout=2000)
+    saved_path = tmp_path / "flipped-save.png"
+    assert panel.save_latest_frame(saved_path)
+    saved = QImage(str(saved_path))
+    saved_cols = [
+        (saved.pixelColor(x, 0).red(), saved.pixelColor(x, 0).green(), saved.pixelColor(x, 0).blue()) for x in range(4)
+    ]
+    assert saved_cols == [(255, 255, 255), (0, 0, 255), (0, 255, 0), (255, 0, 0)]
+    panel.close()
+    qtbot.waitUntil(lambda: panel.is_conversion_shutdown_complete, timeout=2000)
+
+    # 4. weakref.ref(arr) stays alive while PinnedFrame lives and collects once PinnedFrame is released.
+    for is_mono, fmt_name, shape in (
+        (True, "Mono8", (6, 8)),
+        (True, "Mono8_3D", (6, 8, 1)),
+        (False, "Bgr8", (6, 8, 3)),
+    ):
+        own_worker = ImageConversionWorker(is_mono=is_mono, camera_name=f"own-{fmt_name}", pixel_format=fmt_name)
+        captured: list[PinnedFrame] = []
+        own_worker.frame_ready.connect(captured.append, Qt.ConnectionType.DirectConnection)
+        arr = np.full(shape, 77, dtype=np.uint8)
+        ref = weakref.ref(arr)
+        own_worker.process_frame(arr)
+        del arr
+        gc.collect()
+        assert len(captured) == 1 and ref() is not None
+        assert captured[0].backing_owner is not None
+        assert captured[0].image.pixelColor(0, 0).red() == 77
+        captured.clear()
+        gc.collect()
+        assert ref() is None
+
+    # 5. Zero cv2 imported or referenced on camera UI/worker/presenter path.
+    assert sys.modules.get("cv2") is None
+    for mod_name in ("logic.camera_presenter", "ui.camera_workers", "ui.camera_viewport", "ui.camera_widgets"):
+        mod = sys.modules.get(mod_name)
+        assert mod is not None and "cv2" not in vars(mod)

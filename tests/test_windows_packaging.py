@@ -228,14 +228,14 @@ def test_smoke_mode_guard_template_and_piezo_whitespace_lazy_init_alignment() ->
 
 
 def test_smoke_image_save_failure_shuts_down_real_window(tmp_path: Path) -> None:
-    """Fresh process: --smoke-test exits 5 on QPixmap.save failure with clean MainWindow and zero live QThreads."""
+    """Fresh process: --smoke-test exits 5 on QImage.save failure with clean MainWindow and zero live QThreads."""
     script = """
 import sys
 from pathlib import Path
 from unittest.mock import patch
 import shiboken6
 from PySide6.QtCore import QCoreApplication, QEvent, QThread, QTimer
-from PySide6.QtGui import QPixmap
+from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QApplication
 from hardware.simulated_camera import SimulatedCamera
 import app
@@ -260,7 +260,7 @@ def construct(*args, **kwargs):
 app.MainWindow = construct
 sys.argv = ['app.py', '--smoke-test', '--config', 'packaging/config.simulation.ini',
             '--log-file', str(Path(sys.argv[1]) / 'smoke.log')]
-with patch.object(QPixmap, 'save', return_value=False):
+with patch.object(QImage, 'save', return_value=False):
     result = app.main()
 sys.excepthook = sys.__excepthook__
 window = windows[0]

@@ -18,7 +18,7 @@ from logic.laser_power import DEFAULT_MAX_LASER_POWER_MW, DEFAULT_MIN_LASER_POWE
 from logic.scan_settings import ScanSettings
 from tests.qt_helpers import build_test_mainwindow, cleanup_module_widget, native_window_roots
 from ui.alignment_panel import AlignmentPanel
-from ui.camera_widgets import ParameterControl
+from ui.camera_widgets import ParameterControl, ParameterControlSpec
 from ui.control_panel import (
     CT400ConnectionWorker,
     CT400ControlPanel,
@@ -294,7 +294,7 @@ def test_c_locale_enforced_under_italian_default_locale_across_all_panels(qtbot)
         sp = CT400ControlPanel(ScanSettings(), None, cfg)
         hp = HistogramControlPanel(None, cfg)
         ap = AlignmentPanel(None, None, None, config=cfg)
-        cam_param = ParameterControl("Exposure", 0.0, 100.0, 10.0, decimals=2)
+        cam_param = ParameterControl(ParameterControlSpec("Exposure", 0.0, 100.0, 10.0, decimals=2))
         for w in (sp, hp, ap, cam_param):
             qtbot.addWidget(w)
         try:
