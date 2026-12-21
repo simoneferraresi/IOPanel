@@ -237,10 +237,10 @@ def test_scan_owns_ct400_and_blocks_monitor_alignment_import_and_detector_writes
         fmenu = next(act.menu() for act in w.menuBar().actions() if act.text() == "&File")
         open_act = next(act for act in fmenu.actions() if act.objectName() == "openScanAction")
         assert not open_act.isEnabled() and not w.plot_widget.load_btn.isEnabled()
+        from PySide6.QtWidgets import QFileDialog
+
         dc = []
-        monkeypatch.setattr(
-            main_window_module.QFileDialog, "getOpenFileName", lambda *_a, **_kw: dc.append(1) or ("", "")
-        )
+        monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_a, **_kw: dc.append(1) or ("", ""))
         w._open_scan_file()
         assert dc == [] and not m.monitor_btn.isEnabled() and not w.ct400_connect_action.isEnabled()
         assert s.scan_btn.isEnabled() and s.scan_btn.text() == "Stop Scan"

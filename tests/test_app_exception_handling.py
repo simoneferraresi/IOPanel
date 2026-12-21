@@ -204,8 +204,11 @@ for already_closed, expected in ((False, ["emergency"]), (True, [])):
     class FakeWindow:
         def __init__(self, *_a, **_kw):
             self._shutdown_complete = already_closed
-            self.log_console = SimpleNamespace(log_file=None)
+            self.log_file = None
+            self.config_path = None
             self.matlab_engine_manager = SimpleNamespace(schedule_prewarm=lambda: None)
+        def configure_log_paths(self, *, log_file=None, config_path=None):
+            self.log_file, self.config_path = log_file, config_path
         def show(self): pass
         def is_shutdown_complete(self) -> bool:
             return self._shutdown_complete
@@ -487,7 +490,10 @@ def test_deleted_mainwindow_and_plotwidget_receiver_bound_slots_auto_disconnect(
 
         start = lambda self: None
 
+    from ui.shell import piezo_alignment_controller as piezo_ctrl_module
+
     monkeypatch.setattr(main_window_module, "TaskRunner", FakeTask)
+    monkeypatch.setattr(piezo_ctrl_module, "TaskRunner", FakeTask)
     monkeypatch.setattr(main_window_module, "VIMBA_AVAILABLE", True)
     monkeypatch.setattr(main_window_module, "VmbSystem", SimpleNamespace(get_instance=lambda: None))
     monkeypatch.setattr(CameraPanel, "_start_conversion_worker", lambda _p: None)

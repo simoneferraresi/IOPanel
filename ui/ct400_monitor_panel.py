@@ -435,6 +435,10 @@ class HistogramControlPanel(CT400InstrumentPanelBase):
     def set_unsaved_recording_checker(self, checker: Callable[[], bool] | None) -> None:
         self._recording.set_unsaved_checker(checker)
 
+    def has_active_recording_samples(self) -> bool:
+        """Return True when an active recording session already has captured samples."""
+        return self._recording.session.active and self._recording.session.sample_count > 0
+
     def has_unsaved_acquisition(self) -> bool:
         return self._recording.has_unsaved_acquisition()
 

@@ -426,8 +426,7 @@ def _run_qt_session(
         if callable(candidate_hook):
             emergency_hook = candidate_hook
             register_emergency_safe_state_hook(emergency_hook)
-        window.log_console.log_file = log_file_path
-        window.log_console.config_path = config_path
+        window.configure_log_paths(log_file=log_file_path, config_path=config_path)
         window.show()
         if args.smoke_test:
             schedule_smoke_shutdown(app, window, app_config, log_file_path, logger)

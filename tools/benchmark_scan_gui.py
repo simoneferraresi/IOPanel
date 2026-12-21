@@ -48,7 +48,7 @@ def _unexpected_prompt(*_args: object, **_kwargs: object) -> None:
 def _wait_for_background_import(window, app: QtWidgets.QApplication) -> None:
     """Measure completed import+plot without starving the Qt event loop."""
     deadline = time.perf_counter() + 20
-    while window._scan_import_task is not None:
+    while window.scan_import_busy:
         app.processEvents()
         if time.perf_counter() >= deadline:
             raise TimeoutError("MainWindow scan import did not complete")
@@ -83,9 +83,9 @@ def characterize(points: list[int], detectors: list[int], output: Path) -> list[
         patch.object(main_window_module.MainWindow, "_begin_lazy_init", lambda _window: None),
         patch.object(main_window_module.MainWindow, "_init_ct400_lazy", _unexpected_prompt),
         patch.object(main_window_module.MainWindow, "_start_vimbasystem", _unexpected_prompt),
-        patch.object(main_window_module.QMessageBox, "warning", _unexpected_prompt),
-        patch.object(main_window_module.QMessageBox, "question", _unexpected_prompt),
-        patch.object(plot_widgets.QMessageBox, "information", lambda *_args, **_kwargs: None),
+        patch.object(QtWidgets.QMessageBox, "warning", _unexpected_prompt),
+        patch.object(QtWidgets.QMessageBox, "question", _unexpected_prompt),
+        patch.object(QtWidgets.QMessageBox, "information", lambda *_args, **_kwargs: None),
     ):
         folder = Path(temp)
         for count in points:
@@ -119,7 +119,7 @@ def characterize(points: list[int], detectors: list[int], output: Path) -> list[
 
                 def import_foreground(path: Path, *, window=window) -> None:
                     with patch.object(
-                        main_window_module.QFileDialog,
+                        QtWidgets.QFileDialog,
                         "getOpenFileName",
                         return_value=(str(path), "IOPanel scan"),
                     ):
@@ -132,7 +132,7 @@ def characterize(points: list[int], detectors: list[int], output: Path) -> list[
                 def import_overlay(path: Path, *, window=window) -> None:
                     before = len(window.plot_widget.scan_overlays)
                     with patch.object(
-                        main_window_module.QFileDialog,
+                        QtWidgets.QFileDialog,
                         "getOpenFileName",
                         return_value=(str(path), "IOPanel scan"),
                     ):

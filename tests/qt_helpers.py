@@ -15,16 +15,14 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Callable, Iterable, Sequence
-from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast, override
-from unittest.mock import patch
 
 import pytest
 import shiboken6
 from PySide6.QtCore import QCoreApplication, QEvent, QSettings, Qt, QThread, QTimer
-from PySide6.QtWidgets import QComboBox, QDialog, QWidget
+from PySide6.QtWidgets import QComboBox, QDialog, QMessageBox, QWidget
 
 from app_settings import AppSettings
 from hardware.ct400_types import Detector, Enable, LaserInput, LaserSource, PowerData, ScanWaitResult
@@ -51,6 +49,7 @@ __all__ = [
     "FakeFuture",
     "FastSimulatedCamera",
     "GatedDummyCT400",
+    "MessageBoxRecorder",
     "NonSubclassProtocolCT400",
     "StubHistogramWidget",
     "StubLogConsole",
@@ -72,6 +71,7 @@ __all__ = [
     "reset_plot_widget",
     "runner_stopped",
     "stub_dialog_exec",
+    "stub_message_boxes",
 ]
 
 
@@ -120,6 +120,7 @@ class StubLogConsole(QWidget):
         self.level_filter.addItems(["All", "INFO+", "WARNING+", "ERROR+", "CRITICAL"])
         self.handler = SimpleNamespace(snapshot=lambda: ([], 0))
         self.log_file: Path | None = None
+        self.config_path: Path | None = None
         self.updates_stopped = False
 
     def stop_updates(self) -> None:
@@ -177,6 +178,7 @@ def build_test_mainwindow(
 ) -> MainWindow:
     from hardware import ct400_init_worker
     from ui import main_window as main_window_module
+    from ui.shell.app_services import AppServices, UiWidgetFactories
 
     cfg = config if config is not None else make_in_memory_config()
     resolved_settings = (
@@ -186,27 +188,23 @@ def build_test_mainwindow(
         if disable_lazy_init:
             monkeypatch.setattr(main_window_module.MainWindow, "_begin_lazy_init", lambda _self: None)
         if stub_vimba:
-            monkeypatch.setattr(main_window_module.MainWindow, "_start_vimbasystem", lambda _self: None)
             monkeypatch.setattr(ct400_init_worker.CT400InitWorker, "_find_dll", lambda _self: None)
 
-    with ExitStack() as stack:
-        if stub_histogram:
-            stack.enter_context(patch.object(main_window_module, "HistogramWidget", StubHistogramWidget))
-        if stub_log_console:
-            stack.enter_context(patch.object(main_window_module, "LogConsole", StubLogConsole))
-        if stub_monitor_thread:
-            stack.enter_context(
-                patch.object(main_window_module, "HistogramControlPanel", _no_thread_histogram_panel_cls())
-            )
-        kwargs: dict[str, Any] = {"settings": resolved_settings}
-        if suppress_unsaved_prompts is not None:
-            kwargs["suppress_unsaved_prompts"] = suppress_unsaved_prompts
-        window = main_window_module.MainWindow(cfg, **kwargs)
+    factories = UiWidgetFactories(
+        histogram_widget_cls=StubHistogramWidget if stub_histogram else None,
+        histogram_control_cls=_no_thread_histogram_panel_cls() if stub_monitor_thread else None,
+        log_console_cls=StubLogConsole if stub_log_console else None,
+        enable_vimba_startup=not stub_vimba,
+        enable_lazy_init_timer=not disable_lazy_init,
+    )
+    services = AppServices.create(cfg, settings=resolved_settings, factories=factories)
+    kwargs: dict[str, Any] = {"settings": resolved_settings, "services": services}
+    if suppress_unsaved_prompts is not None:
+        kwargs["suppress_unsaved_prompts"] = suppress_unsaved_prompts
+    window = main_window_module.MainWindow(cfg, **kwargs)
 
-    if disable_lazy_init:
-        window._lazy_init_timer.stop()
-        if monkeypatch is None:
-            window._begin_lazy_init = lambda: None  # type: ignore[method-assign]
+    if disable_lazy_init and monkeypatch is None:
+        window._begin_lazy_init = lambda: None  # type: ignore[method-assign]
     if register_qtbot and hasattr(qtbot_or_qapp, "addWidget"):
         qtbot_or_qapp.addWidget(window)
     if show:
@@ -348,21 +346,16 @@ _MW_FALSE_FLAGS = (
     "_pending_scan_import_close",
     "_pending_scan_export_close",
     "_pending_power_monitor_export_close",
-    "_piezo_discovery_pending",
     "_ct400_connection_configured",
     "_ct400_scan_state_uncertain",
     "_ct400_recovery_disconnect_completed",
     "is_ct400_connected_state",
-    "_scan_import_thread_stopped",
 )
 _MW_NONE_ATTRS = (
     "_ct400_operation_lease",
     "ct400_device",
     "_pending_ct400_device_replacement",
     "ct400_task",
-    "piezo_task",
-    "piezo_left",
-    "piezo_right",
     "vmb_instance",
     "_active_ct400_init_attempt_id",
     "_ct400_connected_laser_input",
@@ -370,9 +363,6 @@ _MW_NONE_ATTRS = (
     "_ct400_pending_connect_speed",
     "_ct400_connected_speed_nm_s",
     "_ct400_next_connect_speed_override_nm_s",
-    "_scan_import_task",
-    "_scan_import_context",
-    "_scan_import_outcome",
 )
 
 
@@ -383,15 +373,14 @@ def reset_mainwindow_for_reuse(window: MainWindow) -> None:
     from ui.constants import MSG_SCAN_READY
 
     window._ct400_error_reset_timer.stop()
-    window._lazy_init_timer.stop()
     window.shutdown_coordinator.reset()
     for attr in _MW_FALSE_FLAGS:
         setattr(window, attr, False)
     for attr in _MW_NONE_ATTRS:
         setattr(window, attr, None)
-    for col in ("_piezo_operations_in_flight", "cameras", "_init_tasks", "_ct400_disposed_candidates"):
+    for col in ("cameras", "_ct400_disposed_candidates"):
         getattr(window, col).clear()
-    pm = window._pm5020_panel
+    pm = window.initialized_panel("pm5020")
     if (
         pm is not None
         and shiboken6.isValid(pm)
@@ -405,12 +394,11 @@ def reset_mainwindow_for_reuse(window: MainWindow) -> None:
         if pm is not None and shiboken6.isValid(pm):
             pm.worker._lease_registry = window.device_lease_registry
     window._ct400_latest_finished_attempt_id = window._ct400_connection_operation_token = 0
-    window._scan_import_generation = 0
     window._ct400_uncertain_reason = ""
     window._ct400_recovery_input_matches = True
     window._ct400_operation_state = main_window_module.CT400OperationState.IDLE
 
-    cp = window._control_panel
+    cp = window.initialized_panel("scan")
     if cp is not None and shiboken6.isValid(cp):
         for attr, val in (
             ("_shutdown_requested", False),
@@ -430,7 +418,7 @@ def reset_mainwindow_for_reuse(window: MainWindow) -> None:
         cp.load_defaults_from_config(window.config)
         cp.scan_status_label.setText(MSG_SCAN_READY)
 
-    plot = window._plot_widget
+    plot = window.initialized_panel("plot")
     if plot is not None and shiboken6.isValid(plot):
         reset_plot_widget(plot)
 
@@ -457,12 +445,7 @@ def reset_mainwindow_for_reuse(window: MainWindow) -> None:
         hc.set_ct400_operation_state("IDLE")
         hc.load_defaults_from_config(window.config)
 
-    trace = window.power_monitor_trace_widget
-    if trace is not None and shiboken6.isValid(trace):
-        trace.discard_recording()
-        trace._user_hidden = trace._closing_for_power_monitor_export = trace._pending_power_monitor_export_close = False
-
-    align = window._alignment_tab
+    align = window.initialized_panel("alignment")
     if align is not None and shiboken6.isValid(align):
         align._active_mode, align._ct400_operation_state = None, "IDLE"
         align._shutdown_requested = align._shutdown_complete_emitted = align._close_pending = False
@@ -470,7 +453,6 @@ def reset_mainwindow_for_reuse(window: MainWindow) -> None:
         align.clear_hardware()
         align.input_port_combo.setCurrentIndex(0)
 
-    pm = window._pm5020_panel
     if pm is not None and shiboken6.isValid(pm):
         for tmr in (pm._redraw_timer, pm._shutdown_timer, pm._configuration_timer):
             tmr.stop()
@@ -487,14 +469,10 @@ def reset_mainwindow_for_reuse(window: MainWindow) -> None:
             setattr(pm, attr, False)
         pm.clear_trace_recording(confirm=False)
 
+    window.reset_shell_controllers_for_reuse()
     window._update_ct400_visuals(main_window_module.CT400Status.UNKNOWN, "Initializing...")
     window._ct400_error_reset_timer.stop()
     window._update_ct400_retry_action()
-    window._update_piezo_action("left")
-    window._update_piezo_action("right")
-    window._update_scan_import_actions()
-    window._update_pm5020_action()
-    window._update_edfa_action()
     window.statusBar().clearMessage()
 
 
@@ -737,6 +715,58 @@ def stub_dialog_exec(
             return int(self.DialogCode.Accepted if accepted else self.DialogCode.Rejected)
 
     monkeypatch.setattr(target_module, attr_name, _StubDialog)
+
+
+class MessageBoxRecorder:
+    """Recorded invocations intercepted by ``stub_message_boxes`` across all Qt callers."""
+
+    def __init__(self) -> None:
+        self.warnings: list[tuple[Any, str, str]] = []
+        self.questions: list[tuple[Any, str, str]] = []
+        self.informations: list[tuple[Any, str, str]] = []
+        self.criticals: list[tuple[Any, str, str]] = []
+        self.calls: list[tuple[str, Any, str, str]] = []
+
+
+def stub_message_boxes(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    question_result: (
+        QMessageBox.StandardButton | Sequence[QMessageBox.StandardButton] | Callable[..., QMessageBox.StandardButton]
+    ) = QMessageBox.StandardButton.Yes,
+) -> MessageBoxRecorder:
+    """Patch ``PySide6.QtWidgets.QMessageBox`` static modal entrypoints across all controllers."""
+    recorder = MessageBoxRecorder()
+    queued_answers = list(question_result) if isinstance(question_result, Sequence) else None
+
+    def _record(kind: str, bucket: list[tuple[Any, str, str]], *args: Any) -> QMessageBox.StandardButton:
+        parent = args[0] if len(args) >= 1 else None
+        title = str(args[1]) if len(args) >= 2 else ""
+        text = str(args[2]) if len(args) >= 3 else ""
+        entry = (parent, title, text)
+        bucket.append(entry)
+        recorder.calls.append((kind, parent, title, text))
+        return QMessageBox.StandardButton.Ok
+
+    def _question(*args: Any, **_kwargs: Any) -> QMessageBox.StandardButton:
+        _record("question", recorder.questions, *args)
+        if callable(question_result):
+            return question_result(*args)
+        if queued_answers is not None:
+            return queued_answers.pop(0) if queued_answers else QMessageBox.StandardButton.No
+        return question_result
+
+    monkeypatch.setattr(
+        QMessageBox, "warning", staticmethod(lambda *a, **_kw: _record("warning", recorder.warnings, *a))
+    )
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(_question))
+    monkeypatch.setattr(
+        QMessageBox, "information", staticmethod(lambda *a, **_kw: _record("information", recorder.informations, *a))
+    )
+    monkeypatch.setattr(
+        QMessageBox, "critical", staticmethod(lambda *a, **_kw: _record("critical", recorder.criticals, *a))
+    )
+    return recorder
 
 
 def fake_left_click() -> SimpleNamespace:
