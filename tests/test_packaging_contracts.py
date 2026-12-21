@@ -536,6 +536,54 @@ def test_pyinstaller_spec_contract_tomllib_deps_and_pruning_budget(
     ):
         assert forbidden_rel not in packaged_resources, forbidden_rel
 
+    # 1c. Safe SciPy 18-subpackage excludes (never excluding eager scipy.io.* submodules) and 7-.pyd allowlist.
+    expected_scipy_excludes = (
+        "scipy.stats",
+        "scipy.special",
+        "scipy.optimize",
+        "scipy.linalg",
+        "scipy.spatial",
+        "scipy.signal",
+        "scipy.ndimage",
+        "scipy.interpolate",
+        "scipy.integrate",
+        "scipy.fft",
+        "scipy.fftpack",
+        "scipy.cluster",
+        "scipy.odr",
+        "scipy.datasets",
+        "scipy.differentiate",
+        "scipy.constants",
+        "scipy.sparse.linalg",
+        "scipy.sparse.csgraph",
+    )
+    assert len(expected_scipy_excludes) == 18
+    assert namespace["SCIPY_SAFE_EXCLUDES"] == expected_scipy_excludes
+    spec_excludes = set(analysis_kwargs["excludes"])
+    assert set(expected_scipy_excludes) <= spec_excludes
+    for eager_scipy_io_mod in (
+        "scipy.io",
+        "scipy.io.matlab",
+        "scipy.io.arff",
+        "scipy.io.harwell_boeing",
+        "scipy.io.idl",
+        "scipy.io.mmio",
+        "scipy.io.netcdf",
+        "scipy.io.wavfile",
+    ):
+        assert eager_scipy_io_mod not in spec_excludes, f"Must never exclude {eager_scipy_io_mod}"
+
+    expected_scipy_pyd_prefixes = (
+        "_cyutility",
+        "_ccallback_c",
+        "_mio5_utils",
+        "_mio_utils",
+        "_streams",
+        "_csparsetools",
+        "_sparsetools",
+    )
+    assert namespace["ALLOWED_SCIPY_PYD_PREFIXES"] == expected_scipy_pyd_prefixes
+
     # 2. tomllib-derived CORE_DISTRIBUTIONS matches pyproject.toml [project.dependencies] exactly.
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     expected_dist_tuple = tuple(
@@ -556,8 +604,9 @@ def test_pyinstaller_spec_contract_tomllib_deps_and_pruning_budget(
 
     smoke_frozen.verify_bundled_licenses(dist_root)
 
-    # 5. Pruning removes >= 27 MiB of unused Qt DLLs/plugins, non-English .qm, and 32-bit OpenGL DLLs
-    #    while preserving every required Qt6/OpenGL/SVG binary.
+    # 5. Pruning removes >= 90 MiB of unused Qt DLLs/imageformats/plugins, non-English .qm,
+    #    32-bit OpenGL DLLs, SciPy OpenBLAS + unused .pyd extensions, and pyqtgraph peegee icons
+    #    while preserving every required Qt6/OpenGL/SVG binary and the 7 required SciPy extensions.
     keep_binary = namespace["_keep_binary"]
     keep_data = namespace["_keep_data"]
     assert callable(keep_binary) and callable(keep_data)
@@ -572,6 +621,15 @@ def test_pyinstaller_spec_contract_tomllib_deps_and_pruning_budget(
             pruned_paths.add(rel)
             pruned_bytes += int(entry["bytes"])
 
+    required_scipy_pyds = {
+        "scipy/_cyutility.cp312-win_amd64.pyd",
+        "scipy/_lib/_ccallback_c.cp312-win_amd64.pyd",
+        "scipy/io/matlab/_mio5_utils.cp312-win_amd64.pyd",
+        "scipy/io/matlab/_mio_utils.cp312-win_amd64.pyd",
+        "scipy/io/matlab/_streams.cp312-win_amd64.pyd",
+        "scipy/sparse/_csparsetools.cp312-win_amd64.pyd",
+        "scipy/sparse/_sparsetools.cp312-win_amd64.pyd",
+    }
     for required_keep in (
         "PySide6/Qt6Core.dll",
         "PySide6/Qt6Gui.dll",
@@ -581,14 +639,26 @@ def test_pyinstaller_spec_contract_tomllib_deps_and_pruning_budget(
         "PySide6/Qt6Svg.dll",
         "PySide6/opengl32sw.dll",
         "PySide6/plugins/iconengines/qsvgicon.dll",
+        "PySide6/plugins/imageformats/qico.dll",
+        "PySide6/plugins/imageformats/qjpeg.dll",
         "PySide6/plugins/imageformats/qsvg.dll",
         "PySide6/plugins/platforms/qwindows.dll",
         "PySide6/plugins/platforms/qoffscreen.dll",
         "PySide6/translations/qtbase_en.qm",
         "OpenGL/DLLS/freeglut64.vc14.dll",
         "OpenGL/DLLS/gle64.vc14.dll",
+        *sorted(required_scipy_pyds),
     ):
         assert required_keep in kept_paths, f"Required runtime file was pruned: {required_keep}"
+
+    kept_scipy_native = {
+        rel
+        for rel in kept_paths
+        if (rel.lower().startswith("scipy/") or "/scipy/" in rel.lower()) and rel.lower().endswith((".pyd", ".dll"))
+    }
+    assert kept_scipy_native == required_scipy_pyds
+    assert not any(rel.lower().startswith("scipy.libs/") or "/scipy.libs/" in rel.lower() for rel in kept_paths)
+    assert not any("pyqtgraph/icons/peegee/" in rel.lower() for rel in kept_paths)
 
     for expected_pruned in (
         "PySide6/Qt6Quick.dll",
@@ -598,14 +668,33 @@ def test_pyinstaller_spec_contract_tomllib_deps_and_pruning_budget(
         "PySide6/Qt6Network.dll",
         "PySide6/Qt6VirtualKeyboard.dll",
         "PySide6/plugins/imageformats/qpdf.dll",
+        "PySide6/plugins/imageformats/qgif.dll",
+        "PySide6/plugins/imageformats/qicns.dll",
+        "PySide6/plugins/imageformats/qtga.dll",
+        "PySide6/plugins/imageformats/qtiff.dll",
+        "PySide6/plugins/imageformats/qwbmp.dll",
+        "PySide6/plugins/imageformats/qwebp.dll",
         "PySide6/plugins/platforminputcontexts/qtvirtualkeyboardplugin.dll",
         "PySide6/plugins/generic/qtuiotouchplugin.dll",
         "PySide6/translations/qtbase_de.qm",
         "OpenGL/DLLS/freeglut32.vc14.dll",
         "OpenGL/DLLS/gle32.vc14.dll",
+        "scipy.libs/libscipy_openblas-197ee2fc9b4d071f7e048078cac74115.dll",
+        "scipy/io/_fast_matrix_market/_fmm_core.cp312-win_amd64.pyd",
+        "scipy/linalg/_batched_linalg.cp312-win_amd64.pyd",
+        "scipy/linalg/_fblas.cp312-win_amd64.pyd",
+        "pyqtgraph/icons/peegee/peegee.svg",
+        "pyqtgraph/icons/peegee/peegee_512px@2x.png",
     ):
         assert expected_pruned in pruned_paths, f"Expected bloat file was not pruned: {expected_pruned}"
-    assert pruned_bytes >= 27 * 1024 * 1024, f"Expected >= 27 MiB pruned, got {pruned_bytes}"
+
+    # 5b. Non-binary SciPy metadata/data files stay intact; nested scipy.libs/ paths are always dropped.
+    assert keep_binary("scipy-1.18.1.dist-info/METADATA") is True
+    assert keep_binary("scipy/io/matlab/tests/data/sample.mat") is True
+    assert keep_binary("_internal/scipy.libs/libscipy_openblas.dll") is False
+    assert keep_binary("_internal/scipy/linalg/_fblas.cp312-win_amd64.pyd") is False
+
+    assert pruned_bytes >= 90 * 1024 * 1024, f"Expected >= 90 MiB pruned, got {pruned_bytes}"
 
 
 def test_smoke_frozen_license_guard_and_opengl_require_rendered_flag(
@@ -617,6 +706,13 @@ def test_smoke_frozen_license_guard_and_opengl_require_rendered_flag(
     assert "SMOKE_PYVISA_OK modules=pyvisa.ctwrapper,pyvisa.resources.gpib" in smoke_frozen.REQUIRED_LOG_MARKERS
     assert "SMOKE_DIAGNOSTICS_OK" in smoke_frozen.REQUIRED_LOG_MARKERS
     assert "misconfigured=0" in smoke_frozen.REQUIRED_LOG_MARKERS
+    assert "SMOKE_SCIPY_IO_OK formats=mat4,mat5,miUTF32" in smoke_frozen.REQUIRED_LOG_MARKERS
+
+    pkg_workflow = (ROOT / ".github" / "workflows" / "windows-package.yml").read_text(encoding="utf-8")
+    assert (
+        "python -m tools frozen inventory dist/IOPanel --check-budget --max-extracted-mib 240 --max-zip-mib 95"
+        in pkg_workflow
+    )
 
     broken_dist = tmp_path / "broken-dist"
     broken_dist.mkdir()

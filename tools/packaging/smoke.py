@@ -14,6 +14,7 @@ REQUIRED_LOG_MARKERS = (
     "SMOKE_PYVISA_OK modules=pyvisa.ctwrapper,pyvisa.resources.gpib",
     "SMOKE_DIAGNOSTICS_OK",
     "misconfigured=0",
+    "SMOKE_SCIPY_IO_OK formats=mat4,mat5,miUTF32",
     "SMOKE_SIMULATION_READY cameras=1/1",
     "SMOKE_CAMERA_FRAME_OK",
     "Received device: <class 'hardware.dummy_ct400.DummyCT400'>",
@@ -104,7 +105,7 @@ def run_smoke(executable: Path, timeout_seconds: float) -> None:
         print("PACKAGED_SMOKE_OK")
         print(
             "Verified bundled licenses, pyvisa.ctwrapper importability, zero MISCONFIGURED diagnostics, "
-            "simulated CT400/camera startup, bundled resources, and graceful Qt shutdown."
+            "SciPy MAT-v4/v5/miUTF32 I/O, simulated CT400/camera startup, bundled resources, and graceful Qt shutdown."
         )
         print("The executable ran from a different working directory with per-user logging.")
         print("Verified the packaged executable rejects a physical profile before GUI or hardware startup.")
