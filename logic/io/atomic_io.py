@@ -145,6 +145,37 @@ def staged_external_file(
         stage_path.unlink(missing_ok=True)
 
 
+def preflight_atomic_directory(
+    directory: Path | str,
+    *,
+    prefix: str = ".iopanel-preflight-",
+    payload: bytes = b"IOPanel atomic directory preflight\n",
+    os_module: Any = os,
+) -> Path:
+    """Create ``directory`` if needed and verify durable write, fsync, atomic replace, and cleanup."""
+    raw_text = str(directory).strip()
+    if not raw_text:
+        raise ValueError("An export directory is required")
+    target = Path(raw_text)
+    target.mkdir(parents=True, exist_ok=True)
+    probe_path: Path | None = None
+    renamed_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="wb", dir=target, prefix=prefix, delete=False) as probe:
+            probe_path = Path(probe.name)
+            probe.write(payload)
+            probe.flush()
+            os_module.fsync(probe.fileno())
+        renamed_path = probe_path.with_name(probe_path.name + ".renamed")
+        os_module.replace(probe_path, renamed_path)
+    finally:
+        if probe_path is not None:
+            probe_path.unlink(missing_ok=True)
+        if renamed_path is not None:
+            renamed_path.unlink(missing_ok=True)
+    return target
+
+
 def _validate_max_bytes(max_bytes: int) -> int:
     if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 0:
         raise ValueError("max_bytes must be a non-negative integer")

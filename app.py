@@ -21,8 +21,8 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 from app_settings import AppSettings
 from config_model import AppConfig, ConfigLoadError, ConfigSemanticError, load_raw_config_from_ini
 from logic import app_paths
+from logic.log_buffer import install_log_handler
 from ui.assets import register_asset_search_paths
-from ui.log_console import install_log_handler
 from ui.main_window import MainWindow
 from ui.typography import install_application_fonts
 
