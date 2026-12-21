@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from typing import override
+from typing import TYPE_CHECKING, Any, override
 
 from PySide6.QtCore import QMutex, QMutexLocker, QObject, QRunnable, QThread, Signal, Slot
 
@@ -13,8 +13,10 @@ from hardware.ct400 import CT400Error
 from hardware.ct400_types import Enable, LaserInput, PowerData
 from hardware.interfaces import AbstractCT400
 from logic.ct400_panel_presenter import ScanRequest
-from logic.ct400_scan_worker import ScanSafetyIssue, ScanWorker
 from logic.laser_power import resolve_laser_source, resolve_safe_disable_parameters
+
+if TYPE_CHECKING:
+    from logic.ct400_scan_worker import ScanSafetyIssue, ScanWorker
 
 logger = logging.getLogger("LabApp.control_panel")
 
@@ -187,3 +189,13 @@ class PowerFetchWorker(QObject):
     def acknowledge_stop(self) -> None:
         """Queued behind pending reads, proving native device access has ended."""
         self.stop_completed.emit()
+
+
+def __getattr__(name: str) -> Any:
+    if name in ("ScanSafetyIssue", "ScanWorker"):
+        from logic import ct400_scan_worker
+
+        value = getattr(ct400_scan_worker, name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

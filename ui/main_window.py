@@ -20,10 +20,10 @@ from __future__ import annotations
 
 import logging
 import sys
-import threading
 import time
 import weakref
-from typing import TYPE_CHECKING, Any, cast, override
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, cast, overload, override
 
 import shiboken6
 from PySide6 import QtGui, QtWidgets
@@ -32,8 +32,6 @@ from PySide6.QtGui import QAction, QFont, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
-    QDockWidget,
-    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -64,9 +62,6 @@ from hardware.interfaces import (
     is_non_simulated_ct400,
     is_simulated_ct400,
 )
-from hardware.piezo_connection_worker import PiezoConnectionSignals, PiezoConnectionWorker  # noqa: F401
-from hardware.piezo_init_worker import PiezoInitWorker
-from hardware.pm5020_types import PM5020State
 from hardware.simulated_camera import SimulatedCamera
 from hardware.vimba_system_init_worker import VimbaSystemInitOutcome, VimbaSystemInitWorker
 from logic.ct400_state_machine import (
@@ -74,12 +69,12 @@ from logic.ct400_state_machine import (
     CT400OperationState,
     CT400Status,
 )
+from logic.ct400_workers import CT400ConnectionWorker
 from logic.device_lease_registry import (
     DeviceLease,
     DeviceLeaseError,
     DeviceLeaseRegistry,
     DeviceResource,
-    LeaseState,
 )
 from logic.laser_power import resolve_safe_disable_parameters
 from logic.matlab_engine_manager import MatlabEngineManager, MatlabEngineState  # noqa: F401 - compatibility re-export.
@@ -88,8 +83,6 @@ from logic.power_monitor_recording import (
     PowerMonitorRecording,
     PowerMonitorRecordingSample,
 )
-from logic.scan_import import load_scan
-from logic.scan_import_worker import ScanImportOutcome, ScanImportWorker
 from logic.scan_settings import ScanSettings
 from logic.shutdown_coordinator import (
     ActiveWorkReason,
@@ -109,29 +102,46 @@ from ui.constants import (
     ID_CT400_STATUS_LABEL,
     MSG_CAMERA_CONNECTING,
     MSG_CAMERA_WAITING,
-    PROP_STATUS,
 )
-from ui.control_panel import (
-    CT400ConnectionWorker,
-    CT400ControlPanel,
-    HistogramControlPanel,
-    ScanSafetyIssue,
-)
-from ui.global_status import (
-    CameraStatus,
-    format_activity_status,
-    format_cameras_status,
-    format_ct400_status,
-    format_matlab_status,
-    format_pm5020_status,
-)
-from ui.log_console import LogConsole
+from ui.ct400_monitor_panel import HistogramControlPanel
+from ui.global_status import format_ct400_status
 from ui.plots.histogram_widget import HistogramWidget
+from ui.shell.app_services import AppServices, UiWidgetFactories
+from ui.shell.chrome_controller import (
+    ChromeHooks,
+    ChromeWidgets,
+    WindowChromeController,
+    keep_dock_on_available_screen,
+    place_dock_on_primary_screen,
+    render_status_label,
+    restore_dock_preferences,
+)
+from ui.shell.lazy_tab_registry import (
+    DEFERRED_TAB_LABELS,
+    LazyTabBindings,
+    LazyTabHooks,
+    LazyTabRegistry,
+)
+from ui.shell.piezo_alignment_controller import (
+    PiezoAlignmentController,
+    PiezoAlignmentHooks,
+    PiezoWidgets,
+)
+from ui.shell.scan_io_controller import (
+    ScanIOController,
+    ScanIOHooks,
+    ScanIOWidgets,
+    finalize_power_monitor_trace_recording,
+    is_scan_import_shutdown_in_progress,
+)
 from ui.unsaved_prompts import confirm_discard_unsaved_acquisition
 
 if TYPE_CHECKING:
+    from PySide6.QtWidgets import QDockWidget
+
     from ui.alignment_panel import AlignmentPanel
     from ui.ct400_calibration_campaign import CT400SupervisedCampaignDialog
+    from ui.ct400_scan_panel import CT400ControlPanel
     from ui.discovery_dialog import CameraDiscoveryDialog
     from ui.edfa_panel import EDFAReadOnlyPanel
     from ui.plots.power_monitor_trace import PowerMonitorTraceWidget
@@ -198,24 +208,41 @@ QFrame#cinemaModeBanner QLabel {
 """
 
 
-_LEGACY_SHUTDOWN_FLAG_NAMES: tuple[str, ...] = (
-    "_shutdown_requested",
-    "_shutdown_complete",
-    "_hardware_cleanup_complete",
-    "_pending_scan_close",
-    "_pending_scan_import_close",
-    "_pending_scan_export_close",
-    "_pending_power_monitor_export_close",
-    "_pending_init_close",
-    "_pending_camera_lifecycle_close",
-    "_pending_camera_discovery_close",
-    "_pending_ct400_operation_close",
-    "_pending_piezo_operation_close",
-    "_pending_pm5020_close",
-    "_pending_edfa_close",
-    "_camera_cleanup_requested",
-    "_camera_cleanup_complete",
-)
+class _ForwardAttr[T]:
+    """Typed read/write descriptor forwarding compatibility attributes onto a shell controller."""
+
+    def __init__(self, target: str, attr: str) -> None:
+        self._target = target
+        self._attr = attr
+
+    @overload
+    def __get__(self, obj: None, owner: type) -> _ForwardAttr[T]: ...
+
+    @overload
+    def __get__(self, obj: Any, owner: type) -> T: ...
+
+    def __get__(self, obj: Any, owner: type | None = None) -> Any:
+        return self if obj is None else getattr(getattr(obj, self._target), self._attr)
+
+    def __set__(self, obj: Any, value: T) -> None:
+        setattr(getattr(obj, self._target), self._attr, value)
+
+
+class _ReadOnlyForwardAttr[T]:
+    """Typed read-only descriptor forwarding compatibility attributes onto a shell controller."""
+
+    def __init__(self, target: str, attr: str) -> None:
+        self._target = target
+        self._attr = attr
+
+    @overload
+    def __get__(self, obj: None, owner: type) -> _ReadOnlyForwardAttr[T]: ...
+
+    @overload
+    def __get__(self, obj: Any, owner: type) -> T: ...
+
+    def __get__(self, obj: Any, owner: type | None = None) -> Any:
+        return self if obj is None else getattr(getattr(obj, self._target), self._attr)
 
 
 class MainWindow(QMainWindow):
@@ -235,10 +262,11 @@ class MainWindow(QMainWindow):
 
     _ct400_init_task_finished = Signal(int, object, object)
     _ct400_attempt_status = Signal(int, str, str)
-    _piezo_init_task_finished = Signal(object)
     _init_task_thread_finished = Signal(object)
     _vimba_init_thread_finished = Signal(object, object)
     _camera_recovery_thread_finished = Signal(str, object)
+    piezo_connection_succeeded = Signal(str)
+    piezo_connection_failed = Signal(str, str)
     shutdown_complete = Signal()
 
     def __init__(
@@ -248,134 +276,425 @@ class MainWindow(QMainWindow):
         settings: AppSettings | None = None,
         *,
         suppress_unsaved_prompts: bool = False,
+        services: AppServices | None = None,
     ):
-        """Initializes the MainWindow.
-
-        Sets up the main UI components and defers the slow hardware
-        initialization to a later stage to ensure the window appears quickly.
-
-        Args:
-            config: The validated AppConfig object containing all startup settings.
-            parent: The parent widget, typically None for the main window.
-        """
+        """Initialize MainWindow with core widgets constructed before QObject controllers."""
         super().__init__(parent)
-        self.config = config
-        self.settings = settings if settings is not None else AppSettings()
-        self.shutdown_coordinator = ShutdownCoordinator()
+        self._services: AppServices | None = None
+        self._config: AppConfig = services.config if services is not None else config
+        self._settings: AppSettings = (
+            services.settings if services is not None else (settings if settings is not None else AppSettings())
+        )
+        self._shutdown_coordinator: ShutdownCoordinator = (
+            services.shutdown_coordinator if services is not None else ShutdownCoordinator()
+        )
+        factories = services.factories if services is not None else UiWidgetFactories()
         self._suppress_unsaved_prompts = bool(suppress_unsaved_prompts)
-        self._application_icon_id = self.settings.application_icon()
+        self._application_icon_id = self._settings.application_icon()
         self._set_application_icon(self._application_icon_id)
         logger.info("Initializing MainWindow...")
-        # --- Member variable initialization ---
-        self.cameras: list[VimbaCam] = []
-        self.camera_panels: dict[str, CameraPanel] = {}
-        self._camera_shutdown_panels: list[CameraPanel] = []
-        self._init_tasks: set[TaskRunner] = set()
-        self._vimba_init_task: TaskRunner | None = None
-        self._camera_recovery_tasks: dict[str, TaskRunner] = {}
-        self._ct400_init_worker_attempts: dict[int, int] = {}
-        self._ct400_init_thread_contexts: dict[int, tuple[int, TaskRunner, list[CT400InitOutcome | None]]] = {}
-        self._piezo_init_thread_tasks: dict[int, TaskRunner] = {}
-        self._tracked_init_thread_tasks: dict[int, TaskRunner] = {}
-        self._vimba_init_thread_contexts: dict[int, tuple[TaskRunner, list[VimbaSystemInitOutcome | None]]] = {}
-        self._camera_recovery_thread_contexts: dict[int, tuple[str, TaskRunner]] = {}
-        self._emergency_safe_state_lock = threading.Lock()
-        self._scan_import_task: TaskRunner | None = None
-        self._owned_scan_import_tasks: dict[int, TaskRunner] = {}
-        self._scan_import_context: tuple[bool, str, str, object, int] | None = None
-        self._scan_import_outcome: ScanImportOutcome | None = None
-        self._scan_import_thread_stopped = False
-        self._scan_import_generation = 0
 
-        # M4-E2B: one logical registry per application window. The synchronized
-        # feature remains disabled until all Qt/native call sites are lease-aware.
-        self.device_lease_registry = DeviceLeaseRegistry()
-        self.synchronized_owner_leases = SynchronizedOwnerLeases(self.device_lease_registry)
-        self._ct400_operation_lease: DeviceLease | None = None
+        self._init_state_fields()
+        # Construct core widgets strictly BEFORE AppServices and QObject controllers (S-VETO-5).
+        self._init_ui(factories)
+        self._init_shell_controllers(services, factories)
 
-        # --- CT400 and Piezo hardware will be None until workers finish ---
-        self.ct400_device: AbstractCT400 | None = None
-        self.piezo_left: AbstractPiezo | None = None
-        self.piezo_right: AbstractPiezo | None = None
-
-        # --- CT400 Worker ---
-        self.ct400_task: TaskRunner | None = None
-        self._ct400_init_attempt_id = 0
-        self._active_ct400_init_attempt_id: int | None = None
-        self._ct400_latest_finished_attempt_id = 0
-        self._ct400_disposed_candidates: weakref.WeakSet[AbstractCT400] = weakref.WeakSet()
-
-        # --- Piezo Worker ---
-        self.piezo_task: TaskRunner | None = None
-        self._piezo_discovery_pending = False
-
-        self.shared_scan_settings = ScanSettings()
-        self.vmb_instance: VmbSystem | None = None
-        self.is_ct400_connected_state: bool = False
-        self._ct400_connected_laser_input: LaserInput | None = None
-        self._ct400_cleanup_laser_input: LaserInput | None = None
-        self._ct400_connection_operation_token = 0
-        self._ct400_pending_connect_speed: tuple[int, int] | None = None
-        self._ct400_connected_speed_nm_s: int | None = None
-        self._ct400_next_connect_speed_override_nm_s: int | None = None
-        self._ct400_campaign_dialog: CT400SupervisedCampaignDialog | None = None
-        self._pending_ct400_device_replacement: AbstractCT400 | None = None
-        self._ct400_connection_configured: bool = False
-        self._ct400_scan_state_uncertain = False
-        self._ct400_uncertain_reason = ""
-        self._ct400_recovery_input_matches = True
-        self._ct400_recovery_disconnect_completed = False
-        self._ct400_operation_state = CT400OperationState.IDLE
-        self._active_camera_discovery_dialogs: set[CameraDiscoveryDialog] = set()
-        self._retired_camera_discovery_dialogs: set[CameraDiscoveryDialog] = set()
-        self._piezo_operations_in_flight: set[str] = set()
-        self._lazy_init_started = False
-        self.power_monitor_trace_widget: PowerMonitorTraceWidget | None = None
-        self._control_panel: CT400ControlPanel | None = None
-        self._plot_widget: PlotWidget | None = None
-        self._first_tab: QWidget | None = None
-        from ui.plots.matlab_fig_export import create_matlab_engine_manager
-
-        self.matlab_engine_manager = create_matlab_engine_manager(self)
-        self.matlab_engine_manager.state_changed.connect(self._refresh_global_status)
-        self.matlab_engine_manager.shutdown_failed.connect(self._report_matlab_shutdown_failure)
-        self._pm5020_panel: PM5020Panel | None = None
-        self._edfa_panel: EDFAReadOnlyPanel | None = None
-        self._alignment_tab: AlignmentPanel | None = None
-        self._alignment_shutdown_signal_connected = False
-        self._shg_tab: SimulatedSHGPanel | None = None
-        self._lazy_tab_placeholders: dict[int, QWidget] = {}
-        self._constructing_lazy_tab = False
-        self._ct400_error_reset_timer = QTimer(self)
-        self._ct400_error_reset_timer.setSingleShot(True)
-        self._ct400_error_reset_timer.timeout.connect(self._reset_ct400_error_visuals)
-        self.cameras_menu: QMenu | None = None
-        self.open_scan_action: QAction | None = None
-        self.add_scan_action: QAction | None = None
-
-        self.piezo_connection_succeeded.connect(self._on_piezo_connection_success)
-        self.piezo_connection_failed.connect(self._on_piezo_connection_failed)
-
-        # --- UI and deferred initialization ---
-        self._init_ui()
         self._restore_log_console_preferences()
         self._restore_ui_preferences()
         self._load_defaults_from_config()
         self._connect_signals()
         self._ct400_init_task_finished.connect(self._on_ct400_init_task_finished)
         self._ct400_attempt_status.connect(self._on_ct400_attempt_status_updated)
-        self._piezo_init_task_finished.connect(self._on_piezo_init_task_finished)
         self._init_task_thread_finished.connect(self._on_init_task_thread_finished)
         self._vimba_init_thread_finished.connect(self._on_vimba_init_thread_finished)
         self._camera_recovery_thread_finished.connect(self._on_camera_recovery_thread_finished)
 
-        # Start slow hardware initializations after the main event loop has started.
-        # This ensures the GUI is responsive immediately upon launch.
         self._lazy_init_timer = QTimer(self)
         self._lazy_init_timer.setSingleShot(True)
         self._lazy_init_timer.timeout.connect(self._begin_lazy_init)
-        self._lazy_init_timer.start(100)
+        if factories.enable_lazy_init_timer:
+            self._lazy_init_timer.start(100)
         logger.info("MainWindow __init__ complete. Hardware initialization deferred.")
+
+    def _init_state_fields(self) -> None:
+        self.cameras: list[VimbaCam] = []
+        self.camera_panels: dict[str, CameraPanel] = {}
+        self._camera_shutdown_panels: list[CameraPanel] = []
+        self._vimba_init_task: TaskRunner | None = None
+        self._camera_recovery_tasks: dict[str, TaskRunner] = {}
+        self._ct400_init_worker_attempts: dict[int, int] = {}
+        self._ct400_init_thread_contexts: dict[int, tuple[int, TaskRunner, list[CT400InitOutcome | None]]] = {}
+        self._tracked_init_thread_tasks: dict[int, TaskRunner] = {}
+        self._vimba_init_thread_contexts: dict[int, tuple[TaskRunner, list[VimbaSystemInitOutcome | None]]] = {}
+        self._camera_recovery_thread_contexts: dict[int, tuple[str, TaskRunner]] = {}
+        self._ct400_operation_lease: DeviceLease | None = None
+        self._ct400_device_ref: AbstractCT400 | None = None
+        self.ct400_task: TaskRunner | None = None
+        self._ct400_init_attempt_id = 0
+        self._active_ct400_init_attempt_id: int | None = None
+        self._ct400_latest_finished_attempt_id = 0
+        self._ct400_disposed_candidates: weakref.WeakSet[AbstractCT400] = weakref.WeakSet()
+        self.shared_scan_settings = ScanSettings()
+        self.vmb_instance: VmbSystem | None = None
+        self._ct400_connected_state = False
+        self._ct400_connected_laser_input: LaserInput | None = None
+        self._ct400_cleanup_laser_input_ref: LaserInput | None = None
+        self._ct400_connection_operation_token = 0
+        self._ct400_pending_connect_speed: tuple[int, int] | None = None
+        self._ct400_connected_speed_nm_s: int | None = None
+        self._ct400_next_connect_speed_override_nm_s: int | None = None
+        self._ct400_campaign_dialog: CT400SupervisedCampaignDialog | None = None
+        self._pending_ct400_device_replacement: AbstractCT400 | None = None
+        self._ct400_connection_configured_flag = False
+        self._ct400_scan_state_uncertain = False
+        self._ct400_uncertain_reason = ""
+        self._ct400_recovery_input_matches = True
+        self._ct400_recovery_disconnect_completed = False
+        self._ct400_operation_state = CT400OperationState.IDLE
+        self._ct400_visual_state = CT400Status.UNKNOWN
+        self._active_camera_discovery_dialogs: set[CameraDiscoveryDialog] = set()
+        self._retired_camera_discovery_dialogs: set[CameraDiscoveryDialog] = set()
+        self._lazy_init_started = False
+        self._alignment_shutdown_signal_connected = False
+        self._initial_tab_placeholders: dict[int, QWidget] = {}
+        self.cameras_menu: QMenu | None = None
+        self.open_scan_action: QAction | None = None
+        self.add_scan_action: QAction | None = None
+
+    def _init_shell_controllers(self, services: AppServices | None, factories: UiWidgetFactories) -> None:
+        self._services = (
+            services
+            if services is not None
+            else AppServices.create(
+                self._config,
+                settings=self._settings,
+                factories=factories,
+                shutdown_coordinator=self._shutdown_coordinator,
+            )
+        )
+        from ui.plots.matlab_fig_export import create_matlab_engine_manager
+
+        self.matlab_engine_manager = create_matlab_engine_manager(self)
+        self.matlab_engine_manager.state_changed.connect(self._refresh_global_status)
+        self.matlab_engine_manager.shutdown_failed.connect(self._report_matlab_shutdown_failure)
+        self._ct400_error_reset_timer = QTimer(self)
+        self._ct400_error_reset_timer.setSingleShot(True)
+        self._ct400_error_reset_timer.timeout.connect(self._reset_ct400_error_visuals)
+
+        self._lazy_tabs = LazyTabRegistry(
+            self,
+            self._services,
+            LazyTabBindings(
+                tab_widget=self.tab_widget,
+                shared_scan_settings=self.shared_scan_settings,
+                get_matlab_engine_manager=lambda: self.matlab_engine_manager,
+                placeholders=self._initial_tab_placeholders,
+            ),
+            LazyTabHooks(
+                initialize_scan_tab=self._on_scan_tab_initialized,
+                on_alignment_tab_ready=self._on_alignment_tab_ready,
+                connect_pm5020_signals=self._connect_pm5020_signals,
+                on_pm5020_tab_ready=self._on_pm5020_tab_ready,
+                connect_edfa_signals=self._connect_edfa_signals,
+                on_edfa_tab_ready=self._on_edfa_tab_ready,
+            ),
+        )
+        self._chrome = WindowChromeController(
+            self,
+            self._services,
+            ChromeWidgets(
+                main_splitter=self.main_splitter,
+                control_container=self.control_container,
+                log_console_action=self.log_console_action,
+                pm5020_connect_action=self.pm5020_connect_action,
+                edfa_connect_action=self.edfa_connect_action,
+                edfa_observations_status_label=self.edfa_observations_status_label,
+                ct400_status_label=self.ct400_status_label,
+                cameras_status_label=self.cameras_status_label,
+                pm5020_status_label=self.pm5020_status_label,
+                matlab_status_label=self.matlab_status_label,
+                activity_status_label=self.activity_status_label,
+            ),
+            ChromeHooks(
+                get_control_panel_if_created=lambda: self._lazy_tabs.control_panel,
+                get_pm5020_panel_if_created=lambda: self._lazy_tabs.pm5020_panel,
+                ensure_pm5020_panel=lambda: self.pm5020_panel,
+                get_edfa_panel_if_created=lambda: self._lazy_tabs.edfa_panel,
+                ensure_edfa_panel=lambda: self.edfa_panel,
+                get_ct400_status_inputs=self._ct400_status_bar_inputs,
+                get_camera_panels=lambda: self.camera_panels,
+                get_camera_recovery_ids=lambda: self._camera_recovery_tasks,
+                get_matlab_state=lambda: self.matlab_engine_manager.state,
+            ),
+        )
+        self._scan_io = ScanIOController(
+            self,
+            self._services,
+            ScanIOWidgets(
+                histogram_control=self.histogram_control,
+                histogram_widget=self.histogram_widget,
+                histogram_plot_container=self.histogram_plot_container,
+                histogram_plot_layout=self.histogram_plot_layout,
+                open_scan_action=self.open_scan_action,
+                add_scan_action=self.add_scan_action,
+            ),
+            ScanIOHooks(
+                select_scan_tab=lambda: self.tab_widget.setCurrentIndex(1),
+                get_plot_widget_if_created=lambda: self._lazy_tabs.plot_widget,
+                ensure_plot_widget=lambda: self.plot_widget,
+                get_control_panel_if_created=lambda: self._lazy_tabs.control_panel,
+                get_pm5020_panel_if_created=lambda: self._lazy_tabs.pm5020_panel,
+                get_ct400_device=lambda: self.ct400_device,
+                get_ct400_operation_state=lambda: self._ct400_operation_state,
+                on_power_monitor_export_idle=self._resume_close_after_power_monitor_export,
+            ),
+        )
+        self._piezo_alignment = PiezoAlignmentController(
+            self,
+            self._services,
+            PiezoWidgets(
+                connect_left_action=self.piezo_connect_left_action,
+                connect_right_action=self.piezo_connect_right_action,
+            ),
+            PiezoAlignmentHooks(
+                get_alignment_tab_if_created=lambda: self._lazy_tabs.alignment_tab,
+                ensure_alignment_tab=lambda: self.alignment_tab,
+                get_ct400_device=lambda: self.ct400_device,
+                get_ct400_operation_state=lambda: self._ct400_operation_state,
+                is_ct400_configured_simulation=self._ct400_is_configured_simulation,
+                is_ct400_campaign_active=self.is_ct400_campaign_active,
+                is_ct400_lease_available=self._ct400_lease_available_for_new_operation,
+                get_ct400_alignment_auth_state=self._ct400_alignment_auth_state,
+                track_init_task=self._track_init_task,
+            ),
+        )
+        self._piezo_alignment.piezo_connection_succeeded.connect(self.piezo_connection_succeeded)
+        self._piezo_alignment.piezo_connection_failed.connect(self.piezo_connection_failed)
+
+        self._update_ct400_retry_action()
+        self._piezo_alignment.update_piezo_action("left")
+        self._piezo_alignment.update_piezo_action("right")
+        self._scan_io.update_scan_import_actions()
+        self._chrome.update_pm5020_action()
+        self._chrome.update_edfa_action()
+        self._update_ct400_visuals(state=CT400Status.UNKNOWN, message="Initializing...")
+        self._refresh_global_status()
+        self.tab_widget.currentChanged.connect(self._on_lazy_tab_selected)
+
+    def _ct400_status_bar_inputs(self) -> tuple[CT400Status, bool, CT400OperationState]:
+        simulated = self._ct400_is_configured_simulation() and is_simulated_ct400(self.ct400_device)
+        return (self._ct400_visual_state, simulated, self._ct400_operation_state)
+
+    def _ct400_alignment_auth_state(self) -> tuple[bool, bool, bool, LaserInput | None, LaserInput | None]:
+        return (
+            self._ct400_scan_state_uncertain,
+            self._ct400_recovery_disconnect_completed,
+            self._ct400_connection_configured,
+            self._ct400_connected_laser_input,
+            self._ct400_cleanup_laser_input,
+        )
+
+    def _on_scan_tab_initialized(self, _scan_panel: Any, _scan_plot: Any) -> None:
+        self._load_scan_defaults_from_config()
+        self._connect_scan_signals()
+        self._synchronize_new_scan_panel()
+        self._update_scan_import_actions()
+
+    def _on_alignment_tab_ready(self, alignment_panel: AlignmentPanel) -> None:
+        alignment_panel.alignment_safety_uncertain.connect(self._handle_ct400_scan_safety_uncertain)
+        alignment_panel.operation_started.connect(self._handle_alignment_operation_started)
+        alignment_panel.operation_finished.connect(self._handle_alignment_operation_finished)
+        alignment_panel.set_ct400_operation_state(self._current_ct400_display_operation())
+        self._sync_alignment_hardware()
+
+    def _connect_pm5020_signals(self, panel: PM5020Panel) -> None:
+        panel.connection_status_changed.connect(self._on_pm5020_connection_status_changed)
+        panel.shutdown_complete.connect(self._resume_close_after_pm5020)
+        panel.shutdown_timeout.connect(self._on_pm5020_shutdown_timeout)
+
+    def _on_pm5020_tab_ready(self, _panel: PM5020Panel) -> None:
+        self._update_pm5020_action()
+        self._refresh_global_status()
+
+    def _connect_edfa_signals(self, panel: EDFAReadOnlyPanel) -> None:
+        panel.shutdown_complete.connect(self._resume_close_after_edfa)
+        panel.shutdown_timeout.connect(self._on_edfa_shutdown_timeout)
+        panel.connection_status_changed.connect(self._on_edfa_connection_status_changed)
+        panel.observations_changed.connect(self._on_edfa_observations_changed)
+
+    def _on_edfa_tab_ready(self, _panel: EDFAReadOnlyPanel) -> None:
+        self._update_edfa_action()
+
+    # ------------------------------------------------------------------
+    # Public AppServices and shell controller facades
+    # ------------------------------------------------------------------
+
+    @property
+    def services(self) -> AppServices:
+        assert self._services is not None
+        return self._services
+
+    @property
+    def config(self) -> AppConfig:
+        return self._services.config if self._services is not None else self._config
+
+    @config.setter
+    def config(self, value: AppConfig) -> None:
+        self._config = value
+        if self._services is not None:
+            self._services.config = value
+            if isinstance(value, AppConfig):
+                self._services.ct400_safe_state.sync_state(scan_defaults=value.scan_defaults)
+
+    @property
+    def settings(self) -> AppSettings:
+        return self._services.settings if self._services is not None else self._settings
+
+    @settings.setter
+    def settings(self, value: AppSettings) -> None:
+        self._settings = value
+        if self._services is not None:
+            self._services.settings = value
+
+    @property
+    def shutdown_coordinator(self) -> ShutdownCoordinator:
+        return self._shutdown_coordinator
+
+    @property
+    def device_lease_registry(self) -> DeviceLeaseRegistry:
+        return self.services.device_lease_registry
+
+    @device_lease_registry.setter
+    def device_lease_registry(self, value: DeviceLeaseRegistry) -> None:
+        self.services.device_lease_registry = value
+
+    @property
+    def synchronized_owner_leases(self) -> SynchronizedOwnerLeases:
+        return self.services.synchronized_owner_leases
+
+    @synchronized_owner_leases.setter
+    def synchronized_owner_leases(self, value: SynchronizedOwnerLeases) -> None:
+        self.services.synchronized_owner_leases = value
+
+    @property
+    def _init_tasks(self) -> set[TaskRunner]:
+        return self.services.init_tasks.backing_set
+
+    @property
+    def _emergency_safe_state_lock(self) -> Any:
+        return self.services.ct400_safe_state.lock
+
+    @property
+    def ct400_device(self) -> AbstractCT400 | None:
+        return self._ct400_device_ref
+
+    @ct400_device.setter
+    def ct400_device(self, value: AbstractCT400 | None) -> None:
+        self._ct400_device_ref = value
+        if self._services is not None:
+            self._services.ct400_safe_state.sync_state(device=value)
+
+    @property
+    def is_ct400_connected_state(self) -> bool:
+        return self._ct400_connected_state
+
+    @is_ct400_connected_state.setter
+    def is_ct400_connected_state(self, value: bool) -> None:
+        self._ct400_connected_state = bool(value)
+        if self._services is not None:
+            self._services.ct400_safe_state.sync_state(is_connected_state=self._ct400_connected_state)
+
+    @property
+    def _ct400_connection_configured(self) -> bool:
+        return self._ct400_connection_configured_flag
+
+    @_ct400_connection_configured.setter
+    def _ct400_connection_configured(self, value: bool) -> None:
+        self._ct400_connection_configured_flag = bool(value)
+        if self._services is not None:
+            self._services.ct400_safe_state.sync_state(connection_configured=self._ct400_connection_configured_flag)
+
+    @property
+    def _ct400_cleanup_laser_input(self) -> LaserInput | None:
+        return self._ct400_cleanup_laser_input_ref
+
+    @_ct400_cleanup_laser_input.setter
+    def _ct400_cleanup_laser_input(self, value: LaserInput | None) -> None:
+        self._ct400_cleanup_laser_input_ref = value
+        if self._services is not None:
+            self._services.ct400_safe_state.sync_state(cleanup_laser_input=value)
+
+    @property
+    def has_log_console(self) -> bool:
+        """Whether the lazy ``LogConsole`` widget has been instantiated."""
+        return self._chrome.has_log_console
+
+    @property
+    def log_console(self) -> Any:
+        return self._chrome.log_console
+
+    @property
+    def log_console_dock(self) -> QDockWidget:
+        return self._chrome.log_console_dock
+
+    def configure_log_paths(
+        self,
+        *,
+        log_file: Path | None = None,
+        config_path: Path | None = None,
+    ) -> None:
+        """Record active log and config paths without triggering eager ``LogConsole`` construction."""
+        self._chrome.configure_log_paths(log_file=log_file, config_path=config_path)
+
+    def initialized_panel(self, tab_key: str) -> Any | None:
+        """Return an already-constructed deferred panel by key without triggering lazy creation."""
+        return self._lazy_tabs.initialized_panel(tab_key)
+
+    @property
+    def scan_import_busy(self) -> bool:
+        """Whether an asynchronous scan import task or its native QThread is still owned."""
+        return self._scan_io.is_import_busy
+
+    def stop_lazy_init_timer(self) -> None:
+        """Stop the deferred startup initialization timer."""
+        self._lazy_init_timer.stop()
+
+    def reset_shell_controllers_for_reuse(self) -> None:
+        """Reset R-17 extracted shell controllers and services for module-scoped test reuse."""
+        self._lazy_init_timer.stop()
+        self.services.init_tasks.clear()
+        self.services.ct400_safe_state.reset(scan_defaults=self.config.scan_defaults)
+        self._lazy_tabs.reset_for_test_reuse()
+        self._scan_io.reset_for_test_reuse()
+        self._piezo_alignment.reset_for_test_reuse()
+        self._chrome.reset_for_test_reuse()
+
+    # Controller-backed compatibility attributes (zero duplicate state).
+    _first_tab: _ForwardAttr[QWidget | None] = _ForwardAttr("_lazy_tabs", "first_tab")
+    _control_panel: _ForwardAttr[CT400ControlPanel | None] = _ForwardAttr("_lazy_tabs", "control_panel")
+    _plot_widget: _ForwardAttr[PlotWidget | None] = _ForwardAttr("_lazy_tabs", "plot_widget")
+    _alignment_tab: _ForwardAttr[AlignmentPanel | None] = _ForwardAttr("_lazy_tabs", "alignment_tab")
+    _pm5020_panel: _ForwardAttr[PM5020Panel | None] = _ForwardAttr("_lazy_tabs", "pm5020_panel")
+    _edfa_panel: _ForwardAttr[EDFAReadOnlyPanel | None] = _ForwardAttr("_lazy_tabs", "edfa_panel")
+    _shg_tab: _ForwardAttr[SimulatedSHGPanel | None] = _ForwardAttr("_lazy_tabs", "shg_tab")
+    _lazy_tab_placeholders: _ReadOnlyForwardAttr[dict[int, QWidget]] = _ReadOnlyForwardAttr(
+        "_lazy_tabs", "placeholders"
+    )
+    _constructing_lazy_tab: _ForwardAttr[bool] = _ForwardAttr("_lazy_tabs", "is_constructing")
+    piezo_left: _ForwardAttr[AbstractPiezo | None] = _ForwardAttr("_piezo_alignment", "piezo_left")
+    piezo_right: _ForwardAttr[AbstractPiezo | None] = _ForwardAttr("_piezo_alignment", "piezo_right")
+    piezo_task: _ForwardAttr[TaskRunner | None] = _ForwardAttr("_piezo_alignment", "piezo_task")
+    _piezo_discovery_pending: _ForwardAttr[bool] = _ForwardAttr("_piezo_alignment", "piezo_discovery_pending")
+    _piezo_operations_in_flight: _ForwardAttr[set[str]] = _ForwardAttr("_piezo_alignment", "piezo_operations_in_flight")
+    power_monitor_trace_widget: _ForwardAttr[PowerMonitorTraceWidget | None] = _ForwardAttr(
+        "_scan_io", "power_monitor_trace_widget"
+    )
+    _scan_import_task: _ReadOnlyForwardAttr[TaskRunner | None] = _ReadOnlyForwardAttr("_scan_io", "active_import_task")
+    _owned_scan_import_tasks: _ReadOnlyForwardAttr[dict[int, TaskRunner]] = _ReadOnlyForwardAttr(
+        "_scan_io", "owned_import_tasks"
+    )
+    _scan_import_context: _ForwardAttr[Any] = _ForwardAttr("_scan_io", "import_context")
+    _scan_import_generation: _ForwardAttr[int] = _ForwardAttr("_scan_io", "import_generation")
 
     # ------------------------------------------------------------------
     # ShutdownCoordinator compatibility shims (single source of truth)
@@ -643,155 +962,57 @@ class MainWindow(QMainWindow):
 
     def _restore_ui_preferences(self) -> None:
         """Apply stored presentation preferences after all UI widgets exist."""
+        chrome = getattr(self, "_chrome", None)
+        if chrome is not None:
+            chrome.restore_ui_preferences()
+            return
         saved_geometry = self.settings.geometry()
         if saved_geometry is not None:
             self.restoreGeometry(saved_geometry)
         saved_sizes = self.settings.splitter_sizes(self.main_splitter.count())
         if saved_sizes is not None:
             self.main_splitter.setSizes(saved_sizes)
-        # The laboratory workflow always begins with Power Monitor.
-        # Ignore stored tab selection, including older legacy QSettings keys.
-        # Apply scan detector choices only when the scan view is constructed.
 
     def _restore_log_console_preferences(self) -> None:
-        layout_version = self.settings.log_console_layout_version()
-        if layout_version != 2:
-            # Version 1 stored a bottom-docked state. Give existing users the
-            # floating-first layout once, while retaining their visibility.
-            self.log_console_dock.setFloating(True)
-            self._place_log_console_on_primary_screen()
-        else:
-            state = self.settings.log_console_state()
-            if state is not None:
-                self.restoreState(state)
-            if self.log_console_dock.isFloating():
-                geometry = self.settings.log_console_geometry()
-                if geometry is None or not self.log_console_dock.restoreGeometry(geometry):
-                    self._place_log_console_on_primary_screen()
-                else:
-                    self._keep_log_console_on_available_screen()
-        self.log_console.level_filter.setCurrentText(self.settings.log_console_level())
-        console_visible = self.settings.log_console_visible(False)
+        chrome = getattr(self, "_chrome", None)
+        if chrome is not None:
+            chrome.restore_log_console_preferences()
+            return
+        console_visible = restore_dock_preferences(
+            self,
+            self.settings,
+            self.log_console_dock,
+            self.log_console,
+            place_on_primary=lambda: self._place_log_console_on_primary_screen(),
+            keep_on_screen=lambda: self._keep_log_console_on_available_screen(),
+        )
         self.log_console_dock.setVisible(console_visible)
         self.log_console_action.setChecked(console_visible)
 
     def _place_log_console_on_primary_screen(self) -> None:
-        screen = QApplication.primaryScreen()
-        if screen is None:
-            self.log_console_dock.resize(900, 380)
+        chrome = getattr(self, "_chrome", None)
+        if chrome is not None:
+            chrome.place_log_console_on_primary_screen()
             return
-        available = screen.availableGeometry()
-        width = min(920, max(1, available.width() - 32))
-        height = min(380, max(1, available.height() - 64))
-        self.log_console_dock.resize(width, height)
-        self.log_console_dock.move(
-            available.x() + max(0, (available.width() - width) // 2),
-            available.y() + max(0, (available.height() - height) // 2),
-        )
+        place_dock_on_primary_screen(self.log_console_dock)
 
     def _keep_log_console_on_available_screen(self) -> None:
-        frame = self.log_console_dock.frameGeometry()
-        screens = QApplication.screens()
-        intersecting = [screen for screen in screens if screen.availableGeometry().intersects(frame)]
-        if not intersecting:
-            self._place_log_console_on_primary_screen()
+        chrome = getattr(self, "_chrome", None)
+        if chrome is not None:
+            chrome.keep_log_console_on_available_screen()
             return
-        screen = max(
-            intersecting,
-            key=lambda candidate: (
-                candidate.availableGeometry().intersected(frame).width()
-                * candidate.availableGeometry().intersected(frame).height()
-            ),
+        keep_dock_on_available_screen(
+            self.log_console_dock,
+            place_on_primary=self._place_log_console_on_primary_screen,
         )
-        available = screen.availableGeometry()
-        width = min(frame.width(), available.width())
-        height = min(frame.height(), available.height())
-        x = min(max(frame.x(), available.left()), available.right() - width + 1)
-        y = min(max(frame.y(), available.top()), available.bottom() - height + 1)
-        self.log_console_dock.resize(width, height)
-        self.log_console_dock.move(x, y)
-
-    piezo_connection_succeeded = Signal(str)
-    piezo_connection_failed = Signal(str, str)
 
     @Slot(str)
-    def connect_piezo(self, side: str):
+    def connect_piezo(self, side: str) -> None:
         """Connects or disconnects a piezo controller on a worker thread."""
-        if not self.shutdown_coordinator.can_admit_piezo_operation:
-            logger.info("Ignoring %s piezo operation while application close is pending.", side)
-            return
-        if side not in {"left", "right"} or side in self._piezo_operations_in_flight:
-            return
-        if self._alignment_hardware_transition_blocked():
-            logger.info("Ignoring %s piezo operation while alignment owns the hardware.", side)
-            return
-        if side == "left":
-            piezo = self.piezo_left
-            port = getattr(piezo, "discovered_port", None) or self.config.instruments.piezo_left_serial
-        else:
-            piezo = self.piezo_right
-            port = getattr(piezo, "discovered_port", None) or self.config.instruments.piezo_right_serial
+        self._piezo_alignment.connect_piezo(side)
 
-        if not piezo:
-            logger.error(f"Cannot connect {side} piezo: object is None.")
-            return
-
-        do_connect = not piezo.is_connected()
-
-        usb_serial = (
-            self.config.instruments.piezo_left_usb_serial
-            if side == "left"
-            else self.config.instruments.piezo_right_usb_serial
-        )
-        worker = PiezoConnectionWorker(piezo, side, port, do_connect, usb_serial=usb_serial)
-        # A QRunnable may be released in a pool thread. Its GUI-affine signal
-        # QObject needs native GUI ownership until the queued result is read.
-        worker.signals.setParent(self)
-        # Connect signals to the main thread's *slots* BEFORE deleteLater so
-        # cross-thread QObject::doActivate never lets DeferredDelete destroy
-        # worker.signals before the handler MetaCall is queued.
-        worker.signals.connection_succeeded.connect(self.piezo_connection_succeeded)
-        worker.signals.disconnection_succeeded.connect(self._on_piezo_disconnection_success)
-        worker.signals.connection_failed.connect(self.piezo_connection_failed)
-        worker.signals.connection_succeeded.connect(worker.signals.deleteLater)
-        worker.signals.disconnection_succeeded.connect(worker.signals.deleteLater)
-        worker.signals.connection_failed.connect(worker.signals.deleteLater)
-
-        # Reserve the controller before dispatch so Refresh cannot replace it.
-        self._piezo_operations_in_flight.add(side)
-        self._update_piezo_action(side)
-        if not do_connect:
-            self._sync_alignment_hardware()
-
-        QThreadPool.globalInstance().start(worker)
-
-    def _update_piezo_action(self, side: str):
-        """Render truthful connection state with the CT400/PM5020 menu icon convention."""
-        action = self.piezo_connect_left_action if side == "left" else self.piezo_connect_right_action
-        piezo = self.piezo_left if side == "left" else self.piezo_right
-        title = side.capitalize()
-        connected = piezo is not None and piezo.is_connected()
-        if side in self._piezo_operations_in_flight:
-            text = f"{'Disconnecting' if connected else 'Connecting'} {title}..."
-            icon, enabled = "spinner.svg", False
-        elif self._piezo_discovery_pending:
-            text, icon, enabled = f"Finding {title} Piezo...", "spinner.svg", False
-        elif piezo is None:
-            text, icon, enabled = f"{title} Piezo (Not Found)", "connect.svg", False
-        else:
-            text = f"{'Disconnect' if connected else 'Connect'} {title} Piezo"
-            icon, enabled = ("disconnect.svg" if connected else "connect.svg"), True
-        action.setText(text)
-        action.setIcon(ui_icon(icon))
-        action.setChecked(connected)
-        action.setEnabled(enabled and not self._shutdown_requested and not self._pending_piezo_operation_close)
-        action.setStatusTip(
-            "Connected to the configured controller."
-            if connected
-            else "Configured serial port detected; identity is verified only by an explicit Connect."
-            if piezo is not None
-            else "Configured serial port not detected; use Refresh Instruments after connecting hardware."
-        )
+    def _update_piezo_action(self, side: str) -> None:
+        self._piezo_alignment.update_piezo_action(side)
 
     def _ct400_lease_snapshot(self):
         return next(
@@ -799,188 +1020,37 @@ class MainWindow(QMainWindow):
             None,
         )
 
-    def _pm5020_lease_snapshot(self):
-        return next(
-            (item for item in self.device_lease_registry.snapshot() if item.resource is DeviceResource.PM5020),
-            None,
-        )
-
-    def _pm5020_is_synchronized_quarantined(self) -> bool:
-        snapshot = self._pm5020_lease_snapshot()
-        return (
-            snapshot is not None
-            and snapshot.state is LeaseState.UNCERTAIN
-            and snapshot.owner == "synchronized-acquisition"
-        )
-
     @Slot()
     def _handle_pm5020_connect_action_triggered(self) -> None:
-        if self._shutdown_requested:
-            self._update_pm5020_action()
-            return
-        panel = self.pm5020_panel
-        if panel is None:
-            return
-        if panel._sync_active:
-            self._update_pm5020_action()
-            return
-        if panel.can_confirm_recovery:
-            panel.prompt_operator_recovery()
-            self._update_pm5020_action()
-            return
-        if panel.is_quarantined or self._pm5020_is_synchronized_quarantined():
-            panel._show_error("PM5020 is quarantined by a synchronized acquisition; confirm recovery on the SHG tab.")
-            self._update_pm5020_action()
-            return
-        if panel._backend_state is PM5020State.DISCONNECTED:
-            panel.request_connect()
-        else:
-            panel.request_disconnect()
+        self._chrome.handle_pm5020_connect_action_triggered()
 
     @Slot(object, str)
-    def _on_pm5020_connection_status_changed(self, _state: object, _activity: str) -> None:
-        self._update_pm5020_action()
-        if hasattr(self, "pm5020_status_label"):
-            self._refresh_global_status()
+    def _on_pm5020_connection_status_changed(self, state: object, activity: str) -> None:
+        self._chrome.on_pm5020_connection_status_changed(state, activity)
 
     def _update_pm5020_action(self) -> None:
-        """Use the same state-dependent menu text, icon and checkmark as CT400."""
-        action = getattr(self, "pm5020_connect_action", None)
-        if action is None:
-            return
-        panel = getattr(self, "_pm5020_panel", None)
-        sync_quarantined = self._pm5020_is_synchronized_quarantined()
-        if panel is None:
-            if sync_quarantined:
-                text, icon, enabled, checked = (
-                    "PM5020 Quarantined (SHG Recovery)",
-                    "disconnect.svg",
-                    False,
-                    False,
-                )
-            else:
-                # Deferred construction is not device unavailability. The explicit
-                # Instruments action may instantiate the panel and connect later.
-                text, icon, enabled, checked = "Connect PM5020", "connect.svg", True, False
-        else:
-            state = panel._backend_state
-            activity = panel._activity
-            quarantined = panel.is_quarantined
-            can_recover = panel.can_confirm_recovery
-            checked = state is not PM5020State.DISCONNECTED or quarantined
-            if panel._shutdown_requested or activity == "Shutting down":
-                text, icon, enabled = "PM5020 Shutting Down…", "spinner.svg", False
-            elif panel._sync_active:
-                text, icon, enabled = "PM5020 Reserved (SHG)", "spinner.svg", False
-            elif sync_quarantined:
-                text, icon, enabled = "PM5020 Quarantined (SHG Recovery)", "disconnect.svg", False
-            elif activity in {"Connecting", "Disconnecting"} or panel._connection_request_pending:
-                text = "Disconnecting PM5020…" if activity == "Disconnecting" else "Connecting PM5020…"
-                icon, enabled = "spinner.svg", False
-            elif can_recover:
-                text, icon, enabled = "Confirm PM5020 Recovery", "disconnect.svg", True
-            elif quarantined:
-                text, icon, enabled = "PM5020 Quarantined (SHG Recovery)", "disconnect.svg", False
-            elif state is PM5020State.DISCONNECTED:
-                text, icon, enabled = "Connect PM5020", "connect.svg", True
-            elif state is PM5020State.ERROR:
-                text, icon, enabled = "Disconnect PM5020 (Recovery)", "disconnect.svg", True
-            else:
-                text, icon, enabled = "Disconnect PM5020", "disconnect.svg", True
-        action.setText(text)
-        action.setIcon(ui_icon(icon))
-        action.setChecked(checked)
-        action.setEnabled(enabled and not self._shutdown_requested)
+        self._chrome.update_pm5020_action()
 
     @Slot()
     def _handle_edfa_connect_action_triggered(self) -> None:
-        """Use the Instruments menu as the sole EDFA connection entry point."""
-        if self._shutdown_requested:
-            self._update_edfa_action()
-            return
-        panel = self.edfa_panel
-        if panel is None:
-            return
-        if panel._backend_state is EDFAState.DISCONNECTED:
-            panel.request_connect()
-        else:
-            panel.request_disconnect()
-        # A denied physical confirmation must restore the menu checkmark.
-        self._update_edfa_action()
+        self._chrome.handle_edfa_connect_action_triggered()
 
     @Slot(object, str)
-    def _on_edfa_connection_status_changed(self, _state: object, _activity: str) -> None:
-        self._update_edfa_action()
+    def _on_edfa_connection_status_changed(self, state: object, activity: str) -> None:
+        self._chrome.on_edfa_connection_status_changed(state, activity)
 
     @Slot(str)
     def _on_edfa_observations_changed(self, observation: str) -> None:
-        """Independent, persistent left-hand status widget; do not steal showMessage."""
-        label = self.edfa_observations_status_label
-        label.setText(observation)
-        panel = self._edfa_panel
-        identity = panel._identity_text if panel is not None else ""
-        resource = panel.resource_name if panel is not None and panel.backend_mode == "physical" else ""
-        context = [f"Instrument: {identity}" if identity else "", f"GPIB: {resource}" if resource else ""]
-        label.setToolTip("\n".join([observation, *(line for line in context if line)]))
+        self._chrome.on_edfa_observations_changed(observation)
 
     def _update_edfa_action(self) -> None:
-        """Match the PM5020 checkmark, icon, spinner and recovery conventions."""
-        action = getattr(self, "edfa_connect_action", None)
-        if action is None:
-            return
-        panel = self._edfa_panel
-        if panel is None:
-            text, icon, enabled, checked = "Connect EDFA", "connect.svg", True, False
-        else:
-            state = panel._backend_state
-            activity = panel._activity
-            checked = state is not EDFAState.DISCONNECTED
-            if panel._shutdown_requested:
-                text, icon, enabled = "EDFA Shutting Down…", "spinner.svg", False
-            elif panel._operation_pending or activity in {"Connecting", "Disconnecting"}:
-                text = "Disconnecting EDFA…" if activity == "Disconnecting" else "Connecting EDFA…"
-                icon, enabled = "spinner.svg", False
-            elif state is EDFAState.DISCONNECTED:
-                text, icon, enabled = "Connect EDFA", "connect.svg", True
-            elif state is EDFAState.ERROR:
-                text, icon, enabled = "Disconnect EDFA (Recovery)", "disconnect.svg", True
-            else:
-                text, icon, enabled = "Disconnect EDFA", "disconnect.svg", True
-        action.setText(text)
-        action.setIcon(ui_icon(icon))
-        action.setChecked(checked)
-        action.setEnabled(enabled and not self._shutdown_requested)
+        self._chrome.update_edfa_action()
 
     def _alignment_hardware_transition_blocked(self) -> bool:
-        panel = getattr(self, "_alignment_tab", None)
-        return bool(
-            self._ct400_operation_state is CT400OperationState.ALIGNMENT
-            or (panel is not None and (panel._active_mode is not None or panel._ct400_operation_state == "ALIGNMENT"))
-        )
+        return self._piezo_alignment.is_alignment_hardware_transition_blocked()
 
-    def _sync_alignment_hardware(self):
-        """Keep the alignment panel bound only to currently usable hardware."""
-        panel = getattr(self, "_alignment_tab", None)
-        if panel is None:
-            return
-        panel.set_start_authorizer(self._is_alignment_operation_authorized)
-        if self._alignment_hardware_transition_blocked():
-            panel._update_control_availability()
-            return
-        ready = (
-            self.ct400_device is not None
-            and self.piezo_left is not None
-            and self.piezo_right is not None
-            and self.piezo_left.is_connected()
-            and self.piezo_right.is_connected()
-            and not self._piezo_operations_in_flight
-            and not self._pending_piezo_operation_close
-            and not self._alignment_hardware_transition_blocked()
-        )
-        if ready:
-            panel.set_hardware(self.ct400_device, self.piezo_left, self.piezo_right)
-        else:
-            panel.clear_hardware()
+    def _sync_alignment_hardware(self) -> None:
+        self._piezo_alignment.sync_alignment_hardware()
 
     def _ct400_lease_available_for_new_operation(self) -> bool:
         """Preflight the shared CT400 owner before dispatching native work."""
@@ -995,80 +1065,25 @@ class MainWindow(QMainWindow):
         )
 
     def _is_alignment_operation_authorized(self) -> bool:
-        """Authorize alignment only for simulation or the explicitly connected physical input."""
-        dialog = self._ct400_campaign_dialog
-        if dialog is not None and dialog.active:
-            return False
-        if not self._ct400_lease_available_for_new_operation():
-            return False
-        if self._ct400_scan_state_uncertain or self._ct400_recovery_disconnect_completed:
-            return False
-        device = self.ct400_device
-        if is_simulated_ct400(device):
-            return (
-                self._ct400_is_configured_simulation()
-                and self.alignment_tab is not None
-                and self.alignment_tab.ct400 is device
-            )
-        if not is_non_simulated_ct400(device) or self.alignment_tab is None or self.alignment_tab.ct400 is not device:
-            return False
-        captured_input = self._ct400_connected_laser_input
-        if (
-            not self._ct400_connection_configured
-            or captured_input is None
-            or captured_input is not self._ct400_cleanup_laser_input
-        ):
-            return False
-        try:
-            selected_input = LaserInput(self.alignment_tab.input_port_combo.currentData())
-        except (TypeError, ValueError):
-            return False
-        return selected_input is captured_input
+        return self._piezo_alignment.is_alignment_operation_authorized()
 
     @Slot(str)
-    def _on_piezo_connection_success(self, side: str):
-        logger.info(f"{side.capitalize()} Piezo connected successfully.")
-        self._complete_piezo_operation(side)
-        self.statusBar().showMessage(f"{side.capitalize()} Piezo connected.", 3000)
+    def _on_piezo_connection_success(self, side: str) -> None:
+        self._piezo_alignment.on_piezo_connection_success(side)
 
     @Slot(str)
-    def _on_piezo_disconnection_success(self, side: str):
-        logger.info(f"{side.capitalize()} Piezo disconnected.")
-        self._complete_piezo_operation(side)
-        self.statusBar().showMessage(f"{side.capitalize()} Piezo disconnected.", 3000)
+    def _on_piezo_disconnection_success(self, side: str) -> None:
+        self._piezo_alignment.on_piezo_disconnection_success(side)
 
     @Slot(str, str)
-    def _on_piezo_connection_failed(self, side: str, error_message: str):
-        logger.error(f"Failed to connect {side} piezo: {error_message}")
-        self._complete_piezo_operation(side)
-        if self._shutdown_requested or self._pending_piezo_operation_close:
-            logger.error("Suppressing %s Piezo Error modal during shutdown: %s", side, error_message)
-            self.statusBar().showMessage(f"{side.capitalize()} piezo error during shutdown: {error_message}", 0)
-            return
-        QMessageBox.critical(self, f"{side.capitalize()} Piezo Error", f"Operation failed: {error_message}")
+    def _on_piezo_connection_failed(self, side: str, error_message: str) -> None:
+        self._piezo_alignment.on_piezo_connection_failed(side, error_message)
 
     def _complete_piezo_operation(self, side: str) -> bool:
-        """Release one side's operation ownership and refresh dependent UI."""
-        was_in_flight = side in self._piezo_operations_in_flight
-        if was_in_flight:
-            self._piezo_operations_in_flight.remove(side)
-        self._update_piezo_action(side)
-        if self._pending_piezo_operation_close:
-            if self._alignment_tab is not None:
-                self._alignment_tab.clear_hardware()
-            if was_in_flight:
-                self._resume_close_after_piezo_operation()
-        else:
-            self._sync_alignment_hardware()
-        return was_in_flight
+        return self._piezo_alignment.complete_piezo_operation(side)
 
-    def _resume_close_after_piezo_operation(self):
-        """Schedule close only after all piezo workers release their controllers."""
-        if self.shutdown_coordinator.notify_work_finished(
-            PendingCloseFlag.PIEZO_OPERATION,
-            still_busy=bool(self._piezo_operations_in_flight),
-        ):
-            QTimer.singleShot(0, self, self.close)
+    def _resume_close_after_piezo_operation(self) -> None:
+        self._piezo_alignment.resume_close_after_piezo_operation()
 
     @Slot(str, str)
     def _on_ct400_status_updated(self, state_name: str, message: str):
@@ -1425,52 +1440,15 @@ class MainWindow(QMainWindow):
         self._update_ct400_visuals(CT400Status.UNKNOWN, "Operator requested CT400 initialization retry.")
         self._init_ct400_lazy()
 
-    def _init_piezos_lazy(self):
+    def _init_piezos_lazy(self) -> None:
         """Initializes the Piezo controllers on a background thread."""
-        if not self.shutdown_coordinator.can_admit_piezo_init:
-            if not self._shutdown_requested:
-                logger.info("Skipping piezo initialization while application close is pending.")
-            return
-        if self._piezo_operations_in_flight:
-            logger.info("Skipping piezo discovery while a piezo connection operation is active.")
-            return
-        if self._alignment_hardware_transition_blocked():
-            logger.info("Skipping piezo discovery while alignment owns the hardware.")
-            return
-        if self.piezo_task is not None and self.piezo_task.worker_thread.isRunning():
-            logger.info("Skipping duplicate piezo discovery while another task is running.")
-            return
-        logger.info("Starting passive discovery of configured Piezo serial ports...")
-        self._piezo_discovery_pending = True
-        self._update_piezo_action("left")
-        self._update_piezo_action("right")
+        self._piezo_alignment.init_piezos_lazy()
 
-        worker = PiezoInitWorker(config=self.config.instruments)
-
-        # Connect specific data signals
-        worker.piezos_initialized.connect(self._on_piezos_initialized)
-        worker.initialization_failed.connect(self._on_piezo_init_failed)
-
-        # TaskRunner owns the worker and thread for this one-shot operation.
-        task = TaskRunner(worker)
-        self.piezo_task = task
-        self._piezo_init_thread_tasks[id(task.worker_thread)] = task
-        task.worker_thread.finished.connect(self._on_piezo_init_worker_thread_finished)
-        self._track_init_task(task)
-        task.start()
-
-    def _track_init_task(self, task: TaskRunner):
+    def _track_init_task(self, task: TaskRunner) -> None:
         """Own an initialization task until its thread reaches its final boundary."""
-        self._init_tasks.add(task)
+        self.services.init_tasks.add(task)
         self._tracked_init_thread_tasks[id(task.worker_thread)] = task
         task.worker_thread.finished.connect(self._on_tracked_init_worker_thread_finished)
-
-    @Slot()
-    def _on_piezo_init_worker_thread_finished(self) -> None:
-        sender = self.sender()
-        task = self._piezo_init_thread_tasks.pop(id(sender), None) if sender is not None else None
-        if task is not None:
-            self._piezo_init_task_finished.emit(task)
 
     @Slot()
     def _on_tracked_init_worker_thread_finished(self) -> None:
@@ -1480,23 +1458,22 @@ class MainWindow(QMainWindow):
             self._init_task_thread_finished.emit(task)
 
     @Slot(object)
-    def _on_init_task_thread_finished(self, task):
+    def _on_init_task_thread_finished(self, task) -> None:
         """Release exactly the initialization task whose thread finished."""
-        if task not in self._init_tasks:
+        if not self.services.init_tasks.contains(task):
             return
-        self._init_tasks.remove(task)
+        self.services.init_tasks.remove(task)
         if self.shutdown_coordinator.notify_work_finished(
             PendingCloseFlag.INIT,
-            still_busy=bool(self._init_tasks),
+            still_busy=self.services.init_tasks.has_active,
         ):
             logger.info("All initialization tasks finished; resuming deferred application close.")
             QTimer.singleShot(0, self, self.close)
 
     @Slot(object)
-    def _on_piezo_init_task_finished(self, task):
+    def _on_piezo_init_task_finished(self, task: object) -> None:
         """Clear only the piezo task whose thread just finished."""
-        if self.piezo_task is task:
-            self.piezo_task = None
+        self._piezo_alignment.on_piezo_init_task_finished(task)
 
     def _start_vimbasystem(self):
         """Start the proprietary Vimba SDK off the GUI thread.
@@ -1504,6 +1481,8 @@ class MainWindow(QMainWindow):
         A Vimba context is published to MainWindow only at the final QThread
         boundary, never while native startup/discovery is still in progress.
         """
+        if not self.services.factories.enable_vimba_startup:
+            return
         if self._shutdown_requested or self._pending_init_close:
             return
         if self.vmb_instance is not None or self._vimba_init_task is not None:
@@ -1648,9 +1627,10 @@ class MainWindow(QMainWindow):
         if self._control_panel is not None:
             self._control_panel.set_connected_laser_input(laser_input, **kwargs)
 
-    def _init_ui(self):
+    def _init_ui(self, factories: UiWidgetFactories | None = None) -> None:
         """Constructs the main user interface of the application."""
         logger.debug("Initializing UI...")
+        resolved_factories = factories if factories is not None else UiWidgetFactories()
         self.setWindowTitle(self.config.app_name)
         self.setMinimumSize(1200, 800)
 
@@ -1701,7 +1681,7 @@ class MainWindow(QMainWindow):
         cam_layout.setContentsMargins(0, 0, 0, 0)
         cam_layout.setSpacing(5)
         self.control_container = QWidget()
-        control_layout = QVBoxLayout(self.control_container)  # Update variable name usage here too
+        control_layout = QVBoxLayout(self.control_container)
         control_layout.setContentsMargins(0, 0, 0, 0)
         control_layout.setSpacing(5)
         self.tab_widget = ActivePageTabWidget()
@@ -1715,9 +1695,11 @@ class MainWindow(QMainWindow):
 
         self.second_tab = QWidget()
         second_tab_layout = QHBoxLayout(self.second_tab)
-        self.histogram_control = HistogramControlPanel(None, self.config)
+        hist_ctrl_cls = resolved_factories.histogram_control_cls or HistogramControlPanel
+        hist_widget_cls = resolved_factories.histogram_widget_cls or HistogramWidget
+        self.histogram_control = hist_ctrl_cls(None, self.config)
         hist_detector_keys = [cb.text() for cb in self.histogram_control.detector_cbs]
-        self.histogram_widget = HistogramWidget(self.histogram_control, hist_detector_keys)
+        self.histogram_widget = hist_widget_cls(self.histogram_control, hist_detector_keys)
         self.histogram_plot_container = QWidget()
         self.histogram_plot_layout = QVBoxLayout(self.histogram_plot_container)
         self.histogram_plot_layout.setContentsMargins(0, 0, 0, 0)
@@ -1728,8 +1710,7 @@ class MainWindow(QMainWindow):
         self.tab_widget.addTab(self.second_tab, "Power Monitor")
 
         # Keep real Power Monitor usable without constructing inactive views.
-        # MATLAB is owned by MainWindow and prewarms independently.
-        for label in ("Wavelength Scan", "Auto Alignment", "Thorlabs PM5020", "IPG EDFA", "SHG (Simulation)"):
+        for label in DEFERRED_TAB_LABELS:
             index = self.tab_widget.count()
             placeholder = QWidget(self.tab_widget)
             placeholder.setObjectName(f"DeferredTab{index}")
@@ -1737,7 +1718,7 @@ class MainWindow(QMainWindow):
             loading = QLabel(f"Select {label} to initialize this view", placeholder)
             loading.setAlignment(Qt.AlignmentFlag.AlignCenter)
             placeholder_layout.addWidget(loading)
-            self._lazy_tab_placeholders[index] = placeholder
+            self._initial_tab_placeholders[index] = placeholder
             self.tab_widget.addTab(placeholder, label)
         self.tab_widget.setCurrentIndex(0)
 
@@ -1754,8 +1735,6 @@ class MainWindow(QMainWindow):
         self.edfa_observations_status_label.setMinimumWidth(150)
         self.edfa_observations_status_label.setContentsMargins(6, 0, 4, 0)
         self.edfa_observations_status_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        # First, expanding permanent widget sits to the left of instrument indicators,
-        # and stays visible when other operations use temporary status messages.
         self.statusBar().addPermanentWidget(self.edfa_observations_status_label, 1)
         self.ct400_status_label = QLabel("CT400: Initializing...")
         self.ct400_status_label.setObjectName(ID_CT400_STATUS_LABEL)
@@ -1777,14 +1756,6 @@ class MainWindow(QMainWindow):
 
         self._create_menus()
 
-        self.log_console = LogConsole(parent=self)
-        self.log_console_dock = QDockWidget("Log Console", self)
-        self.log_console_dock.setObjectName("LogConsoleDock")
-        self.log_console_dock.setWidget(self.log_console)
-        self.log_console_dock.setMinimumHeight(100)
-        self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.log_console_dock)
-        self.log_console_dock.setFloating(True)
-        self.log_console_dock.hide()
         self.application_icon_action = QAction("Application Icon…", self)
         self.application_icon_action.setObjectName("applicationIconAction")
         self.application_icon_action.setStatusTip("Choose the icon shown by IOPanel while it is running")
@@ -1795,7 +1766,6 @@ class MainWindow(QMainWindow):
         self.log_console_action.setShortcut("F12")
         self.log_console_action.setShortcutContext(Qt.ShortcutContext.ApplicationShortcut)
         self.log_console_action.triggered.connect(self._toggle_log_console)
-        self.log_console_dock.visibilityChanged.connect(self.log_console_action.setChecked)
         self.view_menu.addAction(self.log_console_action)
 
         self.cinema_mode_action = QAction("Cinema Mode", self)
@@ -1808,10 +1778,6 @@ class MainWindow(QMainWindow):
         )
         self.cinema_mode_action.triggered.connect(self.set_cinema_mode)
         self.view_menu.addAction(self.cinema_mode_action)
-
-        self._update_ct400_visuals(state=CT400Status.UNKNOWN, message="Initializing...")
-        self._refresh_global_status()
-        self.tab_widget.currentChanged.connect(self._on_lazy_tab_selected)
         logger.debug("UI Initialization finished.")
 
     @property
@@ -1858,148 +1824,10 @@ class MainWindow(QMainWindow):
 
     @Slot(int)
     def _on_lazy_tab_selected(self, index: int) -> None:
-        if index in self._lazy_tab_placeholders and not self._shutdown_requested:
-            self._ensure_lazy_tab(index)
+        self._lazy_tabs.on_tab_selected(index)
 
     def _ensure_lazy_tab(self, index: int) -> None:
-        """Construct an inactive panel once on the GUI thread when requested.
-
-        Replacing the placeholder never changes tab indices. Qt signals are
-        blocked only during tab replacement, avoiding recursive initialization.
-        Shared hardware owners remain on MainWindow and are not recreated.
-        Imports follow the same per-tab boundary; dispatch by index so registering
-        one panel never imports its inactive siblings.
-        """
-        if index not in self._lazy_tab_placeholders or self._constructing_lazy_tab:
-            return
-        if self._shutdown_requested:
-            return
-        # SHG's existing simulation owner uses the PM5020 worker. Initialize
-        # that dependency on demand *before* entering the construction guard;
-        # otherwise the nested property access would find no PM5020 panel.
-        if index == 5 and self._pm5020_panel is None:
-            self._ensure_lazy_tab(3)
-        self._constructing_lazy_tab = True
-        placeholder = self._lazy_tab_placeholders[index]
-        panel = None
-        try:
-            if index == 1:
-                container = QWidget(self.tab_widget)
-                panel = container
-                layout = QHBoxLayout(container)
-                scan_panel = CT400ControlPanel(self.shared_scan_settings, None, self.config, parent=container)
-                plot_cls = cast(Any, sys.modules[__name__]).PlotWidget
-                scan_plot = plot_cls(self.shared_scan_settings, container, self.settings, self.matlab_engine_manager)
-                layout.addWidget(scan_panel, stretch=0)
-                layout.addWidget(scan_plot, stretch=1)
-            elif index == 2:
-                from ui.alignment_panel import AlignmentPanel
-
-                panel = AlignmentPanel(None, None, None, self, config=self.config)
-            elif index == 3:
-                from ui.pm5020_panel import PM5020Panel
-
-                panel = PM5020Panel(
-                    self,
-                    backend_mode=self.config.instruments.pm5020_backend,
-                    resource_name=self.config.instruments.pm5020_resource_name,
-                    wrapper_path=self.config.instruments.pm5020_wrapper_path,
-                    dll_path=self.config.instruments.pm5020_dll_path,
-                    wrapper_sha256=self.config.instruments.pm5020_wrapper_sha256,
-                    lease_registry=self.device_lease_registry,
-                    settings=self.settings,
-                )
-                panel.connection_status_changed.connect(self._on_pm5020_connection_status_changed)
-                panel.shutdown_complete.connect(self._resume_close_after_pm5020)
-                panel.shutdown_timeout.connect(self._on_pm5020_shutdown_timeout)
-            elif index == 4:
-                from ui.edfa_panel import EDFAReadOnlyPanel
-
-                edfa_options = self.config.instruments
-                panel = EDFAReadOnlyPanel(
-                    self,
-                    backend_mode=edfa_options.edfa_backend,
-                    resource_name=edfa_options.edfa_gpib_resource_name,
-                    timeout_ms=edfa_options.edfa_gpib_timeout_ms,
-                    write_termination=edfa_options.edfa_gpib_write_termination,
-                    read_termination=edfa_options.edfa_gpib_read_termination,
-                )
-                panel.shutdown_complete.connect(self._resume_close_after_edfa)
-                panel.shutdown_timeout.connect(self._on_edfa_shutdown_timeout)
-                panel.connection_status_changed.connect(self._on_edfa_connection_status_changed)
-                panel.observations_changed.connect(self._on_edfa_observations_changed)
-            elif index == 5:
-                from ui.shg_synchronized_panel import SimulatedSHGPanel
-
-                panel = SimulatedSHGPanel(self)
-            else:
-                return
-
-            if index == 1:
-                # Fully initialize the scan graph while it is still owned by
-                # this temporary container and the placeholder remains intact.
-                self._first_tab = container
-                self._control_panel = scan_panel
-                self._plot_widget = scan_plot
-                self._load_scan_defaults_from_config()
-                self._connect_scan_signals()
-                self._synchronize_new_scan_panel()
-                if self.matlab_engine_manager.state is MatlabEngineState.READY:
-                    scan_plot._on_matlab_engine_ready()
-                self._update_scan_import_actions()
-
-            # Keep the widget inactive until fully constructed and registered.
-            current = self.tab_widget.currentIndex()
-            label = self.tab_widget.tabText(index)
-            with QSignalBlocker(self.tab_widget):
-                # Qt can select the next page when removing the current tab,
-                # even if currentChanged is blocked. Select the replacement
-                # *before* removing the placeholder to avoid a transient
-                # alignment/OpenGL showEvent on a neighboring tab.
-                self.tab_widget.insertTab(index, panel, label)
-                if current == index:
-                    self.tab_widget.setCurrentIndex(index)
-                self.tab_widget.removeTab(index + 1)
-                self.tab_widget.setCurrentIndex(current)
-            self._lazy_tab_placeholders.pop(index)
-            placeholder.deleteLater()
-            # The replacement was performed with tab signals blocked. Refresh
-            # the selected page's minimum so the camera splitter can shrink.
-            self.tab_widget.updateGeometry()
-            if index == 2:
-                alignment_panel = cast("AlignmentPanel", panel)
-                self._alignment_tab = alignment_panel
-                alignment_panel.alignment_safety_uncertain.connect(self._handle_ct400_scan_safety_uncertain)
-                alignment_panel.operation_started.connect(self._handle_alignment_operation_started)
-                alignment_panel.operation_finished.connect(self._handle_alignment_operation_finished)
-                alignment_panel.set_ct400_operation_state(self._current_ct400_display_operation())
-                self._sync_alignment_hardware()
-            elif index == 3:
-                self._pm5020_panel = cast("PM5020Panel", panel)
-                self._update_pm5020_action()
-                self._refresh_global_status()
-            elif index == 4:
-                self._edfa_panel = cast("EDFAReadOnlyPanel", panel)
-                self._update_edfa_action()
-            elif index == 5:
-                self._shg_tab = cast("SimulatedSHGPanel", panel)
-        except Exception:
-            logger.exception("Could not construct deferred tab %d", index)
-            # A constructor failure leaves the placeholder selected, and a
-            # later tab switch can retry. Never report a half-built panel ready.
-            if index == 1:
-                self._first_tab = None
-                self._control_panel = None
-                self._plot_widget = None
-            if panel is not None:
-                panel.deleteLater()
-            if index in self._lazy_tab_placeholders:
-                loading = placeholder.findChild(QLabel)
-                if loading is not None:
-                    loading.setText("View initialization failed; switch away and back to retry")
-            raise
-        finally:
-            self._constructing_lazy_tab = False
+        self._lazy_tabs.ensure_tab(index)
 
     def _set_application_icon(self, icon_id: str) -> None:
         """Apply the chosen icon to this window and Qt's application default."""
@@ -2034,37 +1862,8 @@ class MainWindow(QMainWindow):
             dialog.deleteLater()
 
     @Slot(object, object)
-    def _on_piezos_initialized(self, piezo_left: AbstractPiezo | None, piezo_right: AbstractPiezo | None):
-        self._piezo_discovery_pending = False
-        logger.info("MainWindow: passive Piezo serial discovery finished.")
-        if self._shutdown_requested or self._pending_init_close:
-            logger.info("Ignoring late piezo discovery results during application shutdown.")
-            for side, candidate in (("left", piezo_left), ("right", piezo_right)):
-                if candidate is not None and candidate is not self.piezo_left and candidate is not self.piezo_right:
-                    try:
-                        if candidate.is_connected():
-                            candidate.disconnect()
-                    except Exception:
-                        logger.exception("Failed to disconnect late %s piezo candidate during shutdown", side)
-            return
-        if self._alignment_hardware_transition_blocked():
-            logger.warning("Ignoring piezo discovery results while alignment owns the current hardware.")
-            return
-        for side, candidate in (("left", piezo_left), ("right", piezo_right)):
-            existing = self.piezo_left if side == "left" else self.piezo_right
-            if side in self._piezo_operations_in_flight:
-                logger.warning("Ignoring %s discovery result while its controller operation is active.", side)
-                continue
-            if existing is not None and existing.is_connected():
-                selected = existing
-            else:
-                selected = candidate
-            if side == "left":
-                self.piezo_left = selected
-            else:
-                self.piezo_right = selected
-            self._update_piezo_action(side)
-        self._sync_alignment_hardware()
+    def _on_piezos_initialized(self, piezo_left: AbstractPiezo | None, piezo_right: AbstractPiezo | None) -> None:
+        self._piezo_alignment.on_piezos_initialized(piezo_left, piezo_right)
 
     @Slot(bool)
     def set_cinema_mode(self, enabled: bool) -> None:
@@ -2101,24 +1900,11 @@ class MainWindow(QMainWindow):
 
     @Slot(bool)
     def _toggle_log_console(self, visible: bool) -> None:
-        self.log_console_dock.setVisible(visible)
-        if visible:
-            self.log_console_dock.raise_()
-            self.log_console_dock.activateWindow()
+        self._chrome.toggle_log_console(visible)
 
     @Slot(str)
-    def _on_piezo_init_failed(self, error_message: str):
-        self._piezo_discovery_pending = False
-        logger.error("Piezo discovery unavailable: %s", error_message)
-        if self._shutdown_requested or self._pending_init_close:
-            logger.info("Ignoring late piezo discovery failure UI update during shutdown.")
-            return
-        # Piezo hardware is optional. Avoid a modal error on ordinary startup;
-        # details remain in the log console, with explicit Refresh available.
-        self.statusBar().showMessage("Piezo discovery unavailable; see Log Console or Refresh Instruments.", 5000)
-        self._update_piezo_action("left")
-        self._update_piezo_action("right")
-        self._sync_alignment_hardware()
+    def _on_piezo_init_failed(self, error_message: str) -> None:
+        self._piezo_alignment.on_piezo_init_failed(error_message)
 
     def _update_ct400_visuals(self, state: CT400Status, message: str | None = None):
         """Updates all UI elements related to the CT400 connection status.
@@ -2184,9 +1970,7 @@ class MainWindow(QMainWindow):
             timeout = 5000 if state in [CT400Status.CONNECTED, CT400Status.DISCONNECTED, CT400Status.ERROR] else 0
             self.statusBar().showMessage(message, timeout)
 
-        alignment_panel = getattr(self, "_alignment_tab", None)
-        if alignment_panel is not None:
-            alignment_panel._update_control_availability()
+        self._piezo_alignment.refresh_alignment_control_availability()
 
         if state == CT400Status.ERROR:
             self._ct400_error_reset_timer.start(3000)
@@ -2199,79 +1983,13 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _render_status_label(label: QLabel, status) -> None:
-        if (
-            label.text() == status.text
-            and label.toolTip() == status.tooltip
-            and label.property(PROP_STATUS) == status.state
-        ):
-            return
-        label.setText(status.text)
-        label.setToolTip(status.tooltip)
-        label.setAccessibleName(status.text)
-        label.setProperty(PROP_STATUS, status.state)
-        label.style().unpolish(label)
-        label.style().polish(label)
+        render_status_label(label, status)
 
     def _refresh_global_status(self) -> None:
         """Render compact status from existing lifecycle owners without device reads."""
-        if not hasattr(self, "cameras_status_label"):
-            return
-        self._render_status_label(
-            self.ct400_status_label,
-            format_ct400_status(
-                getattr(self, "_ct400_visual_state", CT400Status.UNKNOWN),
-                simulated=self._ct400_is_configured_simulation() and is_simulated_ct400(self.ct400_device),
-                operation=self._ct400_operation_state,
-            ),
-        )
-        camera_states = []
-        for identifier, config in self.config.cameras.items():
-            if not config.enabled:
-                continue
-            if not identifier or identifier.startswith("PUT_"):
-                camera_states.append(CameraStatus.UNAVAILABLE)
-                continue
-            panel = self.camera_panels.get(identifier)
-            if panel is None:
-                camera_states.append(CameraStatus.INITIALIZING)
-            elif panel._recovery_active or identifier in self._camera_recovery_tasks:
-                camera_states.append(CameraStatus.RECOVERING)
-            elif panel.camera is None or panel._camera_error_active or panel._recovery_failed:
-                camera_states.append(CameraStatus.UNAVAILABLE)
-            elif config.backend == "simulation":
-                camera_states.append(CameraStatus.SIMULATED)
-            elif panel.camera.is_streaming:
-                camera_states.append(CameraStatus.STREAMING)
-            else:
-                camera_states.append(CameraStatus.UNAVAILABLE)
-        self._render_status_label(self.cameras_status_label, format_cameras_status(camera_states))
-        panel = self._pm5020_panel
-        pm_snapshot = self._pm5020_lease_snapshot()
-        pm_quarantined = (
-            panel.is_quarantined
-            if panel is not None
-            else (pm_snapshot is not None and pm_snapshot.state is LeaseState.UNCERTAIN)
-        )
-        if panel is not None:
-            state, activity, simulated, resource = (
-                panel._backend_state,
-                "Recovery required" if pm_quarantined and not panel._shutdown_requested else panel._activity,
-                panel.backend_mode == "simulation",
-                panel.resource_name,
-            )
-        else:
-            state, activity, simulated, resource = (
-                PM5020State.DISCONNECTED,
-                "Recovery required" if pm_quarantined else "",
-                self.config.instruments.pm5020_backend == "simulation",
-                self.config.instruments.pm5020_resource_name,
-            )
-        self._render_status_label(
-            self.pm5020_status_label,
-            format_pm5020_status(state, activity=activity, simulated=simulated, resource=resource),
-        )
-        self._render_status_label(self.matlab_status_label, format_matlab_status(self.matlab_engine_manager.state))
-        self._render_status_label(self.activity_status_label, format_activity_status(self._ct400_operation_state))
+        chrome = getattr(self, "_chrome", None)
+        if chrome is not None:
+            chrome.refresh_global_status()
 
     @Slot()
     def _reset_ct400_error_visuals(self):
@@ -2328,7 +2046,6 @@ class MainWindow(QMainWindow):
         self.ct400_retry_action.setStatusTip("Retry physical CT400 initialization without scanning other instruments")
         self.ct400_retry_action.triggered.connect(self._retry_ct400_initialization)
         self.instrument_menu.addAction(self.ct400_retry_action)
-        self._update_ct400_retry_action()
         self.instrument_menu.addSeparator()
         # ---------------------------
         self.ct400_connect_action = QAction(self)
@@ -2373,8 +2090,6 @@ class MainWindow(QMainWindow):
         self.piezo_config_action.setStatusTip("Inspect USB identities and prepare explicit Left/Right bindings")
         self.piezo_config_action.triggered.connect(self._show_piezo_configuration)
         self.instrument_menu.addAction(self.piezo_config_action)
-        self._update_piezo_action("left")
-        self._update_piezo_action("right")
         self.instrument_menu.addSeparator()
         calibration_action = QAction("CT400 ETA Calibration…", self)
         calibration_action.setObjectName("ct400EtaCalibrationAction")
@@ -2386,9 +2101,6 @@ class MainWindow(QMainWindow):
         supervised_calibration_action.setStatusTip("Operator-supervised CT400 ETA campaign; no unattended execution")
         supervised_calibration_action.triggered.connect(self._show_ct400_supervised_campaign)
         self.instrument_menu.addAction(supervised_calibration_action)
-        self._update_scan_import_actions()
-        self._update_pm5020_action()
-        self._update_edfa_action()
 
         help_menu = self.help_menu = menu_bar.addMenu("&Help")
         third_party_notices_action = QAction("&Third-Party Notices…", self)
@@ -2408,15 +2120,7 @@ class MainWindow(QMainWindow):
     @Slot()
     def _show_piezo_configuration(self) -> None:
         """Passive metadata viewer; saving hardware identity remains explicit in config.ini."""
-        if self._shutdown_requested:
-            return
-        from ui.piezo_configuration_dialog import PiezoConfigurationDialog
-
-        dialog = PiezoConfigurationDialog(self.config.instruments, self)
-        try:
-            dialog.exec()
-        finally:
-            dialog.deleteLater()
+        self._piezo_alignment.show_piezo_configuration()
 
     @Slot()
     def _show_ct400_calibration(self) -> None:
@@ -2486,192 +2190,30 @@ class MainWindow(QMainWindow):
     @Slot()
     def _open_scan_file(self) -> None:
         """Open a saved scan as the current foreground measurement."""
-        self.tab_widget.setCurrentIndex(1)
-        self._import_scan(add_overlay=False)
+        self._scan_io.open_scan_file()
 
     @Slot()
     def _add_scan_to_plot(self) -> None:
         """Add a saved scan without replacing the current measurement or reference."""
-        self.tab_widget.setCurrentIndex(1)
-        self._import_scan(add_overlay=True)
+        self._scan_io.add_scan_to_plot()
 
     def _import_scan(self, *, add_overlay: bool) -> None:
-        """Shared schema-v2 file selection, validation, and parsing path."""
-        mode = "Add Scan to Plot" if add_overlay else "Open Scan"
-        if self._scan_import_shutdown_in_progress():
-            return
-        if self._scan_import_task is not None:
-            self.statusBar().showMessage("A saved scan is already loading.", 5000)
-            return
-        if self._scan_import_is_blocked():
-            self.statusBar().showMessage("Wait for the CT400 scan to finish before importing a saved scan.", 5000)
-            return
-        filename, _selected_filter = QFileDialog.getOpenFileName(
-            self,
-            mode,
-            str(self.settings.directory("Paths/scan_import")),
-            "IOPanel CSV (*.csv);;IOPanel MATLAB Data (*.mat)",
-        )
-        if not filename:
-            return
-        if self._scan_import_shutdown_in_progress() or self._scan_import_task is not None:
-            return
-        if self._scan_import_is_blocked():
-            self.statusBar().showMessage(
-                "The CT400 scan started while the file dialog was open; import cancelled.", 5000
-            )
-            return
-        # Keep every dialog and plot operation on the GUI thread. Only the
-        # validated schema-v2 file parse runs on a worker-owned QThread.
-        self._scan_import_context = (
-            add_overlay,
-            mode,
-            filename,
-            self.plot_widget.current_measurement,
-            self._scan_import_generation,
-        )
-        self._scan_import_outcome = None
-        self._scan_import_thread_stopped = False
-        worker = ScanImportWorker(filename, loader=load_scan)
-        task = TaskRunner(worker)
-        # Keep the native QThread owned by this GUI object until Qt processes
-        # its deferred deleteLater, even after the Python TaskRunner reference
-        # is cleared on the queued thread-finished notification.
-        task.worker_thread.setParent(self)
-        task_id = id(task)
-        self._owned_scan_import_tasks[task_id] = task
-        task.worker_thread.destroyed.connect(
-            lambda _obj=None, key=task_id: self._owned_scan_import_tasks.pop(key, None)
-        )
-        self._scan_import_task = task
-        worker.outcome.connect(self._on_scan_import_parsed, Qt.ConnectionType.QueuedConnection)
-        task.worker_thread.finished.connect(self._on_scan_import_thread_finished, Qt.ConnectionType.QueuedConnection)
-        self._update_scan_import_actions()
-        self.statusBar().showMessage(f"Reading {filename}…", 0)
-        task.start()
+        self._scan_io.import_scan(add_overlay=add_overlay)
 
-    @Slot(object)
-    def _on_scan_import_parsed(self, outcome: ScanImportOutcome) -> None:
-        self._scan_import_outcome = outcome
-        self._complete_scan_import_if_ready()
-
-    @Slot()
-    def _on_scan_import_thread_finished(self) -> None:
-        self._scan_import_thread_stopped = True
-        self._complete_scan_import_if_ready()
-
-    def _complete_scan_import_if_ready(self) -> None:
-        # Qt does not promise queued outcome/thread-finished delivery order.
-        if self._scan_import_task is None or not self._scan_import_thread_stopped:
-            return
-        outcome = self._scan_import_outcome
-        if outcome is None:
-            return
-        context = self._scan_import_context
-        self._scan_import_task = None
-        self._scan_import_context = None
-        self._scan_import_outcome = None
-        self._scan_import_thread_stopped = False
-        self._update_scan_import_actions()
-        if self.shutdown_coordinator.is_pending(PendingCloseFlag.SCAN_IMPORT):
-            if self.shutdown_coordinator.notify_work_finished(PendingCloseFlag.SCAN_IMPORT):
-                QTimer.singleShot(0, self, self.close)
-            return
-        if context is None or self._scan_import_shutdown_in_progress():
-            return
-        add_overlay, mode, filename, original_measurement, original_generation = context
-        if (
-            self._scan_import_is_blocked()
-            or original_generation != self._scan_import_generation
-            or self.plot_widget.current_measurement is not original_measurement
-        ):
-            self.statusBar().showMessage("A scan changed while the file was loading; import cancelled.", 5000)
-            return
-        if outcome.error is not None:
-            if outcome.unexpected:
-                logger.error("Unexpected scan import failure for %s: %s", filename, outcome.error)
-                QMessageBox.warning(self, f"Could Not {mode}", f"The scan could not be read: {outcome.error}")
-            else:
-                logger.warning("Rejected imported scan %s: %s", filename, outcome.error)
-                QMessageBox.warning(self, f"Could Not {mode}", outcome.error)
-            return
-        scan = outcome.scan
-        if scan is None:
-            logger.error("Scan parser returned no result for %s", filename)
-            QMessageBox.warning(self, f"Could Not {mode}", "The scan parser returned no result.")
-            return
-        self._apply_imported_scan(scan, add_overlay=add_overlay)
-
-    def _apply_imported_scan(self, scan, *, add_overlay: bool) -> None:
-        """Complete parsed imports exclusively on the Qt GUI thread."""
-        if add_overlay:
-            if not self.plot_widget.add_imported_overlay(scan):
-                self.statusBar().showMessage("Overlay already present or the overlay limit was reached.", 5000)
-                return
-            self.settings.set_directory("Paths/scan_import", scan.source_path.parent)
-            self.statusBar().showMessage(f"Added overlay {scan.source_path.name}", 5000)
-            return
-        while self.plot_widget.has_unsaved_acquisition():
-            existing_measurement = self.plot_widget.current_measurement
-            if not confirm_discard_unsaved_acquisition(
-                self,
-                title="Replace Unsaved Scan?",
-                message=(
-                    "The current acquired scan has not been successfully saved. Replace it with this imported scan?"
-                ),
-                context="MainWindow._apply_imported_scan",
-                message_box_cls=QMessageBox,
-            ):
-                return
-            if self._scan_import_is_blocked():
-                self.statusBar().showMessage("The CT400 scan started during confirmation; import cancelled.", 5000)
-                return
-            if self._scan_import_shutdown_in_progress():
-                return
-            if self.plot_widget.current_measurement is not existing_measurement:
-                continue
-            break
-        if self._scan_import_is_blocked():
-            self.statusBar().showMessage("The CT400 scan is still completing; import cancelled.", 5000)
-            return
-        if self._scan_import_shutdown_in_progress():
-            return
-        if not self.plot_widget.set_imported_scan(scan):
-            QMessageBox.warning(self, "Could Not Plot Scan", "The scan was read but its traces could not be plotted.")
-            return
-        self.settings.set_directory("Paths/scan_import", scan.source_path.parent)
-        self.statusBar().showMessage(f"Imported {scan.source_path.name}", 5000)
+    def _apply_imported_scan(self, scan: Any, *, add_overlay: bool) -> None:
+        self._scan_io.apply_imported_scan(scan, add_overlay=add_overlay)
 
     def _scan_import_is_blocked(self) -> bool:
-        """Keep imports blocked until the scan worker lifecycle has fully unwound."""
-        panel = self._control_panel
-        return (
-            getattr(self, "_ct400_operation_state", None) is CT400OperationState.SCANNING
-            or bool(getattr(panel, "scanning", False))
-            or getattr(panel, "scan_thread", None) is not None
-        )
+        return self._scan_io.is_scan_import_blocked()
 
     def _update_scan_import_actions(self) -> None:
-        enabled = (
-            self._scan_import_task is None
-            and not self._scan_import_is_blocked()
-            and not self._scan_import_shutdown_in_progress()
-        )
-        action = getattr(self, "open_scan_action", None)
-        if action is not None:
-            action.setEnabled(enabled)
-        action = getattr(self, "add_scan_action", None)
-        if action is not None:
-            action.setEnabled(enabled)
-        plot_widget = self._plot_widget
-        if plot_widget is not None and hasattr(plot_widget, "load_btn"):
-            plot_widget.load_btn.setEnabled(enabled)
+        self._scan_io.update_scan_import_actions()
 
     def _scan_import_shutdown_in_progress(self) -> bool:
-        coordinator = getattr(self, "shutdown_coordinator", None)
-        if coordinator is not None:
-            return coordinator.is_shutdown_in_progress
-        return any(bool(getattr(self, name, False)) for name in _LEGACY_SHUTDOWN_FLAG_NAMES)
+        scan_io = getattr(self, "_scan_io", None)
+        if scan_io is not None:
+            return scan_io.is_shutdown_in_progress()
+        return is_scan_import_shutdown_in_progress(self)
 
     @Slot()
     def _on_refresh_instruments_triggered(self):
@@ -3058,7 +2600,7 @@ class MainWindow(QMainWindow):
     @Slot()
     def _handle_ct400_scan_started(self):
         if self._ct400_operation_state is CT400OperationState.IDLE:
-            self._scan_import_generation += 1
+            self._scan_io.increment_import_generation()
             self._set_ct400_operation_state(CT400OperationState.SCANNING)
 
     @Slot()
@@ -3253,7 +2795,7 @@ class MainWindow(QMainWindow):
         self._apply_pending_ct400_device_replacement()
 
     @Slot(object)
-    def _handle_ct400_scan_safety_uncertain(self, issue: CT400SafetyIssue | ScanSafetyIssue):
+    def _handle_ct400_scan_safety_uncertain(self, issue: CT400SafetyIssue):
         """Revoke physical use authorization after worker cleanup and thread completion."""
         if not is_non_simulated_ct400(issue.device) or issue.device is not self.ct400_device:
             logger.warning("Ignoring stale or simulated CT400 safety outcome.")
@@ -3599,125 +3141,57 @@ class MainWindow(QMainWindow):
         return placeholder_widget
 
     @Slot(object)
-    def _handle_scan_data(self, measurement):
-        logger.debug(f"Received scan measurement. Wavelength points: {len(measurement.wavelengths_nm)}")
-
-        if self._plot_widget is not None:
-            try:
-                self.plot_widget.set_measurement(measurement)
-                if is_simulated_ct400(self.ct400_device):
-                    self.plot_widget.set_plot_title("SIMULATED CT400 DATA", color="darkorange")
-            except Exception:
-                logger.exception("Error updating plot widget")
+    def _handle_scan_data(self, measurement) -> None:
+        self._scan_io.handle_scan_data(measurement)
 
     @Slot(dict)
-    def handle_power_data(self, power_data: dict):
-        logger.debug(f"Received power data: {power_data}")
-        if self.histogram_widget and hasattr(self.histogram_widget, "schedule_update"):
-            try:
-                self.histogram_widget.schedule_update(power_data)
-            except Exception:
-                logger.exception("Error updating histogram widget")
-        else:
-            logger.warning("Histogram widget not available or does not have schedule_update method.")
+    def handle_power_data(self, power_data: dict) -> None:
+        self._scan_io.handle_power_data(power_data)
 
     @Slot(object)
     def _handle_power_monitor_recording_started(self, settings: PowerMonitorAcquisitionSettings) -> None:
-        try:
-            trace_widget = self.power_monitor_trace_widget
-            if trace_widget is None:
-                trace_widget = cast(Any, sys.modules[__name__]).PowerMonitorTraceWidget(
-                    settings=self.settings, parent=self.histogram_plot_container
-                )
-                trace_widget.export_idle.connect(
-                    self._resume_close_after_power_monitor_export, Qt.ConnectionType.QueuedConnection
-                )
-                self.histogram_plot_layout.addWidget(trace_widget, stretch=1)
-                self.power_monitor_trace_widget = trace_widget
-            trace_widget.start_recording(settings)
-            trace_widget.show()
-        except Exception:
-            logger.exception("Error starting Power Monitor recording trace")
+        self._scan_io.handle_power_monitor_recording_started(settings)
 
     @Slot(object)
     def _handle_power_monitor_recording_sample(self, sample: PowerMonitorRecordingSample) -> None:
-        trace_widget = self.power_monitor_trace_widget
-        if trace_widget is None:
-            return
-        try:
-            trace_widget.append_sample(sample)
-        except Exception:
-            logger.exception("Error updating Power Monitor recording trace")
+        self._scan_io.handle_power_monitor_recording_sample(sample)
 
     @Slot(object)
     def _handle_power_monitor_recording_completed(self, recording: PowerMonitorRecording) -> None:
-        trace_widget = self.power_monitor_trace_widget
-        if trace_widget is None:
+        scan_io = getattr(self, "_scan_io", None)
+        if scan_io is not None:
+            scan_io.handle_power_monitor_recording_completed(recording)
             return
-        try:
-            trace_widget.set_completed_recording(recording)
-            if not trace_widget._user_hidden:
-                trace_widget.show()
-        except Exception:
-            logger.exception("Error finalizing Power Monitor recording trace")
+        finalize_power_monitor_trace_recording(self.power_monitor_trace_widget, recording)
 
     def set_unsaved_prompts_suppressed(self, suppressed: bool) -> None:
         """Enable or disable unsaved-acquisition confirmation dialogs for this window."""
         self._suppress_unsaved_prompts = bool(suppressed)
 
     def _has_unsaved_scan_acquisition(self) -> bool:
-        plot = self._plot_widget
-        return bool(plot is not None and plot.has_unsaved_acquisition())
+        return self._scan_io.has_unsaved_scan_acquisition()
 
     def _has_unsaved_power_monitor_recording(self) -> bool:
-        trace = self.power_monitor_trace_widget
-        if trace is not None and trace.has_unsaved_acquisition():
-            return True
-        monitor = getattr(self, "histogram_control", None)
-        if monitor is not None:
-            if getattr(monitor, "_recording_active", False) and getattr(monitor, "_recording_elapsed", None):
-                return True
-            if trace is None:
-                recording = getattr(monitor, "last_recording", None)
-                if recording is not None and len(recording.elapsed_s) > 0:
-                    return True
-        return False
+        return self._scan_io.has_unsaved_power_monitor_recording()
 
     def _has_unsaved_pm5020_traces(self) -> bool:
-        panel = self._pm5020_panel
-        return bool(panel is not None and panel.has_unsaved_acquisition())
+        return self._scan_io.has_unsaved_pm5020_traces()
 
     def unsaved_acquisition_descriptions(self) -> list[str]:
         """Return human-readable labels for every unsaved acquisition currently in memory."""
-        items: list[str] = []
-        if self._has_unsaved_scan_acquisition():
-            items.append("Wavelength Scan measurement")
-        if self._has_unsaved_power_monitor_recording():
-            items.append("CT400 Power Monitor recording")
-        if self._has_unsaved_pm5020_traces():
-            items.append("PM5020 channel traces")
-        return items
+        return self._scan_io.unsaved_acquisition_descriptions()
 
     def has_unsaved_acquisition(self) -> bool:
         """Whether any active or completed acquisition in memory has not yet been saved."""
-        return bool(self.unsaved_acquisition_descriptions())
+        return self._scan_io.has_unsaved_acquisition()
 
     @Slot()
     def _handle_power_monitor_recording_discarded(self) -> None:
-        monitor = getattr(self, "histogram_control", None)
-        if monitor is not None:
-            monitor.discard_last_recording()
-        trace_widget = self.power_monitor_trace_widget
-        if trace_widget is None:
-            return
-        try:
-            trace_widget.discard_recording()
-        except Exception:
-            logger.exception("Error clearing discarded Power Monitor recording trace")
+        self._scan_io.handle_power_monitor_recording_discarded()
 
     @Slot(str)
     def _handle_power_monitor_recording_finalization_failed(self, message: str) -> None:
-        self.statusBar().showMessage(message, 0)
+        self._scan_io.handle_power_monitor_recording_finalization_failed(message)
 
     def _cleanup_cameras(self):
         if self.shutdown_coordinator.camera_cleanup_complete:
@@ -3777,51 +3251,11 @@ class MainWindow(QMainWindow):
     def emergency_hardware_safe_state(self) -> bool:
         """Best-effort, widget-free laser safe-state disable for abnormal exits or crashes.
 
-        Safe to invoke from any thread (including ``sys.excepthook`` or
-        ``aboutToQuit``): never touches Qt widgets and never blocks on an
-        already-held lock.
+        Delegates strictly to the plain non-QObject ``CT400SafeStateHandle`` on
+        ``AppServices`` so ``sys.excepthook``, ``threading.excepthook``, and
+        ``aboutToQuit`` never touch Qt widgets or QObject wrappers.
         """
-        if not self.shutdown_coordinator.can_run_emergency_safe_state:
-            return False
-        if not self._emergency_safe_state_lock.acquire(blocking=False):
-            logger.warning("Emergency hardware safe-state cleanup already in progress; skipping duplicate call.")
-            return False
-        try:
-            if not self.shutdown_coordinator.can_run_emergency_safe_state:
-                return False
-            device = self.ct400_device
-            if device is None or not is_non_simulated_ct400(device):
-                return False
-            if not (self.is_ct400_connected_state or self._ct400_connection_configured):
-                return False
-            if hasattr(device, "handle") and getattr(device, "handle", None) is None:
-                return False
-            laser_input = self._ct400_cleanup_laser_input
-            if laser_input is None:
-                logger.critical(
-                    "Emergency hardware safe-state: CT400 laser input is unknown; "
-                    "verify laser emission manually using the laboratory safe-state procedure."
-                )
-                return False
-            disable_params = resolve_safe_disable_parameters(self.config.scan_defaults)
-            device.cmd_laser(
-                laser_input=laser_input,
-                enable=Enable.DISABLE,
-                wavelength=disable_params.wavelength_nm,
-                power=disable_params.power_mw,
-            )
-            logger.warning(
-                "Emergency hardware safe-state disabled CT400 input %s at %.3f nm / %.3f mW.",
-                laser_input.name,
-                disable_params.wavelength_nm,
-                disable_params.power_mw,
-            )
-            return True
-        except Exception:
-            logger.exception("Emergency hardware safe-state CT400 laser disable failed.")
-            return False
-        finally:
-            self._emergency_safe_state_lock.release()
+        return self.services.ct400_safe_state.emergency_disable_laser()
 
     def _disable_configured_ct400_input_for_shutdown(self) -> bool:
         """Apply the connection-level selected-input cleanup before close."""
@@ -4100,7 +3534,7 @@ class MainWindow(QMainWindow):
             camera_discovery_running=bool(active_discovery),
             scan_in_progress=scan_in_progress,
             scan_thread_running=scan_thread_running,
-            scan_import_active=self._scan_import_task is not None,
+            scan_import_active=self.scan_import_busy,
             scan_export_busy=bool(self._plot_widget is not None and self._plot_widget.scan_export_busy),
             power_monitor_export_busy=bool(trace is not None and trace.power_monitor_export_busy),
             camera_lifecycle_busy=self._camera_lifecycle_busy(),
@@ -4211,12 +3645,7 @@ class MainWindow(QMainWindow):
 
     def _disconnect_piezos_for_shutdown(self) -> None:
         """Best-effort piezo cleanup with independent failure boundaries."""
-        for side, piezo in (("left", self.piezo_left), ("right", self.piezo_right)):
-            try:
-                if piezo and piezo.is_connected():
-                    piezo.disconnect()
-            except Exception:
-                logger.exception("Error disconnecting %s piezo hardware during shutdown", side)
+        self._piezo_alignment.disconnect_piezos_for_shutdown()
 
     def _release_ct400_for_shutdown(self) -> None:
         """Retain the CT400 input safe-state and native handle close ordering."""
@@ -4253,41 +3682,47 @@ class MainWindow(QMainWindow):
     def _finish_shutdown_ui(self) -> None:
         """Finalize UI resources only after hardware cleanup."""
         self.shutdown_coordinator.clear_pending_flags()
+        self._lazy_init_timer.stop()
+        self._ct400_error_reset_timer.stop()
         self._active_camera_discovery_dialogs.clear()
         self._retired_camera_discovery_dialogs.clear()
         self._ct400_init_worker_attempts.clear()
         self._ct400_init_thread_contexts.clear()
-        self._piezo_init_thread_tasks.clear()
         self._tracked_init_thread_tasks.clear()
         self._vimba_init_thread_contexts.clear()
         self._camera_recovery_thread_contexts.clear()
+        self._piezo_alignment.finish_shutdown_ui()
         try:
             self.matlab_engine_manager.state_changed.disconnect(self._refresh_global_status)
         except (AttributeError, RuntimeError, TypeError):
             pass
-        self.log_console.stop_updates()
-        self.log_console_dock.hide()
+        self._chrome.finish_shutdown_ui()
 
     def _save_ui_preferences(self) -> None:
         """Save only presentation state and the selected scan detector IDs."""
+        chrome = getattr(self, "_chrome", None)
+        if chrome is not None:
+            chrome.save_ui_preferences()
+            return
         if not self.isFullScreen():
             self.settings.set_geometry(self.saveGeometry())
         if self.control_container.isVisible():
             self.settings.set_splitter_sizes(self.main_splitter.sizes())
-        # Selected tab intentionally not persisted: next launch opens Power Monitor.
-        self.settings.set_log_console_visible(self.log_console_dock.isVisible())
-        self.settings.set_log_console_state(self.saveState())
-        self.settings.set_log_console_layout_version(2)
-        if self.log_console_dock.isFloating():
-            self.settings.set_log_console_geometry(self.log_console_dock.saveGeometry())
-        self.settings.set_log_console_level(self.log_console.level_filter.currentText())
+        console = getattr(self, "log_console", None)
+        dock = getattr(self, "log_console_dock", None)
+        if console is None or dock is None:
+            self.settings.set_log_console_visible(False)
+        else:
+            self.settings.set_log_console_visible(dock.isVisible())
+            self.settings.set_log_console_state(self.saveState())
+            self.settings.set_log_console_layout_version(2)
+            if dock.isFloating():
+                self.settings.set_log_console_geometry(dock.saveGeometry())
+            self.settings.set_log_console_level(console.level_filter.currentText())
         if self._control_panel is not None:
-            detector_getter = getattr(
-                self._control_panel,
-                "selected_scan_detectors",
-                self._control_panel._selected_scan_detectors,
+            self.settings.set_scan_detectors(
+                [detector.value for detector in self._control_panel.selected_scan_detectors()]
             )
-            self.settings.set_scan_detectors([detector.value for detector in detector_getter()])
         pm5020_panel = getattr(self, "_pm5020_panel", None)
         if pm5020_panel is not None:
             pm5020_panel.save_preferences(self.settings)
@@ -4348,8 +3783,17 @@ class MainWindow(QMainWindow):
             self.alignment_tab.operation_finished.connect(self._handle_alignment_operation_finished)
 
 
-def __getattr__(name: str):
-    if name in ("PlotWidget", "PowerMonitorTraceWidget"):
-        mod = "ui.plots.scan_plot_widget" if name == "PlotWidget" else "ui.plots.power_monitor_trace"
-        return getattr(__import__(mod, fromlist=(name,)), name)
+_LAZY_EXPORTS: dict[str, str] = {
+    "CT400ControlPanel": "ui.ct400_scan_panel",
+    "PiezoConnectionSignals": "hardware.piezo_connection_worker",
+    "PiezoConnectionWorker": "hardware.piezo_connection_worker",
+    "PlotWidget": "ui.plots.scan_plot_widget",
+    "PowerMonitorTraceWidget": "ui.plots.power_monitor_trace",
+}
+
+
+def __getattr__(name: str) -> Any:
+    module_name = _LAZY_EXPORTS.get(name)
+    if module_name is not None:
+        return getattr(__import__(module_name, fromlist=(name,)), name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

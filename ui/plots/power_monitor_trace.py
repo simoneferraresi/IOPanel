@@ -231,6 +231,18 @@ class PowerMonitorTraceWidget(QWidget):
     def detector_values(self, values: dict[Detector, list[float] | np.ndarray]) -> None:
         self._detector_sources = values
 
+    @property
+    def user_hidden(self) -> bool:
+        """Whether the operator manually closed the trace panel for the current recording."""
+        return self._user_hidden
+
+    def reset_for_test_reuse(self) -> None:
+        """Reset transient recording and export-close flags for module-scoped test reuse."""
+        self.discard_recording()
+        self._user_hidden = False
+        self._closing_for_power_monitor_export = False
+        self._pending_power_monitor_export_close = False
+
     def has_unsaved_acquisition(self) -> bool:
         """Whether the completed non-empty recording lacks a successful export."""
         recording = self.current_recording

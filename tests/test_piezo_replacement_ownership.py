@@ -31,6 +31,7 @@ from tests.qt_helpers import (
     make_settings,
     native_window_roots,
     qt_thread_stopped,
+    stub_message_boxes,
 )
 from ui import alignment_panel as alignment_panel_module
 from ui import main_window as main_window_module
@@ -260,7 +261,7 @@ def _capture_final_cleanup(w, monkeypatch, calls):
 def _begin_close_with_piezo_operations(w, monkeypatch, sides, ct400_device=None):
     scheduled, calls = [], []
     _capture_final_cleanup(w, monkeypatch, calls)
-    monkeypatch.setattr(main_window_module.QMessageBox, "critical", lambda *_args: None)
+    stub_message_boxes(monkeypatch)
     monkeypatch.setattr(main_window_module.QTimer, "singleShot", lambda delay, *a: scheduled.append((delay, a[-1])))
     w.ct400_device, w.piezo_left, w.piezo_right = ct400_device, FakePiezo(), FakePiezo()
     w._piezo_operations_in_flight = set(sides)
@@ -409,7 +410,7 @@ def test_failed_disconnect_restores_readiness_from_actual_state(monkeypatch, pie
     window = piezo_window
     _set_ready_hardware(window)
     window._sync_alignment_hardware()
-    monkeypatch.setattr(main_window_module.QMessageBox, "critical", lambda *_args: None)
+    stub_message_boxes(monkeypatch)
     window._piezo_operations_in_flight.add("left")
     window.alignment_tab.clear_hardware()
     window._on_piezo_connection_failed("left", "fake disconnect failure")
@@ -534,7 +535,7 @@ def test_piezo_terminal_during_pending_close_does_not_rebuild_alignment(monkeypa
     w._piezo_operations_in_flight.add("left")
     w._pending_piezo_operation_close = True
     monkeypatch.setattr(main_window_module.QTimer, "singleShot", lambda delay, *a: scheduled.append((delay, a[-1])))
-    monkeypatch.setattr(main_window_module.QMessageBox, "critical", lambda *_args: None)
+    stub_message_boxes(monkeypatch)
     w.alignment_tab.cleanup()
     assert w.alignment_tab.alignment_worker is None
     if terminal == "failure":

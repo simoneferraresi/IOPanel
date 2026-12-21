@@ -686,8 +686,19 @@ def test_mainwindow_close_awaits_alignment_panel_async_retirement(qtbot, monkeyp
         def set_start_authorizer(self, _authorizer) -> None:
             pass
 
-        def _update_control_availability(self) -> None:
+        @property
+        def active_mode(self):
+            return self._active_mode
+
+        @property
+        def ct400_operation_state(self) -> str:
+            return self._ct400_operation_state
+
+        def refresh_control_availability(self) -> None:
             pass
+
+        def _update_control_availability(self) -> None:
+            self.refresh_control_availability()
 
         def set_ct400_operation_state(self, state: str) -> None:
             self._ct400_operation_state = state

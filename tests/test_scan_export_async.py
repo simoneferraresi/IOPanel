@@ -8,9 +8,11 @@ from pathlib import Path
 import numpy as np
 import pytest
 from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QFileDialog, QMessageBox
 
 from hardware.ct400_types import Detector
 from logic import export_file_io, scan_export_worker
+from logic import scan_import as scan_import_module
 from logic.scan_export import build_scan_export_v2
 from logic.scan_export_worker import ScanExportWorker, _write_staged_format
 from logic.scan_import import ScanImportError, load_scan
@@ -21,6 +23,7 @@ from tests.qt_helpers import (
     native_window_roots,
     reset_plot_widget,
     stub_dialog_exec,
+    stub_message_boxes,
 )
 from ui import main_window as main_window_module
 from ui import plot_widgets
@@ -65,8 +68,8 @@ def _make_mw(owner, settings_path, monkeypatch=None, *, register_qtbot=True):
 def _reset_window(window: main_window_module.MainWindow) -> main_window_module.MainWindow:
     if window._ct400_operation_state is not main_window_module.CT400OperationState.IDLE:
         window._handle_ct400_scan_finished()
-    window._scan_import_generation, window._scan_import_thread_stopped = 0, False
-    window._scan_import_context = window._scan_import_outcome = None
+    window._scan_import_generation = 0
+    window._scan_import_context = None
     pw = window.plot_widget
     reset_plot_widget(pw)
     pw.last_scan_save_dir = Path.cwd()
@@ -450,9 +453,9 @@ def test_late_fig_completion_fig_startup_wait_overwrite_abort_and_settings(
 
 def _gate_load_scan(monkeypatch, calls=None):
     started, release = make_gate()
-    real_loader = main_window_module.load_scan
+    real_loader = scan_import_module.load_scan
     monkeypatch.setattr(
-        main_window_module,
+        scan_import_module,
         "load_scan",
         lambda t: (calls.append(str(t)) if calls is not None else None, started.set(), release.wait(4), real_loader(t))[
             3
@@ -475,12 +478,17 @@ def _scan_file(tmp_path: Path, kind: str = "csv"):
 
 
 def _select_open(monkeypatch, path: Path) -> None:
-    monkeypatch.setattr(main_window_module.QFileDialog, "getOpenFileName", lambda *_a, **_kw: (str(path), "IOPanel"))
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_a, **_kw: (str(path), "IOPanel"))
 
 
 def _wait_import_done(qtbot, window, *, owned: bool = False) -> None:
     qtbot.waitUntil(
-        lambda: window._scan_import_task is None and (not owned or not window._owned_scan_import_tasks), timeout=5000
+        lambda: (
+            not window.scan_import_busy
+            and window._scan_import_task is None
+            and (not owned or not window._owned_scan_import_tasks)
+        ),
+        timeout=5000,
     )
 
 
@@ -565,22 +573,21 @@ def test_scan_started_during_parsing_discarded_and_import_error_preserves_plot(
     assert window.add_scan_action.isEnabled() and window.plot_widget.load_btn.isEnabled()
 
     monkeypatch.setattr(
-        main_window_module.QFileDialog,
+        QFileDialog,
         "getOpenFileName",
         lambda *_a, **_kw: (window._handle_ct400_scan_started(), (str(path), "CSV"))[1],
     )
-    monkeypatch.setattr(main_window_module, "load_scan", lambda _p: (_ for _ in ()).throw(AssertionError("must stop")))
+    monkeypatch.setattr(scan_import_module, "load_scan", lambda _p: (_ for _ in ()).throw(AssertionError("must stop")))
     window._open_scan_file()
     assert window.plot_widget.current_imported_scan is None
     window._handle_ct400_scan_finished()
 
     _select_open(monkeypatch, path)
-    warnings = []
-    monkeypatch.setattr(main_window_module.QMessageBox, "warning", lambda *a: warnings.append(a[-1]))
-    monkeypatch.setattr(main_window_module, "load_scan", lambda _p: (_ for _ in ()).throw(ScanImportError("bad data")))
+    modals = stub_message_boxes(monkeypatch)
+    monkeypatch.setattr(scan_import_module, "load_scan", lambda _p: (_ for _ in ()).throw(ScanImportError("bad data")))
     window._open_scan_file()
     _wait_import_done(qtbot, window)
-    assert len(warnings) == 1 and "bad data" in warnings[0]
+    assert len(modals.warnings) == 1 and "bad data" in modals.warnings[0][2]
     assert window.plot_widget.current_imported_scan is None and window.open_scan_action.isEnabled()
 
 
@@ -614,16 +621,12 @@ def test_import_confirms_unsaved_acquisition_and_preserves_reference(
     corrupt_path = scan_dir / "corrupt.csv"
     corrupt_path.write_text("not an IOPanel scan", encoding="utf-8")
 
-    selected, answers, prompts, warnings = (
-        [str(scan_path)],
-        [main_window_module.QMessageBox.StandardButton.No, main_window_module.QMessageBox.StandardButton.Yes],
-        [],
-        [],
+    selected = [str(scan_path)]
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_a, **_kw: (selected[0], "CSV"))
+    modals = stub_message_boxes(
+        monkeypatch,
+        question_result=[QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes],
     )
-    monkeypatch.setattr(main_window_module.QFileDialog, "getOpenFileName", lambda *_a, **_kw: (selected[0], "CSV"))
-    monkeypatch.setattr(main_window_module.QMessageBox, "question", lambda *a: prompts.append(a[2]) or answers.pop(0))
-    monkeypatch.setattr(main_window_module.QMessageBox, "warning", lambda *a: warnings.append(a[-1]))
-    monkeypatch.setattr(main_window_module.QMessageBox, "information", lambda *_a: None)
 
     pw = window.plot_widget
     pw.set_measurement(acquired)
@@ -640,7 +643,7 @@ def test_import_confirms_unsaved_acquisition_and_preserves_reference(
     with suppress_unsaved_prompts(False):
         _run_action(window._add_scan_to_plot)
         assert pw.current_measurement is acquired and pw.reference_measurement is frozen and len(pw.scan_overlays) == 1
-        assert prompts == [] and settings.directory("Paths/scan_import") == scan_dir.resolve()
+        assert modals.questions == [] and settings.directory("Paths/scan_import") == scan_dir.resolve()
 
         _run_action(window._open_scan_file)
         assert pw.current_measurement is acquired and pw.reference_measurement is frozen
@@ -650,10 +653,10 @@ def test_import_confirms_unsaved_acquisition_and_preserves_reference(
         assert (
             imported is not None and imported.source_path == scan_path.resolve() and pw.reference_measurement is frozen
         )
-        assert not pw.has_unsaved_acquisition() and not pw.save_btn.isEnabled() and len(prompts) == 2
+        assert not pw.has_unsaved_acquisition() and not pw.save_btn.isEnabled() and len(modals.questions) == 2
 
         _run_action(pw.load_btn.click)
-        assert len(prompts) == 2
+        assert len(modals.questions) == 2
         imported, selected[0] = pw.current_imported_scan, str(corrupt_path)
         _run_action(window._open_scan_file)
-        assert pw.current_imported_scan is imported and pw.reference_measurement is frozen and warnings
+        assert pw.current_imported_scan is imported and pw.reference_measurement is frozen and modals.warnings

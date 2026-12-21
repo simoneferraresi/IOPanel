@@ -111,6 +111,7 @@ class PlotWidget(QWidget):
     _matlab_save_thread_finished: Any = DelegateMethod("_matlab_controller", "save_thread_finished")
     _on_matlab_engine_state_changed: Any = DelegateMethod("_matlab_controller", "on_engine_state_changed")
     _on_matlab_engine_ready: Any = DelegateMethod("_matlab_controller", "on_engine_ready")
+    notify_matlab_engine_ready: Any = DelegateMethod("_matlab_controller", "on_engine_ready")
     _on_matlab_engine_startup_failed: Any = DelegateMethod("_matlab_controller", "on_engine_startup_failed")
     _start_pending_matlab_fig: Any = DelegateMethod("_matlab_controller", "start_pending")
     _on_matlab_save_worker_thread_finished: Any = DelegateMethod("_matlab_controller", "on_worker_thread_finished")

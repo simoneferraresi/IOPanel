@@ -287,17 +287,20 @@ def test_shutdown_does_not_import_or_construct_unvisited_tabs(qtbot, monkeypatch
 
 
 def test_failed_scan_construction_retires_partial_widget_graph(qtbot, monkeypatch, tmp_path):
+    from ui import ct400_scan_panel as scan_panel_module
+    from ui.plots import scan_plot_widget as scan_plot_module
+
     w = _make_window(qtbot, monkeypatch, tmp_path, name="failed-scan-construction.ini")
     real_ctrl, real_plot, real_sync = (
-        main_window_module.CT400ControlPanel,
-        main_window_module.PlotWidget,
+        scan_panel_module.CT400ControlPanel,
+        scan_plot_module.PlotWidget,
         w._synchronize_new_scan_panel,
     )
     created_controls, created_plots = [], []
     manager, placeholder = w.matlab_engine_manager, w.tab_widget.widget(1)
 
     monkeypatch.setattr(
-        main_window_module,
+        scan_panel_module,
         "CT400ControlPanel",
         lambda *a, **kw: (created_controls.append(real_ctrl(*a, **kw)), created_controls[-1])[1],
     )
@@ -312,7 +315,7 @@ def test_failed_scan_construction_retires_partial_widget_graph(qtbot, monkeypatc
                 return plot
 
             with monkeypatch.context() as mp:
-                mp.setattr(main_window_module, "PlotWidget", fail_plot_widget)
+                mp.setattr(scan_plot_module, "PlotWidget", fail_plot_widget)
                 if failure_stage == "state_replay":
                     mp.setattr(
                         w,

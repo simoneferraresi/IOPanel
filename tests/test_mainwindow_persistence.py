@@ -9,7 +9,7 @@ from PySide6.QtWidgets import QApplication, QDockWidget, QMainWindow
 
 from config_model import CameraConfig
 from hardware.ct400_types import Detector
-from tests.qt_helpers import make_settings
+from tests.qt_helpers import build_test_mainwindow, make_settings
 from ui import main_window as main_window_module
 from ui.camera_widgets import CameraPanel
 
@@ -74,7 +74,7 @@ def test_mainwindow_restores_and_saves_preferences_without_hardware_operations(t
         tab_widget=tabs,
         _control_panel=SimpleNamespace(
             scan_detector_cbs=checkboxes,
-            _selected_scan_detectors=lambda: [Detector.DE_1, Detector.DE_3, Detector.DE_4],
+            selected_scan_detectors=lambda: [Detector.DE_1, Detector.DE_3, Detector.DE_4],
         ),
         control_container=SimpleNamespace(isVisible=lambda: True),
         camera_panels={
@@ -236,3 +236,58 @@ def test_floating_console_geometry_is_recovered_when_off_screen(qtbot):
     )
     main_window_module.MainWindow._keep_log_console_on_available_screen(owner)
     assert any(screen.availableGeometry().intersects(dock.frameGeometry()) for screen in QApplication.screens())
+
+
+def test_lazy_log_console_preserves_qsettings_when_hidden_and_restores_on_demand(qtbot, monkeypatch, tmp_path):
+    """Gate Q7-C: hidden startup defers LogConsole without clobbering stored QSettings keys."""
+    settings_path = tmp_path / "lazy-log-console.ini"
+    settings = make_settings(settings_path)
+    saved_state = QByteArray(b"preserved-dock-state")
+    saved_geometry = QByteArray(b"preserved-floating-geometry")
+    settings.set_log_console_visible(False)
+    settings.set_log_console_level("ERROR+")
+    settings.set_log_console_layout_version(2)
+    settings.set_log_console_state(saved_state)
+    settings.set_log_console_geometry(saved_geometry)
+    settings.sync()
+
+    log_path = tmp_path / "session.log"
+    cfg_path = tmp_path / "config.ini"
+
+    # 1. Hidden startup does NOT instantiate LogConsole, and closing preserves all stored keys.
+    w_hidden = build_test_mainwindow(qtbot, monkeypatch, settings=settings)
+    w_hidden.configure_log_paths(log_file=log_path, config_path=cfg_path)
+    assert not w_hidden.has_log_console
+    assert not w_hidden.log_console_action.isChecked()
+    w_hidden.close()
+    qtbot.waitUntil(w_hidden.is_shutdown_complete, timeout=3000)
+    assert not w_hidden.has_log_console
+    assert settings.log_console_visible(True) is False
+    assert settings.log_console_level() == "ERROR+"
+    assert settings.log_console_layout_version() == 2
+    assert settings.log_console_state() == saved_state
+    assert settings.log_console_geometry() == saved_geometry
+
+    # 2. First View -> Log Console toggle lazily constructs LogConsole, applies stored paths & level.
+    w_lazy = build_test_mainwindow(qtbot, monkeypatch, settings=settings)
+    w_lazy.configure_log_paths(log_file=log_path, config_path=cfg_path)
+    assert not w_lazy.has_log_console
+    w_lazy.log_console_action.trigger()
+    assert w_lazy.has_log_console
+    assert w_lazy.log_console.log_file == log_path
+    assert w_lazy.log_console.config_path == cfg_path
+    assert w_lazy.log_console.level_filter.currentText() == "ERROR+"
+    w_lazy.log_console.level_filter.setCurrentText("WARNING+")
+    w_lazy.close()
+    qtbot.waitUntil(w_lazy.is_shutdown_complete, timeout=3000)
+    assert settings.log_console_level() == "WARNING+"
+
+    # 3. Persisted log_console_visible=True eagerly instantiates LogConsole at startup.
+    settings.set_log_console_visible(True)
+    settings.sync()
+    w_visible = build_test_mainwindow(qtbot, monkeypatch, settings=settings)
+    assert w_visible.has_log_console
+    assert w_visible.log_console_action.isChecked()
+    assert w_visible.log_console.level_filter.currentText() == "WARNING+"
+    w_visible.close()
+    qtbot.waitUntil(w_visible.is_shutdown_complete, timeout=3000)

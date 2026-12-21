@@ -52,6 +52,9 @@ EXPLICIT_QT_ROOT_MODULES = frozenset({"app", "app_opengl_smoke", "app_settings",
 DEFERRED_STARTUP_MODULES = (
     "app_opengl_smoke",
     "app_smoke",
+    "ui.log_console",
+    "ui.control_panel",
+    "ui.ct400_scan_panel",
     "ui.alignment_panel",
     "ui.pm5020_panel",
     "ui.edfa_panel",
@@ -63,8 +66,14 @@ DEFERRED_STARTUP_MODULES = (
     "ui.notices_dialog",
     "ui.plot_3d_widget",
     "hardware.alignment_worker",
+    "hardware.piezo",
+    "hardware.piezo_connection_worker",
+    "hardware.piezo_init_worker",
+    "logic.ct400_scan_worker",
     "logic.pm5020_monitor",
     "logic.edfa_monitor",
+    "logic.scan_import",
+    "logic.scan_import_worker",
     "logic.simulated_synchronized_acquisition",
 )
 
@@ -326,15 +335,7 @@ for forbidden in (
     "logic.power_monitor_export_worker",
 ):
     assert forbidden not in sys.modules, f"{{forbidden}} imported eagerly during app import"
-for loaded in ("pyqtgraph", "logic.scan_import"):
-    assert loaded in sys.modules, loaded
-
-from ui.control_panel import ScanSettings as LegacyScanSettings, ScanWorker
-from ui.plot_widgets import HistogramWidget, PlotWidget, ScanSettings as PlotScanSettings
-assert logic.scan_settings.ScanSettings is LegacyScanSettings is PlotScanSettings
-assert ScanWorker._LASER_COMMAND_DELAY_MS == 150, ScanWorker._LASER_COMMAND_DELAY_MS
-assert PlotWidget and HistogramWidget
-assert "matlab.engine" not in sys.modules and "pyqtgraph.opengl" not in sys.modules
+assert "pyqtgraph" in sys.modules
 
 # Stage 3 + 4 combined on ONE MainWindow via tools.benchmark_startup.characterize():
 # verifies first-paint + deferred init keep deferred modules unloaded, then exercises each lazy tab before close.
@@ -374,7 +375,10 @@ def _fast_init(self, *args, **kwargs):
 def _close_with_lazy_tab_probe(self):
     if not lazy_tabs_checked:
         lazy_tabs_checked.append(True)
-        assert not set(deferred).intersection(sys.modules), set(deferred).intersection(sys.modules)
+        # Note: tools.benchmark_startup still imports ui.plot_widgets (fixed in R-18), which loads logic.scan_import.
+        stage3_deferred = set(deferred) - {{"logic.scan_import"}}
+        assert not stage3_deferred.intersection(sys.modules), stage3_deferred.intersection(sys.modules)
+        assert not self.has_log_console
         manager = self.matlab_engine_manager
         real_import = builtins.__import__
 
@@ -409,6 +413,14 @@ with (
 ):
     characterize(Path({str(startup_json)!r}), parent_started=time.perf_counter())
 assert lazy_tabs_checked == [True], "Lazy-tab probe did not run"
+
+# Stage 4b: legacy compat exports & untouched production delay defaults.
+from ui.control_panel import ScanSettings as LegacyScanSettings, ScanWorker
+from ui.plot_widgets import HistogramWidget, PlotWidget, ScanSettings as PlotScanSettings
+assert logic.scan_settings.ScanSettings is LegacyScanSettings is PlotScanSettings
+assert ScanWorker._LASER_COMMAND_DELAY_MS == 150, ScanWorker._LASER_COMMAND_DELAY_MS
+assert PlotWidget and HistogramWidget
+assert "matlab.engine" not in sys.modules and "pyqtgraph.opengl" not in sys.modules
 
 # Stage 5: explicit 3D widget construction loads OpenGL on demand, and campaign delay default is intact.
 from ui.plot_3d_widget import Plot3DWidget
