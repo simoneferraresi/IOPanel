@@ -7,221 +7,45 @@ pair. A NaN in the other channel's column means "not sampled at this time".
 
 from __future__ import annotations
 
-import json
 import math
-from collections.abc import Iterator
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 
 import numpy as np
 
 from hardware.pm5020_types import ChannelConfig, PowerChannel, PowerReading
 from logic.export_file_io import derive_export_targets
+from logic.io.encoding import encode_csv_header_json, format_utc_iso, sanitize_header_text
+from logic.io.schemas import require_aware_utc, resolve_wall_clock_step
+from logic.pm5020_trace_buffer import (
+    MAX_PM5020_TRACE_SAMPLES,
+    PM5020TraceColumns,
+    PM5020TraceSampleBuffer,
+)
 from logic.power_monitor_export import PowerMonitorExportPayload
 
+__all__ = [
+    "MAX_PM5020_TRACE_SAMPLES",
+    "PM5020_TRACE_CSV_COLUMNS",
+    "PM5020_TRACE_EXPORT_SCHEMA_VERSION",
+    "PM5020TraceColumns",
+    "PM5020TraceRecording",
+    "PM5020TraceSampleBuffer",
+    "build_pm5020_trace_export_from_columns",
+    "build_pm5020_trace_export_v1",
+    "default_pm5020_trace_export_name",
+    "derive_pm5020_trace_export_targets",
+    "validate_pm5020_trace_metadata",
+]
+
 PM5020_TRACE_EXPORT_SCHEMA_VERSION = 1
-MAX_PM5020_TRACE_SAMPLES = 50_000
-_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
 PM5020_TRACE_CSV_COLUMNS = (
     "Elapsed_time_[s]",
     "Acquired_at_UNIX_[s]",
     "CH1_Power_[W]",
     "CH2_Power_[W]",
 )
-
-
-def _utc_to_epoch_us(value: datetime) -> int:
-    if value.utcoffset() is None:
-        raise ValueError("Recording UTC times must be timezone-aware")
-    delta = value.astimezone(UTC) - _EPOCH_UTC
-    return (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
-
-
-def _epoch_us_to_utc(epoch_us: int) -> datetime:
-    return _EPOCH_UTC + timedelta(microseconds=int(epoch_us))
-
-
-@dataclass(frozen=True, slots=True)
-class PM5020TraceColumns:
-    """Immutable chronological column snapshot of PM5020 trace readings."""
-
-    elapsed_s: np.ndarray
-    acquired_at_us: np.ndarray
-    power_w: np.ndarray
-    channel_ids: np.ndarray
-    dropped_count: int = 0
-
-    def __len__(self) -> int:
-        return int(self.elapsed_s.size)
-
-
-class PM5020TraceSampleBuffer:
-    """Compact bounded NumPy ring buffer for PM5020 monitoring readings."""
-
-    def __init__(self, maxlen: int = MAX_PM5020_TRACE_SAMPLES) -> None:
-        if isinstance(maxlen, bool) or not isinstance(maxlen, int) or maxlen <= 0:
-            raise ValueError("PM5020 trace buffer maxlen must be a positive integer")
-        self._maxlen = maxlen
-        self._capacity = 0
-        self._size = 0
-        self._head = 0
-        self._dropped = 0
-        self._elapsed_s = np.empty(0, dtype=np.float64)
-        self._acquired_at_us = np.empty(0, dtype=np.int64)
-        self._power_w = np.empty(0, dtype=np.float64)
-        self._channel_ids = np.empty(0, dtype=np.int8)
-
-    @property
-    def maxlen(self) -> int:
-        return self._maxlen
-
-    @property
-    def dropped_count(self) -> int:
-        return self._dropped
-
-    def __len__(self) -> int:
-        return self._size
-
-    def __bool__(self) -> bool:
-        return self._size > 0
-
-    def _grow(self) -> None:
-        new_capacity = min(self._maxlen, max(256, self._capacity * 2))
-        elapsed = np.empty(new_capacity, dtype=np.float64)
-        acquired = np.empty(new_capacity, dtype=np.int64)
-        power = np.empty(new_capacity, dtype=np.float64)
-        channels = np.empty(new_capacity, dtype=np.int8)
-        if self._size > 0:
-            elapsed[: self._size] = self._elapsed_s[: self._size]
-            acquired[: self._size] = self._acquired_at_us[: self._size]
-            power[: self._size] = self._power_w[: self._size]
-            channels[: self._size] = self._channel_ids[: self._size]
-        self._elapsed_s = elapsed
-        self._acquired_at_us = acquired
-        self._power_w = power
-        self._channel_ids = channels
-        self._capacity = new_capacity
-        self._head = 0
-
-    def append(self, item: tuple[PowerReading, float]) -> bool:
-        """Append one ``(PowerReading, elapsed_s)`` pair; return True if an older sample was evicted."""
-        reading, elapsed_s = item
-        if not isinstance(reading, PowerReading):
-            raise TypeError("PM5020 trace buffer requires PowerReading entries")
-        acquired_us = _utc_to_epoch_us(reading.acquired_at_utc)
-        evicted = False
-        if self._size < self._capacity:
-            write_idx = (self._head + self._size) % self._capacity
-            self._size += 1
-        elif self._capacity < self._maxlen:
-            self._grow()
-            write_idx = self._size
-            self._size += 1
-        else:
-            write_idx = self._head
-            self._head = (self._head + 1) % self._capacity
-            self._dropped += 1
-            evicted = True
-        self._elapsed_s[write_idx] = float(elapsed_s)
-        self._acquired_at_us[write_idx] = acquired_us
-        self._power_w[write_idx] = float(reading.power_w)
-        self._channel_ids[write_idx] = reading.channel.value
-        return evicted
-
-    def clear(self) -> None:
-        """Discard all retained samples and release backing arrays."""
-        self._capacity = 0
-        self._size = 0
-        self._head = 0
-        self._dropped = 0
-        self._elapsed_s = np.empty(0, dtype=np.float64)
-        self._acquired_at_us = np.empty(0, dtype=np.int64)
-        self._power_w = np.empty(0, dtype=np.float64)
-        self._channel_ids = np.empty(0, dtype=np.int8)
-
-    def _ordered_slices(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        if self._size == 0:
-            return (
-                np.empty(0, dtype=np.float64),
-                np.empty(0, dtype=np.int64),
-                np.empty(0, dtype=np.float64),
-                np.empty(0, dtype=np.int8),
-            )
-        end = self._head + self._size
-        if end <= self._capacity:
-            return (
-                self._elapsed_s[self._head : end].copy(),
-                self._acquired_at_us[self._head : end].copy(),
-                self._power_w[self._head : end].copy(),
-                self._channel_ids[self._head : end].copy(),
-            )
-        tail = end - self._capacity
-        return (
-            np.concatenate((self._elapsed_s[self._head : self._capacity], self._elapsed_s[:tail])),
-            np.concatenate((self._acquired_at_us[self._head : self._capacity], self._acquired_at_us[:tail])),
-            np.concatenate((self._power_w[self._head : self._capacity], self._power_w[:tail])),
-            np.concatenate((self._channel_ids[self._head : self._capacity], self._channel_ids[:tail])),
-        )
-
-    def has_channel(self, channel: PowerChannel) -> bool:
-        if self._size == 0:
-            return False
-        end = self._head + self._size
-        if end <= self._capacity:
-            return bool(np.any(self._channel_ids[self._head : end] == channel.value))
-        tail = end - self._capacity
-        return bool(
-            np.any(self._channel_ids[self._head : self._capacity] == channel.value)
-            or np.any(self._channel_ids[:tail] == channel.value)
-        )
-
-    def remove_channel(self, channel: PowerChannel) -> int:
-        """Remove all buffered samples for ``channel`` while preserving remaining chronological order."""
-        if self._size == 0 or not self.has_channel(channel):
-            return 0
-        elapsed, acquired, power, channels = self._ordered_slices()
-        keep = channels != channel.value
-        remaining = int(np.count_nonzero(keep))
-        removed = self._size - remaining
-        if remaining == 0:
-            self.clear()
-            return removed
-        self._elapsed_s = np.ascontiguousarray(elapsed[keep], dtype=np.float64)
-        self._acquired_at_us = np.ascontiguousarray(acquired[keep], dtype=np.int64)
-        self._power_w = np.ascontiguousarray(power[keep], dtype=np.float64)
-        self._channel_ids = np.ascontiguousarray(channels[keep], dtype=np.int8)
-        self._size = remaining
-        self._capacity = remaining
-        self._head = 0
-        return removed
-
-    def snapshot_columns(self) -> PM5020TraceColumns:
-        """Create an immutable chronological column snapshot suitable for off-GUI export."""
-        elapsed, acquired, power, channels = self._ordered_slices()
-        elapsed.setflags(write=False)
-        acquired.setflags(write=False)
-        power.setflags(write=False)
-        channels.setflags(write=False)
-        return PM5020TraceColumns(
-            elapsed_s=elapsed,
-            acquired_at_us=acquired,
-            power_w=power,
-            channel_ids=channels,
-            dropped_count=self._dropped,
-        )
-
-    def __iter__(self) -> Iterator[tuple[PowerReading, float]]:
-        elapsed, acquired, power, channels = self._ordered_slices()
-        for index in range(elapsed.size):
-            yield (
-                PowerReading(
-                    PowerChannel(int(channels[index])),
-                    float(power[index]),
-                    _epoch_us_to_utc(int(acquired[index])),
-                ),
-                float(elapsed[index]),
-            )
 
 
 def validate_pm5020_trace_metadata(
@@ -245,31 +69,27 @@ def validate_pm5020_trace_metadata(
         for channel, config in configurations
     ):
         raise ValueError("Invalid PM5020 channel configuration")
-    if started_at_utc.utcoffset() is None or completed_at_utc.utcoffset() is None:
-        raise ValueError("Recording UTC times must be timezone-aware")
-    wall_clock_delta_s = (completed_at_utc - started_at_utc).total_seconds()
-    step_detected = bool(wall_clock_step_detected) or wall_clock_delta_s < 0.0
-    warning = wall_clock_step_warning
-    if step_detected and not warning:
-        if wall_clock_delta_s < 0.0:
-            warning = (
-                f"System wall clock stepped backward by {abs(wall_clock_delta_s):.6f} s "
-                "during recording; monotonic elapsed_s remains authoritative."
-            )
-        else:
-            warning = "System wall clock step detected during recording; monotonic elapsed_s remains authoritative."
+    require_aware_utc(started_at_utc, field_name="Recording UTC times")
+    require_aware_utc(completed_at_utc, field_name="Recording UTC times")
+    step_detected, warning = resolve_wall_clock_step(
+        started_at_utc,
+        completed_at_utc,
+        detected=wall_clock_step_detected,
+        warning=wall_clock_step_warning,
+        authoritative_fields="monotonic elapsed_s remains authoritative.",
+    )
     if initial_poll_interval_ms <= 0 or final_poll_interval_ms <= 0:
         raise ValueError("Polling intervals must be positive")
     if backend not in {"simulation", "physical"}:
         raise ValueError("Unknown PM5020 backend mode")
     if isinstance(dropped_sample_count, bool) or not isinstance(dropped_sample_count, int) or dropped_sample_count < 0:
         raise ValueError("Dropped sample count must be a non-negative integer")
-    return configurations, step_detected, (warning if step_detected else None)
+    return configurations, step_detected, warning
 
 
 @dataclass(frozen=True, slots=True)
 class PM5020TraceRecording:
-    """Immutable full-session snapshot, independent of bounded plot history."""
+    """Immutable full-session snapshot compatibility API, independent of bounded plot history."""
 
     samples: tuple[tuple[PowerReading, float], ...]
     channel_configs: tuple[tuple[PowerChannel, ChannelConfig], ...]
@@ -324,10 +144,6 @@ def derive_pm5020_trace_export_targets(
     )
 
 
-def _utc(value: datetime) -> str:
-    return value.astimezone(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
-
-
 def _assemble_pm5020_trace_payload(
     *,
     csv_data: np.ndarray,
@@ -362,10 +178,11 @@ def _assemble_pm5020_trace_payload(
     samples_per_channel = {
         f"CH{channel.value}": int(np.count_nonzero(channel_ids == channel.value)) for channel, _ in channel_configs
     }
-    started = _utc(started_at_utc)
-    completed = _utc(completed_at_utc)
-    configs_json = json.dumps(configurations, ensure_ascii=False, sort_keys=True)
-    counts_json = json.dumps(samples_per_channel, sort_keys=True)
+    started = format_utc_iso(started_at_utc, timespec="microseconds", use_z_suffix=True)
+    completed = format_utc_iso(completed_at_utc, timespec="microseconds", use_z_suffix=True)
+    configs_json = encode_csv_header_json(configurations, sort_keys=True, compact=False)
+    counts_json = encode_csv_header_json(samples_per_channel, sort_keys=True, compact=False)
+    safe_backend = sanitize_header_text(backend)
     metadata = [
         "# MeasurementType: PM5020ChannelTraces",
         f"# SchemaVersion: {PM5020_TRACE_EXPORT_SCHEMA_VERSION}",
@@ -374,7 +191,7 @@ def _assemble_pm5020_trace_payload(
         f"# SampleCount: {count}",
         f"# ChannelSampleCounts: {counts_json}",
         f"# ActiveChannels: {','.join(configurations)}",
-        f"# Backend: {backend}",
+        f"# Backend: {safe_backend}",
         f"# Simulated: {backend == 'simulation'}",
         f"# InitialPollInterval_ms: {initial_poll_interval_ms}",
         f"# FinalPollInterval_ms: {final_poll_interval_ms}",
@@ -388,10 +205,10 @@ def _assemble_pm5020_trace_payload(
     if wall_clock_step_detected:
         metadata.append("# WallClockStepDetected: True")
         if wall_clock_step_warning:
-            metadata.append(f"# WallClockStepWarning: {json.dumps(wall_clock_step_warning, ensure_ascii=False)}")
+            metadata.append(f"# WallClockStepWarning: {encode_csv_header_json(wall_clock_step_warning)}")
     metadata.extend(
         (
-            f"# Comment: {json.dumps(normalized_comment, ensure_ascii=False)}",
+            f"# Comment: {encode_csv_header_json(normalized_comment)}",
             "# " + ", ".join(PM5020_TRACE_CSV_COLUMNS),
         )
     )

@@ -10,19 +10,18 @@ from __future__ import annotations
 
 import hashlib
 import io
-import json
 import os
 import shutil
 import tempfile
-from datetime import UTC
 from pathlib import Path
-from typing import BinaryIO
 from uuid import uuid4
 
 import numpy as np
 
 from hardware.pm5020_types import BurstAcquisitionConfig, ChannelConfig, PowerChannel
-from logic.export_file_io import CSV_FLOAT_FORMAT
+from logic.io.atomic_io import StreamingSha256Writer
+from logic.io.encoding import dumps_strict_json, format_utc_iso
+from logic.io.schemas import CSV_FLOAT_FORMAT, FILE_BUFFER_BYTES, require_aware_utc
 from logic.simulated_synchronized_acquisition import SimulatedSynchronizedCapture
 
 _PM_HEADER = (
@@ -33,34 +32,6 @@ _PM_HEADER = (
 )
 _WRITE_CHUNK_ROWS = 8_192
 _TEXT_CHUNK_CHARS = 262_144
-_FILE_BUFFER_BYTES = 1024 * 1024
-
-
-class _StreamingSha256File:
-    """Buffered binary writer that computes SHA-256 while streaming bytes to disk."""
-
-    def __init__(self, handle: BinaryIO) -> None:
-        self._handle = handle
-        self._hasher = hashlib.sha256()
-
-    def write(self, data: bytes | bytearray | memoryview) -> int:
-        self._hasher.update(data)
-        return self._handle.write(data)
-
-    def write_text(self, text: str) -> None:
-        if not text:
-            return
-        encoded = text.encode("utf-8")
-        self._hasher.update(encoded)
-        self._handle.write(encoded)
-
-    def flush(self) -> None:
-        self._handle.flush()
-
-    def finish(self) -> str:
-        self._handle.flush()
-        os.fsync(self._handle.fileno())
-        return self._hasher.hexdigest()
 
 
 def _write_pm5020_raw_burst_csv(path: Path, capture: SimulatedSynchronizedCapture) -> str:
@@ -70,8 +41,8 @@ def _write_pm5020_raw_burst_csv(path: Path, capture: SimulatedSynchronizedCaptur
     ch2 = capture.pm_burst.power_ch2_w
     total = len(ticks)
     row_fmt = f"%d,%d,{CSV_FLOAT_FORMAT},{CSV_FLOAT_FORMAT}"
-    with path.open("wb", buffering=_FILE_BUFFER_BYTES) as raw:
-        stream = _StreamingSha256File(raw)
+    with path.open("wb", buffering=FILE_BUFFER_BYTES) as raw:
+        stream = StreamingSha256Writer(raw)
         stream.write_text(",".join(_PM_HEADER) + "\n")
         for start in range(0, total, _WRITE_CHUNK_ROWS):
             end = min(start + _WRITE_CHUNK_ROWS, total)
@@ -82,16 +53,16 @@ def _write_pm5020_raw_burst_csv(path: Path, capture: SimulatedSynchronizedCaptur
                 )
             )
             stream.write_text(chunk + "\n")
-        return stream.finish()
+        return stream.flush_and_fsync(os_module=os)
 
 
 def _write_sync_text(path: Path, sync_text: str) -> str:
     """Write CT400 sync text in chunks while streaming SHA-256."""
-    with path.open("wb", buffering=_FILE_BUFFER_BYTES) as raw:
-        stream = _StreamingSha256File(raw)
+    with path.open("wb", buffering=FILE_BUFFER_BYTES) as raw:
+        stream = StreamingSha256Writer(raw)
         for start in range(0, len(sync_text), _TEXT_CHUNK_CHARS):
             stream.write_text(sync_text[start : start + _TEXT_CHUNK_CHARS])
-        return stream.finish()
+        return stream.flush_and_fsync(os_module=os)
 
 
 def _write_ct400_processed_csv(
@@ -105,8 +76,8 @@ def _write_ct400_processed_csv(
     n_det = int(detector_data.shape[0])
     row_fmt = ",".join([CSV_FLOAT_FORMAT] * (1 + n_det))
     header = "wavelength_nm," + ",".join(f"det{index}_vendor_native" for index in detector_ids) + "\n"
-    with path.open("wb", buffering=_FILE_BUFFER_BYTES) as raw:
-        stream = _StreamingSha256File(raw)
+    with path.open("wb", buffering=FILE_BUFFER_BYTES) as raw:
+        stream = StreamingSha256Writer(raw)
         stream.write_text(header)
         for start in range(0, total, _WRITE_CHUNK_ROWS):
             end = min(start + _WRITE_CHUNK_ROWS, total)
@@ -114,7 +85,7 @@ def _write_ct400_processed_csv(
             det_chunks = [detector_data[row, start:end].tolist() for row in range(n_det)]
             chunk = "\n".join(map(row_fmt.__mod__, zip(wl_chunk, *det_chunks, strict=True)))
             stream.write_text(chunk + "\n")
-        return stream.finish()
+        return stream.flush_and_fsync(os_module=os)
 
 
 def _write_optional_mat(
@@ -124,7 +95,7 @@ def _write_optional_mat(
     detector_data: np.ndarray,
     detector_ids: list[int],
 ) -> str:
-    """Write optional MATLAB .mat bundle via lazy SciPy import with streaming SHA-256."""
+    """Stream optional MATLAB .mat bundle directly to staged file and digest without BytesIO."""
     from scipy.io import savemat
 
     mat_payload: dict[str, object] = {
@@ -142,12 +113,13 @@ def _write_optional_mat(
         "simulated": np.bool_(True),
         "timing_qualified": np.bool_(False),
     }
-    buffer = io.BytesIO()
-    savemat(buffer, mat_payload, do_compression=True)
-    with path.open("wb", buffering=_FILE_BUFFER_BYTES) as raw:
-        stream = _StreamingSha256File(raw)
-        stream.write(buffer.getbuffer())
-        return stream.finish()
+    with path.open("w+b", buffering=FILE_BUFFER_BYTES) as raw:
+        savemat(raw, mat_payload, do_compression=True)
+        raw.flush()
+        os.fsync(raw.fileno())
+        raw.seek(0)
+        assert isinstance(raw, io.BufferedRandom)
+        return hashlib.file_digest(raw, "sha256").hexdigest()
 
 
 def _channel_calibration_record(
@@ -186,8 +158,7 @@ def archive_simulated_synchronized_capture(
         raise ValueError("Unknown simulator-only M4 milestone")
     if not capture.simulated or capture.timing_qualified or capture.aligned.timing_qualified:
         raise ValueError("M4-E1 archive supports simulated, timing-unqualified captures only")
-    if capture.completed_at_utc.utcoffset() is None:
-        raise ValueError("completed_at_utc must be timezone-aware")
+    require_aware_utc(capture.completed_at_utc, field_name="completed_at_utc")
 
     detector_ids = [detector.value for detector in capture.settings.detectors]
     wavelengths = np.asarray(capture.ct400_wavelengths_nm, dtype=np.float64)
@@ -231,7 +202,7 @@ def archive_simulated_synchronized_capture(
         settings = capture.settings
         burst_cfg = capture.burst_config or BurstAcquisitionConfig()
         channel_map = dict(capture.pm5020_channel_configs)
-        completed_at_utc = capture.completed_at_utc.astimezone(UTC).isoformat().replace("+00:00", "Z")
+        completed_at_utc = format_utc_iso(capture.completed_at_utc, use_z_suffix=True)
         metadata = {
             "schema_version": 1,
             "milestone": milestone,
@@ -310,10 +281,11 @@ def archive_simulated_synchronized_capture(
             "files": file_records,
         }
         metadata_path = stage / "acquisition_metadata.json"
-        with metadata_path.open("w", encoding="utf-8", newline="") as handle:
-            handle.write(json.dumps(metadata, indent=2, sort_keys=True, allow_nan=False) + "\n")
-            handle.flush()
-            os.fsync(handle.fileno())
+        metadata_json = dumps_strict_json(metadata, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
+        with metadata_path.open("wb", buffering=FILE_BUFFER_BYTES) as handle:
+            writer = StreamingSha256Writer(handle)
+            writer.write_text(metadata_json)
+            writer.flush_and_fsync(os_module=os)
         if target.exists():
             raise FileExistsError(str(target))
         os.rename(stage, target)

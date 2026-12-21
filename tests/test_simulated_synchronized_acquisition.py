@@ -879,3 +879,222 @@ def test_shg_archive_provenance_streaming_sha256_and_optional_mat(tmp_path, monk
     with pytest.raises(ValueError, match="non-finite"):
         archive_simulated_synchronized_capture(replace(capture, ct400_wavelengths_nm=bad_wl), bad_root)
     assert not bad_root.exists()
+
+
+def test_d5_freeze_float64_array_and_capture_isolation() -> None:
+    """D5: caller mutations (including read-only views over writeable buffers) never alter frozen arrays."""
+    from logic.io.schemas import freeze_float64_array
+
+    # Direct freeze_float64_array contracts.
+    owned_ro = np.array([1.0, 2.0, 3.0], dtype=np.float64)
+    owned_ro.setflags(write=False)
+    assert freeze_float64_array(owned_ro, expected_ndim=1) is owned_ro
+
+    backing = np.array([10.0, 20.0, 30.0, 40.0], dtype=np.float64)
+    ro_over_writeable = backing.view()
+    ro_over_writeable.setflags(write=False)
+    frozen_from_ro_view = freeze_float64_array(ro_over_writeable, copy_if_writeable=True, expected_ndim=1)
+    assert frozen_from_ro_view is not ro_over_writeable and not frozen_from_ro_view.flags.writeable
+    backing[0] = 999.0
+    np.testing.assert_array_equal(frozen_from_ro_view, [10.0, 20.0, 30.0, 40.0])
+
+    strided_src = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64)
+    frozen_strided = freeze_float64_array(strided_src[::2], copy_if_writeable=True, expected_ndim=1)
+    strided_src[0] = -99.0
+    assert frozen_strided.flags.c_contiguous and not frozen_strided.flags.writeable
+    np.testing.assert_array_equal(frozen_strided, [1.0, 3.0])
+
+    fortran_src = np.asfortranarray(np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float64))
+    frozen_fortran = freeze_float64_array(fortran_src, copy_if_writeable=True, expected_ndim=2)
+    fortran_src[0, 0] = -1.0
+    assert frozen_fortran.flags.c_contiguous and not frozen_fortran.flags.writeable
+    np.testing.assert_array_equal(frozen_fortran, [[1.0, 2.0], [3.0, 4.0]])
+
+    empty_src = np.empty(0, dtype=np.float64)
+    frozen_empty = freeze_float64_array(empty_src, copy_if_writeable=True, expected_ndim=1)
+    assert frozen_empty.shape == (0,) and not frozen_empty.flags.writeable
+
+    # SimulatedSynchronizedCapture isolates read-only views over writeable caller arrays.
+    ct, pm = _connected_pair()
+    base_cap = _coordinator(ct, pm).run()
+    wl_backing = base_cap.ct400_wavelengths_nm.copy()
+    det_backing = base_cap.ct400_detector_data.copy()
+    wl_ro_view = wl_backing.view()
+    det_ro_view = det_backing.view()
+    wl_ro_view.setflags(write=False)
+    det_ro_view.setflags(write=False)
+    isolated = replace(base_cap, ct400_wavelengths_nm=wl_ro_view, ct400_detector_data=det_ro_view)
+    wl_backing[0] = -1234.0
+    det_backing[0, 0] = -5678.0
+    assert isolated.ct400_wavelengths_nm[0] == base_cap.ct400_wavelengths_nm[0]
+    assert isolated.ct400_detector_data[0, 0] == base_cap.ct400_detector_data[0, 0]
+
+
+def test_interpolate_within_sync_bounds_edge_cases_and_ulp_parity() -> None:
+    """Vectorized np.interp parity, NaN-in-x bug closure, strict bounds, and Gate Q2-E flag."""
+    from logic.trigger_sync_alignment import SynchronizedBurst
+
+    # Random float parity against scalar linear interpolation within <= 2 ULP.
+    rng = np.random.default_rng(20261221)
+    n_knots = 64
+    sx = np.sort(rng.uniform(1530.0, 1565.0, size=n_knots))
+    y1 = rng.uniform(1e-6, 1e-2, size=n_knots)
+    y2 = rng.uniform(1e-9, 1e-5, size=n_knots)
+    synced = SynchronizedBurst(
+        pulse_indices=tuple(range(n_knots)),
+        buffer_indices=tuple(range(n_knots)),
+        wavelengths_nm=tuple(sx.tolist()),
+        timestamps_ticks=tuple(1000 + i * 100 for i in range(n_knots)),
+        power_ch1_w=tuple(y1.tolist()),
+        power_ch2_w=tuple(y2.tolist()),
+        total_pm_samples=n_knots,
+        skipped_buffer_samples=0,
+        first_tick_step=100,
+        min_tick_step=100,
+        max_tick_step=100,
+    )
+    targets = (float(sx[0]), *rng.uniform(float(sx[0]), float(sx[-1]), size=100).tolist(), float(sx[-1]))
+    projected = interpolate_within_sync_bounds(synced, targets)
+    assert projected.timing_qualified is False
+    assert projected.power_ch1_w[0] == float(y1[0]) and projected.power_ch1_w[-1] == float(y1[-1])
+    for idx, x in enumerate(targets):
+        pos = int(np.searchsorted(sx, x, side="left"))
+        if pos == 0:
+            ref = float(y1[0])
+        elif sx[pos] == x:
+            ref = float(y1[pos])
+        else:
+            frac = (x - float(sx[pos - 1])) / (float(sx[pos]) - float(sx[pos - 1]))
+            ref = float(y1[pos - 1]) + frac * (float(y1[pos]) - float(y1[pos - 1]))
+        assert abs(projected.power_ch1_w[idx] - ref) <= 2.0 * abs(np.spacing(ref))
+
+    # Closing NaN-in-x bug, non-finite y, duplicate/non-monotonic x, and 0/1-length sync rejection.
+    for bad_sync in (
+        replace(
+            synced,
+            wavelengths_nm=(1550.0, float("nan"), 1552.0),
+            power_ch1_w=(1.0, 2.0, 3.0),
+            power_ch2_w=(1.0, 2.0, 3.0),
+        ),
+        replace(
+            synced,
+            wavelengths_nm=(1550.0, float("inf"), 1552.0),
+            power_ch1_w=(1.0, 2.0, 3.0),
+            power_ch2_w=(1.0, 2.0, 3.0),
+        ),
+        replace(
+            synced,
+            wavelengths_nm=(1550.0, 1551.0, 1552.0),
+            power_ch1_w=(1.0, float("nan"), 3.0),
+            power_ch2_w=(1.0, 2.0, 3.0),
+        ),
+        replace(
+            synced,
+            wavelengths_nm=(1550.0, 1551.0, 1552.0),
+            power_ch1_w=(1.0, 2.0, 3.0),
+            power_ch2_w=(1.0, float("inf"), 3.0),
+        ),
+        replace(
+            synced, wavelengths_nm=(1550.0, 1550.0, 1552.0), power_ch1_w=(1.0, 2.0, 3.0), power_ch2_w=(1.0, 2.0, 3.0)
+        ),
+        replace(
+            synced, wavelengths_nm=(1550.0, 1552.0, 1551.0), power_ch1_w=(1.0, 2.0, 3.0), power_ch2_w=(1.0, 2.0, 3.0)
+        ),
+        replace(synced, wavelengths_nm=(1550.0,), power_ch1_w=(1.0,), power_ch2_w=(1.0,)),
+        replace(synced, wavelengths_nm=(), power_ch1_w=(), power_ch2_w=()),
+    ):
+        with pytest.raises(TriggerSyncError):
+            interpolate_within_sync_bounds(bad_sync, (1550.0,))
+
+
+def test_d7_columnar_audit_sha256_first_limits_and_fallback_parity(tmp_path: Path) -> None:
+    """D7: SHA-256-first precedence, strict JSON, AuditLimits DoS caps, BOM, and regex fallback error parity."""
+    from logic.io.schemas import AuditLimits
+    from logic.trigger_sync_alignment import align_ct400_burst_columns, validate_tick_step_tolerance
+
+    assert validate_tick_step_tolerance(None) is None
+    assert validate_tick_step_tolerance(0.25) == 0.25
+    summary = align_ct400_burst_columns(
+        np.array([2, 3, 4], dtype=np.int64),
+        np.array([1550.0, 1551.0, 1552.0], dtype=np.float64),
+        np.array([1000, 1100, 1200, 1300, 1400, 1500], dtype=np.uint32),
+        index_base=0,
+    )
+    assert summary.sample_count == 3 and summary.unmatched_prefix_samples == 2 and summary.unmatched_suffix_samples == 1
+    assert summary.min_tick_step == summary.max_tick_step == 100 and summary.timing_qualified is False
+
+    # 1. SHA-256-first precedence: tampered malformed CSV MUST fail with SHA-256 mismatch, not CSV parse error.
+    tampered = _audit_fixture(tmp_path / "tampered_garbage")
+    (tampered / "pm5020_raw_burst.csv").write_text("NOT EVEN A HEADER\ngarbage,row\n", encoding="utf-8")
+    with pytest.raises(CaptureAuditError, match="SHA-256 mismatch"):
+        audit_pm5020_burst_run(tampered)
+
+    # 2. Strict JSON rejects NaN/Infinity/1e400 in acquisition_metadata.json.
+    for token in ("NaN", "Infinity", "-Infinity", "1e400"):
+        bad_json = _audit_fixture(tmp_path / f"bad_json_{token.replace('-', 'm')}")
+        (bad_json / "acquisition_metadata.json").write_text(
+            f'{{"schema_version":1,"run_id":"r","bad":{token}}}', encoding="utf-8"
+        )
+        with pytest.raises(CaptureAuditError, match="acquisition_metadata.json"):
+            audit_pm5020_burst_run(bad_json)
+
+    # 3. AuditLimits DoS guards reject oversized metadata, raw CSV, sync, row counts, and line lengths.
+    ok_dir = _audit_fixture(tmp_path / "dos_ok")
+    for lim, match in (
+        (AuditLimits(max_metadata_bytes=16), "exceeds maximum allowed"),
+        (AuditLimits(max_raw_csv_bytes=32), "exceeds maximum allowed"),
+        (AuditLimits(max_sync_bytes=8), "exceeds maximum allowed"),
+        (AuditLimits(max_rows=5), "maximum allowed row count"),
+        (AuditLimits(max_line_bytes=20), "exceeds maximum length"),
+    ):
+        with pytest.raises(CaptureAuditError, match=match):
+            audit_pm5020_burst_run(ok_dir, limits=lim)
+
+    # 4. Regex-rejected malformed rows fall back cleanly with exact legacy CaptureAuditError messages.
+    header_line = "pm5020_buffer_index_0_based,timestamp_raw_uint32_ticks,ch1_power_W,ch2_power_W\n"
+    malformed_cases = (
+        ("float_idx", "0.0,1000,0.01,1e-7\n", "Nonconsecutive or invalid PM5020 buffer index at row 2"),
+        ("plus_idx", "+0,1000,0.01,1e-7\n", "Nonconsecutive or invalid PM5020 buffer index at row 2"),
+        ("bad_float", "0,1000,2.0abc,1e-7\n", "Malformed PM5020 raw CSV"),
+        ("bad_expr", "0,1000,1+2,1e-7\n", "Malformed PM5020 raw CSV"),
+        ("u32_over", "0,4294967296,0.01,1e-7\n", "unsigned 32-bit"),
+        ("u32_11dig", "0,10000000000,0.01,1e-7\n", "unsigned 32-bit"),
+        ("empty_rows", "", "at least one sample"),
+    )
+    for case_name, body, expected_msg in malformed_cases:
+        cdir = _audit_fixture(tmp_path / f"mal_{case_name}")
+        raw = cdir / "pm5020_raw_burst.csv"
+        raw.write_text(header_line + body, encoding="utf-8")
+        _mutate_metadata(
+            cdir,
+            lambda m, r=raw: m["files"]["pm5020_raw_burst"].__setitem__(
+                "sha256", hashlib.sha256(r.read_bytes()).hexdigest()
+            ),
+        )
+        with pytest.raises(CaptureAuditError, match=expected_msg):
+            audit_pm5020_burst_run(cdir)
+
+    # 5. Quoted CSV rows, BOM headers, and commented sync files succeed identically via strict fallback.
+    fallback_ok = _audit_fixture(tmp_path / "fallback_ok", indices=(0, 1, 2), samples=4)
+    raw_fb = fallback_ok / "pm5020_raw_burst.csv"
+    raw_fb.write_bytes(
+        b"\xef\xbb\xbf"
+        + (
+            header_line
+            + '"0","1000","0.01","1e-7"\n'
+            + '"1","1100","0.011","2e-7"\n'
+            + '"2","1200","0.012","3e-7"\n'
+            + '"3","1300","0.013","4e-7"\n'
+        ).encode("utf-8")
+    )
+    sync_fb = fallback_ok / "sync_wavelength.txt"
+    sync_fb.write_bytes(b"\xef\xbb\xbf# comment line\n\n0 1550.0\n1 1550.5\n2 1551.0\n")
+    _mutate_metadata(
+        fallback_ok,
+        lambda m: (
+            m["files"]["pm5020_raw_burst"].__setitem__("sha256", hashlib.sha256(raw_fb.read_bytes()).hexdigest()),
+            m["files"]["ct400_sync"].__setitem__("sha256", hashlib.sha256(sync_fb.read_bytes()).hexdigest()),
+        ),
+    )
+    audited = audit_pm5020_burst_run(fallback_ok)
+    assert audited.pm5020_samples == 4 and audited.ct400_pulses == 3 and audited.candidates[0].structurally_valid

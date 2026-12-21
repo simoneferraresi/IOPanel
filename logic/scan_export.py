@@ -1,14 +1,15 @@
 """Pure schema-v2 export transformations for measurements and save-time annotations."""
 
-import json
+from __future__ import annotations
+
 import math
 from dataclasses import dataclass
-from datetime import UTC
 
 import numpy as np
 
 from hardware.ct400_types import Detector
-from logic.export_file_io import CSV_FLOAT_FORMAT
+from logic.io.encoding import encode_csv_header_json, format_utc_iso, sanitize_header_text
+from logic.io.schemas import CSV_FLOAT_FORMAT
 from logic.scan_measurement import ScanMeasurement
 
 SCAN_EXPORT_SCHEMA_VERSION = 2
@@ -45,20 +46,13 @@ class ScanExportPayload:
 
 
 def _sanitize_header_text(value: str, field_name: str, *, allow_empty: bool = False) -> str:
-    """Escape line breaks so header metadata can never corrupt CSV structure."""
+    """Strip ASCII and Unicode line breaks so header metadata can never corrupt CSV structure."""
     if not isinstance(value, str):
         raise TypeError(f"{field_name} metadata must be a string.")
-    escaped = (
-        value.replace("\r\n", "\\n")
-        .replace("\r", "\\r")
-        .replace("\n", "\\n")
-        .replace("\u2028", "\\u2028")
-        .replace("\u2029", "\\u2029")
-        .strip()
-    )
-    if not allow_empty and not escaped:
+    cleaned = sanitize_header_text(value).strip()
+    if not allow_empty and not cleaned:
         raise ValueError(f"{field_name} metadata cannot be empty.")
-    return escaped
+    return cleaned
 
 
 def _resolve_export_speed(measurement: ScanMeasurement) -> str:
@@ -108,6 +102,25 @@ def _resolve_export_laser_power(measurement: ScanMeasurement) -> tuple[str, str]
     )
 
 
+def _map_optical_detectors(measurement: ScanMeasurement) -> dict[Detector, np.ndarray]:
+    """Map active detector rows and share one read-only NaN buffer across inactive channels."""
+    active_map = {
+        detector: np.asarray(measurement.detector_data[row_index], dtype=np.float64)
+        for row_index, detector in enumerate(measurement.detectors)
+    }
+    inactive_nan: np.ndarray | None = None
+    optical_data: dict[Detector, np.ndarray] = {}
+    for detector in OPTICAL_EXPORT_DETECTORS:
+        if detector in active_map:
+            optical_data[detector] = active_map[detector]
+            continue
+        if inactive_nan is None:
+            inactive_nan = np.full(measurement.wavelengths_nm.shape, np.nan, dtype=np.float64)
+            inactive_nan.setflags(write=False)
+        optical_data[detector] = inactive_nan
+    return optical_data
+
+
 def build_scan_export_v2(
     measurement: ScanMeasurement,
     *,
@@ -146,13 +159,9 @@ def build_scan_export_v2(
             finite_pout = pout_val
 
     wavelengths = measurement.wavelengths_nm
-    # Initialize inactive optical detector columns (DE2-DE4 when unselected) with NaN
-    # instead of 0.0 dB so external consumers never mistake inactive channels for 100% transmission.
-    optical_data = {
-        detector: np.full(wavelengths.shape, np.nan, dtype=np.float64) for detector in OPTICAL_EXPORT_DETECTORS
-    }
-    for row_index, detector in enumerate(measurement.detectors):
-        optical_data[detector] = np.asarray(measurement.detector_data[row_index], dtype=np.float64)
+    # Initialize inactive optical detector columns (DE2-DE4 when unselected) with a single
+    # shared read-only NaN buffer so inactive channels are never mistaken for 0.0 dB.
+    optical_data = _map_optical_detectors(measurement)
 
     power_trace = measurement.laser_output_power_dbm
     active_names = ",".join(detector.name for detector in measurement.detectors)
@@ -160,7 +169,7 @@ def build_scan_export_v2(
     active_mask = np.asarray(
         [int(detector in measurement.detectors) for detector in OPTICAL_EXPORT_DETECTORS], dtype=np.int8
     )
-    completed_at_utc = measurement.completed_at_utc.astimezone(UTC).isoformat().replace("+00:00", "Z")
+    completed_at_utc = format_utc_iso(measurement.completed_at_utc, use_z_suffix=True)
     normalized_comment = comment.replace("\r\n", "\n").replace("\r", "\n")
 
     csv_data: np.ndarray | None = None
@@ -194,10 +203,7 @@ def build_scan_export_v2(
             metadata.append(f"# OutputPowerUnitStatus: {PROVISIONAL_OUTPUT_POWER_UNIT_STATUS}")
         if finite_pout is not None:
             metadata.append(f"# Pout(dBm): {CSV_FLOAT_FORMAT % finite_pout}")
-        encoded_comment = (
-            json.dumps(normalized_comment, ensure_ascii=False).replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
-        )
-        metadata.append(f"# Comment: {encoded_comment}")
+        metadata.append(f"# Comment: {encode_csv_header_json(normalized_comment)}")
         csv_header = "\n".join((*metadata, "# " + ", ".join(csv_columns)))
 
     mat_data: dict[str, object] = {}

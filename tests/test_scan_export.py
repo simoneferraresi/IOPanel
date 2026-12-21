@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
+import tracemalloc
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
@@ -14,12 +16,20 @@ import numpy as np
 import pytest
 
 from hardware.ct400_types import Detector
+from hardware.pm5020_types import ChannelConfig, PowerChannel, PowerReading
 from logic import export_file_io
 from logic import scan_export as scan_export_module
-from logic.export_file_io import derive_export_targets, write_staged_csv_mat
-from logic.power_monitor_export import derive_power_monitor_export_targets
+from logic.export_file_io import derive_export_targets, write_csv_chunks, write_staged_csv_mat
+from logic.io.atomic_io import (
+    StreamingSha256Writer,
+    atomic_write_bytes,
+    strip_recognized_suffixes,
+    validate_windows_export_filename,
+)
+from logic.pm5020_trace_export import PM5020TraceRecording, build_pm5020_trace_export_v1
+from logic.power_monitor_export import build_power_monitor_export_v1, derive_power_monitor_export_targets
 from logic.scan_export import CSV_COLUMNS, SCAN_EXPORT_SCHEMA_VERSION, build_scan_export_v2
-from tests.pure_helpers import make_scan_measurement
+from tests.pure_helpers import make_pm_recording, make_scan_measurement
 
 
 def _measurement(
@@ -233,7 +243,9 @@ def test_staged_csv_mat_archival_roundtrip_and_failure_cleanup(tmp_path: Path, m
 
     existing = tmp_path / "existing.csv"
     existing.write_bytes(b"original-content")
-    monkeypatch.setattr(export_file_io.np, "savetxt", lambda *_a, **_k: (_ for _ in ()).throw(OSError("disk full")))
+    monkeypatch.setattr(
+        export_file_io, "write_csv_chunks", lambda *_a, **_k: (_ for _ in ()).throw(OSError("disk full"))
+    )
     with pytest.raises(OSError, match="disk full"):
         _write_csv_mat("CSV", existing, payload, overwrite=True)
     assert existing.read_bytes() == b"original-content"
@@ -338,3 +350,176 @@ def test_virtual_windows_drive_exports_races_overwrite_and_native_rename(
         with pytest.raises(FileExistsError):
             export_file_io._publish_staged_file(stage, destination, overwrite_confirmed=False)
         assert destination.read_bytes() == b"existing measurement" and stage.read_bytes() == b"new measurement"
+
+
+def test_perf_a7_chunked_csv_parity_sha256_memory_compression_and_d6_headers(tmp_path: Path) -> None:
+    """PERF-A7 + D6 + D13: byte-exact CSV parity, inline SHA-256, bounded RAM, compressed MAT, and header safety."""
+    from scipy.io import savemat
+
+    # 1. Byte-exact CSV parity vs np.savetxt across all 4 edge cases, IEEE-754 edge floats, and multi-chunking.
+    ieee_edge = np.array(
+        [
+            [0.0, -0.0, np.nan],
+            [np.inf, -np.inf, 5e-324],
+            [1.7976931348623157e308, np.nextafter(1550.0, np.inf), np.nextafter(-12.5, -np.inf)],
+            [1e-4, 1e-5, 1e16],
+            [1e17, -1e-5, 1550.1234567890123],
+        ],
+        dtype=np.float64,
+    )
+    from logic.io.schemas import DEFAULT_WRITE_CHUNK_ROWS
+
+    assert DEFAULT_WRITE_CHUNK_ROWS == 8192
+    cases = (
+        (ieee_edge, "", 2),
+        (ieee_edge, "# Header1\n# WL,D1,D2", 2),
+        (ieee_edge, "# TrailingNewline\n", 2),
+        (np.asfortranarray(ieee_edge), "# FortranOrder", 2),
+        (np.empty((0, 3), dtype=np.float64), "", 4),
+        (np.empty((0, 3), dtype=np.float64), "# Empty", 4),
+        (np.empty((3, 0), dtype=np.float64), "# ZeroCol", 2),
+        (np.array([1.0, -0.0, np.nan, np.inf, 1e-5], dtype=np.float64), "# 1D", 2),
+        (np.array([[1.0], [2.5], [-3.25], [np.nan], [0.0]], dtype=np.float64), "", 2),
+        (np.arange(15, dtype=np.int32).reshape(5, 3), "# Int32", 2),
+        (np.linspace(1530.0, 1565.0, 25 * 4, dtype=np.float64).reshape(25, 4), "# MultiChunk", 7),
+    )
+    for arr, header, chunk_rows in cases:
+        ref = io.StringIO(newline="")
+        np.savetxt(ref, arr, delimiter=",", header=header, comments="", fmt="%.17g")
+        expected_bytes = ref.getvalue().encode("utf-8")
+
+        buf = io.BytesIO()
+        writer = StreamingSha256Writer(buf)
+        write_csv_chunks(writer, arr, header=header, chunk_rows=chunk_rows)
+        assert buf.getvalue() == expected_bytes
+        assert writer.hexdigest == hashlib.sha256(expected_bytes).hexdigest()
+        assert writer.bytes_written == len(expected_bytes)
+
+    with pytest.raises(ValueError, match="1D or 2D"):
+        write_csv_chunks(StreamingSha256Writer(io.BytesIO()), np.zeros((2, 2, 2)))
+    with pytest.raises(ValueError, match="chunk_rows"):
+        write_csv_chunks(StreamingSha256Writer(io.BytesIO()), ieee_edge, chunk_rows=0)
+
+    # 2. Inline CSV SHA-256 == hashlib.file_digest and MAT returns None + preserves do_compression=True.
+    n_pts = 10_000
+    wl = np.linspace(1530.0, 1565.0, n_pts, dtype=np.float64)
+    det = np.zeros((1, n_pts), dtype=np.float64)
+    scan_payload = build_scan_export_v2(_measurement((Detector.DE_1,), det, wavelengths=wl), comment="perf-a7")
+    assert scan_payload.mat_data["transfer_function_det_2_dB"] is scan_payload.mat_data["transfer_function_det_3_dB"]
+    assert scan_payload.mat_data["transfer_function_det_3_dB"] is scan_payload.mat_data["transfer_function_det_4_dB"]
+    assert not scan_payload.mat_data["transfer_function_det_2_dB"].flags.writeable
+
+    csv_path = tmp_path / "scan_10k.csv"
+    tracemalloc.start()
+    try:
+        csv_sha = write_staged_csv_mat(
+            "CSV",
+            csv_path,
+            scan_payload,
+            overwrite_confirmed=False,
+            temp_prefix=".iopanel-scan-",
+            error_context="scan",
+        )
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert csv_sha is not None
+    with csv_path.open("rb") as handle:
+        assert csv_sha == hashlib.file_digest(handle, "sha256").hexdigest()
+    assert peak_bytes <= 8 * 1024 * 1024
+
+    mat_compressed = tmp_path / "scan_10k.mat"
+    mat_uncompressed = tmp_path / "scan_10k_uncompressed.mat"
+    mat_sha = write_staged_csv_mat(
+        "MAT",
+        mat_compressed,
+        scan_payload,
+        overwrite_confirmed=False,
+        temp_prefix=".iopanel-scan-",
+        error_context="scan",
+    )
+    assert mat_sha is None
+    savemat(mat_uncompressed, scan_payload.mat_data, do_compression=False)
+    assert mat_compressed.stat().st_size < mat_uncompressed.stat().st_size * 0.5
+
+    # 3. D6 header injection defense across all 3 CSV exporters (\r, \n, \u2028, \u2029).
+    poison = "alpha\r\n# Fake: 1\rbeta\u2028# Fake2: 2\u2029gamma"
+    scan_d6 = build_scan_export_v2(
+        _measurement((Detector.DE_1,), [[1.0, 2.0, 3.0]], backend=poison, detector_unit="dB\u2028# Evil"),
+        comment=poison,
+    )
+    pm_rec = replace(
+        make_pm_recording(backend=poison),
+        wall_clock_step_detected=True,
+        wall_clock_step_warning=poison,
+    )
+    pm_d6 = build_power_monitor_export_v1(pm_rec, comment=poison)
+    t0 = datetime(2026, 12, 1, 10, 0, tzinfo=UTC)
+    trace_rec = PM5020TraceRecording(
+        samples=((PowerReading(PowerChannel.CH1, 1e-3, t0), 0.0),),
+        channel_configs=((PowerChannel.CH1, ChannelConfig(wavelength_nm=1550.0)),),
+        started_at_utc=t0,
+        completed_at_utc=t0 + timedelta(seconds=1),
+        backend="simulation",
+        initial_poll_interval_ms=250,
+        final_poll_interval_ms=250,
+        wall_clock_step_detected=True,
+        wall_clock_step_warning=poison,
+    )
+    trace_d6 = build_pm5020_trace_export_v1(trace_rec, comment=poison)
+    for hdr in (scan_d6.csv_header, pm_d6.csv_header, trace_d6.csv_header):
+        assert "\u2028" not in hdr and "\u2029" not in hdr and "\r" not in hdr
+        lines = hdr.splitlines()
+        assert all(line.startswith("# ") for line in lines)
+        assert "# Fake: 1" not in lines and "# Fake2: 2" not in lines
+        comment_line = next(line for line in lines if line.startswith("# Comment: "))
+        assert json.loads(comment_line.removeprefix("# Comment: ")) == poison.replace("\r\n", "\n").replace("\r", "\n")
+
+    # 4. Shared Windows filename validator parity + atomic_write_bytes BaseException fd-safe cleanup (D13).
+    suffixes = frozenset({".csv", ".mat", ".fig"})
+    assert strip_recognized_suffixes("scan.CSV.mat", suffixes) == "scan"
+    assert validate_windows_export_filename("valid_scan_01.csv", recognized_suffixes=suffixes) is None
+    for bad_name, expected_fragment in (
+        ("   ", "Enter a base filename"),
+        ("sub/scan", "path separators"),
+        ("sub\\scan", "path separators"),
+        ("bad:name", "Windows-forbidden"),
+        ("bad\x01name", "Windows-forbidden"),
+        ("trailing.", "dot or space"),
+        ("trailing ", "dot or space"),
+        ("..", "dot or space"),
+        ("CON", "reserved Windows device"),
+        ("nul.csv", "reserved Windows device"),
+        ("COM1.mat", "reserved Windows device"),
+        (".csv", "Enter a base filename"),
+    ):
+        err = validate_windows_export_filename(bad_name, recognized_suffixes=suffixes)
+        assert err is not None and expected_fragment in err
+
+    closed_fds: list[int] = []
+    real_close = os.close
+
+    def _boom_fdopen(_fd: int, *_a, **_kw):
+        raise KeyboardInterrupt("aborted fdopen")
+
+    def _track_close(fd: int) -> None:
+        closed_fds.append(fd)
+        real_close(fd)
+
+    target = tmp_path / "atomic_target.bin"
+    with pytest.raises(KeyboardInterrupt, match="aborted fdopen"):
+        atomic_write_bytes(
+            target,
+            b"payload",
+            os_module=SimpleNamespace(
+                name=os.name,
+                fdopen=_boom_fdopen,
+                close=_track_close,
+                fsync=os.fsync,
+                replace=os.replace,
+                rename=os.rename,
+                link=os.link,
+            ),
+        )
+    assert len(closed_fds) == 1
+    assert not target.exists() and not list(tmp_path.glob("*.tmp"))

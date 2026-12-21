@@ -116,3 +116,24 @@ def test_resolve_laser_source_and_safe_disable_parameters() -> None:
     for bad_wl in (None, 1700.0, 999999.0, float("nan"), float("inf"), -50.0, 0.0, True):
         fb = resolve_safe_disable_parameters(None, active_wavelength_nm=bad_wl)  # type: ignore[arg-type]
         assert fb.wavelength_nm == 1550.0 and fb.power_mw == pytest.approx(1.0)
+
+
+def test_dead_valid_laser_source_names_removed_and_wavelength_bound_formatting() -> None:
+    """Dead VALID_LASER_SOURCE_NAMES is deleted and refactored decimal stepping preserves bounds."""
+    from logic import laser_power as laser_power_module
+    from logic.laser_power import format_scan_wavelength_pair, format_wavelength_nm
+
+    assert not hasattr(laser_power_module, "VALID_LASER_SOURCE_NAMES")
+
+    # Narrow wavelength bounds & high precision respect upper cap first and lower nudge safely.
+    assert format_wavelength_nm(1550.0006, min_wavelength_nm=1549.0, max_wavelength_nm=1550.0008, decimals=3) == "1550"
+    for decimals in (3, 17, 22):
+        formatted = format_wavelength_nm(
+            1550.1234, min_wavelength_nm=1550.0, max_wavelength_nm=1550.1234, decimals=decimals
+        )
+        assert 1550.0 <= float(formatted) <= 1550.1234
+
+    start_text, end_text = format_scan_wavelength_pair(
+        1550.0001, 1550.0004, min_wavelength_nm=1540.0, max_wavelength_nm=1560.0, decimals=3
+    )
+    assert 1540.0 <= float(start_text) < float(end_text) <= 1560.0

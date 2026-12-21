@@ -137,12 +137,11 @@ LEGACY_PROD_PRIVATE_POKE_ALLOWLIST: dict[str, int] = {
     "ui/unsaved_prompts.py": 4,
 }
 
-# Monotonic <= ratchet: 3 production cross-module private imports (0 for unlisted).
+# Monotonic <= ratchet: 2 production cross-module private imports (0 for unlisted).
 LEGACY_PROD_PRIVATE_IMPORT_ALLOWLIST: frozenset[tuple[str, str, str]] = frozenset(
     {
         ("app.py", "ui.typography", "_FONT_FAMILIES"),
         ("hardware/camera.py", "hardware.camera_capabilities", "_safe_call"),
-        ("logic/pm5020_capture_audit.py", "logic.trigger_sync_alignment", "_validate_tick_step_tolerance"),
     }
 )
 
@@ -213,7 +212,7 @@ LEGACY_LARGE_FILE_ALLOWLIST: dict[str, int] = {
     "logic/pm5020_monitor.py": 719,
     "logic/scan_import.py": 1197,
     "logic/shutdown_coordinator.py": 667,
-    "logic/simulated_synchronized_acquisition.py": 661,
+    "logic/simulated_synchronized_acquisition.py": 655,
     "ui/alignment_panel.py": 1299,
     "ui/camera_widgets.py": 2030,
     "ui/control_panel.py": 2790,
@@ -255,17 +254,13 @@ LEGACY_COMPLEX_FUNC_ALLOWLIST: dict[str, tuple[int, int, int, int]] = {
     "hardware/pm5020.py::_load_thorlabs_factory": (20, 22, 2, 4),
     "hardware/simulated_camera.py::SimulatedCamera.__init__": (9, 7, 1, 9),
     "logic/ct400_calibration.py::CalibrationCase.__post_init__": (20, 11, 1, 0),
-    "logic/ct400_calibration.py::summarize_calibration": (26, 31, 4, 1),
-    "logic/ct400_calibration_simulation.py::SimulatedCalibrationCoordinator.complete_run": (31, 25, 2, 6),
-    "logic/laser_power.py::convert_display_power_text": (18, 30, 3, 6),
     "logic/matlab_engine_manager.py::_dispose_engine": (10, 20, 5, 1),
     "logic/pm5020_monitor.py::PM5020MonitorWorker.connect_instrument": (19, 25, 3, 3),
     "logic/pm5020_trace_export.py::_assemble_pm5020_trace_payload": (9, 7, 2, 12),
     "logic/pm5020_trace_export.py::build_pm5020_trace_export_from_columns": (14, 11, 1, 8),
-    "logic/pm5020_trace_export.py::validate_pm5020_trace_metadata": (20, 18, 2, 9),
-    "logic/power_monitor_display.py::PowerMonitorDisplayHistory.append": (18, 24, 3, 1),
-    "logic/power_monitor_recording.py::PowerMonitorRecording.__post_init__": (25, 26, 2, 0),
-    "logic/scan_export.py::build_scan_export_v2": (24, 25, 2, 4),
+    "logic/pm5020_trace_export.py::validate_pm5020_trace_metadata": (13, 9, 1, 9),
+    "logic/power_monitor_recording.py::PowerMonitorRecording.__post_init__": (17, 15, 1, 0),
+    "logic/scan_export.py::build_scan_export_v2": (22, 24, 2, 4),
     "logic/scan_import.py::_check_mat_v4_stream_budget": (31, 60, 3, 5),
     "logic/scan_import.py::_check_mat_v5_stream_budget": (32, 68, 7, 2),
     "logic/scan_import.py::_fast_csv_data_lines": (23, 47, 4, 2),
@@ -278,8 +273,8 @@ LEGACY_COMPLEX_FUNC_ALLOWLIST: dict[str, tuple[int, int, int, int]] = {
     "logic/simulated_synchronized_acquisition.py::SimulatedSyncSettings.__post_init__": (32, 32, 2, 0),
     "logic/simulated_synchronized_acquisition.py::_AbstractSynchronizedCoordinator.run": (39, 48, 4, 0),
     "logic/simulated_synchronized_acquisition.py::execute_ct400_synchronized_scan": (28, 44, 3, 7),
-    "logic/simulated_synchronized_archive.py::archive_simulated_synchronized_capture": (20, 16, 2, 4),
-    "logic/trigger_sync_alignment.py::align_ct400_burst": (24, 20, 2, 5),
+    "logic/simulated_synchronized_archive.py::archive_simulated_synchronized_capture": (19, 15, 2, 4),
+    "logic/trigger_sync_alignment.py::align_ct400_burst": (17, 8, 1, 5),
     "ui/alignment_panel.py::AlignmentPanel._update_control_availability": (16, 7, 0, 0),
     "ui/alignment_panel.py::AlignmentPanel.on_alignment_finished": (17, 28, 3, 5),
     "ui/alignment_panel.py::AlignmentPanel.on_mapping_finished": (21, 26, 3, 3),
@@ -1192,7 +1187,7 @@ def test_production_import_graph_has_zero_runtime_cycles_and_ratcheted_type_chec
 
 
 def test_production_cross_object_private_pokes_and_private_imports_ratchet() -> None:
-    """Monotonically ratchet cross-object private pokes (<=75 across 12 files) and private imports (<=3)."""
+    """Monotonically ratchet cross-object private pokes (<=75 across 12 files) and private imports (<=2)."""
     modules = _repo_production_modules()
 
     poke_violations: list[str] = []

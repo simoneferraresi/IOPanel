@@ -7,7 +7,6 @@ have been measured on the physical CT400 and PM5020.
 
 from __future__ import annotations
 
-import bisect
 import math
 from dataclasses import dataclass
 from itertools import pairwise
@@ -66,6 +65,22 @@ class SynchronizedBurst:
 
 
 @dataclass(frozen=True, slots=True)
+class ColumnarAlignmentSummary:
+    """Compact zero-boxing alignment summary returned by ``align_ct400_burst_columns``."""
+
+    sample_count: int
+    unmatched_prefix_samples: int
+    unmatched_suffix_samples: int
+    skipped_buffer_samples: int
+    first_tick_step: int | None
+    min_tick_step: int | None
+    max_tick_step: int | None
+    median_tick_step: float | None = None
+    max_tick_step_relative_deviation: float | None = None
+    timing_qualified: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class ProjectedBurst:
     """Linear wavelength-domain projection strictly within synchronized bounds."""
 
@@ -75,7 +90,8 @@ class ProjectedBurst:
     timing_qualified: bool = False
 
 
-def _validate_tick_step_tolerance(tolerance: float | None) -> float | None:
+def validate_tick_step_tolerance(tolerance: float | None) -> float | None:
+    """Validate optional fractional tick-step deviation tolerance."""
     if tolerance is None:
         return None
     if isinstance(tolerance, bool) or not isinstance(tolerance, (int, float)):
@@ -86,6 +102,24 @@ def _validate_tick_step_tolerance(tolerance: float | None) -> float | None:
     return value
 
 
+# Backward-compatible private alias retained for external callers.
+_validate_tick_step_tolerance = validate_tick_step_tolerance
+
+
+def _validate_wavelength_array(wavelengths: np.ndarray) -> int:
+    """Validate finite, positive, strictly monotonic wavelengths and return +1 or -1."""
+    if wavelengths.ndim != 1 or wavelengths.size < 2:
+        raise TriggerSyncError("At least two CT400 synchronization pulses are needed for wavelength alignment")
+    if not bool(np.all(np.isfinite(wavelengths))) or bool(np.any(wavelengths <= 0.0)):
+        raise TriggerSyncError("CT400 wavelengths must be positive and finite")
+    diffs = np.diff(wavelengths)
+    if bool(np.all(diffs > 0.0)):
+        return 1
+    if bool(np.all(diffs < 0.0)):
+        return -1
+    raise TriggerSyncError("CT400 wavelengths must be strictly monotonic in one scan direction")
+
+
 def _check_order(indices: tuple[int, ...], wavelengths: tuple[float, ...]) -> int:
     if len(indices) < 2:
         raise TriggerSyncError("At least two CT400 synchronization pulses are needed for wavelength alignment")
@@ -94,19 +128,51 @@ def _check_order(indices: tuple[int, ...], wavelengths: tuple[float, ...]) -> in
         if next_index <= prev_index:
             raise TriggerSyncError("CT400 pulse indices must be strictly increasing without duplicates")
         prev_index = next_index
-    prev_wl = wavelengths[0]
-    direction = 0
-    for next_wl in wavelengths[1:]:
-        delta = next_wl - prev_wl
-        if delta == 0.0:
-            raise TriggerSyncError("CT400 wavelengths must be strictly monotonic in one scan direction")
-        step_dir = 1 if delta > 0.0 else -1
-        if direction == 0:
-            direction = step_dir
-        elif step_dir != direction:
-            raise TriggerSyncError("CT400 wavelengths must be strictly monotonic in one scan direction")
-        prev_wl = next_wl
-    return direction
+    wl_arr = np.fromiter(wavelengths, dtype=np.float64, count=len(wavelengths))
+    return _validate_wavelength_array(wl_arr)
+
+
+def _validate_tick_steps(
+    steps_arr: np.ndarray,
+    mapped_arr: np.ndarray,
+    *,
+    skipped: int,
+    tolerance: float | None,
+) -> tuple[int | None, int | None, int | None, float | None, float | None]:
+    """Validate strictly positive tick intervals and reject trigger-drop step outliers."""
+    if steps_arr.size == 0:
+        return None, None, None, None, None
+    if bool(np.any(steps_arr <= 0)):
+        raise TriggerSyncError(
+            "PM5020 aligned sweep timestamp ticks are repeated/decreasing/wrapped; "
+            "time scale and uint32 rollover handling are not physically qualified"
+        )
+    first_tick_step = int(steps_arr[0])
+    min_tick_step = int(steps_arr.min())
+    max_tick_step = int(steps_arr.max())
+    median_tick_step = float(np.median(steps_arr))
+    if skipped:
+        index_deltas = np.diff(mapped_arr)
+        normalized_steps = steps_arr.astype(np.float64) / index_deltas.astype(np.float64)
+    else:
+        normalized_steps = steps_arr.astype(np.float64)
+    norm_median = float(np.median(normalized_steps))
+    rel_devs = np.abs(normalized_steps - norm_median) / norm_median
+    max_rel_dev = float(rel_devs.max())
+    if tolerance is not None and max_rel_dev > tolerance:
+        bad_idx = int(np.argmax(rel_devs))
+        step_detail = (
+            f"step={int(steps_arr[bad_idx])} (normalized={float(normalized_steps[bad_idx]):.6g}/idx)"
+            if skipped
+            else f"step={int(steps_arr[bad_idx])}"
+        )
+        raise TriggerSyncError(
+            f"PM5020 aligned tick step outlier at interval {bad_idx} "
+            f"({step_detail}, median={norm_median:.6g}, "
+            f"relative deviation={max_rel_dev:.3f} > tolerance {tolerance:.3f}); "
+            "possible missed or spurious trigger pulse shifting wavelength registration"
+        )
+    return first_tick_step, min_tick_step, max_tick_step, median_tick_step, max_rel_dev
 
 
 def parse_ct400_sync_text(text: str) -> tuple[SyncPulse, ...]:
@@ -154,6 +220,62 @@ def parse_ct400_sync_text(text: str) -> tuple[SyncPulse, ...]:
     return tuple(rows)
 
 
+def align_ct400_burst_columns(
+    pulse_indices: np.ndarray,
+    pulse_wavelengths_nm: np.ndarray,
+    raw_ticks: np.ndarray,
+    *,
+    index_base: Literal[0, 1],
+    allow_sparse: bool = False,
+    max_tick_step_relative_deviation: float | None = DEFAULT_TICK_STEP_RELATIVE_TOLERANCE,
+) -> ColumnarAlignmentSummary:
+    """Validate and summarize alignment directly on compact NumPy columns without object boxing."""
+    if type(index_base) is not int or index_base not in (0, 1):
+        raise TriggerSyncError("index_base must be explicitly set to 0 or 1 after reviewing CT400 sync semantics")
+    tolerance = validate_tick_step_tolerance(max_tick_step_relative_deviation)
+    idx_arr = np.asarray(pulse_indices, dtype=np.int64)
+    wl_arr = np.asarray(pulse_wavelengths_nm, dtype=np.float64)
+    ticks_arr = np.asarray(raw_ticks, dtype=np.int64)
+    if idx_arr.ndim != 1 or wl_arr.ndim != 1 or ticks_arr.ndim != 1 or idx_arr.size != wl_arr.size:
+        raise TriggerSyncError("Columnar sync inputs must be 1D arrays with matching pulse counts")
+    if idx_arr.size < 2:
+        raise TriggerSyncError("At least two CT400 synchronization pulses are needed for wavelength alignment")
+    if bool(np.any(idx_arr < 0)):
+        raise TriggerSyncError("CT400 pulse index must be a nonnegative integer")
+    if bool(np.any(np.diff(idx_arr) <= 0)):
+        raise TriggerSyncError("CT400 pulse indices must be strictly increasing without duplicates")
+    _validate_wavelength_array(wl_arr)
+
+    mapped = idx_arr - index_base
+    pm_count = int(ticks_arr.size)
+    if int(mapped[0]) < 0 or int(mapped[-1]) >= pm_count:
+        raise TriggerSyncError(
+            f"CT400 pulse indices with base {index_base} extend beyond the PM5020 sample buffer of {pm_count} samples"
+        )
+    skipped = int(np.sum(np.diff(mapped) - 1))
+    if skipped and not allow_sparse:
+        raise TriggerSyncError(
+            f"CT400 pulse log skips {skipped} intermediate sample indices; "
+            "do not assume a contiguous one-to-one trigger mapping"
+        )
+    steps_arr = np.diff(ticks_arr[mapped])
+    first_step, min_step, max_step, median_step, max_rel_dev = _validate_tick_steps(
+        steps_arr, mapped, skipped=skipped, tolerance=tolerance
+    )
+    return ColumnarAlignmentSummary(
+        sample_count=int(mapped.size),
+        unmatched_prefix_samples=int(mapped[0]),
+        unmatched_suffix_samples=pm_count - int(mapped[-1]) - 1,
+        skipped_buffer_samples=skipped,
+        first_tick_step=first_step,
+        min_tick_step=min_step,
+        max_tick_step=max_step,
+        median_tick_step=median_step,
+        max_tick_step_relative_deviation=max_rel_dev,
+        timing_qualified=False,
+    )
+
+
 def align_ct400_burst(
     pulses: tuple[SyncPulse, ...],
     burst: BurstPowerData,
@@ -177,7 +299,7 @@ def align_ct400_burst(
     """
     if type(index_base) is not int or index_base not in (0, 1):
         raise TriggerSyncError("index_base must be explicitly set to 0 or 1 after reviewing CT400 sync semantics")
-    tolerance = _validate_tick_step_tolerance(max_tick_step_relative_deviation)
+    tolerance = validate_tick_step_tolerance(max_tick_step_relative_deviation)
     if not isinstance(pulses, tuple) or any(not isinstance(row, SyncPulse) for row in pulses):
         raise TriggerSyncError("pulses must be a tuple of CT400 SyncPulse records")
     indices = tuple(row.pulse_index for row in pulses)
@@ -199,43 +321,10 @@ def align_ct400_burst(
     ticks = burst.timestamps_ticks
     aligned_ticks = tuple(ticks[index] for index in mapped)
     steps_arr = np.diff(np.asarray(aligned_ticks, dtype=np.int64))
-    if steps_arr.size > 0 and bool(np.any(steps_arr <= 0)):
-        raise TriggerSyncError(
-            "PM5020 aligned sweep timestamp ticks are repeated/decreasing/wrapped; "
-            "time scale and uint32 rollover handling are not physically qualified"
-        )
-
-    first_tick_step: int | None = None
-    min_tick_step: int | None = None
-    max_tick_step: int | None = None
-    median_tick_step: float | None = None
-    max_rel_dev: float | None = None
-    if steps_arr.size > 0:
-        first_tick_step = int(steps_arr[0])
-        min_tick_step = int(steps_arr.min())
-        max_tick_step = int(steps_arr.max())
-        median_tick_step = float(np.median(steps_arr))
-        if skipped:
-            index_deltas = np.diff(np.asarray(mapped, dtype=np.int64))
-            normalized_steps = steps_arr.astype(np.float64) / index_deltas.astype(np.float64)
-        else:
-            normalized_steps = steps_arr.astype(np.float64)
-        norm_median = float(np.median(normalized_steps))
-        rel_devs = np.abs(normalized_steps - norm_median) / norm_median
-        max_rel_dev = float(rel_devs.max())
-        if tolerance is not None and max_rel_dev > tolerance:
-            bad_idx = int(np.argmax(rel_devs))
-            step_detail = (
-                f"step={int(steps_arr[bad_idx])} (normalized={float(normalized_steps[bad_idx]):.6g}/idx)"
-                if skipped
-                else f"step={int(steps_arr[bad_idx])}"
-            )
-            raise TriggerSyncError(
-                f"PM5020 aligned tick step outlier at interval {bad_idx} "
-                f"({step_detail}, median={norm_median:.6g}, "
-                f"relative deviation={max_rel_dev:.3f} > tolerance {tolerance:.3f}); "
-                "possible missed or spurious trigger pulse shifting wavelength registration"
-            )
+    mapped_arr = np.asarray(mapped, dtype=np.int64)
+    first_tick_step, min_tick_step, max_tick_step, median_tick_step, max_rel_dev = _validate_tick_steps(
+        steps_arr, mapped_arr, skipped=skipped, tolerance=tolerance
+    )
 
     return SynchronizedBurst(
         pulse_indices=indices,
@@ -254,44 +343,54 @@ def align_ct400_burst(
     )
 
 
+def _extract_target_wavelengths(target_wavelengths_nm: tuple[float, ...]) -> np.ndarray:
+    if not isinstance(target_wavelengths_nm, tuple) or not target_wavelengths_nm:
+        raise TriggerSyncError("Target wavelengths must be a nonempty tuple")
+    target_x = np.fromiter(target_wavelengths_nm, dtype=np.float64, count=len(target_wavelengths_nm))
+    if not bool(np.all(np.isfinite(target_x))) or bool(np.any(target_x <= 0.0)):
+        raise TriggerSyncError("Target wavelengths must be positive and finite")
+    return target_x
+
+
+def _extract_source_arrays(synced: SynchronizedBurst) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    count = len(synced.wavelengths_nm)
+    if count < 2:
+        raise TriggerSyncError("At least two CT400 synchronization pulses are needed for wavelength alignment")
+    if len(synced.power_ch1_w) != count or len(synced.power_ch2_w) != count:
+        raise TriggerSyncError("Synchronized burst power lengths must match wavelengths_nm")
+    source_x = np.fromiter(synced.wavelengths_nm, dtype=np.float64, count=count)
+    direction = _validate_wavelength_array(source_x)
+    source_ch1 = np.fromiter(synced.power_ch1_w, dtype=np.float64, count=count)
+    source_ch2 = np.fromiter(synced.power_ch2_w, dtype=np.float64, count=count)
+    if not bool(np.all(np.isfinite(source_ch1))) or not bool(np.all(np.isfinite(source_ch2))):
+        raise TriggerSyncError("Synchronized power readings must be finite")
+    if direction < 0:
+        return source_x[::-1], source_ch1[::-1], source_ch2[::-1]
+    return source_x, source_ch1, source_ch2
+
+
 def interpolate_within_sync_bounds(
     synced: SynchronizedBurst, target_wavelengths_nm: tuple[float, ...]
 ) -> ProjectedBurst:
-    """Interpolate measured powers without extrapolation or invented time units."""
-    if not isinstance(target_wavelengths_nm, tuple) or not target_wavelengths_nm:
-        raise TriggerSyncError("Target wavelengths must be a nonempty tuple")
-    for value in target_wavelengths_nm:
-        if not math.isfinite(value) or value <= 0:
-            raise TriggerSyncError("Target wavelengths must be positive and finite")
+    """Vectorized linear wavelength-domain projection without extrapolation or invented time units."""
+    target_x = _extract_target_wavelengths(target_wavelengths_nm)
+    source_x, source_ch1, source_ch2 = _extract_source_arrays(synced)
 
-    index_order = tuple(range(synced.sample_count))
-    direction = _check_order(index_order, synced.wavelengths_nm)
-    if direction < 0:
-        source_x = synced.wavelengths_nm[::-1]
-        source_ch1 = synced.power_ch1_w[::-1]
-        source_ch2 = synced.power_ch2_w[::-1]
-    else:
-        source_x = synced.wavelengths_nm
-        source_ch1 = synced.power_ch1_w
-        source_ch2 = synced.power_ch2_w
+    low = float(source_x[0])
+    high = float(source_x[-1])
+    if float(target_x.min()) < low or float(target_x.max()) > high:
+        out_of_bounds = np.flatnonzero((target_x < low) | (target_x > high))
+        bad_x = float(target_x[int(out_of_bounds[0])])
+        raise TriggerSyncError(
+            f"Requested wavelength {bad_x} nm exceeds actual synchronized domain "
+            f"[{low}, {high}] nm; extrapolation is forbidden"
+        )
 
-    def interpolate_one(x: float, values: tuple[float, ...]) -> float:
-        if x < source_x[0] or x > source_x[-1]:
-            raise TriggerSyncError(
-                f"Requested wavelength {x} nm exceeds actual synchronized domain "
-                f"[{source_x[0]}, {source_x[-1]}] nm; extrapolation is forbidden"
-            )
-        right = bisect.bisect_left(source_x, x)
-        if right == 0:
-            return values[0]
-        if source_x[right] == x:
-            return values[right]
-        left = right - 1
-        fraction = (x - source_x[left]) / (source_x[right] - source_x[left])
-        return values[left] + fraction * (values[right] - values[left])
-
+    proj_ch1 = np.interp(target_x, source_x, source_ch1)
+    proj_ch2 = np.interp(target_x, source_x, source_ch2)
     return ProjectedBurst(
         wavelengths_nm=target_wavelengths_nm,
-        power_ch1_w=tuple(interpolate_one(x, source_ch1) for x in target_wavelengths_nm),
-        power_ch2_w=tuple(interpolate_one(x, source_ch2) for x in target_wavelengths_nm),
+        power_ch1_w=tuple(proj_ch1.tolist()),
+        power_ch2_w=tuple(proj_ch2.tolist()),
+        timing_qualified=False,
     )

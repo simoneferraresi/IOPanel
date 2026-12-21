@@ -35,6 +35,7 @@ from hardware.pm5020_types import (
     PM5020State,
     PowerChannel,
 )
+from logic.io.schemas import freeze_float64_array
 from logic.trigger_sync_alignment import (
     DEFAULT_TICK_STEP_RELATIVE_TOLERANCE,
     SynchronizedBurst,
@@ -59,15 +60,8 @@ def _is_forbidden_physical_driver(device: object) -> bool:
 
 
 def _to_readonly_float64(data: object, *, ndim: int, name: str) -> np.ndarray:
-    """Convert array-like data to a read-only float64 view without unnecessary copies."""
-    arr = np.asarray(data, dtype=np.float64)
-    if arr.ndim != ndim:
-        raise ValueError(f"{name} must be a {ndim}D float64 array, got shape {arr.shape}")
-    if arr.flags.writeable:
-        view = arr.view()
-        view.flags.writeable = False
-        return view
-    return arr
+    """Convert array-like data to an isolated, C-contiguous read-only float64 array."""
+    return freeze_float64_array(data, copy_if_writeable=True, expected_ndim=ndim, name=name)
 
 
 class SynchronizedAcquisitionError(RuntimeError):

@@ -1,6 +1,7 @@
 """Pure schema-v1 exports for immutable Power Monitor recordings."""
 
-import json
+from __future__ import annotations
+
 from dataclasses import dataclass
 from datetime import UTC
 from pathlib import Path
@@ -9,10 +10,17 @@ import numpy as np
 
 from hardware.ct400_types import Detector
 from logic.export_file_io import derive_export_targets
+from logic.io.encoding import encode_csv_header_json, format_utc_iso, sanitize_header_text
 from logic.power_monitor_recording import PowerMonitorRecording
 
 POWER_MONITOR_EXPORT_SCHEMA_VERSION = 1
 POWER_MONITOR_EXPORT_DETECTORS = (Detector.DE_1, Detector.DE_2, Detector.DE_3, Detector.DE_4)
+_DETECTOR_COLUMN_INDEX = {
+    Detector.DE_1: 2,
+    Detector.DE_2: 3,
+    Detector.DE_3: 4,
+    Detector.DE_4: 5,
+}
 POWER_MONITOR_CSV_COLUMNS = (
     "Elapsed_time_[s]",
     "Pout_[dBm]",
@@ -51,10 +59,6 @@ class PowerMonitorExportPayload:
     mat_data: dict[str, object]
 
 
-def _utc_isoformat(value) -> str:
-    return value.astimezone(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
-
-
 def build_power_monitor_export_v1(
     recording: PowerMonitorRecording,
     *,
@@ -65,27 +69,26 @@ def build_power_monitor_export_v1(
     if sample_count == 0:
         raise ValueError("This recording contains no captured samples and cannot be exported.")
 
-    detector_data = {detector: recording.detector_data[row].copy() for row, detector in enumerate(recording.detectors)}
-    fixed_data = {
-        detector: detector_data.get(detector, np.full(sample_count, np.nan, dtype=float))
-        for detector in POWER_MONITOR_EXPORT_DETECTORS
-    }
-    elapsed = recording.elapsed_s.copy()
-    pout = recording.pout_data.copy()
-    csv_data = np.column_stack((elapsed, pout, *(fixed_data[detector] for detector in POWER_MONITOR_EXPORT_DETECTORS)))
+    # Single Fortran-order allocation guarantees every column slice exposed in
+    # mat_data is C-contiguous, read-only, and zero-copy (2x peak RAM reduction).
+    csv_data = np.full((sample_count, len(POWER_MONITOR_CSV_COLUMNS)), np.nan, dtype=np.float64, order="F")
+    csv_data[:, 0] = recording.elapsed_s
+    csv_data[:, 1] = recording.pout_data
+    for row, detector in enumerate(recording.detectors):
+        csv_data[:, _DETECTOR_COLUMN_INDEX[detector]] = recording.detector_data[row]
     csv_data.setflags(write=False)
 
     settings = recording.settings
-    started_at_utc = _utc_isoformat(recording.started_at_utc)
-    completed_at_utc = _utc_isoformat(recording.completed_at_utc)
+    started_at_utc = format_utc_iso(recording.started_at_utc, timespec="microseconds", use_z_suffix=True)
+    completed_at_utc = format_utc_iso(recording.completed_at_utc, timespec="microseconds", use_z_suffix=True)
     active_detectors = ",".join(detector.name for detector in recording.detectors)
     active_detector_ids = np.asarray([int(detector) for detector in recording.detectors], dtype=np.int64)
     active_detector_mask = np.asarray(
         [int(detector in recording.detectors) for detector in POWER_MONITOR_EXPORT_DETECTORS], dtype=np.int8
     )
     normalized_comment = str(comment).replace("\r\n", "\n").replace("\r", "\n")
-    detector_unit = recording.detector_unit
-    pout_unit = recording.pout_unit
+    detector_unit = sanitize_header_text(recording.detector_unit)
+    pout_unit = sanitize_header_text(recording.pout_unit)
 
     metadata = [
         "# MeasurementType: PowerMonitorTimeRecording",
@@ -96,14 +99,14 @@ def build_power_monitor_export_v1(
         f"# SampleCount: {sample_count}",
         f"# Wavelength_nm: {settings.wavelength_nm:.17g}",
         f"# RequestedPollInterval_ms: {settings.requested_poll_interval_ms}",
-        f"# EnteredLaserPower: {json.dumps(settings.entered_laser_power, ensure_ascii=False)}",
-        f"# EnteredLaserPowerUnit: {json.dumps(settings.entered_laser_power_unit, ensure_ascii=False)}",
+        f"# EnteredLaserPower: {encode_csv_header_json(settings.entered_laser_power)}",
+        f"# EnteredLaserPowerUnit: {encode_csv_header_json(settings.entered_laser_power_unit)}",
         f"# LaserPower_mW: {settings.laser_power_mw:.17g}",
         f"# LaserInput: {settings.laser_input.name}",
         f"# ActiveDetectorCount: {len(recording.detectors)}",
         f"# ActiveDetectors: {active_detectors}",
         f"# OpticalDetectorMask(DE1-DE4): {','.join(map(str, active_detector_mask.tolist()))}",
-        f"# Backend: {json.dumps(recording.backend, ensure_ascii=False)}",
+        f"# Backend: {encode_csv_header_json(recording.backend)}",
         f"# Simulated: {recording.simulated}",
         f"# StopReason: {recording.stop_reason.name}",
         f"# DetectorUnit: {detector_unit}",
@@ -112,12 +115,10 @@ def build_power_monitor_export_v1(
     if recording.wall_clock_step_detected:
         metadata.append("# WallClockStepDetected: True")
         if recording.wall_clock_step_warning:
-            metadata.append(
-                f"# WallClockStepWarning: {json.dumps(recording.wall_clock_step_warning, ensure_ascii=False)}"
-            )
+            metadata.append(f"# WallClockStepWarning: {encode_csv_header_json(recording.wall_clock_step_warning)}")
     metadata.extend(
         (
-            f"# Comment: {json.dumps(normalized_comment, ensure_ascii=False)}",
+            f"# Comment: {encode_csv_header_json(normalized_comment)}",
             "# " + ", ".join(POWER_MONITOR_CSV_COLUMNS),
         )
     )
@@ -126,12 +127,12 @@ def build_power_monitor_export_v1(
     mat_data: dict[str, object] = {
         "measurement_type": "PowerMonitorTimeRecording",
         "schema_version": POWER_MONITOR_EXPORT_SCHEMA_VERSION,
-        "elapsed_s": elapsed,
-        "pout_dBm": pout,
-        "power_det_1_dBm": fixed_data[Detector.DE_1],
-        "power_det_2_dBm": fixed_data[Detector.DE_2],
-        "power_det_3_dBm": fixed_data[Detector.DE_3],
-        "power_det_4_dBm": fixed_data[Detector.DE_4],
+        "elapsed_s": csv_data[:, 0],
+        "pout_dBm": csv_data[:, 1],
+        "power_det_1_dBm": csv_data[:, 2],
+        "power_det_2_dBm": csv_data[:, 3],
+        "power_det_3_dBm": csv_data[:, 4],
+        "power_det_4_dBm": csv_data[:, 5],
         "started_at_utc": started_at_utc,
         "completed_at_utc": completed_at_utc,
         "duration_s": recording.duration_s,
@@ -149,8 +150,8 @@ def build_power_monitor_export_v1(
         "backend": recording.backend,
         "simulated": recording.simulated,
         "stop_reason": recording.stop_reason.name,
-        "detector_unit": detector_unit,
-        "pout_unit": pout_unit,
+        "detector_unit": recording.detector_unit,
+        "pout_unit": recording.pout_unit,
         "wall_clock_step_detected": recording.wall_clock_step_detected,
         "comment": normalized_comment,
     }

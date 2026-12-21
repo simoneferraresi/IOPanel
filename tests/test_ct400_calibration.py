@@ -647,3 +647,58 @@ def test_simulation_records_and_checks_returned_and_stale_predicted_sample_count
         c_stale.campaign.analysis_summary["timing_valid_measurements"] == 0
         and c_stale.campaign.analysis_summary["sample_count_mismatch_count"] == 1
     )
+
+
+def test_d7_bounded_calibration_loads_and_d13_base_exception_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D7 bounded manifest/journal reads and D13 BaseException cleanup on journal and atomic writes."""
+    from logic.io.schemas import MAX_CALIBRATION_JOURNAL_BYTES, MAX_CALIBRATION_MANIFEST_BYTES
+
+    assert MAX_CALIBRATION_MANIFEST_BYTES == 10 * 1024 * 1024
+    assert MAX_CALIBRATION_JOURNAL_BYTES == 50 * 1024 * 1024
+
+    # 1. D7 bounded reads reject oversized manifest and journal before parsing.
+    c_ok = CalibrationCampaign.create({"laser_input": 1})
+    append_calibration_record(tmp_path, c_ok, _rec("bounded-1"))
+    manifest_path = tmp_path / f"{c_ok.campaign_id}.json"
+    with pytest.raises(ValueError, match="exceeds maximum allowed"):
+        load_calibration_campaign(manifest_path, max_bytes=32)
+    with pytest.raises(ValueError, match="exceeds maximum allowed"):
+        restore_campaign_journal(tmp_path, CalibrationCampaign(c_ok.campaign_id, c_ok.created_at_utc, {}), max_bytes=16)
+
+    # 2. D13 KeyboardInterrupt during first journal fsync unlinks partial journal cleanly.
+    c_first = CalibrationCampaign.create({})
+    j_first = tmp_path / f"{c_first.campaign_id}.jsonl"
+    monkeypatch.setattr(
+        calibration_module.os,
+        "fsync",
+        lambda _fd: (_ for _ in ()).throw(KeyboardInterrupt("ctrl-c first journal")),
+    )
+    with pytest.raises(KeyboardInterrupt, match="ctrl-c first journal"):
+        append_calibration_record(tmp_path, c_first, {"run_id": "k1"})
+    monkeypatch.undo()
+    assert c_first.records == [] and not j_first.exists()
+
+    # 3. D13 KeyboardInterrupt during manifest atomic write removes .tmp sibling and keeps prior manifest intact.
+    c_sub = CalibrationCampaign.create({})
+    append_calibration_record(tmp_path, c_sub, {"run_id": "m1"})
+    manifest_sub = tmp_path / f"{c_sub.campaign_id}.json"
+    before_manifest = manifest_sub.read_bytes()
+
+    real_fsync = calibration_module.os.fsync
+    fsync_calls = 0
+
+    def _interrupt_on_second_fsync(fd: int) -> None:
+        nonlocal fsync_calls
+        fsync_calls += 1
+        if fsync_calls == 2:
+            raise KeyboardInterrupt("ctrl-c manifest atomic write")
+        real_fsync(fd)
+
+    monkeypatch.setattr(calibration_module.os, "fsync", _interrupt_on_second_fsync)
+    with pytest.raises(KeyboardInterrupt, match="ctrl-c manifest atomic write"):
+        append_calibration_record(tmp_path, c_sub, {"run_id": "m2"})
+    monkeypatch.undo()
+    assert manifest_sub.read_bytes() == before_manifest
+    assert not list(tmp_path.glob("*.tmp"))

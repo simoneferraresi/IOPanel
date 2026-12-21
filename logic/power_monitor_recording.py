@@ -1,5 +1,7 @@
 """Immutable settings and completed snapshots for Power Monitor recordings."""
 
+from __future__ import annotations
+
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
@@ -8,6 +10,14 @@ from enum import Enum, auto
 import numpy as np
 
 from hardware.ct400_types import Detector, LaserInput
+from logic.io.schemas import (
+    freeze_float64_array,
+    normalize_detectors,
+    require_aware_utc,
+    resolve_wall_clock_step,
+)
+
+_FORBIDDEN_RECORDING_DETECTORS = frozenset({Detector.POUT, Detector.DE_5})
 
 
 @dataclass(frozen=True)
@@ -82,32 +92,22 @@ class PowerMonitorRecording:
             raise ValueError("recording detectors must match settings.detectors in identity and order")
         if self.detector_unit != "dBm" or self.pout_unit != "dBm":
             raise ValueError("CT400 instantaneous Power Monitor readings must use dBm")
-        for name in ("started_at_utc", "completed_at_utc"):
-            value = getattr(self, name)
-            if value.utcoffset() is None:
-                raise ValueError(f"{name} must be timezone-aware")
-        wall_clock_delta_s = (self.completed_at_utc - self.started_at_utc).total_seconds()
-        step_detected = bool(self.wall_clock_step_detected) or wall_clock_delta_s < 0.0
-        warning = self.wall_clock_step_warning
-        if step_detected and not warning:
-            if wall_clock_delta_s < 0.0:
-                warning = (
-                    f"System wall clock stepped backward by {abs(wall_clock_delta_s):.6f} s "
-                    "during recording; monotonic elapsed_s and duration_s remain authoritative."
-                )
-            else:
-                warning = (
-                    "System wall clock step detected during recording; "
-                    "monotonic elapsed_s and duration_s remain authoritative."
-                )
+        require_aware_utc(self.started_at_utc, field_name="started_at_utc")
+        require_aware_utc(self.completed_at_utc, field_name="completed_at_utc")
+        step_detected, warning = resolve_wall_clock_step(
+            self.started_at_utc,
+            self.completed_at_utc,
+            detected=self.wall_clock_step_detected,
+            warning=self.wall_clock_step_warning,
+        )
         object.__setattr__(self, "wall_clock_step_detected", step_detected)
-        object.__setattr__(self, "wall_clock_step_warning", warning if step_detected else None)
+        object.__setattr__(self, "wall_clock_step_warning", warning)
         if not np.isfinite(self.duration_s) or self.duration_s < 0:
             raise ValueError("duration_s must be finite and non-negative")
 
-        elapsed = np.array(self.elapsed_s, dtype=float, copy=True)
-        pout = np.array(self.pout_data, dtype=float, copy=True)
-        detector_data = np.array(self.detector_data, dtype=float, copy=True)
+        elapsed = freeze_float64_array(self.elapsed_s, copy_if_writeable=True)
+        pout = freeze_float64_array(self.pout_data, copy_if_writeable=True)
+        detector_data = freeze_float64_array(self.detector_data, copy_if_writeable=True)
         if elapsed.ndim != 1:
             raise ValueError("elapsed_s must be 1D")
         if pout.ndim != 1:
@@ -125,22 +125,14 @@ class PowerMonitorRecording:
             raise ValueError("elapsed_s must be monotonic non-decreasing")
         if len(elapsed) and self.duration_s < elapsed[-1] and not np.isclose(self.duration_s, elapsed[-1]):
             raise ValueError("duration_s must be at least the last elapsed sample time")
-        for array in (elapsed, pout, detector_data):
-            array.setflags(write=False)
         object.__setattr__(self, "elapsed_s", elapsed)
         object.__setattr__(self, "pout_data", pout)
         object.__setattr__(self, "detector_data", detector_data)
 
 
 def _normalize_detectors(detectors: Iterable[Detector]) -> tuple[Detector, ...]:
-    try:
-        ordered = tuple(detectors)
-    except TypeError as error:
-        raise TypeError("detectors must be an iterable of Detector members") from error
-    if any(not isinstance(detector, Detector) for detector in ordered):
-        raise TypeError("every detector must be a Detector enum member")
-    if any(detector in (Detector.POUT, Detector.DE_5) for detector in ordered):
-        raise ValueError("only DE1-DE4 optical monitor detectors are valid recording rows")
-    if len(set(ordered)) != len(ordered):
-        raise ValueError("detectors must not contain duplicates")
-    return ordered
+    return normalize_detectors(
+        detectors,
+        forbidden=_FORBIDDEN_RECORDING_DETECTORS,
+        forbidden_message="only DE1-DE4 optical monitor detectors are valid recording rows",
+    )
