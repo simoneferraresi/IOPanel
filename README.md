@@ -136,7 +136,7 @@ The hardware-independent test, lint, and type-checking tools can run without
 vendor drivers:
 
 ~~~powershell
-uv sync --locked --no-default-groups --extra test --extra typecheck --extra lint
+uv sync --locked --no-default-groups --group test --group typecheck --group lint
 uv run --no-default-groups --no-sync pytest -q
 uv run --no-default-groups --no-sync ruff check .
 uv run --no-default-groups --no-sync pyright

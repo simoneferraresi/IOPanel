@@ -145,14 +145,12 @@ no claim that reconstructed alpha matches a nonexistent original alpha channel.
 
 ## Regeneration
 
-Use Python 3.12 in an isolated tools environment. From the repository root:
+Use Python 3.12 in an ephemeral `uv` tools environment. From the repository root:
 
 ```powershell
-python -m venv .icon-tools
-.icon-tools\Scripts\python -m pip install -r tools/icons/requirements-icon-tools.txt
-.icon-tools\Scripts\python tools/icons/build_icons.py
-.icon-tools\Scripts\python tools/icons/export_runtime_resources.py
-.icon-tools\Scripts\python tools/icons/windows_preview.py
+uv run --no-project --with-requirements tools/icons/requirements-icon-tools.txt python tools/icons/build_icons.py
+uv run --no-project --with-requirements tools/icons/requirements-icon-tools.txt python tools/icons/export_runtime_resources.py
+uv run --no-project --with-requirements tools/icons/requirements-icon-tools.txt python tools/icons/windows_preview.py
 ```
 
 The last command requires Windows. It loads each ICO using `LoadImageW` and

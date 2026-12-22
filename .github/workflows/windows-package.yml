@@ -16,7 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-python-uv
-      - run: uv sync --locked --no-default-groups --extra dev --extra test
+      - run: uv sync --locked --no-default-groups --group packaging --group test
       - run: uv run --no-sync pyinstaller --clean --noconfirm packaging/IOPanel.spec
       - name: Add simulation-only sidecar configuration
         run: Copy-Item packaging/config.simulation.ini dist/IOPanel/config.ini

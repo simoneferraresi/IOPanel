@@ -6,7 +6,8 @@ authors = [
     { name = "Simone Ferraresi", email = "simone.ferraresi@unife.it" },
 ]
 readme = "README.md"
-license = { file = "LICENSE" } # Changed from 'text' to 'file' to point to your new LICENSE file
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -15,7 +16,6 @@ classifiers = [
     "Operating System :: Microsoft :: Windows",
     "Topic :: Scientific/Engineering",
     "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: MIT License",
 ]
 
 # --- Core Dependencies ---
@@ -31,31 +31,31 @@ dependencies = [
     "pyvisa==1.16.2", # Read-only EDFA GPIB support; requires separate native VISA provider
 ]
 
-[project.optional-dependencies]
-# --- Opt-in testing and developer tooling only ---
-test = [
-    "pytest>=8.0.0",
-    "pytest-qt>=4.0.0",
-    "pytest-cov>=4.0.0", # For checking test coverage
-]
-dev = [
-    "pre-commit>=3.0.0",
-    "PyInstaller>=6.0.0",
-]
-typecheck = [
-    "pyright[nodejs]==1.1.414",
-]
-lint = [
-    "ruff==0.17.8",
-]
-
-# Install these integrations by default with 'uv sync' on the supported
-# Windows x64 / CPython 3.12 lab profile. They remain external to the
-# hardware-independent core to preserve driver-free CI and packaging.
+# PEP 735 dependency groups:
+# - 'lab' is installed by default with 'uv sync' on the supported Windows x64 /
+#   CPython 3.12 lab profile, while remaining external to the hardware-independent
+#   core to preserve driver-free CI and packaging.
+# - Developer, CI, and packaging groups are opt-in via '--group <name>'.
 [dependency-groups]
 lab = [
     "vmbpy==1.2.3; sys_platform == 'win32' and platform_machine == 'AMD64'",
     "matlabengine==24.2.2; sys_platform == 'win32' and platform_machine == 'AMD64'",
+]
+test = [
+    "pytest>=8.0.0",
+    "pytest-qt>=4.0.0",
+]
+lint = [
+    "ruff==0.17.8",
+]
+typecheck = [
+    "pyright[nodejs]==1.1.414",
+]
+packaging = [
+    "PyInstaller>=6.0.0",
+]
+dev = [
+    "pre-commit>=3.0.0",
 ]
 
 [tool.uv.dependency-groups]
@@ -93,7 +93,7 @@ ignore = ["PT011", "PT018", "PT019"]
 "PySide6.QtTest.QTest.qWait".msg = "Avoid blind qWait sleeps in tests; synchronize via signals or qtbot.waitUntil."
 
 [tool.uv]
-required-version = ">=0.13.4,<0.14"
+required-version = ">=0.14.0,<0.15"
 # Security floors for transitive developer-tool dependencies.
 # Keep these constraints until the dependency graph no longer includes them.
 constraint-dependencies = [

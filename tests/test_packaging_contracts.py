@@ -52,9 +52,15 @@ def test_lab_dependency_group_and_locked_pyside6_essentials() -> None:
         }
         & set(lock_packages)
     )
-    extras = project["project"]["optional-dependencies"]
-    assert "camera" not in extras and "matlab" not in extras
-    lab = project["dependency-groups"]["lab"]
+    extras = project["project"].get("optional-dependencies", {})
+    assert not extras, (
+        f"Dev/lab dependencies belong in PEP 735 [dependency-groups], not optional-dependencies: {extras}"
+    )
+    groups = project["dependency-groups"]
+    assert {"lab", "test", "lint", "typecheck", "packaging", "dev"}.issubset(groups)
+    assert not any(req.lower().startswith("pytest-cov") for req in groups["test"])
+    assert any(req.lower().startswith("pyinstaller") for req in groups["packaging"])
+    lab = groups["lab"]
     assert any(req.lower().startswith("vmbpy") for req in lab)
     assert any(req.lower().startswith("matlabengine") for req in lab)
     assert all("sys_platform == 'win32'" in req and "platform_machine == 'AMD64'" in req for req in lab)

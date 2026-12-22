@@ -722,9 +722,15 @@ def test_ci_supply_chain_uv_policy_ruff_dependabot_and_docs_sync() -> None:
                 setup_python_in_action += 1
             if action_file.parent.name == "setup-python-uv" and match.group(1) == "astral-sh/setup-uv":
                 setup_uv_in_action += 1
-                block = "\n".join(action_lines[idx : idx + 5])
-                assert re.search(r'version:\s*"0\.13\.4"', block), (
-                    f"{action_rel}:{idx + 1} must pin astral-sh/setup-uv version to 0.13.4"
+                block = "\n".join(action_lines[idx : idx + 10])
+                assert re.search(r'version:\s*"0\.14\.0"', block), (
+                    f"{action_rel}:{idx + 1} must pin astral-sh/setup-uv version to 0.14.0"
+                )
+                assert re.search(r'checksum:\s*"[0-9a-f]{64}"', block), (
+                    f"{action_rel}:{idx + 1} must pin a 64-char SHA-256 checksum for astral-sh/setup-uv"
+                )
+                assert re.search(r"require-checksums:\s*true\b", block), (
+                    f"{action_rel}:{idx + 1} must enable require-checksums on astral-sh/setup-uv"
                 )
                 assert re.search(r"enable-cache:\s*", block), (
                     f"{action_rel}:{idx + 1} must pass enable-cache to astral-sh/setup-uv"
@@ -732,8 +738,8 @@ def test_ci_supply_chain_uv_policy_ruff_dependabot_and_docs_sync() -> None:
 
     assert setup_python_in_action == 1, "Expected pinned actions/setup-python in setup-python-uv/action.yml"
     assert setup_uv_in_action == 1, "Expected pinned astral-sh/setup-uv in setup-python-uv/action.yml"
-    assert setup_python_uv_count >= 9, (
-        f"Expected >= 9 setup-python-uv invocations across workflows, got {setup_python_uv_count}"
+    assert setup_python_uv_count >= 10, (
+        f"Expected >= 10 setup-python-uv invocations across workflows, got {setup_python_uv_count}"
     )
     assert set(procdump_workflows) == {"qt-stall-diagnostic.yml", "tests.yml"}
 
@@ -754,12 +760,25 @@ def test_ci_supply_chain_uv_policy_ruff_dependabot_and_docs_sync() -> None:
 
     tests_wf = (WORKFLOWS_DIR / "tests.yml").read_text(encoding="utf-8")
     assert "python-313-compat:" in tests_wf
-    assert "continue-on-error: true" in tests_wf
-    assert 'python-version: "3.13"' in tests_wf
-    assert "--python 3.13 --no-default-groups --extra test" in tests_wf
+    assert "uv-audit:" in tests_wf
+    py313_block = tests_wf.split("python-313-compat:", 1)[1].split("uv-audit:", 1)[0]
+    assert "continue-on-error: true" in py313_block
+    assert 'python-version: "3.13"' in py313_block
+    assert "--python 3.13 --no-default-groups --group test" in py313_block
+    assert "uv run --no-default-groups --no-sync --python 3.13" in py313_block
+    uv_audit_block = tests_wf.split("uv-audit:", 1)[1]
+    assert "continue-on-error: true" in uv_audit_block
+    assert "uv audit --locked --no-default-groups" in uv_audit_block
+
+    win_pkg_wf = (WORKFLOWS_DIR / "windows-package.yml").read_text(encoding="utf-8")
+    assert "--no-default-groups --group packaging --group test" in win_pkg_wf
+    assert "--group dev" not in win_pkg_wf
 
     pyproject = tomllib.loads((repo / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["tool"]["uv"]["required-version"] == ">=0.13.4,<0.14"
+    assert pyproject["tool"]["uv"]["required-version"] == ">=0.14.0,<0.15"
+    assert pyproject["project"]["license"] == "MIT"
+    assert pyproject["project"]["license-files"] == ["LICENSE"]
+    assert not any(c.startswith("License ::") for c in pyproject["project"]["classifiers"])
     extend_select = set(pyproject["tool"]["ruff"]["lint"]["extend-select"])
     assert {"I", "B905", "RUF100", "S102", "S301", "S307", "S602", "S605", "PT", "TID251"}.issubset(extend_select)
 
@@ -779,6 +798,10 @@ def test_ci_supply_chain_uv_policy_ruff_dependabot_and_docs_sync() -> None:
     assert "opencv-python-headless" not in icon_reqs
 
     dependabot = (repo / ".github" / "dependabot.yml").read_text(encoding="utf-8")
+    assert 'dependency-name: "pyside6-essentials"' in dependabot
+    assert 'dependency-name: "shiboken6"' in dependabot
+    assert 'dependency-name: "pyside6"' not in dependabot
+    assert '"pytest-cov"' not in dependabot
     icons_block = dependabot.split('directory: "/tools/icons"', 1)[1]
     assert 'day: "monday"' in icons_block
 

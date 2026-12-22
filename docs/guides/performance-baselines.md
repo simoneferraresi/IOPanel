@@ -10,7 +10,7 @@ The existing [scan-overlay performance report](scan-overlay-performance.md) expl
 
 Use the supported Python 3.12 locked environment, preferably the same Windows machine and session throughout.
 
-    uv sync --locked --extra test --extra lint --extra typecheck
+    uv sync --locked --no-default-groups --group test --group lint --group typecheck
 
     # Run from a clean, identified main revision:
     uv run --no-sync python -m tools perf baseline capture --qt-platform offscreen --output baseline-main.json
@@ -143,7 +143,7 @@ path executes.
 ### Reproduce (locked Python 3.12 / Windows)
 
 ```powershell
-uv sync --locked --extra test --extra typecheck --extra lint
+uv sync --locked --no-default-groups --group test --group typecheck --group lint
 uv run --no-sync python -m tools perf baseline capture-startup --qt-platform offscreen --repetitions 5 --warmups 0 --output startup-main.json
 # After checking out a separately reviewed candidate revision on the same machine/session:
 uv run --no-sync python -m tools perf baseline capture-startup --qt-platform offscreen --repetitions 5 --warmups 0 --output startup-candidate.json

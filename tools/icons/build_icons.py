@@ -2,10 +2,10 @@
 """Render IOPanel icon SVG masters and produce reproducible Windows assets.
 
 This is deliberately a development tool.  It neither imports IOPanel nor adds
-dependencies to its runtime environment.  Invoke with an environment containing
-requirements-icon-tools.txt, for example:
+dependencies to its runtime environment.  Invoke with an ephemeral uv
+environment backed by requirements-icon-tools.txt, for example:
 
-  PYTHONPATH=../work/deps python tools/icons/build_icons.py
+  uv run --no-project --with-requirements tools/icons/requirements-icon-tools.txt python tools/icons/build_icons.py
 """
 
 from __future__ import annotations

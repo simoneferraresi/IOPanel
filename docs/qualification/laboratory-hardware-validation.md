@@ -77,7 +77,7 @@ git status --short --branch
 git rev-parse HEAD
 python -c "import platform, struct, sys; print(sys.version); print(platform.platform()); print('Python architecture: {}-bit'.format(struct.calcsize('P') * 8))"
 uv --version
-uv sync --extra test
+uv sync --group test
 uv run pytest -q
 ```
 

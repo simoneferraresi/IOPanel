@@ -33,7 +33,7 @@ The [engineering investigation](../reports/qt-lifecycle-corrections-2026-10-22.m
 From a **separate driver-free environment**, on the exact PR head and without touching lab configuration:
 
 ```powershell
-uv sync --locked --no-default-groups --extra test --extra lint --extra typecheck
+uv sync --locked --no-default-groups --group test --group lint --group typecheck
 uv run --no-sync ruff check .
 uv run --no-sync ruff format --check .
 uv run --no-sync pyright
