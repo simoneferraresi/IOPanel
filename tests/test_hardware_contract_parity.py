@@ -783,9 +783,10 @@ def _ast_declared_class_members(source_path: Path, class_name: str) -> set[str]:
             for target in item.targets:
                 if isinstance(target, ast.Name) and not target.id.startswith("_"):
                     members.add(target.id)
-        elif isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
-            if not item.target.id.startswith("_"):
-                members.add(item.target.id)
+        elif (
+            isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name) and not item.target.id.startswith("_")
+        ):
+            members.add(item.target.id)
     return members
 
 
