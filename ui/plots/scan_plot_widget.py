@@ -96,7 +96,6 @@ class PlotWidget(QWidget):
     has_unsaved_acquisition: Any = DelegateMethod("_export_coordinator", "has_unsaved_acquisition")
     _mark_measurement_saved: Any = DelegateMethod("_export_coordinator", "mark_measurement_saved")
     _update_save_button_state: Any = DelegateMethod("_export_coordinator", "update_save_button_state")
-    _is_export_shutting_down: Any = DelegateMethod("_export_coordinator", "is_shutting_down")
     _check_all_saves_done: Any = DelegateMethod("_export_coordinator", "check_all_saves_done")
     _process_latest_mouse_position: Any = DelegateMethod("_crosshair", "process_latest_mouse_position")
     _on_mouse_moved: Any = DelegateMethod("_crosshair", "on_mouse_moved")
@@ -107,15 +106,12 @@ class PlotWidget(QWidget):
     clear_overlays: Any = DelegateMethod("_overlays", "clear_overlays")
     manage_overlays: Any = DelegateMethod("_overlays", "manage_overlays")
     _on_detector_legend_sample_clicked: Any = DelegateMethod("_overlays", "handle_legend_sample_clicked")
-    schedule_matlab_prewarm: Any = DelegateMethod("_matlab_controller", "schedule_prewarm")
     _matlab_save_thread_finished: Any = DelegateMethod("_matlab_controller", "save_thread_finished")
     _on_matlab_engine_state_changed: Any = DelegateMethod("_matlab_controller", "on_engine_state_changed")
     _on_matlab_engine_ready: Any = DelegateMethod("_matlab_controller", "on_engine_ready")
     notify_matlab_engine_ready: Any = DelegateMethod("_matlab_controller", "on_engine_ready")
     _on_matlab_engine_startup_failed: Any = DelegateMethod("_matlab_controller", "on_engine_startup_failed")
     _start_pending_matlab_fig: Any = DelegateMethod("_matlab_controller", "start_pending")
-    _on_matlab_save_worker_thread_finished: Any = DelegateMethod("_matlab_controller", "on_worker_thread_finished")
-    _handle_matlab_save_thread_finished: Any = DelegateMethod("_matlab_controller", "handle_thread_finished")
     _handle_matlab_engine_unhealthy: Any = DelegateMethod("_matlab_controller", "handle_engine_unhealthy")
     _queue_matlab_fig: Any = DelegateMethod("_matlab_controller", "queue_fig")
     _handle_matlab_save_finished: Any = DelegateMethod("_matlab_controller", "handle_save_finished")
@@ -306,9 +302,6 @@ class PlotWidget(QWidget):
 
     def add_imported_overlay(self, scan: ImportedScan) -> bool:
         return self._overlays.add_imported_overlay(scan)
-
-    def get_matlab_engine(self) -> Any | None:
-        return self.matlab_engine_manager.engine
 
     # --- Plot rendering, measurement, freeze & clear ---
 

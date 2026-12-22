@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import numpy as np
 import pytest
@@ -616,6 +617,19 @@ def test_trace_export_zero_copy_mat_views_column_parity_dropped_samples_and_inva
             backend="simulation",
             initial_poll_interval_ms=250,
             final_poll_interval_ms=250,
+        )
+
+    export_from_columns_any: Any = build_pm5020_trace_export_from_columns
+    with pytest.raises(TypeError, match="wall_clock_step_detected"):
+        export_from_columns_any(
+            cols,
+            channel_configs=recording.channel_configs,
+            started_at_utc=recording.started_at_utc,
+            completed_at_utc=recording.completed_at_utc,
+            backend="simulation",
+            initial_poll_interval_ms=250,
+            final_poll_interval_ms=250,
+            wall_clock_step_detected=True,
         )
 
 

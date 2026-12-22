@@ -105,29 +105,47 @@ class PowerMonitorRecording:
         if not np.isfinite(self.duration_s) or self.duration_s < 0:
             raise ValueError("duration_s must be finite and non-negative")
 
-        elapsed = freeze_float64_array(self.elapsed_s, copy_if_writeable=True)
-        pout = freeze_float64_array(self.pout_data, copy_if_writeable=True)
-        detector_data = freeze_float64_array(self.detector_data, copy_if_writeable=True)
-        if elapsed.ndim != 1:
-            raise ValueError("elapsed_s must be 1D")
-        if pout.ndim != 1:
-            raise ValueError("pout_data must be 1D")
-        if detector_data.ndim != 2:
-            raise ValueError("detector_data must be 2D")
-        if len(pout) != len(elapsed):
-            raise ValueError("pout_data and elapsed_s must have matching sample counts")
-        expected_shape = (len(detectors), len(elapsed))
-        if detector_data.shape != expected_shape:
-            raise ValueError(f"detector_data must have shape {expected_shape}, got {detector_data.shape}")
-        if not np.all(np.isfinite(elapsed)) or np.any(elapsed < 0):
-            raise ValueError("elapsed_s must contain finite non-negative values")
-        if np.any(np.diff(elapsed) < 0):
-            raise ValueError("elapsed_s must be monotonic non-decreasing")
-        if len(elapsed) and self.duration_s < elapsed[-1] and not np.isclose(self.duration_s, elapsed[-1]):
-            raise ValueError("duration_s must be at least the last elapsed sample time")
+        elapsed, pout, detector_data = _freeze_and_validate_recording_arrays(
+            self.elapsed_s,
+            self.pout_data,
+            self.detector_data,
+            detector_count=len(detectors),
+            duration_s=self.duration_s,
+        )
         object.__setattr__(self, "elapsed_s", elapsed)
         object.__setattr__(self, "pout_data", pout)
         object.__setattr__(self, "detector_data", detector_data)
+
+
+def _freeze_and_validate_recording_arrays(
+    elapsed_s: np.ndarray,
+    pout_data: np.ndarray,
+    detector_data: np.ndarray,
+    *,
+    detector_count: int,
+    duration_s: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    elapsed = freeze_float64_array(elapsed_s, copy_if_writeable=True)
+    pout = freeze_float64_array(pout_data, copy_if_writeable=True)
+    detectors_arr = freeze_float64_array(detector_data, copy_if_writeable=True)
+    if elapsed.ndim != 1:
+        raise ValueError("elapsed_s must be 1D")
+    if pout.ndim != 1:
+        raise ValueError("pout_data must be 1D")
+    if detectors_arr.ndim != 2:
+        raise ValueError("detector_data must be 2D")
+    if len(pout) != len(elapsed):
+        raise ValueError("pout_data and elapsed_s must have matching sample counts")
+    expected_shape = (detector_count, len(elapsed))
+    if detectors_arr.shape != expected_shape:
+        raise ValueError(f"detector_data must have shape {expected_shape}, got {detectors_arr.shape}")
+    if not np.all(np.isfinite(elapsed)) or np.any(elapsed < 0):
+        raise ValueError("elapsed_s must contain finite non-negative values")
+    if np.any(np.diff(elapsed) < 0):
+        raise ValueError("elapsed_s must be monotonic non-decreasing")
+    if len(elapsed) and duration_s < elapsed[-1] and not np.isclose(duration_s, elapsed[-1]):
+        raise ValueError("duration_s must be at least the last elapsed sample time")
+    return elapsed, pout, detectors_arr
 
 
 def _normalize_detectors(detectors: Iterable[Detector]) -> tuple[Detector, ...]:

@@ -39,6 +39,23 @@ class _EngineDisposal:
     future_handoff: Event | None = None
 
 
+def _collect_startup_engine(job: _EngineDisposal, future: Any) -> None:
+    cancel = getattr(future, "cancel", None)
+    try:
+        cancelled = bool(cancel()) if callable(cancel) else False
+    except Exception:
+        logger.info("MATLAB startup cancellation raised; waiting for startup disposal.", exc_info=True)
+        cancelled = False
+    logger.info("MATLAB startup cancellation returned %s after cancellation request.", cancelled)
+    if cancelled:
+        return
+    logger.info("Waiting for in-progress MATLAB startup to finish before disposal.")
+    try:
+        job.engine = future.result()
+    except Exception:
+        logger.info("MATLAB startup disposal completed with exception.", exc_info=True)
+
+
 def _dispose_engine(job: _EngineDisposal) -> None:
     if job.future_handoff is not None:
         job.future_handoff.wait()
@@ -46,19 +63,7 @@ def _dispose_engine(job: _EngineDisposal) -> None:
         future = job.future
         try:
             if not job.release_future_only:
-                cancel = getattr(future, "cancel", None)
-                try:
-                    cancelled = bool(cancel()) if callable(cancel) else False
-                except Exception:
-                    logger.info("MATLAB startup cancellation raised; waiting for startup disposal.", exc_info=True)
-                    cancelled = False
-                logger.info("MATLAB startup cancellation returned %s after cancellation request.", cancelled)
-                if not cancelled:
-                    logger.info("Waiting for in-progress MATLAB startup to finish before disposal.")
-                    try:
-                        job.engine = future.result()
-                    except Exception:
-                        logger.info("MATLAB startup disposal completed with exception.", exc_info=True)
+                _collect_startup_engine(job, future)
         finally:
             # Future destruction also enters the vendor API. Release its final
             # reference here, never in a GUI completion callback.
@@ -156,10 +161,6 @@ class MatlabEngineManager(QObject):
     @property
     def available(self) -> bool:
         return self._available
-
-    @property
-    def prewarm_timer_active(self) -> bool:
-        return self._prewarm_timer is not None and self._prewarm_timer.isActive()
 
     @property
     def polling(self) -> bool:

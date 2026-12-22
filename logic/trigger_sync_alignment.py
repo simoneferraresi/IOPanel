@@ -102,10 +102,6 @@ def validate_tick_step_tolerance(tolerance: float | None) -> float | None:
     return value
 
 
-# Backward-compatible private alias retained for external callers.
-_validate_tick_step_tolerance = validate_tick_step_tolerance
-
-
 def _validate_wavelength_array(wavelengths: np.ndarray) -> int:
     """Validate finite, positive, strictly monotonic wavelengths and return +1 or -1."""
     if wavelengths.ndim != 1 or wavelengths.size < 2:
@@ -276,6 +272,34 @@ def align_ct400_burst_columns(
     )
 
 
+def _extract_and_map_pulse_indices(
+    pulses: tuple[SyncPulse, ...],
+    burst: BurstPowerData,
+    *,
+    index_base: Literal[0, 1],
+    allow_sparse: bool,
+) -> tuple[tuple[int, ...], tuple[float, ...], tuple[int, ...], int]:
+    if not isinstance(pulses, tuple) or any(not isinstance(row, SyncPulse) for row in pulses):
+        raise TriggerSyncError("pulses must be a tuple of CT400 SyncPulse records")
+    indices = tuple(row.pulse_index for row in pulses)
+    wavelengths = tuple(row.wavelength_nm for row in pulses)
+    _check_order(indices, wavelengths)
+    mapped = tuple(index - index_base for index in indices)
+    sample_count = burst.sample_count
+    if mapped[0] < 0 or mapped[-1] >= sample_count:
+        raise TriggerSyncError(
+            f"CT400 pulse indices with base {index_base} extend beyond the PM5020 sample buffer "
+            f"of {sample_count} samples"
+        )
+    skipped = sum(end - start - 1 for start, end in pairwise(mapped))
+    if skipped and not allow_sparse:
+        raise TriggerSyncError(
+            f"CT400 pulse log skips {skipped} intermediate sample indices; "
+            "do not assume a contiguous one-to-one trigger mapping"
+        )
+    return indices, wavelengths, mapped, skipped
+
+
 def align_ct400_burst(
     pulses: tuple[SyncPulse, ...],
     burst: BurstPowerData,
@@ -300,23 +324,12 @@ def align_ct400_burst(
     if type(index_base) is not int or index_base not in (0, 1):
         raise TriggerSyncError("index_base must be explicitly set to 0 or 1 after reviewing CT400 sync semantics")
     tolerance = validate_tick_step_tolerance(max_tick_step_relative_deviation)
-    if not isinstance(pulses, tuple) or any(not isinstance(row, SyncPulse) for row in pulses):
-        raise TriggerSyncError("pulses must be a tuple of CT400 SyncPulse records")
-    indices = tuple(row.pulse_index for row in pulses)
-    wavelengths = tuple(row.wavelength_nm for row in pulses)
-    _check_order(indices, wavelengths)
-    mapped = tuple(index - index_base for index in indices)
-    if mapped[0] < 0 or mapped[-1] >= burst.sample_count:
-        raise TriggerSyncError(
-            f"CT400 pulse indices with base {index_base} extend beyond the PM5020 sample buffer "
-            f"of {burst.sample_count} samples"
-        )
-    skipped = sum(end - start - 1 for start, end in pairwise(mapped))
-    if skipped and not allow_sparse:
-        raise TriggerSyncError(
-            f"CT400 pulse log skips {skipped} intermediate sample indices; "
-            "do not assume a contiguous one-to-one trigger mapping"
-        )
+    indices, wavelengths, mapped, skipped = _extract_and_map_pulse_indices(
+        pulses,
+        burst,
+        index_base=index_base,
+        allow_sparse=allow_sparse,
+    )
 
     ticks = burst.timestamps_ticks
     aligned_ticks = tuple(ticks[index] for index in mapped)
@@ -340,6 +353,7 @@ def align_ct400_burst(
         max_tick_step=max_tick_step,
         median_tick_step=median_tick_step,
         max_tick_step_relative_deviation=max_rel_dev,
+        timing_qualified=False,
     )
 
 

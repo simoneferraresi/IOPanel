@@ -121,14 +121,27 @@ def _map_optical_detectors(measurement: ScanMeasurement) -> dict[Detector, np.nd
     return optical_data
 
 
-def build_scan_export_v2(
-    measurement: ScanMeasurement,
-    *,
-    comment: str = "",
-    include_csv: bool = True,
-    include_mat: bool = True,
-) -> ScanExportPayload:
-    """Build schema-v2 outputs from a scan snapshot and an explicit save-time comment."""
+@dataclass(frozen=True, slots=True)
+class _ScanExportContext:
+    measurement: ScanMeasurement
+    export_speed: str
+    export_power_value: str
+    export_power_unit: str
+    export_backend: str
+    detector_unit: str
+    detector_unit_status: str
+    finite_pout: float | None
+    wavelengths: np.ndarray
+    optical_data: dict[Detector, np.ndarray]
+    power_trace: np.ndarray | None
+    active_names: str
+    active_ids: np.ndarray
+    active_mask: np.ndarray
+    completed_at_utc: str
+    normalized_comment: str
+
+
+def _prepare_scan_export_context(measurement: ScanMeasurement, comment: str) -> _ScanExportContext:
     if Detector.DE_5 in measurement.detectors:
         raise ValueError(
             "External/BNC detector export is not yet supported because its unit and SetBNC configuration "
@@ -158,86 +171,112 @@ def build_scan_export_v2(
         if math.isfinite(pout_val):
             finite_pout = pout_val
 
-    wavelengths = measurement.wavelengths_nm
     # Initialize inactive optical detector columns (DE2-DE4 when unselected) with a single
     # shared read-only NaN buffer so inactive channels are never mistaken for 0.0 dB.
     optical_data = _map_optical_detectors(measurement)
 
-    power_trace = measurement.laser_output_power_dbm
-    active_names = ",".join(detector.name for detector in measurement.detectors)
-    active_ids = np.asarray([int(detector) for detector in measurement.detectors], dtype=np.int64)
-    active_mask = np.asarray(
-        [int(detector in measurement.detectors) for detector in OPTICAL_EXPORT_DETECTORS], dtype=np.int8
+    return _ScanExportContext(
+        measurement=measurement,
+        export_speed=export_speed,
+        export_power_value=export_power_value,
+        export_power_unit=export_power_unit,
+        export_backend=export_backend,
+        detector_unit=detector_unit,
+        detector_unit_status=detector_unit_status,
+        finite_pout=finite_pout,
+        wavelengths=measurement.wavelengths_nm,
+        optical_data=optical_data,
+        power_trace=measurement.laser_output_power_dbm,
+        active_names=",".join(detector.name for detector in measurement.detectors),
+        active_ids=np.asarray([int(detector) for detector in measurement.detectors], dtype=np.int64),
+        active_mask=np.asarray(
+            [int(detector in measurement.detectors) for detector in OPTICAL_EXPORT_DETECTORS], dtype=np.int8
+        ),
+        completed_at_utc=format_utc_iso(measurement.completed_at_utc, use_z_suffix=True),
+        normalized_comment=comment.replace("\r\n", "\n").replace("\r", "\n"),
     )
-    completed_at_utc = format_utc_iso(measurement.completed_at_utc, use_z_suffix=True)
-    normalized_comment = comment.replace("\r\n", "\n").replace("\r", "\n")
 
-    csv_data: np.ndarray | None = None
-    csv_header = ""
-    if include_csv:
-        csv_columns = CSV_COLUMNS_WITH_OUTPUT_POWER if power_trace is not None else CSV_COLUMNS
-        rows = [wavelengths, *(optical_data[detector] for detector in OPTICAL_EXPORT_DETECTORS)]
-        if power_trace is not None:
-            rows.append(power_trace)
-        csv_data = np.column_stack(rows)
-        metadata = [
-            f"# SchemaVersion: {SCAN_EXPORT_SCHEMA_VERSION}",
-            f"# CompletedAtUTC: {completed_at_utc}",
-            f"# Resolution(pm): {settings.requested_resolution_pm}",
-            f"# Speed(nm/s): {export_speed}",
-            f"# LaserPower: {export_power_value} {export_power_unit}",
-            f"# Input: {settings.laser_input.name}",
-            f"# ActiveDetectorCount: {len(measurement.detectors)}",
-            f"# ActiveDetectors: {active_names}",
-            f"# OpticalDetectorMask(DE1-DE4): {','.join(map(str, active_mask.tolist()))}",
-            f"# InactiveDetectorFill: {INACTIVE_DETECTOR_FILL}",
-            f"# DetectorUnit: {detector_unit}",
-            f"# DetectorUnitStatus: {detector_unit_status}",
-            f"# Backend: {export_backend}",
-            f"# Simulated: {measurement.simulated}",
-            f"# ResultKind: {measurement.result_kind.name}",
-            f"# RawResultCode: {measurement.raw_result_code}",
-        ]
-        if power_trace is not None:
-            metadata.append(f"# OutputPowerUnit: {PROVISIONAL_OUTPUT_POWER_UNIT}")
-            metadata.append(f"# OutputPowerUnitStatus: {PROVISIONAL_OUTPUT_POWER_UNIT_STATUS}")
-        if finite_pout is not None:
-            metadata.append(f"# Pout(dBm): {CSV_FLOAT_FORMAT % finite_pout}")
-        metadata.append(f"# Comment: {encode_csv_header_json(normalized_comment)}")
-        csv_header = "\n".join((*metadata, "# " + ", ".join(csv_columns)))
 
-    mat_data: dict[str, object] = {}
-    if include_mat:
-        mat_data = {
-            "schema_version": SCAN_EXPORT_SCHEMA_VERSION,
-            "wl_nm": wavelengths,
-            "transfer_function_det_1_dB": optical_data[Detector.DE_1],
-            "transfer_function_det_2_dB": optical_data[Detector.DE_2],
-            "transfer_function_det_3_dB": optical_data[Detector.DE_3],
-            "transfer_function_det_4_dB": optical_data[Detector.DE_4],
-            "active_detector_count": len(measurement.detectors),
-            "active_detector_ids": active_ids,
-            "active_detector_mask": active_mask,
-            "inactive_detector_fill": INACTIVE_DETECTOR_FILL,
-            "detector_unit": detector_unit,
-            "detector_unit_status": detector_unit_status,
-            "completed_at_utc": completed_at_utc,
-            "res_pm": settings.requested_resolution_pm,
-            "speed_nms": export_speed,
-            "lp_set": export_power_value,
-            "lp_unit": export_power_unit,
-            "laser_input": settings.laser_input.name,
-            "backend": export_backend,
-            "simulated": measurement.simulated,
-            "result_kind": measurement.result_kind.name,
-            "raw_result_code": measurement.raw_result_code,
-            "comment": normalized_comment,
-        }
-        if finite_pout is not None:
-            mat_data["pout_dBm"] = finite_pout
-        if power_trace is not None:
-            mat_data["laser_output_power_dBm"] = power_trace
-            mat_data["output_power_unit"] = PROVISIONAL_OUTPUT_POWER_UNIT
-            mat_data["output_power_unit_status"] = PROVISIONAL_OUTPUT_POWER_UNIT_STATUS
+def _build_scan_csv(ctx: _ScanExportContext) -> tuple[np.ndarray, str]:
+    settings = ctx.measurement.settings
+    power_trace = ctx.power_trace
+    csv_columns = CSV_COLUMNS_WITH_OUTPUT_POWER if power_trace is not None else CSV_COLUMNS
+    rows = [ctx.wavelengths, *(ctx.optical_data[detector] for detector in OPTICAL_EXPORT_DETECTORS)]
+    if power_trace is not None:
+        rows.append(power_trace)
+    csv_data = np.column_stack(rows)
+    metadata = [
+        f"# SchemaVersion: {SCAN_EXPORT_SCHEMA_VERSION}",
+        f"# CompletedAtUTC: {ctx.completed_at_utc}",
+        f"# Resolution(pm): {settings.requested_resolution_pm}",
+        f"# Speed(nm/s): {ctx.export_speed}",
+        f"# LaserPower: {ctx.export_power_value} {ctx.export_power_unit}",
+        f"# Input: {settings.laser_input.name}",
+        f"# ActiveDetectorCount: {len(ctx.measurement.detectors)}",
+        f"# ActiveDetectors: {ctx.active_names}",
+        f"# OpticalDetectorMask(DE1-DE4): {','.join(map(str, ctx.active_mask.tolist()))}",
+        f"# InactiveDetectorFill: {INACTIVE_DETECTOR_FILL}",
+        f"# DetectorUnit: {ctx.detector_unit}",
+        f"# DetectorUnitStatus: {ctx.detector_unit_status}",
+        f"# Backend: {ctx.export_backend}",
+        f"# Simulated: {ctx.measurement.simulated}",
+        f"# ResultKind: {ctx.measurement.result_kind.name}",
+        f"# RawResultCode: {ctx.measurement.raw_result_code}",
+    ]
+    if power_trace is not None:
+        metadata.append(f"# OutputPowerUnit: {PROVISIONAL_OUTPUT_POWER_UNIT}")
+        metadata.append(f"# OutputPowerUnitStatus: {PROVISIONAL_OUTPUT_POWER_UNIT_STATUS}")
+    if ctx.finite_pout is not None:
+        metadata.append(f"# Pout(dBm): {CSV_FLOAT_FORMAT % ctx.finite_pout}")
+    metadata.append(f"# Comment: {encode_csv_header_json(ctx.normalized_comment)}")
+    return csv_data, "\n".join((*metadata, "# " + ", ".join(csv_columns)))
 
+
+def _build_scan_mat(ctx: _ScanExportContext) -> dict[str, object]:
+    settings = ctx.measurement.settings
+    mat_data: dict[str, object] = {
+        "schema_version": SCAN_EXPORT_SCHEMA_VERSION,
+        "wl_nm": ctx.wavelengths,
+        "transfer_function_det_1_dB": ctx.optical_data[Detector.DE_1],
+        "transfer_function_det_2_dB": ctx.optical_data[Detector.DE_2],
+        "transfer_function_det_3_dB": ctx.optical_data[Detector.DE_3],
+        "transfer_function_det_4_dB": ctx.optical_data[Detector.DE_4],
+        "active_detector_count": len(ctx.measurement.detectors),
+        "active_detector_ids": ctx.active_ids,
+        "active_detector_mask": ctx.active_mask,
+        "inactive_detector_fill": INACTIVE_DETECTOR_FILL,
+        "detector_unit": ctx.detector_unit,
+        "detector_unit_status": ctx.detector_unit_status,
+        "completed_at_utc": ctx.completed_at_utc,
+        "res_pm": settings.requested_resolution_pm,
+        "speed_nms": ctx.export_speed,
+        "lp_set": ctx.export_power_value,
+        "lp_unit": ctx.export_power_unit,
+        "laser_input": settings.laser_input.name,
+        "backend": ctx.export_backend,
+        "simulated": ctx.measurement.simulated,
+        "result_kind": ctx.measurement.result_kind.name,
+        "raw_result_code": ctx.measurement.raw_result_code,
+        "comment": ctx.normalized_comment,
+    }
+    if ctx.finite_pout is not None:
+        mat_data["pout_dBm"] = ctx.finite_pout
+    if ctx.power_trace is not None:
+        mat_data["laser_output_power_dBm"] = ctx.power_trace
+        mat_data["output_power_unit"] = PROVISIONAL_OUTPUT_POWER_UNIT
+        mat_data["output_power_unit_status"] = PROVISIONAL_OUTPUT_POWER_UNIT_STATUS
+    return mat_data
+
+
+def build_scan_export_v2(
+    measurement: ScanMeasurement,
+    *,
+    comment: str = "",
+    include_csv: bool = True,
+    include_mat: bool = True,
+) -> ScanExportPayload:
+    """Build schema-v2 outputs from a scan snapshot and an explicit save-time comment."""
+    ctx = _prepare_scan_export_context(measurement, comment)
+    csv_data, csv_header = _build_scan_csv(ctx) if include_csv else (None, "")
+    mat_data = _build_scan_mat(ctx) if include_mat else {}
     return ScanExportPayload(csv_data=csv_data, csv_header=csv_header, mat_data=mat_data)

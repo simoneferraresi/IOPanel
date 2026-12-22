@@ -41,8 +41,33 @@ __all__ = [
 ]
 
 
+_VALID_CASE_DETECTORS = frozenset({"DE_1", "DE_2", "DE_3", "DE_4"})
+
+
 def _is_finite_number(value: Any) -> TypeGuard[int | float]:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _is_positive_int(value: Any) -> TypeGuard[int]:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _validate_case_wavelengths(start_nm: float, end_nm: float) -> None:
+    if any(isinstance(value, bool) for value in (start_nm, end_nm)):
+        raise ValueError("wavelengths must be finite")
+    if not all(math.isfinite(value) for value in (start_nm, end_nm)):
+        raise ValueError("wavelengths must be finite")
+    if start_nm >= end_nm:
+        raise ValueError("start wavelength must be below end wavelength")
+
+
+def _validate_case_detectors(raw_detectors: tuple[str, ...]) -> tuple[str, ...]:
+    detectors = tuple(raw_detectors)
+    if not detectors or any(detector not in _VALID_CASE_DETECTORS for detector in detectors):
+        raise ValueError("detectors must select one or more of DE_1 through DE_4")
+    if len(set(detectors)) != len(detectors):
+        raise ValueError("detector selections must not contain duplicates")
+    return detectors
 
 
 @dataclass(frozen=True)
@@ -60,29 +85,12 @@ class CalibrationCase:
     def __post_init__(self) -> None:
         if not self.case_id.strip():
             raise ValueError("case_id must not be empty")
-        if any(isinstance(value, bool) for value in (self.start_wavelength_nm, self.end_wavelength_nm)):
-            raise ValueError("wavelengths must be finite")
-        if not all(math.isfinite(value) for value in (self.start_wavelength_nm, self.end_wavelength_nm)):
-            raise ValueError("wavelengths must be finite")
-        if self.start_wavelength_nm >= self.end_wavelength_nm:
-            raise ValueError("start wavelength must be below end wavelength")
+        _validate_case_wavelengths(self.start_wavelength_nm, self.end_wavelength_nm)
         if isinstance(self.speed_nm_s, bool) or not math.isfinite(self.speed_nm_s) or self.speed_nm_s <= 0:
             raise ValueError("speed must be finite and positive")
-        if (
-            isinstance(self.resolution_pm, bool)
-            or isinstance(self.repetitions, bool)
-            or not isinstance(self.resolution_pm, int)
-            or not isinstance(self.repetitions, int)
-            or self.resolution_pm <= 0
-            or self.repetitions <= 0
-        ):
+        if not _is_positive_int(self.resolution_pm) or not _is_positive_int(self.repetitions):
             raise ValueError("resolution and repetitions must be positive")
-        detectors = tuple(self.detectors)
-        if not detectors or any(detector not in {"DE_1", "DE_2", "DE_3", "DE_4"} for detector in detectors):
-            raise ValueError("detectors must select one or more of DE_1 through DE_4")
-        if len(set(detectors)) != len(detectors):
-            raise ValueError("detector selections must not contain duplicates")
-        object.__setattr__(self, "detectors", detectors)
+        object.__setattr__(self, "detectors", _validate_case_detectors(self.detectors))
 
 
 @dataclass(frozen=True)

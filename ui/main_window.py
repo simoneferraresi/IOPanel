@@ -134,7 +134,7 @@ class MainWindow(QMainWindow):
             services.shutdown_coordinator if services is not None else ShutdownCoordinator()
         )
         factories = services.factories if services is not None else UiWidgetFactories()
-        self._suppress_unsaved_prompts = bool(suppress_unsaved_prompts)
+        self.unsaved_prompts_suppressed: bool = bool(suppress_unsaved_prompts)
         self._application_icon_id = self._settings.application_icon()
         self._set_application_icon(self._application_icon_id)
         logger.info("Initializing MainWindow...")
@@ -606,7 +606,7 @@ class MainWindow(QMainWindow):
         return self.services.ct400_safe_state.emergency_disable_laser()
 
     def set_unsaved_prompts_suppressed(self, suppressed: bool) -> None:
-        self._suppress_unsaved_prompts = bool(suppressed)
+        self.unsaved_prompts_suppressed = bool(suppressed)
 
     def unsaved_acquisition_descriptions(self) -> list[str]:
         return self._scan_io.unsaved_acquisition_descriptions()

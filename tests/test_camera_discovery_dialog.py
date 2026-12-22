@@ -169,3 +169,26 @@ def test_mainwindow_discovery_dialog_delete_later_idle_close_and_post_close_refr
     assert list_calls[0] == calls_before + 1 and calls_after_exit == []
     assert not late_dialog.discovery_active and not late_dialog.refresh_button.isEnabled()
     late_dialog.deleteLater()
+
+
+def test_camera_discovery_blocks_startup_when_parent_widget_reports_shutdown(qtbot, monkeypatch):
+    """CameraDiscoveryDialog checks parentWidget() shutdown via public lifecycle predicate (never self.window())."""
+    from PySide6.QtWidgets import QWidget
+
+    class ShuttingDownParent(QWidget):
+        def is_shutting_down(self) -> bool:
+            return True
+
+    list_calls: list[bool] = []
+    monkeypatch.setattr(discovery_mod, "VIMBA_AVAILABLE", True)
+    monkeypatch.setattr(
+        discovery_mod.VimbaCam,
+        "list_cameras",
+        staticmethod(lambda **_kw: (list_calls.append(True), [])[1]),
+    )
+    parent = ShuttingDownParent()
+    qtbot.addWidget(parent)
+    dialog = discovery_mod.CameraDiscoveryDialog(parent)
+    qtbot.addWidget(dialog)
+    assert dialog.window() is dialog and dialog.parentWidget() is parent
+    assert list_calls == [] and not dialog.discovery_active and not dialog.refresh_button.isEnabled()
