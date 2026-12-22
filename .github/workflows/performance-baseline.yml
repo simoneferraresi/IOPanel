@@ -33,7 +33,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-python-uv
       - name: Install locked driver-free application dependencies
-        run: uv sync --locked --no-default-groups --extra test
+        run: uv sync --locked --no-default-groups --group test
       - name: Capture synthetic Qt offscreen scan-overlay profile
         run: >-
           uv run --no-sync python -m tools perf baseline capture
@@ -60,7 +60,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-python-uv
       - name: Install locked driver-free application dependencies
-        run: uv sync --locked --no-default-groups --extra test
+        run: uv sync --locked --no-default-groups --group test
       - name: Capture synthetic scan CSV/MAT I/O and Qt pending-callback latency
         run: >-
           uv run --no-sync python -m tools perf baseline capture-io
@@ -86,7 +86,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-python-uv
       - name: Install locked driver-free application dependencies
-        run: uv sync --locked --no-default-groups --extra test
+        run: uv sync --locked --no-default-groups --group test
       - name: Capture MainWindow/PlotWidget synchronous scan I/O callbacks
         run: >-
           uv run --no-sync python -m tools perf baseline capture-gui
@@ -112,7 +112,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-python-uv
       - name: Install locked driver-free application dependencies
-        run: uv sync --locked --no-default-groups --extra test
+        run: uv sync --locked --no-default-groups --group test
       - name: Capture first-responsive MainWindow startup without device initialization
         run: >-
           uv run --no-sync python -m tools perf baseline capture-startup

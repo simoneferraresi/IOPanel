@@ -16,15 +16,18 @@ silently alter device behavior.
 
 ## Driver-free development
 
-Use Python 3.12 and a compatible uv release (`>=0.13.4,<0.14` locally; CI pins `0.13.4`):
+Use Python 3.12 and a compatible uv release (`>=0.14.0,<0.15` locally; CI pins `0.14.0`):
 
 ~~~powershell
-uv sync --locked --no-default-groups --extra test --extra typecheck --extra lint
+uv sync --locked --no-default-groups --group test --group typecheck --group lint
 uv run --no-default-groups --no-sync pytest -q
 uv run --no-default-groups --no-sync ruff check .
 uv run --no-default-groups --no-sync ruff format --check .
 uv run --no-default-groups --no-sync pyright
 ~~~
+
+For ad-hoc coverage runs without adding `pytest-cov` to `uv.lock`, run
+`uv run --no-default-groups --group test --with pytest-cov pytest --cov=...`.
 
 Run appropriate focused tests during implementation, and run
 `git diff --check` before proposing a PR. The GitHub Actions workflow tests

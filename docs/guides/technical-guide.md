@@ -15,7 +15,7 @@ This project is designed to be run from a local Python environment and uses [`uv
 ### 1. Prerequisites
 
 -   **Python 3.12 x64 for the default laboratory setup** (the MATLAB R2024b Engine is not compatible with Python 3.13+; driver-free setups may use newer supported Python versions).
--   **`uv`**: Install a compatible `uv` release (`>=0.13.4,<0.14` locally per `pyproject.toml`; CI pins exact `0.13.4` via `astral-sh/setup-uv`).
+-   **`uv`**: Install a compatible `uv` release (`>=0.14.0,<0.15` locally per `pyproject.toml`; CI pins exact `0.14.0` via `astral-sh/setup-uv`).
     -   On macOS / Linux: `curl -LsSf https://astral.sh/uv/install.sh | sh`
     -   On Windows: `powershell -c "irm https://astral.sh/uv/install.ps1 | iex"`
     -   See the [official `uv` installation guide](https://github.com/astral-sh/uv#installation) for more options.
@@ -68,7 +68,7 @@ environment by **explicitly disabling the default lab group**:
 ```powershell
 uv sync --locked --no-default-groups
 # For tests:
-uv sync --locked --no-default-groups --extra test
+uv sync --locked --no-default-groups --group test
 ```
 
 This is the CI/driver-free route. To return to the full lab setup, use
@@ -222,11 +222,11 @@ For driver-free tests (including CI), explicitly exclude the default lab
 group. Keep dependencies isolated in the project environment:
 
 ```bash
-uv sync --locked --no-default-groups --extra test
+uv sync --locked --no-default-groups --group test
 uv run --no-default-groups --no-sync pytest -q
 ```
 
-The test extra installs pytest and pytest-qt. Run a focused test while iterating, for example `uv run pytest tests/test_config_model.py -q` or `uv run pytest tests/test_mainwindow_camera_integration.py -q`. The full suite exercises Qt widgets and currently runs on the standard Windows GitHub Actions runner without proprietary drivers.
+The `test` dependency group installs pytest and pytest-qt (for ad-hoc coverage runs, use `uv run --no-default-groups --group test --with pytest-cov pytest --cov=...`). Run a focused test while iterating, for example `uv run pytest tests/test_config_model.py -q` or `uv run pytest tests/test_mainwindow_camera_integration.py -q`. The full suite exercises Qt widgets and currently runs on the standard Windows GitHub Actions runner without proprietary drivers.
 
 The full hardware-independent suite runs without proprietary instrument drivers. CI runs this suite for pull requests targeting `main`.
 
@@ -279,12 +279,12 @@ alternative). Reproducible Windows one-folder packaging is defined in
 Runtime icons are pre-rendered transparent PNGs under `resources/icons/app/`
 resolved through Qt `icons:` search paths (`ui/assets.py`), so launching or
 switching icons needs no external image packages or CWD-relative paths. To
-regenerate them from the approved SVG masters, install
-`tools/icons/requirements-icon-tools.txt` in an isolated environment, then run:
+regenerate them from the approved SVG masters using an ephemeral `uv`
+environment backed by `tools/icons/requirements-icon-tools.txt`, run:
 
 ```powershell
-.icon-tools\Scripts\python tools\icons\build_icons.py
-.icon-tools\Scripts\python tools\icons\export_runtime_resources.py
+uv run --no-project --with-requirements tools/icons/requirements-icon-tools.txt python tools/icons/build_icons.py
+uv run --no-project --with-requirements tools/icons/requirements-icon-tools.txt python tools/icons/export_runtime_resources.py
 ```
 
 The exporter copies the 16, 24, 32, 48, 64, 128, and 256 px RGBA outputs for

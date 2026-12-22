@@ -22,7 +22,11 @@ runs:
       with:
         python-version: ${{ inputs.python-version }}
         architecture: ${{ inputs.architecture }}
-    - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+    - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       with:
-        version: "0.13.4"
+        version: "0.14.0"
+        # setup-uv v10.4.2 bundles checksums up to uv 0.13.12; supply the official
+        # Windows x64 archive SHA-256 explicitly so require-checksums enforces integrity.
+        checksum: "4599e5fcab7f4eb1c1524c2ead0a95f825971b5d32015cdc22477193b4b7e27f"
+        require-checksums: true
         enable-cache: ${{ inputs.enable-cache }}

@@ -16,7 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-python-uv
-      - run: uv sync --locked --no-default-groups --extra test --extra typecheck --extra lint
+      - run: uv sync --locked --no-default-groups --group test --group typecheck --group lint
       - run: uv run --no-sync ruff check .
       - run: uv run --no-sync ruff format --check .
       - run: uv run --no-sync pyright
@@ -37,7 +37,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-python-uv
-      - run: uv sync --locked --no-default-groups --extra test
+      - run: uv sync --locked --no-default-groups --group test
       # Each matrix cell has a separate Windows runner and pytest/Qt process.
       # Native Qt freezes remain bounded; no group may fail silently or skip CI.
       - uses: ./.github/actions/install-procdump
@@ -77,11 +77,23 @@ jobs:
       # Non-blocking driver-free Python 3.13 readiness probe. The qualified lab
       # profile stays on Python 3.12 while matlabengine==24.2.2 requires <3.13.
       - name: Sync driver-free test environment on Python 3.13
-        run: uv sync --locked --python 3.13 --no-default-groups --extra test
+        run: uv sync --locked --python 3.13 --no-default-groups --group test
       - name: Verify Python 3.13 interpreter and partition collection
         shell: pwsh
         run: |
-          uv run --no-sync --python 3.13 python -c "import sys; assert sys.version_info[:2] == (3, 13), sys.version"
-          uv run --no-sync --python 3.13 python -m tools.ci_pytest_partition --verify
+          uv run --no-default-groups --no-sync --python 3.13 python -c "import sys; assert sys.version_info[:2] == (3, 13), sys.version"
+          uv run --no-default-groups --no-sync --python 3.13 python -m tools.ci_pytest_partition --verify
       - name: Run driver-free test suite on Python 3.13
-        run: uv run --no-sync --python 3.13 python -m tools.ci_pytest_partition --run-parallel
+        run: uv run --no-default-groups --no-sync --python 3.13 python -m tools.ci_pytest_partition --run-parallel
+
+  uv-audit:
+    needs: checks-and-collection
+    runs-on: windows-latest
+    timeout-minutes: 10
+    continue-on-error: true
+    name: uv audit (advisory)
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-python-uv
+      - name: Audit locked driver-free dependency graph
+        run: uv audit --locked --no-default-groups

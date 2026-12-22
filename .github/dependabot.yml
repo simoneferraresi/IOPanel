@@ -2,7 +2,7 @@
 # Keep lab drivers and the Qt stack separate from routine tooling updates.
 version: 2
 updates:
-  # pyproject.toml + uv.lock (the application and its CI/test extras).
+  # pyproject.toml + uv.lock (the application and its CI/test dependency groups).
   - package-ecosystem: "uv"
     directory: "/"
     schedule:
@@ -17,7 +17,6 @@ updates:
           - "ruff"
           - "pyright"
           - "pytest"
-          - "pytest-cov"
           - "pytest-qt"
           - "pre-commit"
         update-types:
@@ -25,7 +24,9 @@ updates:
           - "patch"
     # Native GUI and lab API transitions should receive their own PRs.
     ignore:
-      - dependency-name: "pyside6"
+      - dependency-name: "pyside6-essentials"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "shiboken6"
         update-types: ["version-update:semver-major"]
       - dependency-name: "pyqtgraph"
         update-types: ["version-update:semver-major"]
