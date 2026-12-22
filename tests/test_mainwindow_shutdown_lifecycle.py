@@ -135,11 +135,8 @@ def test_matlab_shutdown_failure_executes_hardware_cleanups_and_emergency_safe_s
         assert window.close() is False and calls == expected
         assert window.emergency_hardware_safe_state() is False and calls["laser_disable"] == 1
     finally:
-        mgr._failed_disposals.clear()
-        mgr._shutdown_complete = True
-        plot = window.initialized_panel("plot")
-        if plot is not None:
-            plot._finish_cleanup_if_ready()
+        mgr.reset_for_test_reuse()
+        mgr.shutdown()
         window.close()
         qtbot.waitUntil(lambda: window.is_shutdown_complete(), timeout=3000)
 
@@ -205,7 +202,7 @@ def test_scan_stop_failure_in_close_event_suppresses_modal_and_resumes_close(qtb
             return ScanWaitResult(0, "")
 
     window.ct400_controller.init_coordinator.on_ct400_initialized(StopFailCT400())
-    window.control_panel._start_scan()
+    window.control_panel.start_scan()
     assert scan_started.wait(timeout=3.0)
     try:
         assert (
@@ -277,7 +274,7 @@ def test_monitor_laser_disable_failure_suppresses_modal_during_shutdown_while_qu
     window.ct400_controller.init_coordinator.on_ct400_initialized(device)
     window.histogram_control.input_port.setCurrentIndex(window.histogram_control.input_port.findData(LaserInput.LI_1))
     window.ct400_controller.handle_connection_success("Connected", LaserInput.LI_1)
-    window.histogram_control._start_monitoring()
+    window.histogram_control.start_monitoring()
     window.histogram_control.timer.stop()
     assert window.ct400_connection_snapshot().operation_state_name == "MONITORING"
 
@@ -305,7 +302,7 @@ def test_scanning_close_race_defers_until_scan_thread_finished_completes(qtbot, 
     window.ct400_controller.init_coordinator.on_ct400_initialized(device)
     window.is_ct400_connected_state = True
     cp = window.control_panel
-    cp._start_scan()
+    cp.start_scan()
     scan_thread, scan_worker = cp.scan_thread, cp.scan_worker
     assert scan_thread is not None and scan_worker is not None
     worker_done, thread_done = threading.Event(), threading.Event()
@@ -349,12 +346,12 @@ def test_post_modal_toctou_guards_across_edfa_exporters_and_ct400_connect(qtbot,
     trace = window.power_monitor_trace_widget
     assert trace is not None
     pm_exports: list[object] = []
-    monkeypatch.setattr(trace._power_monitor_export_lifecycle, "start", lambda w, **_kw: pm_exports.append(w))
+    monkeypatch.setattr(trace.export_runner.lifecycle, "start", lambda w, **_kw: pm_exports.append(w))
 
     plot = window.plot_widget
     plot.set_measurement(_sample_scan())
     scan_exports: list[object] = []
-    monkeypatch.setattr(plot._scan_export_lifecycle, "start", lambda w, **_kw: scan_exports.append(w))
+    monkeypatch.setattr(plot.export_coordinator.lifecycle, "start", lambda w, **_kw: scan_exports.append(w))
 
     device_c = CT400.__new__(CT400)
     device_c.handle = 101
@@ -605,9 +602,6 @@ def test_mainwindow_close_awaits_alignment_panel_async_retirement(qtbot, monkeyp
 
         def refresh_control_availability(self) -> None:
             pass
-
-        def _update_control_availability(self) -> None:
-            self.refresh_control_availability()
 
         def set_ct400_operation_state(self, state: str) -> None:
             self._ct400_operation_state = state

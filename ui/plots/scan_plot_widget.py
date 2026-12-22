@@ -62,59 +62,27 @@ class PlotWidget(QWidget):
     shutdown_complete = Signal()
     shutdown_failed = Signal(str)
 
-    # Read/write compatibility descriptors forwarding onto composed controllers/state (0 prod private pokes).
+    # Read/write descriptors forwarding onto composed controllers (0 prod private pokes).
     output_power_viewbox: Any = DelegateAttr("_output_power", "viewbox")
     output_power_curve: Any = DelegateAttr("_output_power", "curve")
-    detector_legend: Any = DelegateAttr("_overlays", "detector_legend")
-    focused_overlay_id: Any = DelegateAttr("_overlays", "focused_overlay_id")
-    _latest_mouse_position: Any = DelegateAttr("_crosshair", "latest_mouse_position")
-    _last_crosshair_text: Any = DelegateAttr("_crosshair", "last_crosshair_text")
-    _current_wavelength_lookup: Any = DelegateAttr("_crosshair", "current_wavelength_lookup")
-    _reference_wavelength_lookup: Any = DelegateAttr("_crosshair", "reference_wavelength_lookup")
-    _fig_engine_lease: Any = DelegateAttr("_matlab_controller", "fig_engine_lease")
-    _pending_matlab_fig: Any = DelegateAttr("_matlab_controller", "pending_fig")
-    _matlab_fig_retry_count: Any = DelegateAttr("_matlab_controller", "retry_count")
-    _saved_measurement_ref: Any = DelegateAttr("_export_coordinator", "saved_measurement_ref")
-    _export_measurement: Any = DelegateAttr("_export_coordinator", "export_measurement")
-    _completion_reported: Any = DelegateAttr("_export_coordinator", "completion_reported")
-    _pending_export_widget_close: Any = DelegateAttr("_export_coordinator", "pending_export_close")
-    _closing_for_export: Any = DelegateAttr("_export_coordinator", "closing_for_export")
-    _user_adjusted_view: Any = DelegateAttr("plot_state", "user_adjusted_view")
-    _cleaned_up: Any = DelegateAttr("plot_state", "cleaned_up")
-    _cleanup_complete: Any = DelegateAttr("plot_state", "cleanup_complete")
-    _pending_cleanup_widget_close: Any = DelegateAttr("plot_state", "pending_cleanup_widget_close")
-    _matlab_shutdown_requested: Any = DelegateAttr("plot_state", "matlab_shutdown_requested")
+    detector_legend: Any = DelegateAttr("overlays", "detector_legend")
+    focused_overlay_id: Any = DelegateAttr("overlays", "focused_overlay_id")
 
     # Read-only properties & delegating method descriptors (non-data so instance monkeypatch shadows cleanly).
-    _scan_export_lifecycle: Any = DelegateMethod("_export_coordinator", "lifecycle")
-    _scan_export_task: Any = DelegateMethod("_export_coordinator", "active_task")
-    _owned_scan_export_tasks: Any = DelegateMethod("_export_coordinator", "owned_tasks")
-    scan_export_busy: Any = DelegateMethod("_export_coordinator", "busy")
+    scan_export_busy: Any = DelegateMethod("export_coordinator", "busy")
     shutdown_finished: Any = DelegateMethod("plot_state", "cleanup_complete")
-    export_plot_image: Any = DelegateMethod("_export_coordinator", "export_plot_image")
-    save_scan_data: Any = DelegateMethod("_export_coordinator", "save_scan_data")
-    has_unsaved_acquisition: Any = DelegateMethod("_export_coordinator", "has_unsaved_acquisition")
-    _mark_measurement_saved: Any = DelegateMethod("_export_coordinator", "mark_measurement_saved")
-    _update_save_button_state: Any = DelegateMethod("_export_coordinator", "update_save_button_state")
-    _check_all_saves_done: Any = DelegateMethod("_export_coordinator", "check_all_saves_done")
-    _process_latest_mouse_position: Any = DelegateMethod("_crosshair", "process_latest_mouse_position")
-    _on_mouse_moved: Any = DelegateMethod("_crosshair", "on_mouse_moved")
-    _hide_crosshair: Any = DelegateMethod("_crosshair", "hide_crosshair")
-    set_focused_overlay: Any = DelegateMethod("_overlays", "set_focused_overlay")
-    set_overlay_visible: Any = DelegateMethod("_overlays", "set_overlay_visible")
-    remove_overlay: Any = DelegateMethod("_overlays", "remove_overlay")
-    clear_overlays: Any = DelegateMethod("_overlays", "clear_overlays")
-    manage_overlays: Any = DelegateMethod("_overlays", "manage_overlays")
-    _on_detector_legend_sample_clicked: Any = DelegateMethod("_overlays", "handle_legend_sample_clicked")
-    _matlab_save_thread_finished: Any = DelegateMethod("_matlab_controller", "save_thread_finished")
-    _on_matlab_engine_state_changed: Any = DelegateMethod("_matlab_controller", "on_engine_state_changed")
-    _on_matlab_engine_ready: Any = DelegateMethod("_matlab_controller", "on_engine_ready")
-    notify_matlab_engine_ready: Any = DelegateMethod("_matlab_controller", "on_engine_ready")
-    _on_matlab_engine_startup_failed: Any = DelegateMethod("_matlab_controller", "on_engine_startup_failed")
-    _start_pending_matlab_fig: Any = DelegateMethod("_matlab_controller", "start_pending")
-    _handle_matlab_engine_unhealthy: Any = DelegateMethod("_matlab_controller", "handle_engine_unhealthy")
-    _queue_matlab_fig: Any = DelegateMethod("_matlab_controller", "queue_fig")
-    _handle_matlab_save_finished: Any = DelegateMethod("_matlab_controller", "handle_save_finished")
+    export_plot_image: Any = DelegateMethod("export_coordinator", "export_plot_image")
+    save_scan_data: Any = DelegateMethod("export_coordinator", "save_scan_data")
+    has_unsaved_acquisition: Any = DelegateMethod("export_coordinator", "has_unsaved_acquisition")
+    _on_mouse_moved: Any = DelegateMethod("crosshair", "on_mouse_moved")
+    set_focused_overlay: Any = DelegateMethod("overlays", "set_focused_overlay")
+    set_overlay_visible: Any = DelegateMethod("overlays", "set_overlay_visible")
+    remove_overlay: Any = DelegateMethod("overlays", "remove_overlay")
+    clear_overlays: Any = DelegateMethod("overlays", "clear_overlays")
+    manage_overlays: Any = DelegateMethod("overlays", "manage_overlays")
+    _matlab_save_thread_finished: Any = DelegateMethod("matlab_controller", "save_thread_finished")
+    notify_matlab_engine_ready: Any = DelegateMethod("matlab_controller", "on_engine_ready")
+    _queue_matlab_fig: Any = DelegateMethod("matlab_controller", "queue_fig")
 
     def __init__(
         self,
@@ -159,8 +127,7 @@ class PlotWidget(QWidget):
         layout.setContentsMargins(5, 5, 5, 5)
         layout.setSpacing(5)
         self.plot_container = plot_canvas.PlotCanvasHost(self, controls_margins=(4, 4, 4, 4), controls_spacing=2)
-        self.plot_widget = self.plot_container.plot_widget
-        self.overlay_controls = self.plot_container.overlay_controls
+        self.plot_widget, self.overlay_controls = self.plot_container.plot_widget, self.plot_container.overlay_controls
         layout.addWidget(self.plot_container, stretch=1)
 
         self.reference_plot_item = plot_canvas.attach_clipped_curve(
@@ -172,14 +139,9 @@ class PlotWidget(QWidget):
         )
         self.plot_data_item.setZValue(10)
 
-        (
-            self.clear_btn,
-            self.freeze_btn,
-            self.output_power_btn,
-            self.load_btn,
-            self.save_btn,
-            self.screenshot_btn,
-        ) = plot_canvas.build_scan_toolbar(self.plot_container)
+        self.clear_btn, self.freeze_btn, self.output_power_btn, self.load_btn, self.save_btn, self.screenshot_btn = (
+            plot_canvas.build_scan_toolbar(self.plot_container)
+        )
 
         self.load_menu = QtWidgets.QMenu(self.load_btn)
         self.load_menu.addAction("Open / Replace Scan...", self.open_scan_requested.emit)
@@ -193,9 +155,8 @@ class PlotWidget(QWidget):
         self.matlab_status_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.matlab_status_label.setObjectName("scanPlotStatusLabel")
         self.matlab_status_label.setVisible(False)
-        self.plot_container.add_overlay_widget(
-            self.matlab_status_label, Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft
-        )
+        align_tl = Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft
+        self.plot_container.add_overlay_widget(self.matlab_status_label, align_tl)
         self._status_clear_timer = QTimer(self)
         self._status_clear_timer.setSingleShot(True)
         self._status_clear_timer.setInterval(self._STATUS_CLEAR_TIMEOUT_MS)
@@ -208,59 +169,57 @@ class PlotWidget(QWidget):
             self.plot_widget, self.output_power_btn, configure_item=self._configure_detector_display_item
         )
         self.output_power_axis = self._output_power.axis
-        self._overlays = ScanOverlayManager(
+        self.overlays = ScanOverlayManager(
             self,
-            on_legend_sample_clicked=lambda item: self._on_detector_legend_sample_clicked(item),
+            on_legend_sample_clicked=lambda item: self.overlays.handle_legend_sample_clicked(item),
             refresh_legend=lambda: self._refresh_scan_legend(),
-            invalidate_crosshair=lambda: self._crosshair.invalidate_text_cache(),
+            invalidate_crosshair=lambda: self.crosshair.invalidate_text_cache(),
         )
-        self.scan_overlays: list[ScanOverlay] = self._overlays.scan_overlays
-        self._crosshair = ScanCrosshairController(
-            self, self._overlays, dispatch_mouse_moved=lambda pos: self._on_mouse_moved(pos)
+        self.scan_overlays: list[ScanOverlay] = self.overlays.scan_overlays
+        self.crosshair = ScanCrosshairController(
+            self, self.overlays, dispatch_mouse_moved=lambda pos: self._on_mouse_moved(pos)
         )
-        self.v_line, self.h_line = self._crosshair.v_line, self._crosshair.h_line
-        self.cursor_label = self._crosshair.cursor_label
-        self._crosshair_refresh_timer = self._crosshair.refresh_timer
-        self._matlab_controller = MatlabFigExportController(
+        self.v_line, self.h_line = self.crosshair.v_line, self.crosshair.h_line
+        self.cursor_label = self.crosshair.cursor_label
+        self.matlab_controller = MatlabFigExportController(
             self,
             self.matlab_engine_manager,
             MatlabFigHooks(
-                set_status=lambda msg, persistent: self._set_matlab_status(msg, persistent=persistent),
+                set_status=lambda msg, persistent: self.set_matlab_status(msg, persistent=persistent),
                 start_status_clear=self._status_clear_timer.start,
                 stop_status_clear=self._status_clear_timer.stop,
-                invoke_start_pending=lambda: self._start_pending_matlab_fig(),
+                invoke_start_pending=lambda: self.matlab_controller.start_pending(),
                 finish_cleanup_if_ready=lambda: self._finish_cleanup_if_ready(),
-                check_all_saves_done=lambda: self._check_all_saves_done(),
+                check_all_saves_done=lambda: self.export_coordinator.check_all_saves_done(),
             ),
         )
-        self._matlab_save_thread_contexts = self._matlab_controller.thread_contexts
-        self._export_coordinator = ScanExportCoordinator(
+        self.export_coordinator = ScanExportCoordinator(
             self,
             ScanExportHooks(
-                set_matlab_status=lambda msg: self._set_matlab_status(msg),
+                set_matlab_status=lambda msg: self.set_matlab_status(msg),
                 start_status_clear=lambda: self._status_clear_timer.start(self._STATUS_CLEAR_TIMEOUT_MS),
                 queue_matlab_fig=lambda req: self._queue_matlab_fig(req),
-                check_all_saves_done=lambda: self._check_all_saves_done(),
+                check_all_saves_done=lambda: self.export_coordinator.check_all_saves_done(),
             ),
         )
 
     def _connect_signals(self) -> None:
         self.clear_btn.clicked.connect(self._on_clear_plot_clicked)
         self.freeze_btn.clicked.connect(self.freeze_current_trace)
-        self.output_power_btn.toggled.connect(self._refresh_output_power_display)
+        self.output_power_btn.toggled.connect(self.refresh_output_power_display)
         self.load_btn.clicked.connect(self.open_scan_requested.emit)
         self.save_btn.clicked.connect(lambda: self.save_scan_data())
         self.screenshot_btn.clicked.connect(lambda: self.export_plot_image())
-        self._status_clear_timer.timeout.connect(self._clear_matlab_status)
-        self._crosshair_refresh_timer.timeout.connect(self._process_latest_mouse_position)
+        self._status_clear_timer.timeout.connect(self.clear_matlab_status)
+        self.crosshair.refresh_timer.timeout.connect(self.crosshair.process_latest_mouse_position)
         cast(GraphicsScene, self.plot_widget.scene()).sigMouseMoved.connect(self._queue_mouse_moved)
         self.plot_widget.getViewBox().sigRangeChangedManually.connect(self._on_manual_view_range_changed)
         self.matlab_engine_manager.shutdown_complete.connect(self._finish_cleanup_if_ready)
         self.matlab_engine_manager.shutdown_failed.connect(self.shutdown_failed)
 
-    # --- Direct hooks & class-level benchmark seams ---
+    status_clear_timer = property(lambda self: self._status_clear_timer)
 
-    def _refresh_output_power_display(
+    def refresh_output_power_display(
         self,
         _checked: bool = False,
         *,
@@ -274,34 +233,52 @@ class PlotWidget(QWidget):
             all_wavelengths_finite=all_wavelengths_finite,
             interpolated_x=interpolated_x,
         )
-        self._crosshair.invalidate_text_cache()
+        self.crosshair.invalidate_text_cache()
 
     def set_plot_title(self, text: str, *, color: str = "black") -> None:
         self.plot_widget.setTitle(text, **pyqtgraph_title_style(color))
 
-    def _set_matlab_status(self, message: str, *, persistent: bool = False) -> None:
+    def set_matlab_status(self, message: str, *, persistent: bool = False) -> None:
         if persistent:
             self._status_clear_timer.stop()
         self.matlab_status_label.setText(message)
         self.matlab_status_label.setVisible(bool(message))
 
     @Slot()
-    def _clear_matlab_status(self) -> None:
-        self._set_matlab_status("")
+    def clear_matlab_status(self) -> None:
+        self.set_matlab_status("")
 
     @Slot(object)
     def _queue_mouse_moved(self, pos: object) -> None:
-        self._crosshair.queue_mouse_moved(pos)
+        self.crosshair.queue_mouse_moved(pos)
 
     @Slot(object)
     def _on_manual_view_range_changed(self, _axes: object) -> None:
-        self._user_adjusted_view = True
+        self.plot_state.user_adjusted_view = True
 
     def _refresh_scan_legend(self) -> None:
-        self._overlays.refresh_scan_legend()
+        self.overlays.refresh_scan_legend()
 
     def add_imported_overlay(self, scan: ImportedScan) -> bool:
-        return self._overlays.add_imported_overlay(scan)
+        return self.overlays.add_imported_overlay(scan)
+
+    def reset_for_test_reuse(self) -> None:
+        """Reset transient plot, crosshair, export, and MATLAB state for test reuse."""
+        self._status_clear_timer.stop()
+        self.crosshair.reset()
+        self.clear_plot(confirm=False)
+        plot_canvas.reset_scan_plot_curves(
+            self.plot_widget,
+            (self.plot_data_item, self.reference_plot_item),
+            (self.detector_plot_items, self.reference_detector_plot_items),
+        )
+        self.clear_matlab_status()
+        self.load_btn.setEnabled(True)
+        self.plot_state, self.matlab_save_thread, self.matlab_save_worker = _PlotLifecycleState(), None, None
+        self.matlab_controller.reset_for_test_reuse()
+        self.export_coordinator.reset_for_test_reuse()
+        self.pending_saves, self.saved_files_list, self.error_list = 0, [], []
+        self.set_plot_title("Wavelength Scan")
 
     # --- Plot rendering, measurement, freeze & clear ---
 
@@ -389,7 +366,7 @@ class PlotWidget(QWidget):
     def update_plot(self, x_data: np.ndarray, y_data: np.ndarray, output_power: float | None = None) -> bool:
         self._reset_left_axis(plot_canvas.GENERIC_SCAN_Y_LABEL)
         self.current_measurement = self.current_imported_scan = None
-        self._refresh_output_power_display()
+        self.refresh_output_power_display()
         self._clear_items(self.detector_plot_items)
         if self.detector_legend is not None:
             for item in self.detector_plot_items.values():
@@ -411,7 +388,7 @@ class PlotWidget(QWidget):
                 plot_canvas.log_nonfinite_update_diagnostics(y_data, finite_x_mask, finite_count)
 
             self.current_wavelengths, self.current_powers, self.current_output_power = x_data, y_data, output_power
-            self._current_wavelength_lookup = build_wavelength_lookup(x_data, finite_mask=finite_x_mask)
+            self.crosshair.current_wavelength_lookup = build_wavelength_lookup(x_data, finite_mask=finite_x_mask)
             if finite_count > 0:
                 plot_x, plot_y = plot_canvas.mask_nonfinite_x_for_plot(x_data, y_data, finite_x_mask)
                 self.plot_data_item.setData(plot_x, plot_y, connect="finite", skipFiniteCheck=False)
@@ -420,7 +397,9 @@ class PlotWidget(QWidget):
                 self.plot_data_item.setData([], [])
 
             self.set_plot_title(
-                plot_canvas.format_scan_range_title(self._current_wavelength_lookup, has_filtered=bool(filtered_count))
+                plot_canvas.format_scan_range_title(
+                    self.crosshair.current_wavelength_lookup, has_filtered=bool(filtered_count)
+                )
                 if len(x_data) > 0
                 else "Wavelength Scan"
             )
@@ -443,7 +422,7 @@ class PlotWidget(QWidget):
 
         self.current_measurement, self.current_imported_scan = measurement, None
         self.current_wavelengths, self.current_output_power = wavelengths, measurement.final_pout
-        self._current_wavelength_lookup = build_wavelength_lookup(wavelengths, finite_mask=finite_wl_mask)
+        self.crosshair.current_wavelength_lookup = build_wavelength_lookup(wavelengths, finite_mask=finite_wl_mask)
         self.current_powers = measurement.detector_data[0] if measurement.detectors else np.array([])
         self.plot_data_item.setData([], [])
         self._clear_items(self.detector_plot_items)
@@ -453,7 +432,7 @@ class PlotWidget(QWidget):
             measurement, self._detector_item, finite_wl_mask, interpolated_x
         )
         self._refresh_scan_legend()
-        self._refresh_output_power_display(
+        self.refresh_output_power_display(
             finite_wavelength_mask=finite_wl_mask, all_wavelengths_finite=all_wl_finite, interpolated_x=interpolated_x
         )
         if finite_live_items:
@@ -461,11 +440,11 @@ class PlotWidget(QWidget):
 
         has_filtered = (not all_wl_finite) or has_nonfinite_detectors
         self.set_plot_title(
-            plot_canvas.format_scan_range_title(self._current_wavelength_lookup, has_filtered=has_filtered)
+            plot_canvas.format_scan_range_title(self.crosshair.current_wavelength_lookup, has_filtered=has_filtered)
             if len(wavelengths) > 0
             else "Wavelength Scan"
         )
-        self._update_save_button_state()
+        self.export_coordinator.update_save_button_state()
         self.freeze_btn.setEnabled(bool(measurement.detectors))
         return True
 
@@ -490,9 +469,9 @@ class PlotWidget(QWidget):
 
     @Slot()
     def clear_plot(self, *, confirm: bool = True) -> bool:
-        if confirm and not self._export_coordinator.confirm_clear_unsaved():
+        if confirm and not self.export_coordinator.confirm_clear_unsaved():
             return False
-        self._hide_crosshair()
+        self.crosshair.hide_crosshair()
         self.clear_overlays()
         self._reset_left_axis(plot_canvas.GENERIC_SCAN_Y_LABEL)
         self.plot_data_item.setData([], [])
@@ -504,9 +483,9 @@ class PlotWidget(QWidget):
             self.detector_legend.setVisible(False)
         self.current_wavelengths = self.current_powers = self.current_output_power = None
         self.current_measurement = self.current_imported_scan = self.reference_measurement = None
-        self._current_wavelength_lookup = build_wavelength_lookup(None)
-        self._reference_wavelength_lookup = build_wavelength_lookup(None)
-        self._refresh_output_power_display()
+        self.crosshair.current_wavelength_lookup = build_wavelength_lookup(None)
+        self.crosshair.reference_wavelength_lookup = build_wavelength_lookup(None)
+        self.refresh_output_power_display()
         self.set_plot_title("Wavelength Scan (Cleared)")
         self.save_btn.setEnabled(False)
         self.freeze_btn.setEnabled(False)
@@ -521,7 +500,7 @@ class PlotWidget(QWidget):
         measurement = self.current_measurement
         if measurement is None:
             self.reference_measurement = None
-            self._reference_wavelength_lookup = build_wavelength_lookup(None)
+            self.crosshair.reference_wavelength_lookup = build_wavelength_lookup(None)
             self._clear_items(self.reference_detector_plot_items)
             self._configure_detector_display_item(self.reference_plot_item)
             plot_x, plot_y = plot_canvas.mask_nonfinite_x_for_plot(
@@ -532,8 +511,8 @@ class PlotWidget(QWidget):
             self.reference_measurement = measurement
             wavelengths = measurement.wavelengths_nm
             finite_wl_mask, _all_wl_finite, interpolated_x = self._prepare_measurement_axes(wavelengths, warn=False)
-            self._reference_wavelength_lookup = (
-                self._current_wavelength_lookup
+            self.crosshair.reference_wavelength_lookup = (
+                self.crosshair.current_wavelength_lookup
                 if self.current_wavelengths is wavelengths
                 else build_wavelength_lookup(wavelengths, finite_mask=finite_wl_mask)
             )
@@ -544,45 +523,45 @@ class PlotWidget(QWidget):
         self.freeze_btn.setToolTip("Update the frozen reference from the current trace")
 
     def request_scan_export_close(self) -> None:
-        self._closing_for_export = True
+        self.export_coordinator.closing_for_export = True
 
     def cleanup(self) -> None:
-        if self._cleaned_up:
+        if self.plot_state.cleaned_up:
             return
         self.prepare_shutdown()
-        self._cleaned_up = True
-        self._crosshair.stop()
+        self.plot_state.cleaned_up = True
+        self.crosshair.stop()
         self._output_power.cleanup()
         logger.debug("PlotWidget cleanup: Cleaning up resources.")
         self._status_clear_timer.stop()
-        self._matlab_controller.cleanup_inactive_thread()
+        self.matlab_controller.cleanup_inactive_thread()
         self._finish_cleanup_if_ready()
 
     def prepare_shutdown(self) -> None:
-        if self._matlab_controller.prepare_shutdown():
-            self._closing_for_export = True
+        if self.matlab_controller.prepare_shutdown():
+            self.export_coordinator.closing_for_export = True
 
     @Slot()
     def _finish_cleanup_if_ready(self) -> None:
-        if not self._cleaned_up or self._cleanup_complete:
+        if not self.plot_state.cleaned_up or self.plot_state.cleanup_complete:
             return
         if self.matlab_save_thread is not None or not self.matlab_engine_manager.shutdown_finished:
             return
-        self._matlab_save_thread_contexts.clear()
-        self._cleanup_complete = True
+        self.matlab_controller.thread_contexts.clear()
+        self.plot_state.cleanup_complete = True
         self.shutdown_complete.emit()
-        if self._pending_cleanup_widget_close:
+        if self.plot_state.pending_cleanup_widget_close:
             QTimer.singleShot(0, self, self.close)
 
     @override
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
         self.prepare_shutdown()
         if self.scan_export_busy:
-            self._pending_export_widget_close = True
-            self._closing_for_export = True
+            self.export_coordinator.pending_export_close = True
+            self.export_coordinator.closing_for_export = True
             event.ignore()
             return
-        self._pending_cleanup_widget_close = True
+        self.plot_state.pending_cleanup_widget_close = True
         self.cleanup()
         if not self.shutdown_finished:
             event.ignore()

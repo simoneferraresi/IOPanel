@@ -132,6 +132,14 @@ class ScanExportCoordinator:
     def mark_measurement_saved(self, measurement: ScanMeasurement) -> None:
         self.saved_measurement_ref = ref(measurement)
 
+    def reset_for_test_reuse(self) -> None:
+        """Reset transient saved-measurement tracking and export-close flags for test reuse."""
+        self.saved_measurement_ref = None
+        self.export_measurement = None
+        self.completion_reported = False
+        self.pending_export_close = False
+        self.closing_for_export = False
+
     def update_save_button_state(self) -> None:
         self._owner.save_btn.setEnabled(
             measurement_is_exportable(self._owner.current_measurement)

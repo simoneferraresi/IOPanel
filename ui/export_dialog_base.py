@@ -143,7 +143,7 @@ class ExportDialogBase(QDialog):
         self.save_button.setEnabled(not message)
 
     @staticmethod
-    def _strip_recognized_suffix(base_name: str, extensions: frozenset[str]) -> str:
+    def strip_recognized_suffix(base_name: str, extensions: frozenset[str]) -> str:
         return strip_recognized_suffixes(base_name, extensions)
 
     def _accept_request(self) -> None:

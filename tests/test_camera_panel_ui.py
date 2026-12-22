@@ -34,50 +34,22 @@ from ui.camera_widgets import (
 )
 
 
-def _reset_panel_flags(panel: CameraPanel) -> None:
-    panel._camera_shutdown_prepared = False
-    rs = panel.recovery_state
-    rs.panel_closing = rs.recovery_active = rs.recovery_failed = False
-    rs.auto_op_active = rs.mode_change_active = False
-    panel._controls_available_state = None
-
-
 def _reset_display_panel(panel: CameraPanel) -> CameraPanel:
-    panel.hide()
-    for timer in (panel._resize_timer, panel.controls_container.param_debouncer.timer, panel.watchdog_timer):
-        timer.stop()
-    for state in list(panel._button_flash_states.values()):
-        state[0].stop()
-    panel._button_flash_states.clear()
+    panel.reset_for_test_reuse(
+        title="Display",
+        config=CameraConfig(identifier="display", name="Display", backend="simulation"),
+    )
     panel.exposure_btn.setStyleSheet("")
     panel.gain_btn.setStyleSheet("")
-    if panel.camera is not None:
-        try:
-            panel.camera.disconnected.disconnect(panel._cancel_pending_parameter_updates)
-        except (TypeError, RuntimeError):
-            pass
-    panel.camera = None
-    panel._panel_title = "Display"
-    panel.config = CameraConfig(identifier="display", name="Display", backend="simulation")
-    _reset_panel_flags(panel)
-    panel.display_bridge.set_compat_pixmap(None)
-    panel.display_bridge.latest_qimage = None
-    panel.display_bridge.last_frame_size = None
-    panel.display_bridge.notification_pending = False
-    panel.recovery_state.camera_error_active = False
-    panel.video_label._aspect_ratio = None
-    panel.coalesced_images = panel.max_pending_images = 0
     panel.viewport.set_fps(0.0)
     panel.video_label.setPixmap(QPixmap())
     panel.video_label.setText("")
     panel.video_label.setStyleSheet("background-color: transparent; color: grey;")
     panel.set_controls_visibility(False)
-    panel.clear_status_indicators()
-    panel._update_control_availability()
     panel.resize(320, 240)
     if panel.settings is not None:
-        panel.settings._settings.clear()
-        panel.settings._settings.sync()
+        panel.settings.backend.clear()
+        panel.settings.backend.sync()
     return panel
 
 
@@ -264,8 +236,10 @@ def test_display_pixmap_orientation_style_once_fast_scaling_and_aspect_ratio(mon
 
 def test_screenshots_native_roi_atomic_tag_failure_and_recovery_snapshot(monkeypatch, tmp_path, shared_display_panel):
     panel = _reset_display_panel(shared_display_panel)
-    panel._panel_title = "[SIMULATED] Alignment Cam"
-    panel.config = CameraConfig(identifier="sim-cam", name="Alignment Cam", backend="simulation")
+    panel.reset_for_test_reuse(
+        title="[SIMULATED] Alignment Cam",
+        config=CameraConfig(identifier="sim-cam", name="Alignment Cam", backend="simulation"),
+    )
     panel.resize(240, 160)
     panel.show()
 
@@ -274,7 +248,7 @@ def test_screenshots_native_roi_atomic_tag_failure_and_recovery_snapshot(monkeyp
     image.fill(Qt.GlobalColor.darkBlue)
     panel._display_converted_image(image)
     panel.update_fps(30.4)
-    panel._delayed_display_update()
+    panel.resize_timer.timeout.emit()
     dest, defaults = tmp_path / "native-roi.png", []
     monkeypatch.setattr(
         camera_widgets.QFileDialog,
@@ -375,7 +349,7 @@ def test_panel_shutdown_and_simulated_stream_mailbox_bounds(qtbot):
     worker, thread = panel.conversion_worker, panel.conversion_thread
     assert cam.open()
     try:
-        qtbot.waitUntil(lambda: cam._frame_count >= 4 and panel.has_rendered_frame(), timeout=2000)
+        qtbot.waitUntil(lambda: cam.frame_count >= 4 and panel.has_rendered_frame(), timeout=2000)
         assert worker.max_pending_frames <= 1 and panel.max_pending_images <= 1
     finally:
         cam.close()
@@ -408,20 +382,13 @@ def _gain_device(gain_supported: bool = True) -> FakeDevice:
 
 
 def _attach_gain_device(panel: CameraPanel, device: FakeDevice) -> tuple[VimbaCam, CameraPanel]:
-    if panel.camera is not None:
-        try:
-            panel.camera.disconnected.disconnect(panel._cancel_pending_parameter_updates)
-        except (TypeError, RuntimeError):
-            pass
-    panel.controls_container.param_debouncer.timer.stop()
-    panel.controls_container.param_debouncer.pending_updates.clear()
-    _reset_panel_flags(panel)
+    panel.reset_for_test_reuse()
     cam = VimbaCam("fake-camera", camera_name="Fake")
     cam.device = device
     panel.camera = cam
-    cam.disconnected.connect(panel._cancel_pending_parameter_updates)
+    cam.disconnected.connect(panel.cancel_pending_parameter_updates)
     panel._update_controls_from_camera()
-    panel._update_control_availability()
+    panel.update_control_availability()
     return cam, panel
 
 
@@ -431,7 +398,7 @@ def test_manual_gain_coalescing_readback_unsupported_and_lifecycle_cancellation(
     cam, panel = _attach_gain_device(shared_gain_panel, device)
     assert panel.gain_control.isEnabled() and panel.gain_control.min_val == 2.0 and panel.gain_control.max_val == 22.0
     assert panel.gain_control.edit.text() == "5.00"
-    panel._handle_parameter_changed("gain", 8.0)
+    panel.controls_container.parameter_changed.emit("gain", 8.0)
     assert device.features["Gain"].set_calls == 1 and cam.gain_db == 8.0 and device.features["GainAuto"].value == "Off"
     assert cam.set_auto_gain_once() and device.features["GainAuto"].value == "Once"
 
@@ -447,7 +414,7 @@ def test_manual_gain_coalescing_readback_unsupported_and_lifecycle_cancellation(
     _, panel = _attach_gain_device(shared_gain_panel, device2)
     panel.gain_control.slider.setSliderDown(True)
     for _ in range(3):
-        panel._handle_parameter_changed("gain", 8.0)
+        panel.controls_container.parameter_changed.emit("gain", 8.0)
     panel.gain_control.slider.setSliderDown(False)
     assert device2.features["Gain"].set_calls == 1 and device2.features["Gain"].value == 8.0
 
@@ -463,7 +430,7 @@ def test_manual_gain_coalescing_readback_unsupported_and_lifecycle_cancellation(
             panel.gain_control.slider.setValue(650)
             panel.gain_control.slider.setSliderDown(False)
         else:
-            panel._handle_parameter_changed("gain", 9.0)
+            panel.controls_container.parameter_changed.emit("gain", 9.0)
         QCoreApplication.processEvents()
         assert (
             f_dev.features["Gain"].set_calls == 1 and f_cam.gain_db == 5.0 and panel.gain_control.edit.text() == "5.00"
@@ -493,7 +460,7 @@ def test_manual_gain_coalescing_readback_unsupported_and_lifecycle_cancellation(
             panel.camera = rep
             panel.gain_control.slider.setSliderDown(False)
         assert not debouncer.pending_updates and not debouncer.timer.isActive()
-        panel._flush_pending_parameter_updates()
+        panel.controls_container.parameter_drag_released.emit()
         assert t_dev.features["Gain"].set_calls == 0
 
 
@@ -562,13 +529,13 @@ class _FakePhysicalViewCamera:
 
 
 def _attach_physical_camera(panel: CameraPanel, cam: _FakePhysicalViewCamera) -> CameraPanel:
-    panel.hide()
+    panel.camera = None
+    panel.reset_for_test_reuse()
     panel.set_controls_visibility(False)
     panel.view_mode_state.baseline, panel.view_mode_state.changed = None, False
-    _reset_panel_flags(panel)
     panel.camera = cam
-    panel._refresh_view_mode_from_camera()
-    panel._update_control_availability()
+    panel.refresh_view_mode()
+    panel.update_control_availability()
     return panel
 
 
@@ -612,11 +579,11 @@ def test_camera_controls_drawer_segmented_selector_roi_mapping_and_accessibility
     assert sum(b.isChecked() for b in pp.view_mode_buttons.values()) == 1
 
     cam.roi = ROI(1292, 480, 0, 242)
-    pp._refresh_view_mode_from_camera()
+    pp.refresh_view_mode()
     assert pp.view_mode_button_group.checkedId() == 480 and not pp.view_mode_apply.isEnabled() and cam.apply_calls == []
 
     cam.roi = ROI(1280, 900, 0, 0)
-    pp._refresh_view_mode_from_camera()
+    pp.refresh_view_mode()
     assert pp.view_mode_button_group.checkedId() == -1 and pp.view_mode_custom_label.text() == "Custom"
     assert not pp.view_mode_custom_label.isHidden() and not pp.view_mode_apply.isEnabled() and cam.apply_calls == []
     assert all(not b.isChecked() for b in pp.view_mode_buttons.values())
@@ -646,13 +613,13 @@ def test_pending_selection_has_zero_camera_io_and_apply_is_explicit(qtbot):
     panel = CameraPanel(None, "Physical", CameraConfig(identifier="physical-test", name="Physical", backend="vimba"))
     qtbot.addWidget(panel)
     panel.camera = cam
-    panel._refresh_view_mode_from_camera()
+    panel.refresh_view_mode()
     before = cam.calls.copy()
 
     panel.view_mode_buttons[240].click()
     assert panel.view_mode_button_group.checkedId() == 240 and panel.view_mode_apply.isEnabled()
     assert cam.calls == before and cam.apply_calls == [] and not panel.recovery_state.mode_change_active
-    assert not hasattr(panel, "_active_view_mode_worker")
+    assert panel.active_view_mode_worker is None
     panel.view_mode_buttons[964].click()
     assert (
         panel.view_mode_button_group.checkedId() == 964
@@ -687,8 +654,8 @@ def test_view_mode_shutdown_missing_rate_recovery_order_and_closing_guards(monke
     pp.view_mode_buttons[720].click()
     monkeypatch.setattr(cam2, "get_frame_rate_capability", lambda: None)
     feedback: list[str] = []
-    monkeypatch.setattr(pp, "_show_view_mode_feedback", feedback.append)
-    pp._apply_selected_view_mode()
+    monkeypatch.setattr(pp.controls_container, "show_view_mode_feedback", feedback.append)
+    pp.controls_container.view_mode_apply_requested.emit()
     assert feedback == ["Cannot read frame-rate baseline"] and pp.view_mode_state.baseline is None
     assert not pp.recovery_state.mode_change_active and not pp.view_mode_state.changed
 
@@ -699,13 +666,13 @@ def test_view_mode_shutdown_missing_rate_recovery_order_and_closing_guards(monke
     pp.recovery_state.mode_change_active, pp._active_view_mode_worker = True, object()
     observed: list[tuple[bool, bool, object]] = []
     cb = lambda _cid: observed.append(
-        (pp.recovery_state.recovery_active, pp.recovery_state.recovery_failed, pp._active_view_mode_worker)
+        (pp.recovery_state.recovery_active, pp.recovery_state.recovery_failed, pp.active_view_mode_worker)
     )
     pp.recovery_requested.connect(cb)
     try:
         pp._finish_view_mode_change(None, "Stream restart failed")
         assert (
-            pp._active_view_mode_worker is None
+            pp.active_view_mode_worker is None
             and observed == [(True, False, None)]
             and pp.recovery_state.recovery_active
         )
@@ -722,7 +689,7 @@ def test_view_mode_shutdown_missing_rate_recovery_order_and_closing_guards(monke
     pp.watchdog_timer.stop()
     rec_spy, auto_spy = QSignalSpy(pp.recovery_requested), QSignalSpy(pp.auto_operation_finished)
     pp._finish_view_mode_change(None, "Stream failed during close")
-    assert pp._active_view_mode_worker is None and not pp.recovery_state.mode_change_active and rec_spy.count() == 0
+    assert pp.active_view_mode_worker is None and not pp.recovery_state.mode_change_active and rec_spy.count() == 0
     assert not pp.watchdog_timer.isActive() and auto_spy.count() == 1
     pp.handle_auto_result("auto_exposure", 1234.0)
     pp.handle_auto_error("auto_exposure", "closing error")
@@ -744,8 +711,8 @@ def test_camera_panel_gamma_range_before_value_none_gain_flash_and_zero_sdk_stor
     dp.exposure_btn.setStyleSheet(baseline)
     for i in range(25):
         dp._flash_button_feedback(dp.exposure_btn, success=(i % 2 == 0))
-    assert dp.exposure_btn.findChildren(QTimer) == [] and len(dp._button_flash_states) == 1
-    flash_timer = next(iter(dp._button_flash_states.values()))[0]
+    assert dp.exposure_btn.findChildren(QTimer) == [] and len(dp.button_flash_states) == 1
+    flash_timer = next(iter(dp.button_flash_states.values()))[0]
     assert flash_timer.isSingleShot() and flash_timer.isActive() and flash_timer.interval() == 500
     flash_timer.start(1)
     qtbot.waitUntil(lambda: dp.exposure_btn.styleSheet() == baseline, timeout=2000)
@@ -810,16 +777,16 @@ def test_camera_panel_gamma_range_before_value_none_gain_flash_and_zero_sdk_stor
 
     pp = shared_physical_panel
     pp.camera = None
+    pp.reset_for_test_reuse()
     monkeypatch.setattr(pp, "_start_conversion_worker", lambda: None)
-    _reset_panel_flags(pp)
     try:
         pp.set_camera(vcam)
         assert device.sdk_calls == 0
-        pp._refresh_view_mode_from_camera()
-        pp._refresh_view_mode_from_camera()
+        pp.refresh_view_mode()
+        pp.refresh_view_mode()
         assert device.sdk_calls == 0
         vcam.invalidate_capability_caches()
-        pp._refresh_view_mode_from_camera()
+        pp.refresh_view_mode()
         assert 0 < device.sdk_calls <= 30
     finally:
         pp.camera = None

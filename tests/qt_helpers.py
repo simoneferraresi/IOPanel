@@ -303,54 +303,14 @@ def ensure_histogram_worker_stopped(window: Any, *, timeout_ms: int = 5000) -> N
 
 
 def reset_plot_widget(widget: PlotWidget) -> None:
-    widget._status_clear_timer.stop()
-    widget._crosshair_refresh_timer.stop()
-    widget._latest_mouse_position = None
-    widget.clear_plot(confirm=False)
-    for mapping in (widget.detector_plot_items, widget.reference_detector_plot_items):
-        for item in mapping.values():
-            widget.plot_widget.removeItem(item)
-        mapping.clear()
-    for curve in (widget.plot_data_item, widget.reference_plot_item):
-        curve.setClipToView(False)
-        curve.setDownsampling(auto=False)
-    widget._clear_matlab_status()
-    widget.load_btn.setEnabled(True)
-    widget.output_power_btn.setChecked(False)
-    widget.output_power_btn.setEnabled(False)
-    widget._refresh_output_power_display()
-    widget.cursor_label.setText("")
-    for attr, val in (
-        ("_last_crosshair_text", None),
-        ("_user_adjusted_view", False),
-        ("_completion_reported", False),
-        ("_closing_for_export", False),
-        ("_pending_matlab_fig", None),
-        ("_matlab_fig_retry_count", 0),
-        ("_saved_measurement_ref", None),
-        ("_export_measurement", None),
-        ("pending_saves", 0),
-    ):
-        setattr(widget, attr, val)
-    widget.saved_files_list, widget.error_list = [], []
-    widget.plot_widget.setToolTip("")
-    widget.plot_widget.getViewBox().enableAutoRange()
-    widget.set_plot_title("Wavelength Scan")
+    widget.reset_for_test_reuse()
 
 
 def reset_ct400_panel(panel: CT400ControlPanel, device: Any = None) -> None:
-    from ui.constants import MSG_SCAN_READY
-
     if panel.scan_thread is not None and shiboken6.isValid(panel.scan_thread):
         panel.scan_thread.wait(3000)
-    panel.config = make_in_memory_config()
+    panel.reset_for_test_reuse(make_in_memory_config())
     panel.set_instrument(device if device is not None else DummyCT400(scan_duration=0))
-    panel.ct400_operation_state = "IDLE"
-    panel._calibration_owner, panel._calibration_dispatch_armed = None, False
-    panel.clear_next_scan_id()
-    panel._reset_scan_ui()
-    panel.scan_status_label.setText(MSG_SCAN_READY)
-    panel._scan_warning_received = False
     for attr, val in (
         ("initial_wl", "1550"),
         ("final_wl", "1550.004"),
@@ -369,13 +329,12 @@ def reset_ct400_panel(panel: CT400ControlPanel, device: Any = None) -> None:
 def reset_mainwindow_for_reuse(window: MainWindow) -> None:
     from logic.device_lease_registry import DeviceLeaseRegistry
     from logic.synchronized_owner_leases import SynchronizedOwnerLeases
-    from ui.constants import MSG_SCAN_READY
 
     pm = window.initialized_panel("pm5020")
     if (
         pm is not None
         and shiboken6.isValid(pm)
-        and pm.worker._lease_registry is window.device_lease_registry
+        and pm.worker.lease_registry is window.device_lease_registry
         and all(item.owner is None and item.state is None for item in window.device_lease_registry.snapshot())
     ):
         window.synchronized_owner_leases = SynchronizedOwnerLeases(window.device_lease_registry)
@@ -383,60 +342,23 @@ def reset_mainwindow_for_reuse(window: MainWindow) -> None:
         window.device_lease_registry = DeviceLeaseRegistry()
         window.synchronized_owner_leases = SynchronizedOwnerLeases(window.device_lease_registry)
         if pm is not None and shiboken6.isValid(pm):
-            pm.worker._lease_registry = window.device_lease_registry
+            pm.worker.bind_lease_registry(window.device_lease_registry)
 
     cp = window.initialized_panel("scan")
     if cp is not None and shiboken6.isValid(cp):
-        for attr, val in (
-            ("_shutdown_requested", False),
-            ("_calibration_owner", None),
-            ("_calibration_dispatch_armed", False),
-            ("_calibration_blocked", False),
-            ("connected_speed_nm_s", None),
-            ("scan_worker", None),
-            ("scan_thread", None),
-            ("_scan_warning_received", False),
-        ):
-            setattr(cp, attr, val)
-        cp.clear_next_scan_id()
-        cp.set_instrument(None)
-        cp.set_ct400_operation_state("IDLE")
-        cp._reset_scan_ui()
-        cp.load_defaults_from_config(window.config)
-        cp.scan_status_label.setText(MSG_SCAN_READY)
+        cp.reset_for_test_reuse(window.config)
 
     plot = window.initialized_panel("plot")
     if plot is not None and shiboken6.isValid(plot):
-        reset_plot_widget(plot)
+        plot.reset_for_test_reuse()
 
     hc = getattr(window, "histogram_control", None)
     if hc is not None and shiboken6.isValid(hc):
-        for attr, val in (
-            ("_shutdown_requested", False),
-            ("_worker_shutdown_requested", False),
-            ("_monitor_stop_pending", False),
-            ("_monitor_starting", False),
-            ("monitoring", False),
-            ("_active_monitor_device", None),
-            ("_active_monitor_laser_input", None),
-            ("_monitor_laser_active", False),
-            ("_calibration_blocked", False),
-        ):
-            setattr(hc, attr, val)
-        hc.clear_safety_quarantine()
-        hc.discard_last_recording()
-        hc.clear_recording_state()
-        hc.timer.stop()
-        hc.set_instrument(None)
-        hc.set_ct400_operation_state("IDLE")
-        hc.load_defaults_from_config(window.config)
+        hc.reset_for_test_reuse(window.config)
 
     align = window.initialized_panel("alignment")
     if align is not None and shiboken6.isValid(align):
-        align.reset_shutdown_state()
-        align.clear_safety_quarantine()
-        align.clear_hardware()
-        align.input_port_combo.setCurrentIndex(0)
+        align.reset_for_test_reuse()
 
     if pm is not None and shiboken6.isValid(pm):
         pm.reset_for_test_reuse()

@@ -25,11 +25,19 @@ def test_camera_discovery_unavailable_copy_close_escape_and_gui_thread_destructi
 
     # Close button and Escape both cancel discovery and defer destruction cleanly.
     entered, release = make_gate()
+    cancel_events: list[threading.Event | None] = []
     monkeypatch.setattr(discovery_mod, "VIMBA_AVAILABLE", True)
     monkeypatch.setattr(
         discovery_mod.VimbaCam,
         "list_cameras",
-        staticmethod(lambda *, on_update=None, cancel_event=None: (entered.set(), release.wait(3.0), [])[2]),
+        staticmethod(
+            lambda *, on_update=None, cancel_event=None: (
+                cancel_events.append(cancel_event),
+                entered.set(),
+                release.wait(3.0),
+                [],
+            )[3]
+        ),
     )
     dlg1 = discovery_mod.CameraDiscoveryDialog()
     qtbot.addWidget(dlg1)
@@ -39,7 +47,7 @@ def test_camera_discovery_unavailable_copy_close_escape_and_gui_thread_destructi
     close_btn = box.button(QDialogButtonBox.StandardButton.Close)
     assert close_btn is not None
     close_btn.click()
-    assert dlg1._discovery_cancel_event.is_set() and dlg1.discovery_active
+    assert cancel_events[-1] is not None and cancel_events[-1].is_set() and dlg1.discovery_active
     release.set()
     qtbot.waitUntil(lambda: not dlg1.discovery_active, timeout=3000)
 
@@ -50,7 +58,7 @@ def test_camera_discovery_unavailable_copy_close_escape_and_gui_thread_destructi
     dlg2.show()
     assert entered.wait(timeout=2.0)
     QTest.keyClick(dlg2, Qt.Key.Key_Escape)
-    assert dlg2._discovery_cancel_event.is_set() and dlg2.discovery_active
+    assert cancel_events[-1] is not None and cancel_events[-1].is_set() and dlg2.discovery_active
     release.set()
     qtbot.waitUntil(lambda: not dlg2.discovery_active and not dlg2.isVisible(), timeout=3000)
 
@@ -93,6 +101,7 @@ def test_mainwindow_close_defers_vimba_exit_until_camera_discovery_finishes(qtbo
     """IOP-006 / QT-001: MainWindow waits for active discovery retirement before VmbSystem.__exit__."""
     window = build_test_mainwindow(qtbot, monkeypatch, settings_path=tmp_path / "prefs.ini")
     vmb_exited, observed, (entered, release) = threading.Event(), [], make_gate()
+    cancel_events: list[threading.Event | None] = []
     window.vmb_instance = SimpleNamespace(__exit__=lambda *_a: vmb_exited.set())
     monkeypatch.setattr(discovery_mod, "VIMBA_AVAILABLE", True)
     monkeypatch.setattr(
@@ -100,18 +109,19 @@ def test_mainwindow_close_defers_vimba_exit_until_camera_discovery_finishes(qtbo
         "list_cameras",
         staticmethod(
             lambda *, on_update=None, cancel_event=None: (
+                cancel_events.append(cancel_event),
                 entered.set(),
                 release.wait(3.0),
                 observed.append(vmb_exited.is_set()),
                 [],
-            )[3]
+            )[4]
         ),
     )
     dialog = discovery_mod.CameraDiscoveryDialog(window)
     assert entered.wait(timeout=2.0)
     try:
         assert window.close() is False and not window.is_shutdown_complete() and not vmb_exited.is_set()
-        assert dialog._discovery_cancel_event.is_set()
+        assert dialog.discovery_active and cancel_events[-1] is not None and cancel_events[-1].is_set()
     finally:
         release.set()
     qtbot.waitUntil(lambda: window.is_shutdown_complete(), timeout=3000)

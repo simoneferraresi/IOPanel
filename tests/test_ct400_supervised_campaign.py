@@ -61,7 +61,7 @@ def _campaign_config():
 
 def _reset_campaign_window(w) -> None:
     w.ct400_controller.error_reset_timer.stop()
-    w._lazy_init_timer.stop()
+    w.stop_lazy_init_timer()
     w.shutdown_coordinator.shutdown_requested = False
     w.config = _campaign_config()
     w.device_lease_registry = DeviceLeaseRegistry()
@@ -82,12 +82,9 @@ def _reset_campaign_window(w) -> None:
     ):
         w.ct400_controller.set_fsm_field(field, val)
     w.is_ct400_connected_state = False
+    w.control_panel.reset_for_test_reuse(w.config)
+    w.histogram_control.reset_for_test_reuse(w.config)
     w.ct400_controller.init_coordinator.on_ct400_initialized(fake_physical_ct400())
-    for p in (w.control_panel, w.histogram_control):
-        p.config, p._calibration_blocked = w.config, False
-    w.control_panel._calibration_owner = None
-    w.control_panel._calibration_dispatch_armed = False
-    w.control_panel.load_defaults_from_config(w.config)
     w.control_panel.input_port.setCurrentIndex(w.control_panel.input_port.findData(LaserInput.LI_1))
     w.ct400_controller.handle_connection_success("Connected", LaserInput.LI_1)
     w.ct400_controller.set_fsm_field("connected_speed_nm_s", 10)
@@ -193,21 +190,21 @@ def test_connect_speed_preflight_guards_power_cap_and_restore_fields(qtbot, monk
     qtbot.addWidget(d)
     monkeypatch.setattr(w.control_panel, "run_calibration_scan", lambda *_a, **_kw: called.append(True))
     assert not d.start_button.isEnabled()
-    d._start()
+    d.start_campaign()
     assert d.state == "ready" and not called
 
     d.confirm_safe.setChecked(True)
     d.export_directory.setText(str(tmp_path / "preflight"))
     w.ct400_controller.set_fsm_field("connected_speed_nm_s", None)
-    d._start()
-    assert d.state == "ready" and not called and not w.control_panel._calibration_blocked
+    d.start_campaign()
+    assert d.state == "ready" and not called and not w.control_panel.calibration_blocked
 
     # Power cap enforcement (PR-02) & non-mutating dBm/speed restore (W2-02).
     w.ct400_controller.set_fsm_field("connected_speed_nm_s", 10)
     w.control_panel.set_laser_power_input("50", "dBm")
     with pytest.raises(ValueError):
         d._validate_preflight()
-    monkeypatch.setattr(w.control_panel, "_get_laser_power_mw", lambda: 100000.0)
+    monkeypatch.setattr(w.control_panel, "get_laser_power_mw", lambda: 100000.0)
     with pytest.raises(ValueError, match="outside allowed bounds"):
         d._validate_preflight()
     monkeypatch.undo()
@@ -227,8 +224,8 @@ def test_connect_speed_preflight_guards_power_cap_and_restore_fields(qtbot, monk
     w.control_panel.connected_speed_nm_s = 25
     d._restore_fields()
     assert w.control_panel.power_unit.currentText() == "dBm" and w.control_panel.laser_power.text() == "-10"
-    assert w.control_panel._get_laser_power_mw() == pytest.approx(DEFAULT_MIN_LASER_POWER_MW)
-    assert validate_laser_power_mw(w.control_panel._get_laser_power_mw()) == pytest.approx(0.1)
+    assert w.control_panel.get_laser_power_mw() == pytest.approx(DEFAULT_MIN_LASER_POWER_MW)
+    assert validate_laser_power_mw(w.control_panel.get_laser_power_mw()) == pytest.approx(0.1)
     assert w.control_panel.motor_speed.text() == "25"
     w.control_panel.connected_speed_nm_s = None
     d._restore_fields()
@@ -240,24 +237,22 @@ def test_connect_speed_preflight_guards_power_cap_and_restore_fields(qtbot, monk
         "logic.io.atomic_io.tempfile.NamedTemporaryFile",
         lambda **_kw: (_ for _ in ()).throw(PermissionError("read-only")),
     )
-    d2._start()
+    d2.start_campaign()
     assert (
         d2.state == "ready"
         and not d2.active
-        and not w.control_panel._calibration_blocked
+        and not w.control_panel.calibration_blocked
         and "Preflight blocked" in d2.progress.text()
     )
 
     # Initial connect speed preparation never calls hardware or mutates config.
     w.config.scan_defaults.speed_nm_s = 5
-    d2._prepare_initial_connect_speed()
+    d2.prepare_initial_connect_speed()
     assert w.config.scan_defaults.speed_nm_s == 5 and w.effective_ct400_next_connect_speed_nm_s() == 5
     w.ct400_controller.handle_disconnection_success("Disconnected")
-    d2._prepare_initial_connect_speed()
+    d2.prepare_initial_connect_speed()
     assert (
-        w.config.scan_defaults.speed_nm_s == 5
-        and w.effective_ct400_next_connect_speed_nm_s() == 10
-        and not d2._owns_panel
+        w.config.scan_defaults.speed_nm_s == 5 and w.effective_ct400_next_connect_speed_nm_s() == 10 and not d2.active
     )
 
 
@@ -280,19 +275,19 @@ def test_full_18_fake_callbacks_require_manual_connect_speed_checkpoint(qtbot, m
         )
 
     monkeypatch.setattr(w.control_panel, "run_calibration_scan", simulated_ui_scan)
-    d._start()
+    d.start_campaign()
     qtbot.waitUntil(lambda: d.state == "checkpoint", timeout=7000)
     assert d.next_index == 15 and len(calls) == 15 and all(s == 10 for _, s, _ in calls)
-    d._prepare_next_connect_speed()
+    d.prepare_next_connect_speed()
     assert w.config.scan_defaults.speed_nm_s == 10 and w.effective_ct400_next_connect_speed_nm_s() == 10
     w.ct400_controller.handle_disconnection_success("Disconnected")
     w.ct400_controller.set_operation_state(CT400OperationState.IDLE)
-    d._prepare_next_connect_speed()
+    d.prepare_next_connect_speed()
     assert w.config.scan_defaults.speed_nm_s == 10 and w.effective_ct400_next_connect_speed_nm_s() == 5
     w.ct400_controller.handle_connection_success("Reconnected", LaserInput.LI_1)
     w.ct400_controller.set_fsm_field("connected_speed_nm_s", 5)
     d.confirm_safe.setChecked(True)
-    d._acknowledge_speed_checkpoint()
+    d.acknowledge_speed_checkpoint()
     qtbot.waitUntil(lambda: d.state == "completed", timeout=5000)
     assert w.config.scan_defaults.speed_nm_s == 10 and w.effective_ct400_next_connect_speed_nm_s() == 10
     assert (
@@ -315,11 +310,11 @@ def test_unexpected_fake_worker_outcome_halts_future_scans(
         "run_calibration_scan",
         lambda _o, *, run, **_kw: (calls.append(run.run_id), _emit_fake_scan_result(w, _fake_payload(run, outcome))),
     )
-    d._start()
+    d.start_campaign()
     qtbot.waitUntil(lambda: d.state == expected_state, timeout=3000)
     assert len(calls) == 1 and len(d.campaign.records) == 1
     if outcome == "warning":
-        d._stop()
+        d.stop_campaign()
 
 
 def test_stale_timing_approval_withdrawal_and_pre_worker_dispatch_failure(
@@ -334,7 +329,7 @@ def test_stale_timing_approval_withdrawal_and_pre_worker_dispatch_failure(
         "run_calibration_scan",
         lambda _o, **_kw: _emit_fake_scan_result(w, {"scan_id": "unrelated", "outcome": "success"}),
     )
-    d1._start()
+    d1.start_campaign()
     qtbot.waitUntil(lambda: d1.state == "stopped", timeout=3000)
     assert d1.next_index == 1 and d1.campaign.records[0]["outcome"] == "failed"
 
@@ -346,7 +341,7 @@ def test_stale_timing_approval_withdrawal_and_pre_worker_dispatch_failure(
 
     def fake_scan(owner, *, run, laser_power_mw, laser_input):
         assert owner is d2 and laser_input is LaserInput.LI_1 and laser_power_mw > 0
-        assert w.control_panel._calibration_blocked and w.histogram_control._calibration_blocked
+        assert w.control_panel.calibration_blocked and w.histogram_control.calibration_blocked
         calls.append(run.run_id)
         d2.confirm_safe.setChecked(False)
         _emit_fake_scan_result(
@@ -360,18 +355,18 @@ def test_stale_timing_approval_withdrawal_and_pre_worker_dispatch_failure(
         )
 
     monkeypatch.setattr(w.control_panel, "run_calibration_scan", fake_scan)
-    d2._start()
+    d2.start_campaign()
     qtbot.waitUntil(lambda: d2.state == "paused", timeout=3000)
     assert (
         len(calls) == 1 and d2.campaign.records[0]["outcome"] == "success" and not w.control_panel.scan_btn.isEnabled()
     )
-    d2._continue()
+    d2.continue_campaign()
     assert len(calls) == 1
-    d2._stop()
+    d2.stop_campaign()
     assert (
         d2.state == "stopped"
-        and not w.control_panel._calibration_blocked
-        and not w.histogram_control._calibration_blocked
+        and not w.control_panel.calibration_blocked
+        and not w.histogram_control.calibration_blocked
     )
 
     # Pre-worker dispatch failure clears active_run so later normal scan never journals.
@@ -388,9 +383,9 @@ def test_stale_timing_approval_withdrawal_and_pre_worker_dispatch_failure(
     assert isinstance(d3, CT400SupervisedCampaignDialog)
     d3.export_directory.setText(str(out_dir))
     d3.confirm_safe.setChecked(True)
-    d3._start()
-    assert d3.state == "failed" and d3.active_run is None and d3._timing is None and not d3._owns_panel
-    assert not w.control_panel._calibration_blocked and not w.histogram_control._calibration_blocked
+    d3.start_campaign()
+    assert d3.state == "failed" and d3.active_run is None and d3._timing is None and not d3.active
+    assert not w.control_panel.calibration_blocked and not w.histogram_control.calibration_blocked
     w.control_panel.scan_timing_ready.emit({"scan_id": "unrelated-normal-scan", "outcome": "success"})
     w.control_panel.operation_finished.emit()
     QCoreApplication.processEvents()
@@ -435,20 +430,20 @@ def test_worker_backed_scan_esc_abort_single_instance_and_speed_override(qtbot, 
         d.confirm_safe.setChecked(True)
         d.raise_()
         d.activateWindow()
-        d._start()
+        d.start_campaign()
         qtbot.waitUntil(entered.is_set, timeout=5000)
-        assert d._owns_panel and w.control_panel._calibration_blocked and w.histogram_control._calibration_blocked
+        assert d.active and w.control_panel.calibration_blocked and w.histogram_control.calibration_blocked
         assert all(not cb.isEnabled() for cb in w.histogram_control.detector_cbs)
 
         QTest.keyClick(d, Qt.Key.Key_Escape)
         qtbot.waitUntil(lambda: d.state == "stopping", timeout=3000)
-        assert shiboken6.isValid(d) and w.ct400_controller.init_coordinator.campaign_dialog is d and d._owns_panel
+        assert shiboken6.isValid(d) and w.ct400_controller.init_coordinator.campaign_dialog is d and d.active
         release.set()
         qtbot.waitUntil(lambda: w.ct400_controller.init_coordinator.campaign_dialog is None, timeout=5000)
         qtbot.waitUntil(lambda: not w.control_panel.scanning and w.control_panel.scan_thread is None)
         QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         assert stopped == [True] and not shiboken6.isValid(d)
-        assert not w.control_panel._calibration_blocked and not w.histogram_control._calibration_blocked
+        assert not w.control_panel.calibration_blocked and not w.histogram_control.calibration_blocked
         assert w.control_panel.scan_btn.isEnabled() and w.histogram_control.monitor_btn.isEnabled()
         assert (
             w.control_panel.initial_wl.text(),
@@ -468,7 +463,7 @@ def test_worker_backed_scan_esc_abort_single_instance_and_speed_override(qtbot, 
         assert isinstance(d2, CT400SupervisedCampaignDialog)
         d2.export_directory.setText(str(tmp_path / "cal_esc_2"))
         d2.confirm_safe.setChecked(True)
-        d2._start()
+        d2.start_campaign()
         qtbot.waitUntil(lambda: d2.state == "paused", timeout=5000)
         rec0 = d2.campaign.records[0]
         assert (
@@ -487,7 +482,7 @@ def test_worker_backed_scan_esc_abort_single_instance_and_speed_override(qtbot, 
         d2.state, d2.next_index = "checkpoint", 15
         w.ct400_controller.handle_disconnection_success("Disconnected")
         w.ct400_controller.set_operation_state(CT400OperationState.IDLE)
-        d2._prepare_next_connect_speed()
+        d2.prepare_next_connect_speed()
         assert w.config.scan_defaults.speed_nm_s == 10 and w.effective_ct400_next_connect_speed_nm_s() == 5
         w.ct400_controller.handle_connect_action_triggered(True)
         qtbot.waitUntil(
@@ -504,12 +499,12 @@ def test_worker_backed_scan_esc_abort_single_instance_and_speed_override(qtbot, 
         )
 
         d2.confirm_safe.setChecked(True)
-        d2._acknowledge_speed_checkpoint()
+        d2.acknowledge_speed_checkpoint()
         qtbot.waitUntil(lambda: d2.state == "paused", timeout=5000)
         assert (
             d2.campaign.records[-1]["case_id"] == "D" and d2.campaign.records[-1]["configured_connect_speed_nm_s"] == 5
         )
-        d2._stop()
+        d2.stop_campaign()
         assert (
             d2.state == "stopped"
             and w.effective_ct400_next_connect_speed_nm_s() == 10
@@ -538,23 +533,18 @@ def test_post_modal_shutdown_closed_handle_and_checkpoint_blocks_dispatch(
         assert isinstance(d1, CT400SupervisedCampaignDialog)
         d1.export_directory.setText(str(tmp_path / "post_modal_1"))
         d1.confirm_safe.setChecked(True)
-        assert d1._physical_ready(10.0) is True
+        assert d1.is_physical_ready(10.0) is True
         saved_handle = w.ct400_device.handle
         w.ct400_device.handle = None
-        assert d1._physical_ready(10.0) is False
+        assert d1.is_physical_ready(10.0) is False
         w.ct400_device.handle = saved_handle
 
         stub_message_boxes(
             monkeypatch,
             question_result=lambda *_a: (d1.request_shutdown(), QMessageBox.StandardButton.Yes)[1],
         )
-        d1._start()
-        assert (
-            d1.state == "stopped"
-            and not d1._owns_panel
-            and not w.control_panel._calibration_blocked
-            and dispatched == []
-        )
+        d1.start_campaign()
+        assert d1.state == "stopped" and not d1.active and not w.control_panel.calibration_blocked and dispatched == []
         d1.close()
         qtbot.waitUntil(lambda: w.ct400_controller.init_coordinator.campaign_dialog is None, timeout=3000)
 
@@ -571,8 +561,8 @@ def test_post_modal_shutdown_closed_handle_and_checkpoint_blocks_dispatch(
             return QMessageBox.StandardButton.Yes
 
         stub_message_boxes(monkeypatch, question_result=_win_shut)
-        d2._start()
-        assert d2.state == "ready" and not d2._owns_panel and dispatched == [] and not d2._physical_ready(10.0)
+        d2.start_campaign()
+        assert d2.state == "ready" and not d2.active and dispatched == [] and not d2.is_physical_ready(10.0)
         d2.close()
         qtbot.waitUntil(lambda: w.ct400_controller.init_coordinator.campaign_dialog is None, timeout=3000)
 
@@ -591,7 +581,7 @@ def test_post_modal_shutdown_closed_handle_and_checkpoint_blocks_dispatch(
             monkeypatch,
             question_result=lambda *_a: (d3.request_shutdown(), QMessageBox.StandardButton.Yes)[1],
         )
-        d3._acknowledge_speed_checkpoint()
+        d3.acknowledge_speed_checkpoint()
         assert d3.state == "stopped" and dispatched == []
         d3.active_run = d3.runs[0]
         d3._scan_operation_finished()
@@ -624,11 +614,11 @@ def test_mainwindow_close_closes_and_deletes_campaign_dialog(qtbot, monkeypatch,
 
         if mode == "paused":
             release.set()
-            dialog._start()
+            dialog.start_campaign()
             qtbot.waitUntil(lambda: dialog.state == "paused", timeout=5000)
             assert dialog.active
         elif mode == "running":
-            dialog._start()
+            dialog.start_campaign()
             qtbot.waitUntil(entered.is_set, timeout=5000)
             assert dialog.active
 

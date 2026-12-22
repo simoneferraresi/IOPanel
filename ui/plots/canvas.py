@@ -562,3 +562,20 @@ def apply_detector_row_to_item(
     item.setData([], [])
     item.setVisible(False)
     return False, has_nonfinite
+
+
+def reset_scan_plot_curves(
+    plot_widget: pg.PlotWidget,
+    primary_curves: tuple[pg.PlotDataItem, ...],
+    detector_maps: tuple[dict[Detector, pg.PlotDataItem], ...],
+) -> None:
+    """Remove dynamic detector items and reset primary curve view-clipping for fixture reuse."""
+    for mapping in detector_maps:
+        for item in mapping.values():
+            plot_widget.removeItem(item)
+        mapping.clear()
+    for curve in primary_curves:
+        curve.setClipToView(False)
+        curve.setDownsampling(auto=False)
+    plot_widget.setToolTip("")
+    plot_widget.getViewBox().enableAutoRange()

@@ -164,8 +164,8 @@ def _assert_quarantined_and_recover(qtbot, monkeypatch, window: MainWindow, devi
     assert window.ct400_connect_action.isEnabled() and "Recovery" in window.ct400_connect_action.text()
 
     calls_before = len(device.cmd_laser_calls)
-    window.control_panel._start_scan()
-    window.histogram_control._start_monitoring()
+    window.control_panel.start_scan()
+    window.histogram_control.start_monitoring()
     window.alignment_tab.toggle_alignment(True)
     assert (
         len(device.cmd_laser_calls) == calls_before
@@ -231,7 +231,7 @@ def test_power_monitor_failed_disable_quarantines_ct400_and_recovers(qtbot, monk
     panel = parity_window.histogram_control
     panel.wavelength_input.setText("1550")
     panel.laser_power.setText("1")
-    panel._start_monitoring()
+    panel.start_monitoring()
     assert (
         panel.monitoring
         and parity_window.ct400_connection_snapshot().operation_state_name == "MONITORING"
@@ -259,9 +259,9 @@ def test_alignment_failed_disable_quarantines_ct400_and_recovers(qtbot, monkeypa
     align.top_coupling_cb.setChecked(True)
     finished = Event()
     align.operation_finished.connect(finished.set)
-    orig_settings = align._alignment_settings
+    orig_settings = align.alignment_settings
     monkeypatch.setattr(
-        align, "_alignment_settings", lambda: (s := orig_settings(), setattr(s, "settling_time_ms", 0), s)[2]
+        align, "alignment_settings", lambda: (s := orig_settings(), setattr(s, "settling_time_ms", 0), s)[2]
     )
     try:
         align.align_button.setChecked(True)
@@ -349,8 +349,8 @@ def test_alignment_worker_and_standalone_panel_quarantine_and_skip_dummy(qtbot, 
     fin, p_issues = Event(), []
     panel.alignment_safety_uncertain.connect(p_issues.append)
     panel.operation_finished.connect(lambda: (panel.set_ct400_operation_state("IDLE"), fin.set()))
-    orig_s = panel._alignment_settings
-    monkeypatch.setattr(panel, "_alignment_settings", lambda: (s := orig_s(), setattr(s, "settling_time_ms", 0), s)[2])
+    orig_s = panel.alignment_settings
+    monkeypatch.setattr(panel, "alignment_settings", lambda: (s := orig_s(), setattr(s, "settling_time_ms", 0), s)[2])
     try:
         panel.align_button.setChecked(True)
         panel.toggle_alignment(True)
@@ -406,7 +406,7 @@ def test_scan_worker_safety_issue_uses_non_simulated_capability_not_ct400_subcla
     cp.laser_power.setText("1")
     cp.scan_data_ready.disconnect(parity_window.scan_io_controller.handle_scan_data)
     try:
-        cp._start_scan()
+        cp.start_scan()
         qtbot.waitUntil(
             lambda: parity_window.ct400_connection_snapshot().operation_state_name == "IDLE" and cp.scan_thread is None,
             timeout=5000,
@@ -468,7 +468,7 @@ def test_monitor_forced_stop_executes_cmd_laser_disable_before_clearing_state(qt
     finished: list[bool] = []
     panel.operation_finished.connect(lambda: finished.append(True))
     try:
-        panel._start_monitoring()
+        panel.start_monitoring()
         assert panel.monitoring
         if trigger == "on_instrument_connected_false":
             panel.on_instrument_connected(False)
@@ -482,7 +482,7 @@ def test_monitor_forced_stop_executes_cmd_laser_disable_before_clearing_state(qt
         qtbot.waitUntil(lambda: finished == [True], timeout=5000)
         disables = [c for c in device.cmd_laser_calls if c[1] is Enable.DISABLE]
         assert len(disables) == 1 and disables[0] == (initial_input, Enable.DISABLE, 1535.0, pytest.approx(2.0))
-        assert not panel.monitoring and not panel._monitor_stop_pending and not panel.is_busy()
+        assert not panel.monitoring and not panel.monitor_stop_pending and not panel.is_busy()
         if trigger in {"on_instrument_connected_false", "set_connected_laser_input_none"}:
             assert not panel.is_instrument_connected
     finally:
@@ -505,14 +505,14 @@ def test_monitor_forced_stop_failed_disable_detector_guards_and_stop_pending(qtb
     panel.monitor_safety_uncertain.connect(issues.append)
     panel.operation_finished.connect(lambda: finished.append(True))
     try:
-        panel._start_monitoring()
+        panel.start_monitoring()
         panel.on_instrument_connected(False)
         qtbot.waitUntil(lambda: finished == [True], timeout=5000)
         assert (
             len(issues) == 1
             and issues[0].source == "monitor"
             and issues[0].laser_input is LaserInput.LI_1
-            and panel._safety_quarantined
+            and panel.safety_quarantined
             and not panel.monitor_btn.isEnabled()
         )
 
@@ -563,11 +563,11 @@ def test_monitor_forced_stop_failed_disable_detector_guards_and_stop_pending(qtb
 
         # Stop-pending locks controls & blocks detector writes while PowerFetchWorker is blocked.
         finished.clear()
-        panel._start_monitoring()
-        panel._request_power_fetch_from_worker()
+        panel.start_monitoring()
+        panel.timer.timeout.emit()
         qtbot.waitUntil(fetch_entered.is_set, timeout=5000)
         panel.stop_monitoring()
-        assert not panel.monitoring and panel._monitor_stop_pending and panel.is_busy()
+        assert not panel.monitoring and panel.monitor_stop_pending and panel.is_busy()
         panel.on_instrument_connected(True)
         assert not panel.monitor_btn.isEnabled() and all(not cb.isEnabled() for cb in panel.detector_cbs)
         dev_ok.set_detector_array_calls.clear()
@@ -575,7 +575,7 @@ def test_monitor_forced_stop_failed_disable_detector_guards_and_stop_pending(qtb
         assert dev_ok.set_detector_array_calls == []
         release_fetch.set()
         qtbot.waitUntil(lambda: finished == [True], timeout=5000)
-        assert not panel._monitor_stop_pending and not panel.is_busy() and panel.monitor_btn.isEnabled()
+        assert not panel.monitor_stop_pending and not panel.is_busy() and panel.monitor_btn.isEnabled()
 
         # Guard 5: _worker_shutdown_requested blocks writes.
         dev_ok.set_detector_array_calls.clear()
@@ -620,7 +620,7 @@ def test_scan_panel_forced_stop_on_simulated_swap_and_input_switch(qtbot, monkey
     finished: list[bool] = []
     panel.operation_finished.connect(lambda: finished.append(True))
     try:
-        panel._start_scan()
+        panel.start_scan()
         qtbot.waitUntil(entered.is_set, timeout=5000)
         if trigger == "set_instrument_simulated":
             panel.set_instrument(DummyCT400(), simulated=True)
@@ -696,20 +696,20 @@ def test_power_fetch_worker_missing_ct400_blocked_stop_and_read_error(qtbot, mon
     p.power_data_ready.connect(delivered.append)
     p.operation_finished.connect(lambda: finished.append(True))
     try:
-        p._start_monitoring()
+        p.start_monitoring()
         p.timer.stop()
-        p._request_power_fetch_from_worker()
+        p.timer.timeout.emit()
         qtbot.waitUntil(entered.is_set)
         QMetaObject.invokeMethod(p.power_fetch_worker, "fetch_power", Qt.ConnectionType.QueuedConnection)
         try:
             p.stop_monitoring()
             p.stop_monitoring()
             assert not p.power_fetch_worker.is_worker_running() and evs == ["read"] and finished == []
-            p._start_monitoring()
+            p.start_monitoring()
             assert not p.monitoring
         finally:
             release.set()
-            qtbot.waitUntil(lambda: not p._monitor_stop_pending)
+            qtbot.waitUntil(lambda: not p.monitor_stop_pending)
         assert evs == ["read", "returned", "disable"] and delivered == [] and finished == [True]
 
         # Read error (CT400Error & RuntimeError) releases monitor ownership once.
@@ -718,9 +718,9 @@ def test_power_fetch_worker_missing_ct400_blocked_stop_and_read_error(qtbot, mon
             finished.clear()
             boxes.criticals.clear()
             monkeypatch.setattr(p.ct400, "get_all_powers", lambda e=error: (_ for _ in ()).throw(e))
-            p._start_monitoring()
+            p.start_monitoring()
             p.timer.stop()
-            p._request_power_fetch_from_worker()
+            p.timer.timeout.emit()
             qtbot.waitUntil(lambda: finished == [True])
             assert len(boxes.criticals) == 1 and not p.monitoring
             p.stop_monitoring()
@@ -737,7 +737,7 @@ def test_monitor_panel_close_waits_for_native_retirement(qtbot, active):
     panel.wavelength_input.setText("1550")
     panel.laser_power.setText("1")
     if active:
-        panel._start_monitoring()
+        panel.start_monitoring()
     event = QCloseEvent()
     panel.closeEvent(event)
     assert not event.isAccepted()
@@ -775,9 +775,9 @@ def test_mainwindow_close_retains_device_until_blocked_read_retires(qtbot, monke
     )
     monkeypatch.setattr(dev, "cmd_laser", on_cmd)
     monkeypatch.setattr(dev, "close", lambda: evs.append("c") if p.shutdown_finished else pytest.fail("not finished"))
-    p._start_monitoring()
+    p.start_monitoring()
     p.timer.stop()
-    p._request_power_fetch_from_worker()
+    p.timer.timeout.emit()
     qtbot.waitUntil(entered.is_set)
     try:
         assert not w.close() and not w.close() and w.isVisible() and not w.is_shutdown_complete()

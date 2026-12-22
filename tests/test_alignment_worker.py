@@ -188,16 +188,7 @@ def test_alignment_worker_qt_adapter_reexports_running_state_and_dynamic_msleep(
 
 def _reset_shared_alignment_panel(panel: AlignmentPanel) -> None:
     panel.hide()
-    panel.clear_safety_quarantine()
-    panel.set_hardware_ready(False)
-    panel._ct400_operation_state = "IDLE"
-    panel._active_mode = None
-    panel._stop_requested = False
-    panel.reset_shutdown_state()
-    panel._last_mapping_progress_percent = -1
-    panel._last_progress_log_time = 0.0
-    panel._last_progress_log_message = ""
-    panel._last_mapping_result = panel._pending_mapping = None
+    panel.reset_for_test_reuse()
     panel.butt_coupling_cb.setChecked(True)
     for spin, val in (
         (panel.x_min_spin, -1000),
@@ -292,7 +283,6 @@ def test_spiral_alignment_summary_true_positions_and_ui_guards(shared_alignment_
     set_vals: list[int] = []
     orig_sv = panel.map_progress.setValue
     monkeypatch.setattr(panel.map_progress, "setValue", lambda v: (set_vals.append(v), orig_sv(v)))
-    panel._last_mapping_progress_percent = -1
     for _ in range(15):
         panel.on_mapping_progress(42, 5000)
     panel.on_mapping_progress(100, 5000)
@@ -352,7 +342,7 @@ def test_alignment_panel_close_and_delete_later_retire_idle_and_active_workers_w
 
     # Scenario A: idle standalone panel with running worker_thread -> close() + deleteLater() without manual cleanup().
     p_idle = AlignmentPanel(None, None, None)
-    monkeypatch.setattr(p_idle, "_create_plot3d_widget", lambda: _ViewerStub(p_idle._plot_host))
+    monkeypatch.setattr(p_idle, "create_plot3d_widget", lambda: _ViewerStub(p_idle.plot_host))
     p_idle.set_hardware(DummyCT400(scan_duration=0.0), _TrackingPiezo("L1"), _TrackingPiezo("R1"))
     t_idle = p_idle.worker_thread
     assert t_idle is not None and t_idle.isRunning()
@@ -378,7 +368,7 @@ def test_alignment_panel_close_and_delete_later_retire_idle_and_active_workers_w
 
     left2, right2 = _TrackingPiezo("L2", x=20.0, y=20.0, z=20.0), _TrackingPiezo("R2", x=20.0, y=20.0, z=20.0)
     panel = AlignmentPanel(None, None, None)
-    monkeypatch.setattr(panel, "_create_plot3d_widget", lambda: _ViewerStub(panel._plot_host))
+    monkeypatch.setattr(panel, "create_plot3d_widget", lambda: _ViewerStub(panel.plot_host))
     panel.set_hardware(_BlockingCT400(scan_duration=0.0), left2, right2)
     panel.operation_started.connect(lambda: panel.set_ct400_operation_state("ALIGNMENT"))
     panel.operation_finished.connect(lambda: panel.set_ct400_operation_state("IDLE"))
@@ -393,10 +383,10 @@ def test_alignment_panel_close_and_delete_later_retire_idle_and_active_workers_w
         "wait",
         lambda *a, **k: (wait_calls_in_close.append(True) if in_close[0] else None, orig_wait(*a, **k))[1],
     )
-    orig_settings = panel._alignment_settings
+    orig_settings = panel.alignment_settings
     monkeypatch.setattr(
         panel,
-        "_alignment_settings",
+        "alignment_settings",
         lambda: _align_settings(
             laser_wavelength_nm=orig_settings().laser_wavelength_nm,
             laser_power=orig_settings().laser_power,

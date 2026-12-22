@@ -80,7 +80,7 @@ def test_simulator_panel_reads_plots_pause_resume_and_new_session_history_cleari
     _edit(p.interval, "0.5")
     _until(qtbot, lambda: p.session.acknowledged_interval_ms == 500)
     assert p.session.monitor_session_id == session_id and len(p.ch1.trace_view.rows_snapshot()) >= initial_history
-    assert p.worker._timer is not None and p.worker._timer.thread() == p.task.worker_thread
+    assert p.worker.poll_timer is not None and p.worker.poll_timer.thread() == p.task.worker_thread
     latest_req = p.session.interval_request_id
     _edit(p.interval, "0.1")
     p.interval_unit.setCurrentText("ms")
@@ -269,10 +269,10 @@ def test_connected_configuration_rejects_invalid_and_both_disabled_settings(qtbo
     meter = DummyPM5020()
     p = _worker_panel(qtbot, lambda: meter)
     _wait_ready(qtbot, p)
-    prev = dict(meter._channel_configs)
+    prev = dict(meter.channel_configs)
     _edit(p.ch1.wavelength, "")
     _until(qtbot, lambda: "Invalid channel settings" in p.error_label.text(), 1000)
-    assert meter._channel_configs == prev
+    assert meter.channel_configs == prev
     _edit(p.ch1.wavelength, "1550")
     _until(qtbot, lambda: p.session.configuration_applied)
     p.ch1.enabled.setChecked(False)
@@ -305,7 +305,7 @@ def test_edit_during_inflight_configuration_applies_newest_revision(qtbot):
     release.set()
     _until(qtbot, lambda: p.session.configuration_applied, 3000)
     assert p.session.settings_revision == latest_rev and p.start_button.isEnabled()
-    assert meter._channel_configs[PowerChannel.CH1].wavelength_nm == pytest.approx(1547)
+    assert meter.channel_configs[PowerChannel.CH1].wavelength_nm == pytest.approx(1547)
     _shutdown(qtbot, p)
 
 
@@ -322,7 +322,7 @@ def test_real_worker_poll_interval_revert_and_double_resume_race_converge(qtbot)
     _until(
         qtbot, lambda: p.session.pending_interval_request is None and p.session.acknowledged_interval_ms == 1000, 3000
     )
-    assert p.traces.final_poll_ms == 1000 and p.worker._timer is not None and p.worker._timer.interval() == 1000
+    assert p.traces.final_poll_ms == 1000 and p.worker.poll_timer is not None and p.worker.poll_timer.interval() == 1000
 
     # 2. Double-resume race disables second click and converges post-resume edit (500 -> 750 ms).
     p.pause_resume_button.click()
@@ -342,7 +342,7 @@ def test_real_worker_poll_interval_revert_and_double_resume_race_converge(qtbot)
         and p.session.resuming_interval_ms == 500
         and not p.pause_resume_button.isEnabled()
     )
-    p._toggle_pause_resume()
+    p.action_coordinator.toggle_pause_resume()
     assert dispatched == [500] and resume_spy.count() == 1
 
     p.resume_requested.disconnect(dispatched.append)
@@ -358,7 +358,7 @@ def test_real_worker_poll_interval_revert_and_double_resume_race_converge(qtbot)
         ),
         3000,
     )
-    assert p.traces.final_poll_ms == 750 and p.worker._timer.interval() == 750
+    assert p.traces.final_poll_ms == 750 and p.worker.poll_timer is not None and p.worker.poll_timer.interval() == 750
     assert p.pause_resume_button.isEnabled() and p.pause_resume_button.text() == "Pause"
     _shutdown(qtbot, p)
 
@@ -389,16 +389,16 @@ def test_worker_direct_generation_bool_and_sync_recovery_contracts():
     worker.error_occurred.connect(errors.append)
     worker.initialize()
     worker.connect_instrument("Simulator", "", 1)
-    assert worker._connection_generation == 1
+    assert worker.connection_generation == 1
     worker.connect_instrument("Simulator", "", 2)
-    assert worker._connection_generation == 1 and any("Disconnect the current PM5020" in m for m in errors)
+    assert worker.connection_generation == 1 and any("Disconnect the current PM5020" in m for m in errors)
     worker.configure_channels(ConfigurationRequest(1, 1, 1, ((PowerChannel.CH1, ChannelConfig()),)))
     assert config_results == [(1, 1, 1, True, "")]
     worker.disconnect_instrument(3)
-    assert worker._connection_generation == 3
+    assert worker.connection_generation == 3
     worker.connect_instrument("InvalidBackend", "", 4)
     worker.connect_instrument("Physical PM5020", "   ", 5)
-    assert worker._connection_generation == 3
+    assert worker.connection_generation == 3
     worker.shutdown()
 
     # 2. recover_synchronized invokes TLPMX discard_after_operator_recovery & releases DLL handles.
@@ -418,19 +418,21 @@ def test_worker_direct_generation_bool_and_sync_recovery_contracts():
         )[1]
     )
     sync_worker = PM5020MonitorWorker(lease_registry=reg)
-    sync_worker._backend, sync_worker._sync_lease, sync_worker._sync_token, sync_worker._sync_generation = (
-        backend,
-        lease,
-        7,
-        1,
-    )
+    sync_worker._backend = backend
+    sync_worker.sync_handoff.lease = lease
+    sync_worker.sync_handoff.token = 7
+    sync_worker.sync_handoff.generation = 1
     states, activities = [], []
     sync_worker.instrument_state.connect(states.append)
     sync_worker.activity_state.connect(activities.append)
     sync_worker.recover_synchronized(True)
     assert discard_calls == [True] and released == ["closed"]
     assert backend.state is PM5020State.DISCONNECTED and not backend.is_connected()
-    assert sync_worker._backend is None and sync_worker._sync_lease is None and sync_worker._sync_token is None
+    assert (
+        sync_worker.backend is None
+        and sync_worker.sync_handoff.lease is None
+        and sync_worker.sync_handoff.token is None
+    )
     assert states[-1] is PM5020State.DISCONNECTED and activities[-1] == "Disconnected"
     reg.confirm_recovery(lease, operator_confirmed=True)
 

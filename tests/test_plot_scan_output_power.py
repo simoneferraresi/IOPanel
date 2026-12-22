@@ -38,7 +38,7 @@ def _cursor(widget: PlotWidget, wavelength: float, detector_db: float = -30.0) -
     widget.show()
     QCoreApplication.processEvents()
     main_view = widget.plot_widget.getViewBox()
-    widget._on_mouse_moved(main_view.mapViewToScene(QPointF(wavelength, detector_db)))
+    widget.crosshair.on_mouse_moved(main_view.mapViewToScene(QPointF(wavelength, detector_db)))
     return widget.cursor_label.toPlainText().splitlines()
 
 

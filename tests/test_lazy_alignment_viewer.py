@@ -4,7 +4,6 @@ import functools
 
 import numpy as np
 import pytest
-import shiboken6
 from PySide6.QtCore import QCoreApplication, QEvent, Signal
 from PySide6.QtGui import QCloseEvent, QOffscreenSurface, QOpenGLContext
 from PySide6.QtWidgets import QLabel, QRadioButton, QWidget
@@ -36,11 +35,11 @@ def _install_viewer_stub(panel, monkeypatch, *, fail_construction=False, fail_fi
     def factory():
         if fail_construction:
             raise RuntimeError("injected viewer construction failure")
-        viewer = _ViewerStub(panel._plot_host, fail_update=fail_first_update and not created)
+        viewer = _ViewerStub(panel.plot_host, fail_update=fail_first_update and not created)
         created.append(viewer)
         return viewer
 
-    monkeypatch.setattr(panel, "_create_plot3d_widget", factory)
+    monkeypatch.setattr(panel, "create_plot3d_widget", factory)
     return created
 
 
@@ -48,24 +47,13 @@ def _pending_map(panel):
     x, y = np.array([0.0, 1.0]), np.array([0.0, 2.0])
     z = np.array([[0.0, 1.0], [2.0, 3.0]])
     title = "Power Map (Peak: 3.000 mW at X=1.00, Y=2.00 \u00b5m)"
-    panel._pending_mapping = (x, y, z, title)
+    panel.plot_host.pending_mapping = (x, y, z, title)
     return x, y, z, title
 
 
 def _reset_alignment_panel(panel: AlignmentPanel) -> None:
     panel.hide()
-    widget = panel.plot_3d_widget
-    if widget is not None and shiboken6.isValid(widget):
-        panel._plot_host_layout.removeWidget(widget)
-        widget.setParent(None)
-        widget.deleteLater()
-    panel._plot3d_widget, panel._plot3d_initializing, panel._pending_mapping = None, False, None
-    placeholder = panel.plot_placeholder
-    if panel._plot_host_layout.indexOf(placeholder) < 0:
-        panel._plot_host_layout.addWidget(placeholder)
-    placeholder.setText("Select Auto Alignment to initialize the 3D viewer")
-    placeholder.show()
-    panel.colorbar_widget.update_colormap(None, 0.0, 0.0)
+    panel.plot_host.reset_for_reuse()
     panel.butt_coupling_cb.setChecked(True)
     panel.set_hardware_ready(False)
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
@@ -120,24 +108,30 @@ def test_map_replay_immediate_title_and_unvisited_latest_copy(shared_panel, monk
     # 1) Unvisited panel retains only the latest deep-copied snapshot.
     x, y = np.array([0.0, 1.0]), np.array([0.0, 2.0])
     shared_panel.on_mapping_finished(x, y, np.ones((2, 2)))
-    first_snapshot = shared_panel._pending_mapping
+    first_snapshot = shared_panel.plot_host.pending_mapping
     second_grid = np.full((2, 2), 4.0)
     shared_panel.on_mapping_finished(x, y, second_grid)
-    assert shared_panel._pending_mapping is not first_snapshot and len(shared_panel._pending_mapping) == 4
-    assert shared_panel._pending_mapping[2].max() == 4.0
-    assert shared_panel._pending_mapping[0] is not x and shared_panel._pending_mapping[2] is not second_grid
+    assert (
+        shared_panel.plot_host.pending_mapping is not first_snapshot
+        and len(shared_panel.plot_host.pending_mapping) == 4
+    )
+    assert shared_panel.plot_host.pending_mapping[2].max() == 4.0
+    assert (
+        shared_panel.plot_host.pending_mapping[0] is not x
+        and shared_panel.plot_host.pending_mapping[2] is not second_grid
+    )
 
     # 2) Pending map replays with title when viewer initializes.
     _, _, _, title = _pending_map(shared_panel)
     _install_viewer_stub(shared_panel, monkeypatch)
     viewer = shared_panel.plot3d_widget
     assert viewer.thread() == shared_panel.thread() and viewer.updates
-    assert viewer.title_label.text() == title and shared_panel._pending_mapping is None
+    assert viewer.title_label.text() == title and shared_panel.plot_host.pending_mapping is None
 
     # 3) Immediate map updates keep micrometre unit in title.
     shared_panel.on_mapping_finished(np.array([0.0, 1.0]), np.array([0.0, 2.0]), np.array([[0.0, 1.0], [2.0, 3.0]]))
     assert viewer.title_label.text() == "Power Map (Peak: 3.000 mW at X=1.00, Y=2.00 \u00b5m)"
-    assert shared_panel._pending_mapping is None
+    assert shared_panel.plot_host.pending_mapping is None
 
 
 def test_viewer_construction_failure_preserves_placeholder_and_retries(shared_panel, monkeypatch):
@@ -146,10 +140,10 @@ def test_viewer_construction_failure_preserves_placeholder_and_retries(shared_pa
     _install_viewer_stub(p, monkeypatch, fail_construction=True)
     p.show()
     QCoreApplication.processEvents()
-    assert p.plot_3d_widget is None and p._pending_mapping is not None and p.plot_placeholder.isVisible()
+    assert p.plot_3d_widget is None and p.plot_host.pending_mapping is not None and p.plot_placeholder.isVisible()
     assert "viewer unavailable" in p.plot_placeholder.text() and "retry" in p.plot_placeholder.text()
     _install_viewer_stub(p, monkeypatch)
-    assert p.plot3d_widget.title_label.text().endswith("\u00b5m)") and p._pending_mapping is None
+    assert p.plot3d_widget.title_label.text().endswith("\u00b5m)") and p.plot_host.pending_mapping is None
 
 
 def test_pending_map_replay_failure_rolls_back_and_retries(shared_panel, monkeypatch):
@@ -157,11 +151,11 @@ def test_pending_map_replay_failure_rolls_back_and_retries(shared_panel, monkeyp
     created = _install_viewer_stub(shared_panel, monkeypatch, fail_first_update=True)
     with pytest.raises(RuntimeError, match="injected map replay failure"):
         _ = shared_panel.plot3d_widget
-    assert shared_panel.plot_3d_widget is None and shared_panel._pending_mapping is not None
-    assert shared_panel.plot_placeholder.parent() is shared_panel._plot_host and created[0].parent() is None
+    assert shared_panel.plot_3d_widget is None and shared_panel.plot_host.pending_mapping is not None
+    assert shared_panel.plot_placeholder.parent() is shared_panel.plot_host and created[0].parent() is None
 
     viewer = shared_panel.plot3d_widget
-    assert viewer is created[1] and viewer.updates and shared_panel._pending_mapping is None
+    assert viewer is created[1] and viewer.updates and shared_panel.plot_host.pending_mapping is None
 
 
 def test_immediate_map_render_failure_retains_latest_snapshot_and_recovers(shared_panel, monkeypatch):
@@ -170,14 +164,18 @@ def test_immediate_map_render_failure_retains_latest_snapshot_and_recovers(share
     viewer = shared_panel.plot3d_widget
     viewer.fail_update = True
     x, y, z, title = _pending_map(shared_panel)
-    shared_panel._pending_mapping = None
+    shared_panel.plot_host.pending_mapping = None
     shared_panel.on_mapping_finished(x, y, z)
 
-    assert shared_panel.plot_3d_widget is None and shared_panel._pending_mapping is not None
-    assert shared_panel._pending_mapping[3] == title
+    assert shared_panel.plot_3d_widget is None and shared_panel.plot_host.pending_mapping is not None
+    assert shared_panel.plot_host.pending_mapping[3] == title
     assert "Power map retained" in shared_panel.plot_placeholder.text()
     recovered = shared_panel.plot3d_widget
-    assert recovered is created[1] and recovered.title_label.text() == title and shared_panel._pending_mapping is None
+    assert (
+        recovered is created[1]
+        and recovered.title_label.text() == title
+        and shared_panel.plot_host.pending_mapping is None
+    )
 
 
 def test_alignment_panel_coupling_radios_and_cleanup_call_plot3d_cleanup(shared_panel):
@@ -188,7 +186,7 @@ def test_alignment_panel_coupling_radios_and_cleanup_call_plot3d_cleanup(shared_
     shared_panel.set_hardware_ready(True)
     shared_panel.top_coupling_cb.click()
     assert shared_panel.top_coupling_cb.isChecked() and not shared_panel.butt_coupling_cb.isChecked()
-    assert shared_panel._alignment_settings().coupling_type == "top"
+    assert shared_panel.alignment_settings().coupling_type == "top"
 
     # W2-09: AlignmentPanel.cleanup() and closeEvent() must release the 3D viewer via cleanup().
     cleanup_calls = 0
@@ -198,7 +196,7 @@ def test_alignment_panel_coupling_radios_and_cleanup_call_plot3d_cleanup(shared_
             nonlocal cleanup_calls
             cleanup_calls += 1
 
-    shared_panel._plot3d_widget = _TrackedPlot3D(shared_panel._plot_host)
+    shared_panel.plot_host.viewer = _TrackedPlot3D(shared_panel.plot_host)
     assert shared_panel.cleanup() is True and cleanup_calls == 1
     shared_panel.closeEvent(QCloseEvent())
     assert cleanup_calls == 2
@@ -239,7 +237,7 @@ def test_real_viewer_restored_map_title_survives_failure_then_retry_with_usable_
     panel = window.alignment_tab
     x, y, z, title = _pending_map(panel)
     panel.on_mapping_finished(x, y, z)
-    orig_factory, attempts = panel._create_plot3d_widget, 0
+    orig_factory, attempts = panel.create_plot3d_widget, 0
 
     def fail_once():
         nonlocal attempts
@@ -248,11 +246,11 @@ def test_real_viewer_restored_map_title_survives_failure_then_retry_with_usable_
             raise RuntimeError("injected initial real-viewer failure")
         return orig_factory()
 
-    monkeypatch.setattr(panel, "_create_plot3d_widget", fail_once)
+    monkeypatch.setattr(panel, "create_plot3d_widget", fail_once)
     window.show()
     window.tab_widget.setCurrentIndex(2)
     qtbot.waitUntil(lambda: "viewer unavailable" in panel.plot_placeholder.text())
-    assert panel._pending_mapping is not None
+    assert panel.plot_host.pending_mapping is not None
 
     window.tab_widget.setCurrentIndex(0)
     window.tab_widget.setCurrentIndex(2)
@@ -261,7 +259,7 @@ def test_real_viewer_restored_map_title_survives_failure_then_retry_with_usable_
     qtbot.waitUntil(lambda: w3d.view.isValid(), timeout=1500)
     QCoreApplication.processEvents()
 
-    assert attempts == 2 and w3d.title_label.text() == title and panel._pending_mapping is None
+    assert attempts == 2 and w3d.title_label.text() == title and panel.plot_host.pending_mapping is None
     assert w3d.surface_plot is not None
     assert all(item in w3d.view.items for item in (w3d.grid_item, w3d.x_axis, w3d.y_axis, w3d.z_axis))
     assert (w3d.x_label.text, w3d.y_label.text, w3d.z_label.text) == ("X (\u00b5m)", "Y (\u00b5m)", "Power (a.u.)")

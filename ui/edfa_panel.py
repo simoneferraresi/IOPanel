@@ -68,6 +68,7 @@ class EDFAStatusSnapshot:
     identity_text: str
     simulated: bool
     resource_name: str
+    monitoring: bool = False
 
 
 class EDFAReadOnlyPanel(QWidget):
@@ -141,9 +142,9 @@ class EDFAReadOnlyPanel(QWidget):
             (self.shutdown_requested, w.shutdown),
             (w.state_changed, self._on_state),
             (w.identity_ready, self._set_identity),
-            (w.telemetry_ready, self._on_telemetry),
-            (w.configuration_ready, self._on_configuration),
-            (w.error_occurred, self._on_error),
+            (w.telemetry_ready, self.handle_telemetry),
+            (w.configuration_ready, self.handle_configuration),
+            (w.error_occurred, self.handle_error),
         ):
             sig.connect(slot)
 
@@ -168,6 +169,10 @@ class EDFAReadOnlyPanel(QWidget):
         self._close_guard.mark_close_pending() if value else self._close_guard.clear_close_pending()
 
     @property
+    def close_pending(self) -> bool:
+        return self._close_guard.close_pending
+
+    @property
     def shutdown_finished(self) -> bool:
         return self._shutdown_complete or not self._thread_started
 
@@ -181,7 +186,21 @@ class EDFAReadOnlyPanel(QWidget):
             self._identity_text,
             self.backend_mode == "simulation",
             self.resource_name,
+            self._monitoring,
         )
+
+    def reset_for_test_reuse(self, *, resource_name: str | None = None) -> None:
+        """Reset transient connection, telemetry, and control state for module-scoped test reuse."""
+        if resource_name is not None:
+            self.resource_name = resource_name
+        self._backend_state, self._activity, self._identity_text = EDFAState.DISCONNECTED, "Disconnected", ""
+        self._operation_pending = self._monitoring = self._configuration_pending = False
+        self._shutdown_requested = self._shutdown_complete = self._connect_started = False
+        self._last_observations = self._last_error = self._last_configuration = None
+        self._close_guard.clear_close_pending()
+        self.clear_telemetry()
+        self.error_label.clear_message()
+        self._update_controls()
 
     def is_shutdown_requested(self) -> bool:
         return self._shutdown_requested or self._shutdown_complete
@@ -199,7 +218,7 @@ class EDFAReadOnlyPanel(QWidget):
             return
         if self.backend_mode == "physical":
             if not self.resource_name:
-                self._on_error("Configure the EDFA GPIB resource in the local INI before connecting.")
+                self.handle_error("Configure the EDFA GPIB resource in the local INI before connecting.")
                 return
             if not confirm_guarded_action(
                 self,
@@ -275,7 +294,7 @@ class EDFAReadOnlyPanel(QWidget):
         if state is not EDFAState.IDLE:
             self._configuration_pending = False
             if state in (EDFAState.DISCONNECTED, EDFAState.ERROR):
-                self._clear_telemetry()
+                self.clear_telemetry()
         self._emit_status()
 
     @Slot(str)
@@ -285,7 +304,7 @@ class EDFAReadOnlyPanel(QWidget):
             self._publish_status_observations()
 
     @Slot(object)
-    def _on_telemetry(self, report: EDFATelemetry) -> None:
+    def handle_telemetry(self, report: EDFATelemetry) -> None:
         if self._shutdown_requested:
             return
         view = format_edfa_telemetry_view(report, previous_configuration=self._last_configuration)
@@ -303,7 +322,7 @@ class EDFAReadOnlyPanel(QWidget):
         self.error_label.clear_message()
 
     @Slot(object)
-    def _on_configuration(self, report: EDFAConfiguration) -> None:
+    def handle_configuration(self, report: EDFAConfiguration) -> None:
         if self._shutdown_requested:
             return
         self._last_configuration, self._configuration_pending, self._last_error = report, False, None
@@ -313,7 +332,7 @@ class EDFAReadOnlyPanel(QWidget):
         self.error_label.clear_message()
 
     @Slot(str)
-    def _on_error(self, message: str) -> None:
+    def handle_error(self, message: str) -> None:
         self._configuration_pending, self._last_error = False, message
         self._update_controls()
         self.error_label.setText(message)
@@ -325,7 +344,7 @@ class EDFAReadOnlyPanel(QWidget):
         for key in CONFIG_LABEL_KEYS:
             self.reading_labels[key].setText("—")
 
-    def _clear_telemetry(self) -> None:
+    def clear_telemetry(self) -> None:
         for label in self.reading_labels.values():
             label.setText("—")
         for key in ALERT_LABEL_KEYS:
@@ -376,7 +395,7 @@ class EDFAReadOnlyPanel(QWidget):
         if self._shutdown_complete:
             return
         msg = "EDFA thread is completing a VISA operation; waiting without force-terminating hardware I/O."
-        self._on_error(msg)
+        self.handle_error(msg)
         self.shutdown_timeout.emit(msg)
 
     @override

@@ -232,7 +232,7 @@ class LogConsole(QtWidgets.QWidget):
         self.level_filter.currentTextChanged.connect(self._filter_changed)
         self.search.textChanged.connect(self._filter_changed)
         self.wrap_lines_checkbox.toggled.connect(self._on_wrap_lines_toggled)
-        self.pause_button.clicked.connect(self._toggle_pause)
+        self.pause_button.clicked.connect(self.toggle_pause)
         self.clear_button.clicked.connect(self.clear_display)
         self.copy_button.clicked.connect(self.copy_visible)
         self.open_button.clicked.connect(self.open_log_file)
@@ -350,7 +350,27 @@ class LogConsole(QtWidgets.QWidget):
             return
         raise ValueError("_dropped_records may only be reset to 0 after clearing displayed entries.")
 
-    def _matches(self, entry: LogEntry, *, level: str | None = None, query: str | None = None) -> bool:
+    @property
+    def poll_timer(self) -> QTimer:
+        return self._timer
+
+    @property
+    def visible_entries(self) -> deque[LogEntry]:
+        return self._visible_entries
+
+    @property
+    def is_paused(self) -> bool:
+        return self._paused
+
+    @property
+    def updates_stopped(self) -> bool:
+        return self._updates_stopped
+
+    def drain(self) -> None:
+        """Flush buffered log records into the display immediately."""
+        self._drain()
+
+    def matches_entry(self, entry: LogEntry, *, level: str | None = None, query: str | None = None) -> bool:
         lv = self.level_filter.currentText() if level is None else level
         return LogFilterBuffer.matches(entry, level=lv, query=self.search.text() if query is None else query)
 
@@ -404,7 +424,7 @@ class LogConsole(QtWidgets.QWidget):
         matches = self._filter_buffer.filter_entries(level=self.level_filter.currentText(), query=self.search.text())
         self._update_display(matches, rebuild=True, at_bottom=True)
 
-    def _toggle_pause(self) -> None:
+    def toggle_pause(self) -> None:
         self._paused = not self._paused
         self.pause_button.setIcon(self._icon_play if self._paused else self._icon_pause)
         label = "Resume logging display" if self._paused else "Pause logging display"
@@ -416,6 +436,25 @@ class LogConsole(QtWidgets.QWidget):
             self._drain()
             if self.isVisible() and not self._updates_stopped and not self._timer.isActive():
                 self._timer.start()
+
+    def reset_for_test_reuse(self, *, poll_interval_ms: int | None = None) -> None:
+        """Reset transient pause, filter, timer, and display state for module-scoped test reuse."""
+        self.hide()
+        self._updates_stopped = False
+        if poll_interval_ms is not None:
+            self._timer.setInterval(poll_interval_ms)
+        self._paused = False
+        self.pause_button.setChecked(False)
+        self.pause_button.setIcon(self._icon_pause)
+        self.pause_button.setAccessibleName("Pause logging display")
+        self.pause_button.setToolTip("Pause logging display")
+        self.level_filter.setCurrentText("All")
+        self.search.clear()
+        self.clear_display()
+        self.diagnostics_text.clear()
+        self.config_path = None
+        self.log_file = Path("lab_app.log")
+        self.tabs.setCurrentWidget(self.log_page)
 
     def clear_display(self) -> None:
         self._filter_buffer.clear()

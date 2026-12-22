@@ -59,7 +59,7 @@ class _FakePool:
 
 def _reset_ct400_window(w, *, backend: str = "simulation", input_port: int = 3) -> None:
     w.ct400_controller.error_reset_timer.stop()
-    w._lazy_init_timer.stop()
+    w.stop_lazy_init_timer()
     cfg = _config(backend=backend, input_port=input_port)
     w.config = cfg
     w.device_lease_registry = DeviceLeaseRegistry()
@@ -91,7 +91,7 @@ def _reset_ct400_window(w, *, backend: str = "simulation", input_port: int = 3) 
         p.config = cfg
         p.set_instrument(None)
         p.set_ct400_operation_state("IDLE")
-        p._calibration_blocked = False
+        p.set_calibration_blocked(False)
         p.load_defaults_from_config(cfg)
         p.input_port.setCurrentIndex(0)
     if ctrl is not None:
@@ -102,11 +102,7 @@ def _reset_ct400_window(w, *, backend: str = "simulation", input_port: int = 3) 
         ctrl.scan_btn.setToolTip("")
     align = w.initialized_panel("alignment")
     if align is not None:
-        align._active_mode, align._ct400_operation_state = None, "IDLE"
-        align.reset_shutdown_state()
-        align.clear_safety_quarantine()
-        align.clear_hardware()
-        align.input_port_combo.setCurrentIndex(0)
+        align.reset_for_test_reuse()
     w.ct400_controller.update_visuals(CT400Status.UNKNOWN, "Initializing...")
     w.ct400_controller.error_reset_timer.stop()
     w.ct400_controller.init_coordinator.update_retry_action()
@@ -189,7 +185,7 @@ def test_scan_start_rejects_missing_ct400_when_connected_flag_is_true(qtbot, mon
         "ui.ct400_scan_panel.ScanWorker", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("no worker"))
     )
     p.operation_started.connect(lambda: starts.append(True))
-    p._start_scan()
+    p.start_scan()
     assert boxes.warnings == [(p, "Not Connected", "CT400 device is not connected.")]
     assert not p.scanning and p.scan_worker is None and p.scan_thread is None
     assert starts == [] and "connected flag is true" in caplog.text
@@ -647,7 +643,7 @@ def test_alignment_modes_fail_closed_during_scan_recovery_even_if_controls_are_r
     w.ct400_controller.handle_connection_success("Connected", LaserInput.LI_4)
     w.ct400_controller.handle_scan_safety_uncertain(_issue(dev))
     w.ct400_controller.set_operation_state(CT400OperationState.IDLE)
-    assert p._hardware_ready
+    assert p.hardware_ready
     _assert_alignment_buttons(p, False)
     p.align_group.setEnabled(True)
     p.map_group.setEnabled(True)
@@ -872,7 +868,7 @@ def test_control_panel_rejects_invalid_or_nonpositive_motor_speed_before_scan(mo
     for bad_speed in ("", "0", "-5", "abc"):
         boxes.criticals.clear()
         panel.motor_speed.setText(bad_speed)
-        panel._start_scan()
+        panel.start_scan()
         assert not panel.scanning and panel.scan_worker is None
         assert len(boxes.criticals) == 1 and "speed" in boxes.criticals[0][2].lower()
 

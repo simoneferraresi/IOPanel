@@ -121,7 +121,7 @@ class PM5020Panel(QWidget):
         )
         self._connect_ui_signals()
         if opts.settings is not None:
-            self._restore_preferences(opts.settings)
+            self.restore_preferences(opts.settings)
         self._redraw()
         self.update_controls()
 
@@ -137,13 +137,13 @@ class PM5020Panel(QWidget):
             (ctrl.service_retired, self._on_thread_finished),
             (ctrl.shutdown_timed_out, self._on_shutdown_timeout),
             (w.instrument_state, self._on_instrument_state),
-            (w.activity_state, self._on_activity_state),
+            (w.activity_state, self.handle_activity_state),
             (w.connection_generation_changed, self.session.record_connection_generation),
-            (w.reading_ready, self._on_reading),
+            (w.reading_ready, self.handle_reading),
             (w.error_occurred, self._show_error),
             (w.configuration_result, self._on_configuration_result),
             (w.monitoring_started, self._on_monitoring_started),
-            (w.monitor_interval_result, self._on_monitor_interval_result),
+            (w.monitor_interval_result, self.handle_monitor_interval_result),
             (w.recovery_completed, self._on_recovery_completed),
         ):
             sig.connect(slot)
@@ -188,6 +188,10 @@ class PM5020Panel(QWidget):
     @property
     def shutdown_finished(self) -> bool:
         return (self._shutdown_complete or not self.service_controller.started) and not self._trace_export_runner.busy
+
+    @property
+    def shutdown_completed(self) -> bool:
+        return self._shutdown_complete
 
     @property
     def is_quarantined(self) -> bool:
@@ -247,7 +251,7 @@ class PM5020Panel(QWidget):
         self.update_controls()
         self.connection_status_changed.emit(self.session.backend_state, self.session.activity)
 
-    def _restore_preferences(self, settings: AppSettings) -> None:
+    def restore_preferences(self, settings: AppSettings) -> None:
         self._previous_interval_unit, self.session.requested_interval_ms = restore_pm5020_preferences(
             settings, self._widgets
         )
@@ -292,6 +296,7 @@ class PM5020Panel(QWidget):
         self._shutdown_complete = False
         self._pm_owner_retired = False
         self._close_guard.clear_close_pending()
+        self._previous_interval_unit = self.interval_unit.currentText() or "s"
         self.traces.recording_active = False
         self.session.monitor_session = False
         self.session.paused = False
@@ -350,7 +355,7 @@ class PM5020Panel(QWidget):
         self.action_coordinator.on_interval_edit_finished()
 
     @Slot(int, int, int, bool, str)
-    def _on_monitor_interval_result(
+    def handle_monitor_interval_result(
         self, generation: int, session_id: int, request_id: int, success: bool, message: str
     ) -> None:
         self.action_coordinator.on_monitor_interval_result(generation, session_id, request_id, success, message)
@@ -376,7 +381,7 @@ class PM5020Panel(QWidget):
         self.action_coordinator.on_instrument_state(state)
 
     @Slot(str)
-    def _on_activity_state(self, activity: str) -> None:
+    def handle_activity_state(self, activity: str) -> None:
         self.action_coordinator.on_activity_state(activity)
 
     @Slot(int, int, int, bool, str)
@@ -410,7 +415,7 @@ class PM5020Panel(QWidget):
         return self.action_coordinator.clear_history(confirm=confirm)
 
     @Slot(object, float)
-    def _on_reading(self, reading: PowerReading, elapsed_s: float) -> None:
+    def handle_reading(self, reading: PowerReading, elapsed_s: float) -> None:
         if self.traces.handle_reading(self, self._widgets, reading, elapsed_s, shutting_down=self.shutdown_active()):
             self.update_controls()
         self.session.last_elapsed = max(self.session.last_elapsed, elapsed_s)

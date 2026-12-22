@@ -105,7 +105,7 @@ def test_mainwindow_keeps_simulated_camera_when_physical_initialization_fails(qt
     pm = window.camera_panels["simulated-top"].display_bridge.get_compat_pixmap()
     assert pm is not None and not pm.isNull()
 
-    frame_thread = window.cameras[0]._frame_thread
+    frame_thread = window.cameras[0].frame_thread
     window.close()
     qtbot.waitUntil(lambda: not frame_thread.is_alive(), timeout=1500)
     qtbot.waitUntil(window.is_shutdown_complete, timeout=5000)

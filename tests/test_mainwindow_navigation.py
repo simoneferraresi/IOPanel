@@ -113,25 +113,25 @@ def test_fresh_window_navigation_menus_qss_defaults_error_cinema_and_deferred_ta
     w.resize(1280, 720)
     w.show()
     qtbot.waitExposed(w)
-    assert not w._cinema_mode and w.cinema_mode_banner.isHidden() and not w._cinema_mode_escape_shortcut.isEnabled()
+    assert not w.cinema_mode and w.cinema_mode_banner.isHidden() and not w.cinema_mode_escape_shortcut.isEnabled()
     w.cinema_mode_action.trigger()
-    assert w._cinema_mode and w.cinema_mode_action.isChecked() and not w.cinema_mode_banner.isHidden()
-    assert w.control_container.isHidden() and w.statusBar().isHidden() and w._cinema_mode_escape_shortcut.isEnabled()
+    assert w.cinema_mode and w.cinema_mode_action.isChecked() and not w.cinema_mode_banner.isHidden()
+    assert w.control_container.isHidden() and w.statusBar().isHidden() and w.cinema_mode_escape_shortcut.isEnabled()
     w.exit_cinema_mode_btn.click()
-    assert not w._cinema_mode and not w.cinema_mode_action.isChecked() and w.cinema_mode_banner.isHidden()
+    assert not w.cinema_mode and not w.cinema_mode_action.isChecked() and w.cinema_mode_banner.isHidden()
     assert (
         not w.control_container.isHidden()
         and not w.statusBar().isHidden()
-        and not w._cinema_mode_escape_shortcut.isEnabled()
+        and not w.cinema_mode_escape_shortcut.isEnabled()
     )
     w.toggle_cinema_mode()
-    assert w._cinema_mode and w.control_container.isHidden() and w._cinema_mode_escape_shortcut.isEnabled()
+    assert w.cinema_mode and w.control_container.isHidden() and w.cinema_mode_escape_shortcut.isEnabled()
     qtbot.keyClick(w, Qt.Key.Key_Escape)
-    qtbot.waitUntil(lambda: not w._cinema_mode, timeout=1000)
+    qtbot.waitUntil(lambda: not w.cinema_mode, timeout=1000)
     assert (
         not w.cinema_mode_action.isChecked()
         and w.cinema_mode_banner.isHidden()
-        and not w._cinema_mode_escape_shortcut.isEnabled()
+        and not w.cinema_mode_escape_shortcut.isEnabled()
     )
 
     # Deferred tab construction & MatlabEngineManager singleton sharing.
@@ -166,8 +166,8 @@ def test_fresh_window_navigation_menus_qss_defaults_error_cinema_and_deferred_ta
 
 def test_saved_legacy_tab_never_overrides_startup_and_late_scan_replays_state(qtbot, monkeypatch, tmp_path):
     settings = make_settings(tmp_path / "previous.ini")
-    settings._settings.setValue("MainWindow/active_tab", 2)
-    settings._settings.setValue("MainWindow/active_tab_id", "auto_alignment")
+    settings.backend.setValue("MainWindow/active_tab", 2)
+    settings.backend.setValue("MainWindow/active_tab_id", "auto_alignment")
     settings.set_scan_detectors([1, 3])
     w = _make_window(qtbot, monkeypatch, tmp_path, settings=settings)
     assert (
@@ -188,8 +188,8 @@ def test_saved_legacy_tab_never_overrides_startup_and_late_scan_replays_state(qt
     assert {d for d, cb in panel.scan_detector_cbs.items() if cb.isChecked()} == {Detector.DE_1, Detector.DE_3}
     w.close()
     settings.sync()
-    assert settings._settings.value("MainWindow/active_tab") == 2
-    assert settings._settings.value("MainWindow/active_tab_id") == "auto_alignment"
+    assert settings.backend.value("MainWindow/active_tab") == 2
+    assert settings.backend.value("MainWindow/active_tab_id") == "auto_alignment"
 
 
 def test_shg_lazily_brings_up_only_pm5020_and_late_views_replay_sync_reservation(qtbot, monkeypatch, tmp_path):
@@ -383,7 +383,7 @@ def test_pm5020_and_edfa_menu_lifecycles_failure_recovery_and_deferred_close(qtb
             assert release.wait(timeout=2)
             super().connect(resource_name)
 
-    panel.worker._simulator_factory = lambda: instances.append(PendingMeter()) or instances[-1]
+    panel.worker.set_backend_factories(simulator_factory=lambda: instances.append(PendingMeter()) or instances[-1])
     action.trigger()
     qtbot.waitUntil(entered.is_set, timeout=2000)
     assert action.text() == "Connecting PM5020…" and not action.isEnabled()
@@ -395,21 +395,20 @@ def test_pm5020_and_edfa_menu_lifecycles_failure_recovery_and_deferred_close(qtb
     )
     assert action.text() == "Disconnect PM5020" and action.isChecked() and indicator.text() == "PM5020: SIMULATED"
     assert action.icon().pixmap(18, 18).toImage() == disconnect_icon
-    backend = panel.worker._backend
+    backend = panel.worker.backend
     panel.start_button.click()
     qtbot.waitUntil(lambda: panel.session.monitor_session, timeout=2000)
     action.trigger()
     assert action.text() == "Disconnecting PM5020…" and not action.isEnabled()
     qtbot.waitUntil(lambda: panel.session.backend_state is PM5020State.DISCONNECTED, timeout=2000)
-    assert action.text() == "Connect PM5020" and not action.isChecked() and panel.worker._backend is backend
+    assert action.text() == "Connect PM5020" and not action.isChecked() and panel.worker.backend is backend
     assert action.icon().pixmap(18, 18).toImage() == connect_icon and "Sim (Off)" in indicator.text()
 
     class FailedMeter(DummyPM5020):
         def connect(self, resource_name=None):
             raise RuntimeError("simulated connection failure")
 
-    panel.worker._backend = None
-    panel.worker._simulator_factory = FailedMeter
+    panel.worker.set_backend_factories(simulator_factory=FailedMeter)
     action.trigger()
     qtbot.waitUntil(lambda: "connection failed" in panel.error_label.text().lower(), timeout=2000)
     assert (
@@ -418,19 +417,18 @@ def test_pm5020_and_edfa_menu_lifecycles_failure_recovery_and_deferred_close(qtb
         and action.isEnabled()
     )
 
-    panel.worker._backend = None
-    panel.worker._simulator_factory = lambda: DummyPM5020(fail_operations={"read_power"})
+    panel.worker.set_backend_factories(simulator_factory=lambda: DummyPM5020(fail_operations={"read_power"}))
     action.trigger()
     qtbot.waitUntil(
         lambda: panel.session.backend_state is PM5020State.IDLE and panel.session.configuration_applied, timeout=2000
     )
-    err_backend = panel.worker._backend
+    err_backend = panel.worker.backend
     panel.start_button.click()
     qtbot.waitUntil(lambda: panel.session.backend_state is PM5020State.ERROR, timeout=2000)
     assert action.text() == "Disconnect PM5020 (Recovery)" and action.isChecked() and action.isEnabled()
     action.trigger()
     qtbot.waitUntil(lambda: panel.session.backend_state is PM5020State.DISCONNECTED, timeout=2000)
-    assert action.text() == "Connect PM5020" and panel.worker._backend is err_backend
+    assert action.text() == "Connect PM5020" and panel.worker.backend is err_backend
 
     # 2) EDFA menu lifecycle & status bar ownership on the same window.
     e_action, e_panel, obs = w.edfa_connect_action, w.edfa_panel, w.edfa_observations_status_label
@@ -460,8 +458,7 @@ def test_pm5020_and_edfa_menu_lifecycles_failure_recovery_and_deferred_close(qtb
     # 3) Retire EDFA worker, reconnect PM5020, and verify deferred close waits for PM5020 shutdown.
     e_panel.request_shutdown()
     qtbot.waitUntil(lambda: e_panel.shutdown_finished, timeout=2000)
-    panel.worker._backend = None
-    panel.worker._simulator_factory = DummyPM5020
+    panel.worker.set_backend_factories(simulator_factory=DummyPM5020)
     action.trigger()
     qtbot.waitUntil(lambda: panel.session.backend_state is PM5020State.IDLE, timeout=2000)
     assert not w.close() and w.shutdown_coordinator.is_pending(PendingCloseFlag.PM5020)
@@ -487,7 +484,7 @@ def test_physical_pm5020_and_edfa_never_autoconnect_or_fallback_to_simulation(qt
     assert pm.mode_label.text() == "Physical PM5020" and w.pm5020_connect_action.text() == "Connect PM5020"
     w.pm5020_connect_action.trigger()
     qtbot.waitUntil(lambda: "pm5020_wrapper_path" in pm.error_label.text(), timeout=2000)
-    assert pm.session.backend_state is PM5020State.DISCONNECTED and not isinstance(pm.worker._backend, DummyPM5020)
+    assert pm.session.backend_state is PM5020State.DISCONNECTED and not isinstance(pm.worker.backend, DummyPM5020)
     assert w.pm5020_connect_action.text() == "Connect PM5020"
 
     stub_message_boxes(monkeypatch, question_result=QMessageBox.StandardButton.No)

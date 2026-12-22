@@ -37,10 +37,10 @@ class HistogramWidget(QtWidgets.QWidget):
     """
 
     _UPDATE_INTERVAL_MS = 50
-    _DEFAULT_Y_RANGE = (-70, 10)
+    DEFAULT_Y_RANGE: tuple[int, int] = (-70, 10)
     _LOW_SIGNAL_FLOOR = -100.0
     _HIGH_SIGNAL_CEILING = 10.0
-    _VALUE_LABEL_GAP_PX = 0
+    VALUE_LABEL_GAP_PX = 0
     _VALUE_LABEL_EDGE_MARGIN_PX = 4
 
     def __init__(self, control_panel: Any, detector_keys: list[str], parent: QWidget | None = None) -> None:
@@ -116,7 +116,7 @@ class HistogramWidget(QtWidgets.QWidget):
         self._is_visible = False
 
         self._bar_positions = [(i - self.bar_width / 2, i + self.bar_width / 2) for i in range(self.num_bars)]
-        self.plot_widget.setYRange(*self._DEFAULT_Y_RANGE)
+        self.plot_widget.setYRange(*self.DEFAULT_Y_RANGE)
 
         logger.info("HistogramWidget initialized successfully.")
 
@@ -124,6 +124,24 @@ class HistogramWidget(QtWidgets.QWidget):
     def update_timer_active(self) -> bool:
         """Return whether the demand-driven single-shot redraw timer is currently armed."""
         return self._update_timer.isActive()
+
+    def process_pending_update(self) -> None:
+        """Synchronously flush any queued power update."""
+        self._process_pending_update()
+
+    def reset_for_test_reuse(self) -> None:
+        """Reset pending updates, visibility cache, bars, labels, and axis range for test reuse."""
+        self._update_timer.stop()
+        self.hide()
+        self._pending_power_data = None
+        self._is_visible = False
+        self.reset_maxima()
+        for text in self.current_texts:
+            if text is not None:
+                text.setText("")
+                text.setVisible(False)
+        y_min, y_max = self.DEFAULT_Y_RANGE
+        self.plot_widget.getViewBox().setYRange(y_min, y_max, padding=0)
 
     def _configure_plot(self) -> None:
         ticks = [[(i, key) for i, key in enumerate(self.detector_keys)]]
@@ -336,7 +354,7 @@ class HistogramWidget(QtWidgets.QWidget):
             text_item.setVisible(False)
 
     def _value_label_gap_y(self) -> float:
-        if self._VALUE_LABEL_GAP_PX == 0:
+        if self.VALUE_LABEL_GAP_PX == 0:
             return 0.0
         view_box = self.plot_widget.getViewBox()
         if view_box.childTransform().determinant() == 0.0:
@@ -344,7 +362,7 @@ class HistogramWidget(QtWidgets.QWidget):
         _pixel_width, pixel_height = view_box.viewPixelSize()
         if not np.isfinite(pixel_height) or pixel_height == 0:
             return 0.0
-        return self._VALUE_LABEL_GAP_PX * abs(pixel_height)
+        return self.VALUE_LABEL_GAP_PX * abs(pixel_height)
 
     def _cached_text_font_height(self) -> float:
         dpr = float(self.devicePixelRatioF()) if shiboken6.isValid(self) else 1.0

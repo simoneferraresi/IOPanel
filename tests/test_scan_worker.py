@@ -136,7 +136,7 @@ def test_scan_worker_acquires_dummy_data_captures_power_and_cleans_up(monkeypatc
     assert m.final_pout == -20.0 and m.result_kind == CT400ScanResultKind.SUCCESS and m.raw_result_code == 0
     assert m.detectors == (Detector.DE_1,) and m.simulated is True and "DummyCT400" in m.backend
     assert m.settings.laser_power_mw == 1.0 and m.completed_at_utc.tzinfo is not None
-    assert not w.recovery_required and not d._is_scanning and not d._laser_enabled
+    assert not w.recovery_required and not d.is_scanning and not d.laser_enabled
     assert (d.scan_wait_end_calls, d.get_data_points_calls, d.stop_scan_calls) == (1, 1, 0)
     assert len(d.cmd_laser_calls) == 2
     assert all(c[1]["laser_input"] == LaserInput.LI_3 and c[1]["enable"] == Enable.DISABLE for c in d.cmd_laser_calls)
@@ -194,7 +194,8 @@ def test_scan_worker_configures_detector_array_and_preserves_frozen_order(monkey
         orig = getattr(d, name)
         monkeypatch.setattr(d, name, lambda *a, _n=name, _o=orig: (events.append(_n), _o(*a))[1])
     monkeypatch.setattr(d, "set_detector_array", lambda *flags: events.append(("set_detector_array", flags)))
-    monkeypatch.setattr(d, "start_scan", lambda: (events.append("start_scan"), setattr(d, "_is_scanning", True)))
+    orig_start = d.start_scan
+    monkeypatch.setattr(d, "start_scan", lambda: (events.append("start_scan"), orig_start())[1])
     orig_data = d.get_data_points
     monkeypatch.setattr(d, "get_data_points", lambda req: (requests.append(list(req)), orig_data(req))[1])
 
@@ -235,7 +236,7 @@ def test_blocked_wait_is_released_by_one_stop_and_reports_vendor_cancellation(mo
     w, d, measurements, errors, finished, _ = _make_worker(monkeypatch, dev, LaserInput.LI_3, direct=True)
     thread = threading.Thread(target=w.do_scan)
     thread.start()
-    assert started.wait(timeout=1.0) and d._is_scanning
+    assert started.wait(timeout=1.0) and d.is_scanning
     assert w.stop() and not w.stop()
     thread.join(timeout=1.0)
     assert not thread.is_alive()
@@ -244,7 +245,7 @@ def test_blocked_wait_is_released_by_one_stop_and_reports_vendor_cancellation(mo
     assert errors[0].code == 1 and errors[0].kind == CT400ScanResultKind.USER_CANCELLED
     assert d.cmd_laser_calls[-1][1]["laser_input"] == LaserInput.LI_3
     assert d.cmd_laser_calls[-1][1]["enable"] == Enable.DISABLE and len(d.cmd_laser_calls) == 2
-    assert d.stop_scan_calls == 1 and not d._is_scanning and not d._laser_enabled
+    assert d.stop_scan_calls == 1 and not d.is_scanning and not d.laser_enabled
 
 
 @pytest.mark.parametrize(
@@ -266,7 +267,7 @@ def test_fatal_and_unknown_scan_codes_do_not_retrieve_data_and_clean_up(monkeypa
 
     assert measurements == [] and finished == [True] and len(errors) == 1
     assert errors[0].code == code and errors[0].kind == expected_kind and errors[0].message == f"result {code}"
-    assert not d._is_scanning and not d._laser_enabled
+    assert not d.is_scanning and not d.laser_enabled
     assert d.cmd_laser_calls[-1][1]["laser_input"] == LaserInput.LI_3
     assert d.cmd_laser_calls[-1][1]["enable"] == Enable.DISABLE and len(d.cmd_laser_calls) == 2
 
@@ -453,7 +454,7 @@ def test_failed_phase_still_attempts_final_disable_and_reports_stage_timing(monk
 
     assert len(errors) == 1 and errors[0].message == f"simulated {failed_method} failure" and errors[0].code is None
     assert measurements == [] and finished == [True] and d.stop_scan_calls == 0
-    assert len(d.cmd_laser_calls) == 2 and not d._laser_enabled
+    assert len(d.cmd_laser_calls) == 2 and not d.laser_enabled
     s = w.final_timing_summary
     assert s["outcome"] == "error" and s["failure_stage"] == failed_stage and s["failed_stages"] == [failed_stage]
     assert (

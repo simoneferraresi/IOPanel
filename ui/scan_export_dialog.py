@@ -60,7 +60,7 @@ class ScanExportDialog(ExportDialogBase):
             self._update_validation()
             return
         directory, base_name = values
-        base_name = self._strip_recognized_suffix(base_name, self._recognized_suffixes())
+        base_name = self.strip_recognized_suffix(base_name, self._recognized_suffixes())
         self._request = ScanExportRequest(
             directory=directory,
             base_name=base_name,

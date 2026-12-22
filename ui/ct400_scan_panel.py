@@ -210,7 +210,7 @@ class CT400ControlPanel(CT400InstrumentPanelBase):
         self.set_next_scan_id(run.run_id)
         self._calibration_dispatch_armed = True
         try:
-            self._start_scan()
+            self.start_scan()
         finally:
             self._calibration_dispatch_armed = False
         if not self.scanning:
@@ -282,7 +282,7 @@ class CT400ControlPanel(CT400InstrumentPanelBase):
 
     @Slot()
     def _toggle_scan(self) -> None:
-        self._stop_scan(cancelled=True) if self.scanning else self._start_scan()
+        self._stop_scan(cancelled=True) if self.scanning else self.start_scan()
 
     def update_shared_settings(self) -> None:
         try:
@@ -306,9 +306,9 @@ class CT400ControlPanel(CT400InstrumentPanelBase):
             motor_speed_acceptable=self.motor_speed.hasAcceptableInput(),
             entered_laser_power=self.laser_power.text(),
             entered_laser_power_unit=self.power_unit.currentText(),
-            laser_power_mw=self._get_laser_power_mw(),
+            laser_power_mw=self.get_laser_power_mw(),
             input_port=self.input_port.currentData(),
-            selected_detectors=self._selected_scan_detectors(),
+            selected_detectors=self.selected_scan_detectors(),
             min_wavelength_nm=defaults.min_wavelength_nm,
             max_wavelength_nm=defaults.max_wavelength_nm,
             disable_params=resolve_safe_disable_parameters(defaults),
@@ -320,7 +320,7 @@ class CT400ControlPanel(CT400InstrumentPanelBase):
         except TypeError:
             logger.error(f"Invalid data type for input port: {type(draft.input_port)}. Expected LaserInput.")
             self._show_modal("critical", "Internal Error", "Invalid laser input port configuration.", context="scan")
-            self._reset_scan_ui()
+            self.reset_scan_ui()
             return None
 
     def _can_begin_scan_start(self) -> AbstractCT400 | None:
@@ -427,11 +427,11 @@ class CT400ControlPanel(CT400InstrumentPanelBase):
         if was_claimed:
             self.scan_status_label.setText(ui_const.MSG_SCAN_FAILED)
         if was_claimed or reset_when_unclaimed:
-            self._reset_scan_ui()
+            self.reset_scan_ui()
         if was_claimed:
             self.operation_finished.emit()
 
-    def _start_scan(self) -> None:
+    def start_scan(self) -> None:
         ct400 = self._can_begin_scan_start()
         if ct400 is None:
             return
@@ -566,13 +566,13 @@ class CT400ControlPanel(CT400InstrumentPanelBase):
             thread.deleteLater()
         self.scan_worker = self.scan_thread = None
 
-        self._reset_scan_ui()
+        self.reset_scan_ui()
         if safety_issue is not None:
             logger.error("ScanPanel: Physical CT400 authorization requires recovery: %s", safety_issue.reason)
             self.scan_safety_uncertain.emit(safety_issue)
         self.operation_finished.emit()
 
-    def _reset_scan_ui(self) -> None:
+    def reset_scan_ui(self) -> None:
         self._stop_scan_activity_ui()
         self.scanning = False
         self.scan_btn.setText("Start Scan")
@@ -581,3 +581,14 @@ class CT400ControlPanel(CT400InstrumentPanelBase):
         repolish_widget(self.scan_btn, prop_name=ui_const.PROP_SCANNING, value=False)
         self.on_instrument_connected(self.is_instrument_connected)
         logger.info(f"Scan panel UI reset. Status: {self.scan_status_label.text()}")
+
+    def reset_for_test_reuse(self, config: AppConfig) -> None:
+        """Reset transient scan, calibration, and UI state for module-scoped test reuse."""
+        self.scanning = self._scan_stopping = self._scan_warning_received = False
+        self._calibration_owner, self._calibration_dispatch_armed = None, False
+        self.scan_worker = self.scan_thread = None
+        self.clear_next_scan_id()
+        self.reset_common_state_for_reuse(config)
+        self.reset_scan_ui()
+        self.load_defaults_from_config(config)
+        self.scan_status_label.setText(ui_const.MSG_SCAN_READY)

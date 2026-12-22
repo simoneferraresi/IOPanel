@@ -546,3 +546,10 @@ class MatlabFigExportController(QObject):
             if self.pending_fig is not None:
                 self.pending_fig = None
                 self._owner.pending_saves = max(0, self._owner.pending_saves - 1)
+
+    def reset_for_test_reuse(self) -> None:
+        """Reset transient FIG queue, lease, retry count, and thread context map for test reuse."""
+        self.fig_engine_lease = None
+        self.pending_fig = None
+        self.retry_count = 0
+        self.thread_contexts.clear()

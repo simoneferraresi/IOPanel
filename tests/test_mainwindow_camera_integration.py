@@ -61,7 +61,7 @@ def _start_main_window(
         **kw,
     )
     window.integration_observed_errors = observed_errors  # type: ignore[attr-defined]
-    qtbot.waitUntil(lambda: window._lazy_init_started and len(window.cameras) == camera_count, timeout=4000)
+    qtbot.waitUntil(lambda: window.lazy_init_started and len(window.cameras) == camera_count, timeout=4000)
     qtbot.waitUntil(lambda: isinstance(window.ct400_device, DummyCT400), timeout=4000)
     if camera_count == 0:
         assert window.camera_panels == {} and not window.services.init_tasks.has_active
@@ -72,7 +72,7 @@ def _start_main_window(
 
 def _close_window_and_check_cleanup(window, qtbot):
     cameras, panels = list(window.cameras), list(window.camera_panels.values())
-    frame_threads = [c._frame_thread for c in cameras]
+    frame_threads = [c.frame_thread for c in cameras]
     ct400_task = window.ct400_task
     window.close()
     qtbot.waitUntil(window.is_shutdown_complete)
@@ -146,7 +146,7 @@ def test_mainwindow_loads_simulation_frames_and_tracks_global_status_lifecycle(q
     assert window.cameras_status_label.text() == "Cameras: Simulated"
 
     _close_window_and_check_cleanup(window, qtbot)
-    assert not window.log_console._timer.isActive() and not window.log_console_dock.isVisible()
+    assert not window.log_console.poll_timer.isActive() and not window.log_console_dock.isVisible()
 
 
 def test_mainwindow_closes_each_panel_once_after_stopping_its_camera(qtbot, monkeypatch, tmp_path):
@@ -159,7 +159,7 @@ def test_mainwindow_closes_each_panel_once_after_stopping_its_camera(qtbot, monk
 
     def record_close_event(panel, event):
         cam = panel.camera
-        t = cam._frame_thread
+        t = cam.frame_thread
         observed.append(
             (
                 panel.camera_identifier,
@@ -198,7 +198,7 @@ def test_camera_cleanup_attempts_peer_after_one_close_failure(qtbot, monkeypatch
     panels = list(window.camera_panels.values())
     window.camera_controller.cleanup_cameras()
     qtbot.waitUntil(lambda: window.shutdown_coordinator.camera_cleanup_complete)
-    assert attempts == [first.identifier, second.identifier] and all(not c._frame_thread for c in (first, second))
+    assert attempts == [first.identifier, second.identifier] and all(not c.frame_thread for c in (first, second))
     assert all(
         p.conversion_thread is not None
         and (not shiboken6.isValid(p.conversion_thread) or not p.conversion_thread.isRunning())
@@ -274,16 +274,16 @@ def test_two_simulated_cameras_independent_gear_controls_resize_cinema_and_maxim
     assert top.settings_button.isVisible() and bottom.settings_button.isVisible()
     assert top.screenshot_btn.isVisible() and bottom.screenshot_btn.isVisible()
     assert len(top.view_mode_buttons) == len(bottom.view_mode_buttons) == 5
-    first_count = first_camera._frame_count
+    first_count = first_camera.frame_count
     top.settings_button.click()
     assert top.controls_visible and not bottom.controls_visible and top.view_mode_selector.isVisible()
-    qtbot.waitUntil(lambda: first_camera._frame_count > first_count, timeout=1500)
+    qtbot.waitUntil(lambda: first_camera.frame_count > first_count, timeout=1500)
     bottom.settings_button.click()
     assert bottom.controls_visible and top.controls_visible
-    second_count = second_camera._frame_count
+    second_count = second_camera.frame_count
     top.settings_button.click()
     assert not top.controls_visible and bottom.controls_visible
-    qtbot.waitUntil(lambda: second_camera._frame_count > second_count, timeout=1500)
+    qtbot.waitUntil(lambda: second_camera.frame_count > second_count, timeout=1500)
     bottom.settings_button.click()
 
     features = {"width_max": {"value": 1292}, "height_max": {"value": 964}}
@@ -295,7 +295,7 @@ def test_two_simulated_cameras_independent_gear_controls_resize_cinema_and_maxim
         panel.camera.get_roi = lambda _h=h: ROI(1292, _h, 0, (964 - _h) // 2)
         panel.camera.get_capabilities = lambda: caps
         panel.camera.apply_view_mode = lambda *_args, **_kwargs: None
-        panel._refresh_view_mode_from_camera()
+        panel.refresh_view_mode()
     qtbot.waitUntil(lambda: all(p.has_rendered_frame() for p in panels), timeout=2000)
 
     window.resize(1400, 900)

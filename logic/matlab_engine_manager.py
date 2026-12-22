@@ -117,6 +117,8 @@ class MatlabEngineManager(QObject):
         self._restart_requested = False
         self._shutdown_complete = False
         self._shutdown_failure_reported = False
+        self._prewarm_delay_ms = prewarm_delay_ms
+        self._poll_interval_ms = poll_interval_ms
         self._disposal_timer = QTimer(self)
         self._disposal_timer.setInterval(poll_interval_ms)
         self._disposal_timer.timeout.connect(self._poll_disposals)
@@ -124,12 +126,17 @@ class MatlabEngineManager(QObject):
         self._poll_timer: QTimer | None = None
 
         if self._available:
+            self._ensure_available_timers()
+
+    def _ensure_available_timers(self) -> None:
+        if self._prewarm_timer is None:
             self._prewarm_timer = QTimer(self)
             self._prewarm_timer.setSingleShot(True)
-            self._prewarm_timer.setInterval(prewarm_delay_ms)
+            self._prewarm_timer.setInterval(self._prewarm_delay_ms)
             self._prewarm_timer.timeout.connect(self.prewarm)
+        if self._poll_timer is None:
             self._poll_timer = QTimer(self)
-            self._poll_timer.setInterval(poll_interval_ms)
+            self._poll_timer.setInterval(self._poll_interval_ms)
             self._poll_timer.timeout.connect(self._poll_startup)
 
     @property
@@ -165,6 +172,66 @@ class MatlabEngineManager(QObject):
     @property
     def polling(self) -> bool:
         return self._poll_timer is not None and self._poll_timer.isActive()
+
+    @property
+    def startup_disposal_thread(self) -> Thread | None:
+        return self._startup_disposal_thread
+
+    @property
+    def has_active_disposals(self) -> bool:
+        return bool(self._disposals)
+
+    @property
+    def failed_disposals(self) -> tuple[_EngineDisposal, ...]:
+        return tuple(self._failed_disposals)
+
+    @property
+    def poll_timer(self) -> QTimer | None:
+        return self._poll_timer
+
+    @property
+    def disposal_timer(self) -> QTimer:
+        return self._disposal_timer
+
+    @property
+    def prewarm_timer(self) -> QTimer | None:
+        return self._prewarm_timer
+
+    @property
+    def started_at(self) -> float | None:
+        return self._started_at
+
+    def reset_for_test_reuse(
+        self,
+        *,
+        start_engine: Callable[..., Any] | None = None,
+        available: bool | None = None,
+        poll_interval_ms: int | None = None,
+    ) -> None:
+        """Reset transient timers, disposal queues, and lifecycle state for test reuse."""
+        for timer in (self._prewarm_timer, self._poll_timer, self._disposal_timer):
+            if timer is not None:
+                timer.stop()
+        self._disposals.clear()
+        self._failed_disposals.clear()
+        self._startup_disposal_thread = None
+        self._engine_users = 0
+        self._future = self._engine = None
+        self._started_at = None
+        self._retire_engine_requested = self._restart_requested = False
+        self._shutdown = self._shutdown_complete = self._shutdown_failure_reported = False
+        if start_engine is not None:
+            self._start_engine = start_engine
+        if available is not None:
+            self._available = bool(available and self._start_engine is not None)
+        if self._available:
+            self._ensure_available_timers()
+        self._state = MatlabEngineState.IDLE if self._available else MatlabEngineState.UNAVAILABLE
+        if poll_interval_ms is not None:
+            self._poll_interval_ms = poll_interval_ms
+            if self._poll_timer is not None:
+                self._poll_timer.setInterval(poll_interval_ms)
+            self._disposal_timer.setInterval(poll_interval_ms)
 
     def _set_state(self, state: MatlabEngineState) -> None:
         if self._state is state:

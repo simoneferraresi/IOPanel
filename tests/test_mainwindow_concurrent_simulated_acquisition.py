@@ -80,7 +80,7 @@ def _start_scan_during_stream(qtbot, window, frame_spy):
             control.scanning
             and control.scan_thread is not None
             and control.scan_thread.isRunning()
-            and window.ct400_device._is_scanning
+            and window.ct400_device.is_scanning
         ),
         timeout=2500,
     )
@@ -89,7 +89,7 @@ def _start_scan_during_stream(qtbot, window, frame_spy):
         lambda: (
             frame_spy.count() >= frame_count + 2
             and control.scanning
-            and window.ct400_device._is_scanning
+            and window.ct400_device.is_scanning
             and (pm := camera_panel.display_bridge.get_compat_pixmap()) is not None
             and pm.toImage().pixelColor(0, 0).value() != initial_pixel
         ),
@@ -102,7 +102,7 @@ def test_mainwindow_scan_success_and_failure_keep_camera_streaming(qtbot, monkey
     window, progression_gate, frame_spy, boxes = _start_application(qtbot, monkeypatch, tmp_path)
     camera = window.cameras[0]
     camera_thread, camera_panel, control, dummy = (
-        camera._frame_thread,
+        camera.frame_thread,
         window.camera_panels[camera.identifier],
         window.control_panel,
         window.ct400_device,
@@ -120,7 +120,7 @@ def test_mainwindow_scan_success_and_failure_keep_camera_streaming(qtbot, monkey
         control.motor_speed.setText("99")
         control.power_unit.setCurrentText("mW")
         control.laser_power.setText("42")
-        assert not boxes.calls and dummy._is_scanning
+        assert not boxes.calls and dummy.is_scanning
         assert np.isclose(dummy._scan_min_wavelength, 1550.0) and np.isclose(dummy._scan_max_wavelength, 1550.004)
         assert dummy._sampling_resolution_pm == 1
 
@@ -160,7 +160,7 @@ def test_mainwindow_scan_success_and_failure_keep_camera_streaming(qtbot, monkey
         np.testing.assert_allclose(px, expected_wl)
         np.testing.assert_allclose(py, window.plot_widget.current_powers)
         qtbot.waitUntil(lambda: frame_spy.count() > frames_during_scan, timeout=1500)
-        assert camera.is_streaming and not dummy._is_scanning
+        assert camera.is_streaming and not dummy.is_scanning
 
         # 2) Controlled scan failure reports dialog without plotting or interrupting camera stream.
         window.plot_widget.clear_plot(confirm=False)
@@ -176,7 +176,7 @@ def test_mainwindow_scan_success_and_failure_keep_camera_streaming(qtbot, monkey
         qtbot.waitUntil(lambda: qt_thread_stopped(err_thread) and control.scan_thread is None, timeout=1500)
         assert "controlled DummyCT400 failure" in boxes.calls[0][3]
         qtbot.waitUntil(lambda: frame_spy.count() > frames_during_err, timeout=1500)
-        assert camera.is_streaming and not dummy._is_scanning and window.plot_widget.current_wavelengths is None
+        assert camera.is_streaming and not dummy.is_scanning and window.plot_widget.current_wavelengths is None
     finally:
         progression_gate.set()
         window.close()
@@ -190,7 +190,7 @@ def test_cancel_and_close_stop_scan_without_stopping_camera_early(qtbot, monkeyp
     window, progression_gate, frame_spy, boxes = _start_application(qtbot, monkeypatch, tmp_path, show=True)
     camera = window.cameras[0]
     camera_thread, camera_panel, dummy, control = (
-        camera._frame_thread,
+        camera.frame_thread,
         window.camera_panels[camera.identifier],
         window.ct400_device,
         window.control_panel,
@@ -200,7 +200,7 @@ def test_cancel_and_close_stop_scan_without_stopping_camera_early(qtbot, monkeyp
     cancelled_scan_thread, frames_before_cancel = control.scan_thread, frame_spy.count()
     qtbot.mouseClick(control.scan_btn, Qt.MouseButton.LeftButton)
     qtbot.waitUntil(lambda: qt_thread_stopped(cancelled_scan_thread) and control.scan_thread is None, timeout=2500)
-    assert not boxes.calls and camera.is_streaming and not dummy._is_scanning
+    assert not boxes.calls and camera.is_streaming and not dummy.is_scanning
     qtbot.waitUntil(lambda: frame_spy.count() > frames_before_cancel, timeout=1500)
 
     _start_scan_during_stream(qtbot, window, frame_spy)
@@ -242,5 +242,5 @@ def test_cancel_and_close_stop_scan_without_stopping_camera_early(qtbot, monkeyp
     )
     assert frame_spy.count() >= frames_before_close and close_during_wait == [False]
     assert physical_events[0][:2] == ("disable_during_scan", False) and physical_events[1] == ("close", 73)
-    assert scan_terminations == [] and not dummy._is_scanning and not dummy._laser_enabled
+    assert scan_terminations == [] and not dummy.is_scanning and not dummy.laser_enabled
     assert not camera.is_streaming and not window.cameras and qt_thread_stopped(camera_panel.conversion_thread)

@@ -117,7 +117,8 @@ def _reset_lifecycle_window(w) -> threading.Event:
     pm = w.initialized_pm5020_panel()
     if pm is not None:
         pm.configuration_timer.setInterval(0)
-        pm.backend_mode, pm.worker._simulator_factory = "simulation", DummyPM5020
+        pm.backend_mode = "simulation"
+        pm.worker.set_backend_factories(simulator_factory=DummyPM5020)
     shg = w.initialized_panel("shg")
     if shg is not None:
         shg._timer.stop()
@@ -201,7 +202,7 @@ def _assert_alignment_blocked(alignment, spy) -> None:
 def _start_scan(qtbot, w) -> None:
     c, d = w.control_panel, w.ct400_device
     qtbot.mouseClick(c.scan_btn, Qt.MouseButton.LeftButton)
-    qtbot.waitUntil(lambda: c.scanning and c.scan_thread and c.scan_thread.isRunning() and d._is_scanning, timeout=2500)
+    qtbot.waitUntil(lambda: c.scanning and c.scan_thread and c.scan_thread.isRunning() and d.is_scanning, timeout=2500)
     assert c.scan_btn.property("scanning") is True
 
 
@@ -213,8 +214,8 @@ def test_atomic_sync_reservation_blocks_ordinary_ct400_starts_before_driver_acce
     monkeypatch.setattr(w.ct400_device, "cmd_laser", lambda *a, **kw: cmds.append("laser"))
     try:
         assert w.device_lease_registry.snapshot()[0].owner == "synchronized-acquisition"
-        w.control_panel._start_scan()
-        w.histogram_control._start_monitoring()
+        w.control_panel.start_scan()
+        w.histogram_control.start_monitoring()
         assert not w.control_panel.scanning and not w.histogram_control.monitoring and not cmds
     finally:
         for fn in (p.acknowledge_ct400_complete, p.acknowledge_pm_complete):
@@ -276,7 +277,7 @@ def test_monitor_owns_ct400_blocks_alignment_and_disables_selected_input_on_stop
     )[1]
     try:
         w.ct400_connect_action.setEnabled(True)
-        m._start_monitoring()
+        m.start_monitoring()
         assert w.ct400_connection_snapshot().operation_state_name == "MONITORING"
         assert _laser_call(dev.cmd_laser_calls[-1]) == (LaserInput.LI_4, Enable.ENABLE)
         assert not s.scan_btn.isEnabled() and not w.ct400_connect_action.isEnabled()
@@ -288,12 +289,12 @@ def test_monitor_owns_ct400_blocks_alignment_and_disables_selected_input_on_stop
         assert _laser_call(dev.cmd_laser_calls[-1]) == (LaserInput.LI_4, Enable.DISABLE)
         orig_det = dev.set_detector_array
         dev.set_detector_array = lambda *_a: (_ for _ in ()).throw(RuntimeError("fake setup failure"))
-        m._start_monitoring()
+        m.start_monitoring()
         assert (
             w.ct400_connection_snapshot().operation_state_name == "IDLE" and not m.monitoring and s.scan_btn.isEnabled()
         )
         dev.set_detector_array = orig_det
-        m._start_monitoring()
+        m.start_monitoring()
         assert w.ct400_connection_snapshot().operation_state_name == "MONITORING"
         w.close()
         assert w.isVisible()
@@ -480,7 +481,8 @@ def test_ct400_connection_operation_restores_controls_and_defers_close(
     d = w.config.scan_defaults
     d.input_port = w.config.histogram_defaults.input_port = 3
     d.safe_parking_wavelength, d.laser_power = 1532.5, 0.75
-    w._load_defaults_from_config()
+    cp.load_defaults_from_config(w.config)
+    hc.load_defaults_from_config(w.config)
     align = _prepare_alignment_panel(w, qth.fake_physical_ct400())
     align_starts = QSignalSpy(align.operation_started)
     try:
@@ -537,7 +539,7 @@ def test_shg_simulated_queued_owner_handoff_archives_and_releases(qtbot, tmp_pat
     p.pause_requested.emit()
     qtbot.waitUntil(lambda: p.session.paused, timeout=2000)
     shg.start_capture(destination_root=tmp_path / "shg")
-    qtbot.waitUntil(lambda: shg._ct_worker is not None, timeout=4000)
+    qtbot.waitUntil(lambda: shg.sync_state_snapshot().ct_worker_active, timeout=4000)
     assert shg.active and p.session.sync_active
     assert all(e.owner == "synchronized-acquisition" for e in w.device_lease_registry.snapshot()[:2])
     assert (
@@ -576,26 +578,29 @@ def test_shg_rejects_physical_profile_and_stale_pm_callbacks(qtbot, tmp_path, sh
     shg.start_capture(destination_root=tmp_path / "valid")
     qtbot.waitUntil(lambda: shg.active, timeout=1000)
     w.pm5020_panel.worker.synchronized_armed.emit(999, 999, True, "")
-    assert shg._ct_worker is None
-    qtbot.waitUntil(lambda: shg._ct_worker is not None, timeout=4000)
+    assert not shg.sync_state_snapshot().ct_worker_active
+    qtbot.waitUntil(lambda: shg.sync_state_snapshot().ct_worker_active, timeout=4000)
     gate.set()
     qtbot.waitUntil(lambda: spy.count() == 1, timeout=6000)
     assert spy.at(0)[0] is True
 
 
 @pytest.mark.parametrize("fail_op", ["start_burst", "retrieve_burst"])
-def test_shg_pm_failure_aborts_cleanly_without_archive(qtbot, monkeypatch, tmp_path, shg_lifecycle_window, fail_op):
+def test_shg_pm_failure_aborts_cleanly_without_archive(qtbot, tmp_path, shg_lifecycle_window, fail_op):
     w, gate, shg = shg_lifecycle_window
     dest = tmp_path / f"failed-{fail_op}"
-    monkeypatch.setattr(w.pm5020_panel.worker, "_simulator_factory", lambda: DummyPM5020(fail_operations={fail_op}))
+    w.pm5020_panel.worker.set_backend_factories(simulator_factory=lambda: DummyPM5020(fail_operations={fail_op}))
     spy = QSignalSpy(shg.finished)
-    shg.start_capture(destination_root=dest)
-    if fail_op == "retrieve_burst":
-        qtbot.waitUntil(lambda: w.ct400_device._is_scanning, timeout=4000)
-        gate.set()
-    qtbot.waitUntil(lambda: spy.count() == 1, timeout=7000)
-    assert spy.at(0)[0] is False and not shg.active and shg._ct_worker is None
-    assert all(i.owner is None for i in w.device_lease_registry.snapshot()) and not dest.exists()
+    try:
+        shg.start_capture(destination_root=dest)
+        if fail_op == "retrieve_burst":
+            qtbot.waitUntil(lambda: w.ct400_device.is_scanning, timeout=4000)
+            gate.set()
+        qtbot.waitUntil(lambda: spy.count() == 1, timeout=7000)
+        assert spy.at(0)[0] is False and not shg.active and not shg.sync_state_snapshot().ct_worker_active
+        assert all(i.owner is None for i in w.device_lease_registry.snapshot()) and not dest.exists()
+    finally:
+        w.pm5020_panel.worker.set_backend_factories(simulator_factory=DummyPM5020)
 
 
 def test_shg_timeout_quarantines_both_resources_without_untrusted_release(qtbot, tmp_path, shg_lifecycle_window):
@@ -604,7 +609,7 @@ def test_shg_timeout_quarantines_both_resources_without_untrusted_release(qtbot,
     snaps = w.device_lease_registry.snapshot
     try:
         shg.start_capture(destination_root=d)
-        qtbot.waitUntil(lambda: w.ct400_device._is_scanning, timeout=4000)
+        qtbot.waitUntil(lambda: w.ct400_device.is_scanning, timeout=4000)
         shg._on_timeout()
         assert all(e.state is LeaseState.UNCERTAIN for e in snaps())
         gate.set()
@@ -617,31 +622,42 @@ def test_shg_timeout_quarantines_both_resources_without_untrusted_release(qtbot,
         gate.set()
         if shg.quarantined:
             shg.confirm_operator_recovery(operator_confirmed=True)
-            qtbot.waitUntil(lambda: w.pm5020_panel.worker._sync_token is None, timeout=3000)
+            qtbot.waitUntil(lambda: w.pm5020_panel.worker.sync_handoff.token is None, timeout=3000)
 
 
 class _PendingCallback(QObject):
+    def __init__(self, events, parent=None):
+        super().__init__(parent)
+        self.events = events
+
     @Slot()
     def late_callback(self):
-        self._events.append(("late-callback", threading.get_ident()))
+        self.events.append(("late-callback", threading.get_ident()))
 
 
 def _install_observed_sync_worker(monkeypatch, events):
     orig = shg_module.SimulatedCT400SyncWorker
+    orig_retire = shg_module.retire_worker_on_thread_finish
+    runs: list[tuple[QThread, object]] = []
 
     def observed(*args):
         wk = orig(*args)
         wk.child_timer = QTimer(wk)
         wk.child_timer.start(60000)
-        wk.pending_probe = _PendingCallback(wk)
-        wk.pending_probe._events = events
+        wk.pending_probe = _PendingCallback(events, wk)
         cb = lambda: QMetaObject.invokeMethod(wk.pending_probe, "late_callback", Qt.ConnectionType.QueuedConnection)
         wk.completed.connect(cb, Qt.ConnectionType.DirectConnection)
         wk.destroyed.connect(lambda: events.append(("worker-destroyed", threading.get_ident())))
         wk.child_timer.destroyed.connect(lambda: events.append(("child-destroyed", threading.get_ident())))
         return wk
 
+    def observe_retire(thread, worker):
+        runs.append((thread, worker))
+        return orig_retire(thread, worker)
+
     monkeypatch.setattr(shg_module, "SimulatedCT400SyncWorker", observed)
+    monkeypatch.setattr(shg_module, "retire_worker_on_thread_finish", observe_retire)
+    return runs
 
 
 @pytest.mark.parametrize("outcome", ["success", "cancel", "shutdown", "scan-error"])
@@ -649,7 +665,7 @@ def test_shg_worker_returns_tree_discards_callbacks_and_destroys_on_gui(
     qapp, qtbot, monkeypatch, tmp_path, shared_lifecycle_window, outcome
 ):
     gui_ident, events, eq = threading.get_ident(), [], qapp.thread
-    _install_observed_sync_worker(monkeypatch, events)
+    runs = _install_observed_sync_worker(monkeypatch, events)
     is_sd = outcome == "shutdown"
     w, gate = (
         _fresh_window(qtbot, monkeypatch, tmp_path, init_pm5020=True)
@@ -663,8 +679,9 @@ def test_shg_worker_returns_tree_discards_callbacks_and_destroys_on_gui(
         monkeypatch.setattr(w.ct400_device, "get_data_points", lambda *_a: (_ for _ in ()).throw(RuntimeError("fail")))
     try:
         shg.start_capture(destination_root=dest)
-        qtbot.waitUntil(lambda: w.ct400_device._is_scanning, timeout=4000)
-        wk, nt, child = shg._ct_worker, shg._ct_thread, shg._ct_worker.child_timer
+        qtbot.waitUntil(lambda: w.ct400_device.is_scanning, timeout=4000)
+        nt, wk = runs[-1]
+        child = wk.child_timer
         on_ret = lambda: events.append(("returned", wk.thread() == eq(), child.thread() == eq(), child.isActive()))
         nt.finished.connect(on_ret, Qt.ConnectionType.DirectConnection)
         nt.destroyed.connect(lambda: events.append(("thread-destroyed", threading.get_ident())))
@@ -718,7 +735,8 @@ def test_shg_dispatch_setup_failure_keeps_unstarted_worker_gui_owned(
     wk, nt, gui_owned, parented = obs[0]
     assert finished.at(0)[0] is False and gui_owned and parented
     qtbot.waitUntil(lambda: not shiboken6.isValid(wk) and not shiboken6.isValid(nt), timeout=3000)
-    assert shg._ct_worker is None and shg._ct_thread is None
+    snap = shg.sync_state_snapshot()
+    assert not snap.ct_worker_active and not snap.ct_thread_active
     assert all(i.owner is None for i in leases()) and not w.ct400_device.external_synchronization_calls
 
 
@@ -734,7 +752,7 @@ def test_shg_panel_dynamic_coupling_and_laser_disable_cleanup_quarantine(
             super().configure_channel(channel, config)
             configured_channels.append((channel.value, config.wavelength_nm))
 
-    monkeypatch.setattr(w.pm5020_panel.worker, "_simulator_factory", _TrackingPM)
+    w.pm5020_panel.worker.set_backend_factories(simulator_factory=_TrackingPM)
     custom = SimulatedSyncSettings(
         start_nm=1548.0,
         stop_nm=1550.0,
@@ -742,46 +760,46 @@ def test_shg_panel_dynamic_coupling_and_laser_disable_cleanup_quarantine(
         resolution_pm=20,
         detectors=(Detector.DE_1, Detector.DE_2),
     )
-    shg.start_capture(settings=custom, destination_root=tmp_path / "dynamic")
-    qtbot.waitUntil(lambda: w.ct400_device._is_scanning, timeout=4000)
-    gate.set()
-    qtbot.waitUntil(lambda: spy.count() == 1, timeout=6000)
-    assert spy.at(0)[0] is True
-    assert w.ct400_device.scan_speed_nm_s == 45
-    # PM5020 owner thread actually applied CH1/CH2 calibration configs before arming (Defect #5).
-    assert (1, 1550.0) in configured_channels and (2, 775.0) in configured_channels
-    target = next((tmp_path / "dynamic").iterdir())
-    audit = audit_pm5020_burst_run(target)
-    assert audit.ct400_pulses == 101 and audit.pm5020_samples == 118
-
-    # Invalid default settings must be refused BEFORE PM5020 handoff without wedging (Defect #1).
-    orig_parking = w.config.scan_defaults.safe_parking_wavelength
-    w.config.scan_defaults.safe_parking_wavelength = -5.0
-    try:
-        shg.start_capture(destination_root=tmp_path / "invalid-defaults")
-        assert not shg.active and not w.pm5020_panel.session.sync_active
-        assert "invalid synchronized settings" in shg.status_label.text().lower()
-        assert all(e.owner is None for e in w.device_lease_registry.snapshot())
-    finally:
-        w.config.scan_defaults.safe_parking_wavelength = orig_parking
-
-    # Inject final laser-disable failure -> dual quarantine + operator recovery button releases both leases.
-    gate.clear()
     orig_cmd = w.ct400_device.cmd_laser
-    disable_calls = 0
-
-    def fail_final_disable(*args, **kwargs):
-        nonlocal disable_calls
-        if kwargs.get("enable") is Enable.DISABLE or (len(args) > 1 and args[1] is Enable.DISABLE):
-            disable_calls += 1
-            if disable_calls >= 2:
-                raise RuntimeError("simulated CT400 final laser disable loss")
-        return orig_cmd(*args, **kwargs)
-
-    monkeypatch.setattr(w.ct400_device, "cmd_laser", fail_final_disable)
     try:
+        shg.start_capture(settings=custom, destination_root=tmp_path / "dynamic")
+        qtbot.waitUntil(lambda: w.ct400_device.is_scanning, timeout=4000)
+        gate.set()
+        qtbot.waitUntil(lambda: spy.count() == 1, timeout=6000)
+        assert spy.at(0)[0] is True
+        assert w.ct400_device.scan_speed_nm_s == 45
+        # PM5020 owner thread actually applied CH1/CH2 calibration configs before arming (Defect #5).
+        assert (1, 1550.0) in configured_channels and (2, 775.0) in configured_channels
+        target = next((tmp_path / "dynamic").iterdir())
+        audit = audit_pm5020_burst_run(target)
+        assert audit.ct400_pulses == 101 and audit.pm5020_samples == 118
+
+        # Invalid default settings must be refused BEFORE PM5020 handoff without wedging (Defect #1).
+        orig_parking = w.config.scan_defaults.safe_parking_wavelength
+        w.config.scan_defaults.safe_parking_wavelength = -5.0
+        try:
+            shg.start_capture(destination_root=tmp_path / "invalid-defaults")
+            assert not shg.active and not w.pm5020_panel.session.sync_active
+            assert "invalid synchronized settings" in shg.status_label.text().lower()
+            assert all(e.owner is None for e in w.device_lease_registry.snapshot())
+        finally:
+            w.config.scan_defaults.safe_parking_wavelength = orig_parking
+
+        # Inject final laser-disable failure -> dual quarantine + operator recovery button releases both leases.
+        gate.clear()
+        disable_calls = 0
+
+        def fail_final_disable(*args, **kwargs):
+            nonlocal disable_calls
+            if kwargs.get("enable") is Enable.DISABLE or (len(args) > 1 and args[1] is Enable.DISABLE):
+                disable_calls += 1
+                if disable_calls >= 2:
+                    raise RuntimeError("simulated CT400 final laser disable loss")
+            return orig_cmd(*args, **kwargs)
+
+        monkeypatch.setattr(w.ct400_device, "cmd_laser", fail_final_disable)
         shg.start_capture(destination_root=tmp_path / "quarantine-laser")
-        qtbot.waitUntil(lambda: w.ct400_device._is_scanning, timeout=4000)
+        qtbot.waitUntil(lambda: w.ct400_device.is_scanning, timeout=4000)
         gate.set()
         qtbot.waitUntil(lambda: spy.count() == 2, timeout=6000)
         assert spy.at(1)[0] is False
@@ -792,20 +810,21 @@ def test_shg_panel_dynamic_coupling_and_laser_disable_cleanup_quarantine(
         # Operator confirms recovery -> dual quarantine clears and subsequent capture succeeds.
         monkeypatch.setattr(w.ct400_device, "cmd_laser", orig_cmd)
         assert shg.confirm_operator_recovery(operator_confirmed=True) is True
-        qtbot.waitUntil(lambda: w.pm5020_panel.worker._sync_token is None, timeout=3000)
+        qtbot.waitUntil(lambda: w.pm5020_panel.worker.sync_handoff.token is None, timeout=3000)
         assert not shg.quarantined and all(e.owner is None for e in w.device_lease_registry.snapshot())
         gate.clear()
         shg.start_capture(destination_root=tmp_path / "after-recovery")
-        qtbot.waitUntil(lambda: w.ct400_device._is_scanning, timeout=4000)
+        qtbot.waitUntil(lambda: w.ct400_device.is_scanning, timeout=4000)
         gate.set()
         qtbot.waitUntil(lambda: spy.count() == 3, timeout=6000)
         assert spy.at(2)[0] is True
     finally:
         gate.set()
         monkeypatch.setattr(w.ct400_device, "cmd_laser", orig_cmd)
+        w.pm5020_panel.worker.set_backend_factories(simulator_factory=DummyPM5020)
         if shg.quarantined:
             shg.confirm_operator_recovery(operator_confirmed=True)
-            qtbot.waitUntil(lambda: w.pm5020_panel.worker._sync_token is None, timeout=3000)
+            qtbot.waitUntil(lambda: w.pm5020_panel.worker.sync_handoff.token is None, timeout=3000)
 
 
 def test_shg_mid_archive_failure_and_stop_scan_error_during_close(qtbot, monkeypatch, tmp_path):
@@ -823,7 +842,7 @@ def test_shg_mid_archive_failure_and_stop_scan_error_during_close(qtbot, monkeyp
     spy1 = QSignalSpy(shg1.finished)
     try:
         shg1.start_capture(destination_root=tmp_path / "fail-bg-archive")
-        qtbot.waitUntil(lambda: w1.ct400_device._is_scanning, timeout=4000)
+        qtbot.waitUntil(lambda: w1.ct400_device.is_scanning, timeout=4000)
         gate1.set()
         qtbot.waitUntil(arch_started.is_set, timeout=6000)
         assert not w1.close()
@@ -851,7 +870,7 @@ def test_shg_mid_archive_failure_and_stop_scan_error_during_close(qtbot, monkeyp
     spy2 = QSignalSpy(shg2.finished)
     try:
         shg2.start_capture(destination_root=tmp_path / "stop-err")
-        qtbot.waitUntil(lambda: w2.ct400_device._is_scanning, timeout=4000)
+        qtbot.waitUntil(lambda: w2.ct400_device.is_scanning, timeout=4000)
         assert not w2.close()
         gate2.set()
         qtbot.waitUntil(lambda: spy2.count() == 1, timeout=6000)
@@ -894,12 +913,12 @@ def test_shg_background_archive_off_gui_thread_and_mid_archive_close_deferral(qt
     )
     try:
         shg.start_capture(settings=settings, destination_root=dest)
-        qtbot.waitUntil(lambda: w.ct400_device._is_scanning, timeout=4000)
+        qtbot.waitUntil(lambda: w.ct400_device.is_scanning, timeout=4000)
         gate.set()
         qtbot.waitUntil(archive_started.is_set, timeout=6000)
         assert observed["thread_ident"] != gui_ident
         assert observed["wl_is_ndarray"] is True and observed["det_is_ndarray"] is True
-        assert shg.archiving and shg.active and shg._token is None
+        assert shg.archiving and shg.active and shg.sync_state_snapshot().token is None
         # Hardware leases are already released while background archival runs.
         assert all(e.owner is None for e in w.device_lease_registry.snapshot())
 

@@ -151,6 +151,10 @@ class AppSettings:
             self._settings.setValue("_meta/schema_version", self.SCHEMA_VERSION)
             self._settings.sync()
 
+    @property
+    def backend(self) -> QSettings:
+        return self._settings
+
     @staticmethod
     def _as_int(value: Any) -> int | None:
         if isinstance(value, bool):

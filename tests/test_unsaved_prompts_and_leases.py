@@ -174,7 +174,7 @@ def test_plot_widget_clear_plot_confirms_unsaved_and_requires_exportable_measure
 
         saved = _sample_scan()
         widget.set_measurement(saved)
-        widget._mark_measurement_saved(saved)
+        widget.export_coordinator.mark_measurement_saved(saved)
         assert not widget.has_unsaved_acquisition() and widget.clear_plot() is True
         assert widget.current_measurement is None and len(boxes.questions) == 2
 
@@ -210,7 +210,7 @@ def test_new_scan_start_confirms_unsaved_overwrite_and_checks_post_modal_toctou(
     boxes = stub_message_boxes(monkeypatch, question_result=lambda *_a: answers.pop(0))
 
     with suppress_unsaved_prompts(False):
-        panel._start_scan()
+        panel.start_scan()
         assert [title for _p, title, _m in boxes.questions] == ["Replace Unsaved Scan?"]
         assert (
             not panel.scanning
@@ -223,12 +223,12 @@ def test_new_scan_start_confirms_unsaved_overwrite_and_checks_post_modal_toctou(
             monkeypatch,
             question_result=lambda *_a: (panel.prepare_shutdown(), QMessageBox.StandardButton.Yes)[1],
         )
-        panel._start_scan()
+        panel.start_scan()
         assert len(toctou_boxes.questions) == 1 and not panel.scanning and panel.scan_thread is None
 
         panel._shutdown_requested = False
         accept_boxes = stub_message_boxes(monkeypatch, question_result=lambda *_a: answers.pop(0))
-        panel._start_scan()
+        panel.start_scan()
         assert len(accept_boxes.questions) == 1
         qtbot.waitUntil(lambda: not panel.scanning and panel.scan_thread is None, timeout=4000)
 
@@ -239,7 +239,8 @@ def test_new_power_monitor_recording_confirms_unsaved_overwrite_and_clears_last_
     window = shared_window
     window.ct400_controller.init_coordinator.on_ct400_initialized(DummyCT400(scan_duration=0))
     monitor = window.histogram_control
-    monitor.monitoring, monitor._monitor_stop_pending = True, False
+    monitor.monitoring = True
+    monitor.recording.update_button(monitoring=True, stop_pending=False)
     monitor.wavelength_input.setText("1550")
     monitor.laser_power.setText("1.0")
     monitor.detector_cbs[0].setChecked(True)
@@ -256,14 +257,14 @@ def test_new_power_monitor_recording_confirms_unsaved_overwrite_and_clears_last_
     )
 
     with suppress_unsaved_prompts(False):
-        monitor._start_recording()
+        monitor.record_btn.click()
         assert [title for _p, title, _m in boxes.questions] == [
             "Replace Unsaved Recording?"
-        ] and not monitor._recording_active
+        ] and not monitor.recording.session.active
         assert monitor.last_recording is first and trace.current_recording is first
 
-        monitor._start_recording()
-        assert len(boxes.questions) == 2 and monitor._recording_active
+        monitor.record_btn.click()
+        assert len(boxes.questions) == 2 and monitor.recording.session.active
         assert monitor.last_recording is None and trace.current_recording is None
 
     monitor.clear_recording_state()
@@ -278,8 +279,8 @@ def test_new_power_monitor_recording_confirms_unsaved_overwrite_and_clears_last_
     trace._mark_recording_saved(second)
     assert not trace.has_unsaved_acquisition()
     with suppress_unsaved_prompts(False):
-        monitor._start_recording()
-        assert monitor._recording_active and len(boxes.questions) == 2
+        monitor.record_btn.click()
+        assert monitor.recording.session.active and len(boxes.questions) == 2
 
     monitor.clear_recording_state()
     monitor.monitoring = False
@@ -302,8 +303,8 @@ def test_mainwindow_close_prompts_before_shutdown_latch_and_never_reprompts_duri
 
     pm = window.pm5020_panel
     pm.action_coordinator.on_monitoring_started(0, 1)
-    pm._on_reading(PowerReading.now(PowerChannel.CH1, 1e-3), 0.1)
-    pm._on_activity_state("Connected / idle")
+    pm.handle_reading(PowerReading.now(PowerChannel.CH1, 1e-3), 0.1)
+    pm.handle_activity_state("Connected / idle")
 
     assert window.unsaved_acquisition_descriptions() == [
         "Wavelength Scan measurement",
@@ -431,19 +432,20 @@ def test_active_recording_samples_count_as_unsaved_on_close_without_blocking_can
     window = shared_window
     window.ct400_controller.init_coordinator.on_ct400_initialized(DummyCT400(scan_duration=0))
     monitor = window.histogram_control
-    monitor.monitoring, monitor._monitor_stop_pending = True, False
+    monitor.monitoring = True
+    monitor.recording.update_button(monitoring=True, stop_pending=False)
     monitor.wavelength_input.setText("1550")
     monitor.laser_power.setText("1.0")
     monitor.detector_cbs[0].setChecked(True)
-    monitor._start_recording()
-    monitor._capture_recording_sample(PowerData(pout=0.0, detectors={Detector.DE_1: -11.0}))
+    monitor.record_btn.click()
+    monitor.recording.capture_sample(PowerData(pout=0.0, detectors={Detector.DE_1: -11.0}))
     assert window.has_unsaved_acquisition() is True
 
     boxes = stub_message_boxes(monkeypatch, question_result=QMessageBox.StandardButton.No)
     with suppress_unsaved_prompts(False):
         assert window.close() is False
         assert [title for _p, title, _m in boxes.questions] == ["Close With Unsaved Measurements?"]
-        assert not window.is_shutdown_requested() and monitor._recording_active
+        assert not window.is_shutdown_requested() and monitor.recording.session.active
 
 
 def test_calibration_campaign_scan_dispatch_skips_unsaved_overwrite_prompt(qtbot, monkeypatch, shared_window):
@@ -520,7 +522,7 @@ def test_start_scan_revalidates_parameters_and_input_authorization_after_unsaved
             return QMessageBox.StandardButton.Yes
 
         stub_message_boxes(monkeypatch, question_result=mutate_connected_only)
-        panel._start_scan()
+        panel.start_scan()
         assert not panel.scanning and panel.scan_thread is None and cmd_calls == [] and scan_calls == []
 
         # 2) Mutate BOTH connected & selected input + power + speed -> uses LI_2 @ 2.0 mW & consistent metadata.
@@ -537,7 +539,7 @@ def test_start_scan_revalidates_parameters_and_input_authorization_after_unsaved
             return QMessageBox.StandardButton.Yes
 
         boxes_both = stub_message_boxes(monkeypatch, question_result=mutate_both)
-        panel._start_scan()
+        panel.start_scan()
         qtbot.waitUntil(lambda: not panel.scanning and panel.scan_thread is None, timeout=4000)
         assert cmd_calls and all(call[0] is LaserInput.LI_2 for call in cmd_calls)
         assert len(scan_calls) == 1 and scan_calls[0] == pytest.approx((2.0, 1550.0, 1550.01))
@@ -555,7 +557,7 @@ def test_start_scan_revalidates_parameters_and_input_authorization_after_unsaved
             monkeypatch,
             question_result=lambda *_a: (panel.laser_power.setText("-5.0"), QMessageBox.StandardButton.Yes)[1],
         )
-        panel._start_scan()
+        panel.start_scan()
         assert not panel.scanning and panel.scan_thread is None
         assert len(cmd_calls) == prev_cmd and len(scan_calls) == prev_scan and boxes_invalid.criticals
 

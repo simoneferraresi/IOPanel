@@ -61,7 +61,9 @@ def _move_plot_cursor(widget: PlotWidget, x: float, y: float) -> None:
     QCoreApplication.processEvents()
     view_box = widget.plot_widget.plotItem.vb
     (x_min, x_max), (y_min, y_max) = view_box.viewRange()
-    widget._on_mouse_moved(view_box.mapViewToScene(QPointF(min(max(x, x_min), x_max), min(max(y, y_min), y_max))))
+    widget.crosshair.on_mouse_moved(
+        view_box.mapViewToScene(QPointF(min(max(x, x_min), x_max), min(max(y, y_min), y_max)))
+    )
 
 
 def _large_imported_overlay(path, points: int, detector_count: int, nonfinite_pattern: str = "mixed"):
@@ -356,17 +358,17 @@ def test_export_plot_image_atomic_simulated_tag_and_shutdown_guards(shared_plot,
         return str(dest), "PNG Image (*.png)"
 
     monkeypatch.setattr(QFileDialog, "getSaveFileName", tracked_dialog)
-    w._closing_for_export = True
+    w.export_coordinator.closing_for_export = True
     w.export_plot_image()
     assert dialog_calls == 0 and exporter_calls == 0
 
     # W2-04: 2) Post-dialog shutdown aborts before ImageExporter.
-    w._closing_for_export = False
+    w.export_coordinator.closing_for_export = False
 
     def dialog_triggers_shutdown(*_a):
         nonlocal dialog_calls
         dialog_calls += 1
-        w._closing_for_export = True
+        w.export_coordinator.closing_for_export = True
         return str(tmp_path / "post_dialog.png"), "PNG Image (*.png)"
 
     monkeypatch.setattr(QFileDialog, "getSaveFileName", dialog_triggers_shutdown)
@@ -379,7 +381,7 @@ def test_export_plot_image_atomic_simulated_tag_and_shutdown_guards(shared_plot,
     )
 
     # W2-04: 3) Shutdown latched during export error suppresses modal and guards deleted plot_widget.
-    w._closing_for_export = False
+    w.export_coordinator.closing_for_export = False
 
     class _ShutdownOnExport:
         def __init__(self, _plot_item):
@@ -387,7 +389,7 @@ def test_export_plot_image_atomic_simulated_tag_and_shutdown_guards(shared_plot,
             exporter_calls += 1
 
         def export(self, _file_name):
-            w._closing_for_export = True
+            w.export_coordinator.closing_for_export = True
             raise OSError("late failure during shutdown")
 
     monkeypatch.setattr(pg_exporters, "ImageExporter", _ShutdownOnExport)
@@ -396,7 +398,7 @@ def test_export_plot_image_atomic_simulated_tag_and_shutdown_guards(shared_plot,
     monkeypatch.setattr(
         shiboken6,
         "isValid",
-        lambda obj: False if obj is w.plot_widget and w._closing_for_export else orig_is_valid(obj),
+        lambda obj: False if obj is w.plot_widget and w.export_coordinator.closing_for_export else orig_is_valid(obj),
     )
     w.export_plot_image()
     assert exporter_calls == 1 and boxes.warnings == [] and not list(tmp_path.glob(".iopanel-plot-*"))

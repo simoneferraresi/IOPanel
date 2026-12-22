@@ -125,10 +125,11 @@ def test_close_during_pending_pm_handoff_keeps_scan_and_alignment_unopened(qtbot
     try:
         assert_views_unopened()
         shg.start_capture(destination_root=tmp_path / "cancelled-shg-close")
-        assert shg.active and not shg.has_lease_request and shg._ct_worker is None and not shg._pm_quiesced
+        snap = shg.sync_state_snapshot()
+        assert shg.active and not shg.has_lease_request and not snap.ct_worker_active and not snap.pm_quiesced
         assert_views_unopened()
         assert not w.close()
-        assert w.is_shutdown_requested() and shg._cancelled and not w.is_shutdown_complete()
+        assert w.is_shutdown_requested() and shg.sync_state_snapshot().cancelled and not w.is_shutdown_complete()
         for idx in (1, 2):
             w.lazy_tabs.on_tab_selected(idx)
             w.tab_widget.setCurrentIndex(idx)
@@ -137,17 +138,25 @@ def test_close_during_pending_pm_handoff_keeps_scan_and_alignment_unopened(qtbot
         tok, gen, ok, reason = quiesced.at(0)
         assert ok, reason
         shg._on_pm_quiesced(tok, gen, ok, reason)
-        assert shg._pm_quiesced and shg._pm_cleanup_requested and not shg.has_lease_request and shg._ct_worker is None
+        snap = shg.sync_state_snapshot()
+        assert (
+            snap.pm_quiesced and snap.pm_cleanup_requested and not shg.has_lease_request and not snap.ct_worker_active
+        )
         assert_views_unopened()
         _until(qtbot, lambda: cleaned.count() == 1, 5000)
         ctok, cgen, cok, creason = cleaned.at(0)
         assert cok, creason
         shg._on_pm_cleaned(ctok, cgen, cok, creason)
-        assert not shg.active and shg._token is None and not shg.has_lease_request and finished.count() == 1
-        assert w.synchronized_owner_leases._request is None
+        assert (
+            not shg.active
+            and shg.sync_state_snapshot().token is None
+            and not shg.has_lease_request
+            and finished.count() == 1
+        )
+        assert w.synchronized_owner_leases.active_request is None
         assert all(item.owner is None for item in w.device_lease_registry.snapshot())
-        assert worker._sync_token is None and worker._sync_lease is None
-        assert worker._connection_lease is None and worker._backend is None
+        assert worker.sync_handoff.token is None and worker.sync_handoff.lease is None
+        assert worker._connection_lease is None and worker.backend is None
         assert not any((tmp_path / "cancelled-shg-close").rglob("*"))
         assert_views_unopened()
         _until(qtbot, w.is_shutdown_complete, 5000)
@@ -161,11 +170,11 @@ def test_close_during_pending_pm_handoff_keeps_scan_and_alignment_unopened(qtbot
                 rec.setattr(main_window_module.MainWindow, "alignment_tab", property(lambda _s: sink))
                 w.close()
                 _until(qtbot, lambda: quiesced.count() == 1, 5000)
-                if not shg._pm_quiesced:
+                if not shg.sync_state_snapshot().pm_quiesced:
                     shg._on_pm_quiesced(*quiesced.at(0))
                 if shg.active:
                     _until(qtbot, lambda: cleaned.count() == 1, 5000)
-                    shg._finalize() if shg._pm_ack else shg._on_pm_cleaned(*cleaned.at(0))
+                    shg._finalize() if shg.sync_state_snapshot().pm_ack else shg._on_pm_cleaned(*cleaned.at(0))
                 _until(qtbot, lambda: not shg.active and w.is_shutdown_complete(), 5000)
                 _until(qtbot, lambda: not shiboken6.isValid(native_thread) or not native_thread.isRunning(), 5000)
 

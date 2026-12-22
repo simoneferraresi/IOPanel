@@ -121,8 +121,8 @@ def test_mainwindow_restores_and_saves_preferences_without_hardware_operations(t
 def test_mainwindow_restore_preferences_ignores_invalid_splitter_and_legacy_tab(tmp_path):
     settings = make_settings(tmp_path / "invalid-window.ini")
     settings.set_geometry(QByteArray(b"saved-geometry"))
-    settings._settings.setValue("MainWindow/active_tab", 99)
-    settings._settings.setValue("MainWindow/splitter_sizes", [700])
+    settings.backend.setValue("MainWindow/active_tab", 99)
+    settings.backend.setValue("MainWindow/splitter_sizes", [700])
     splitter = SimpleNamespace(
         restored_sizes=None, count=lambda: 2, setSizes=lambda sizes: setattr(splitter, "restored_sizes", sizes)
     )
