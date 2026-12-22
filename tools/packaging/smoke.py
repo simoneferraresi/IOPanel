@@ -26,7 +26,7 @@ FORBIDDEN_LOG_MARKERS = ("Searching for DLL", "Initializing hardware", "MATLAB S
 
 REQUIRED_BUNDLE_LICENSE_FILES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("LICENSE", ("MIT License",)),
-    ("THIRD_PARTY_NOTICES.md", ("PySide6", "LGPL-3.0", "OpenCV", "SciPy", "Geist")),
+    ("THIRD_PARTY_NOTICES.md", ("PySide6", "LGPL-3.0", "SciPy", "Geist")),
     ("licenses/OFL.txt", ("SIL OPEN FONT LICENSE",)),
     ("licenses/LGPL-3.0.txt", ("GNU LESSER GENERAL PUBLIC LICENSE",)),
     ("licenses/GPL-3.0.txt", ("GNU GENERAL PUBLIC LICENSE",)),

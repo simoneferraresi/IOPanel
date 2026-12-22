@@ -53,7 +53,6 @@ EXPLICIT_QT_ROOT_MODULES = frozenset({"app", "app_opengl_smoke", "app_settings",
 # Legacy boundary allowlists (monotonic: may only shrink; new violations fail immediately).
 LEGACY_PURE_HARDWARE_TO_LOGIC_ALLOWLIST: frozenset[tuple[str, str]] = frozenset()
 LEGACY_PROD_TO_TOOLS_ALLOWLIST: frozenset[tuple[str, str]] = frozenset()
-PROD_CV2_ALLOWLIST: frozenset[str] = frozenset()
 LEGACY_TYPE_CHECKING_SCC_ALLOWLIST: frozenset[tuple[str, ...]] = frozenset()
 
 # Standard Python / stdlib / namedtuple / ctypes / enum single-underscore APIs.
@@ -426,8 +425,8 @@ DECLARATIVE_LAYER_RULES: tuple[LayerBoundaryRule, ...] = (
         forbidden_prefixes=frozenset({"tests", "unittest.mock"}),
     ),
     LayerBoundaryRule(
-        name="prod_cv2_allowlist",
-        source_matches=lambda _mod, rel: rel not in PROD_CV2_ALLOWLIST,
+        name="prod_no_cv2",
+        source_matches=lambda _mod, _rel: True,
         forbidden_prefixes=frozenset({"cv2"}),
     ),
 )
@@ -458,6 +457,26 @@ def _is_app_stylesheet_receiver(expr: ast.expr) -> bool:
         if isinstance(owner, ast.Attribute) and owner.attr in {"QApplication", "QGuiApplication", "QCoreApplication"}:
             return True
     return False
+
+
+def _check_tools_no_cv2(root: Path) -> list[str]:
+    tools_dir = root / "tools"
+    if not tools_dir.is_dir():
+        return []
+    violations: list[str] = []
+    for path in sorted(tools_dir.rglob("*.py")):
+        if "__pycache__" in path.parts or not path.is_file():
+            continue
+        rel = path.relative_to(root).as_posix()
+        mod_name, is_pkg_init = module_name_for_path(path, root)
+        if not mod_name:
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=rel)
+        edges = _extract_all_imports_from_tree(tree, rel_path=rel, module_name=mod_name, is_package_init=is_pkg_init)
+        for edge in edges:
+            if _matches_prefix(edge.target, frozenset({"cv2"})):
+                violations.append(f"[tools_no_cv2] {edge.rel_path}:{edge.line} -> {edge.target}")
+    return violations
 
 
 def _check_layer_boundaries_and_patterns(modules: tuple[ParsedModule, ...]) -> list[str]:
@@ -1041,6 +1060,7 @@ def test_production_layer_boundaries_and_forbidden_patterns() -> None:
     assert LAYER_5_ROOT_CLI_MODULES <= known
 
     violations = _check_layer_boundaries_and_patterns(modules)
+    violations.extend(_check_tools_no_cv2(REPOSITORY_ROOT))
     assert not violations, "Layer boundary / forbidden pattern violation(s):\n  - " + "\n  - ".join(violations)
 
 
@@ -1058,7 +1078,7 @@ def test_production_import_graph_has_zero_runtime_cycles_and_ratcheted_type_chec
 
 
 def test_production_cross_object_private_pokes_and_private_imports_ratchet() -> None:
-    """Monotonically ratchet cross-object private pokes (<=6 across 2 files) and private imports (<=1)."""
+    """Monotonically ratchet cross-object private pokes (<=6 across 2 files) and private imports (0)."""
     modules = _repo_production_modules()
 
     poke_violations: list[str] = []
@@ -1199,6 +1219,8 @@ def test_architecture_checkers_detect_synthetic_violations(tmp_path: Path) -> No
         "from . import ctrl_a\n",
         encoding="utf-8",
     )
+    (tmp_path / "hardware" / "bad_cv2.py").write_text("import cv2\n", encoding="utf-8")
+    (tmp_path / "tools" / "bad_tool.py").write_text("from cv2 import flip\n", encoding="utf-8")
     (tmp_path / "ui" / "main_window.py").write_text(
         "import os\n"
         "from PySide6.QtGui import QImage\n"
@@ -1215,10 +1237,13 @@ def test_architecture_checkers_detect_synthetic_violations(tmp_path: Path) -> No
 
     syn_modules = _discover_production_modules(tmp_path)
     layer_viols = _check_layer_boundaries_and_patterns(syn_modules)
+    layer_viols.extend(_check_tools_no_cv2(tmp_path))
     for expected_tag in (
         "[ui_primitives_l3a_isolation]",
         "[ui_shell_l4_no_mainwindow]",
         "[ui_shell_l4_no_sibling_controllers]",
+        "[prod_no_cv2]",
+        "[tools_no_cv2]",
         "[no_qt_opengl_write]",
         "[no_qimage_cleanup_function]",
         "[no_app_stylesheet]",

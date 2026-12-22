@@ -219,7 +219,7 @@ def characterize(*, camera_count: int, duration: float, width: int, height: int,
             "python_traced_net_change_bytes_during_measurement": traced_current - traced_baseline,
             "python_tracing_owned_by_characterizer": owns_tracing,
             "python_traced_memory_scope": (
-                "Python allocations; includes the reported warmup baseline, excludes native NumPy/OpenCV/Qt buffers. "
+                "Python allocations; includes the reported warmup baseline, excludes native NumPy/Qt buffers. "
                 + (
                     "Peak reset at measurement start."
                     if owns_tracing

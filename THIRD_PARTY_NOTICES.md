@@ -25,15 +25,6 @@ above.
 
 ---
 
-## OpenCV (`opencv-python-headless` / `cv2`)
-
-- **License:** Apache License 2.0 (OpenCV library); MIT License (`opencv-python` packaging wrapper)
-- **Copyright:** OpenCV contributors; `opencv-python` Copyright (c) Olli-Pekka Heinisuo
-- **Source & Project:** <https://github.com/opencv/opencv>, <https://github.com/opencv/opencv-python>
-- **License Texts:** Bundled inside `_internal/opencv_python_headless-*.dist-info/` and `_internal/cv2/LICENSE*.txt`
-
----
-
 ## NumPy and OpenBLAS
 
 - **License:** BSD-3-Clause License (NumPy and OpenBLAS); BSD-3-Clause-Open-MPI (LAPACK); GPL-3.0-or-later with GCC Runtime Library Exception 3.1 (GCC runtime libraries statically linked into OpenBLAS)

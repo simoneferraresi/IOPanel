@@ -41,7 +41,7 @@ class _NoticeTabSpec:
 
 _NOTICES_FALLBACK = (
     "IOPanel uses open-source third-party components including PySide6 / Qt 6 (LGPL-3.0), "
-    "OpenCV (Apache-2.0), NumPy/SciPy/OpenBLAS/PySerial/PyOpenGL (BSD-3-Clause), "
+    "NumPy/SciPy/OpenBLAS/PySerial/PyOpenGL (BSD-3-Clause), "
     "PyQtGraph/Pydantic/PyVISA (MIT), and Geist fonts (SIL OFL 1.1).\n"
     "See THIRD_PARTY_NOTICES.md and licenses/LGPL-3.0.txt in the installation directory."
 )

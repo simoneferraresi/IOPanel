@@ -22,7 +22,7 @@ jobs:
         run: Copy-Item packaging/config.simulation.ini dist/IOPanel/config.ini
         shell: pwsh
       - name: Enforce packaged size and compliance budget
-        run: uv run --no-sync python -m tools frozen inventory dist/IOPanel --check-budget --max-extracted-mib 240 --max-zip-mib 95
+        run: uv run --no-sync python -m tools frozen inventory dist/IOPanel --check-budget --max-extracted-mib 155 --max-zip-mib 62 --forbid-prefix _internal/cv2/ --forbid-prefix _internal/scipy.libs/ --forbid-glob "_internal/scipy.libs/*libscipy_openblas*.dll"
       - name: Launch packaged application and verify clean shutdown
         run: uv run --no-sync python -m tools frozen smoke dist/IOPanel/IOPanel.exe --timeout 45
       - name: Safely exercise packaged OpenGL first view
