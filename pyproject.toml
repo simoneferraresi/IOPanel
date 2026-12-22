@@ -54,7 +54,7 @@ lint = [
 # hardware-independent core to preserve driver-free CI and packaging.
 [dependency-groups]
 lab = [
-    "vmbpy==1.2.2; sys_platform == 'win32' and platform_machine == 'AMD64'",
+    "vmbpy==1.2.3; sys_platform == 'win32' and platform_machine == 'AMD64'",
     "matlabengine==24.2.2; sys_platform == 'win32' and platform_machine == 'AMD64'",
 ]
 
