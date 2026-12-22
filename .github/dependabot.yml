@@ -18,7 +18,7 @@ updates:
           - "pyright"
           - "pytest"
           - "pytest-qt"
-          - "pre-commit"
+          - "prek"
         update-types:
           - "minor"
           - "patch"

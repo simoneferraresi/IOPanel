@@ -55,7 +55,8 @@ packaging = [
     "PyInstaller>=6.0.0",
 ]
 dev = [
-    "pre-commit>=3.0.0",
+    { include-group = "lint" },
+    "prek>=0.6.2",
 ]
 
 [tool.uv.dependency-groups]
@@ -94,11 +95,9 @@ ignore = ["PT011", "PT018", "PT019"]
 
 [tool.uv]
 required-version = ">=0.14.0,<0.15"
-# Security floors for transitive developer-tool dependencies.
-# Keep these constraints until the dependency graph no longer includes them.
+# Security floor for PyInstaller's transitive setuptools dependency.
+# Keep this constraint until PyInstaller no longer pulls an unpatched release.
 constraint-dependencies = [
-    "filelock>=4.3.0",
-    "virtualenv>=21.14.13",
     "setuptools>=84.1.0",
 ]
 # 'uv sync --locked' on the lab PC installs VmbPy and MATLAB Engine automatically.

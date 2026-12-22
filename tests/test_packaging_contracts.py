@@ -60,6 +60,8 @@ def test_lab_dependency_group_and_locked_pyside6_essentials() -> None:
     assert {"lab", "test", "lint", "typecheck", "packaging", "dev"}.issubset(groups)
     assert not any(req.lower().startswith("pytest-cov") for req in groups["test"])
     assert any(req.lower().startswith("pyinstaller") for req in groups["packaging"])
+    assert {"include-group": "lint"} in groups["dev"]
+    assert any(isinstance(req, str) and req.lower().startswith("prek") for req in groups["dev"])
     lab = groups["lab"]
     assert any(req.lower().startswith("vmbpy") for req in lab)
     assert any(req.lower().startswith("matlabengine") for req in lab)
