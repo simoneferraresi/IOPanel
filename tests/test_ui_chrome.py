@@ -133,11 +133,11 @@ def test_view_menu_dialog_applies_only_after_accept_and_persists(qapp, qtbot, mo
         monkeypatch.setattr(AppearanceDialog, "exec", run_exec(False))
         w.application_icon_action.trigger()
         assert len(opened) == 1 and settings.application_icon() == "optical_burst"
-        assert w._application_icon_id == "optical_burst"
+        assert w.application_icon_id == "optical_burst"
         monkeypatch.setattr(AppearanceDialog, "exec", run_exec(True))
         w.application_icon_action.trigger()
         prism_key = application_icon("prism_spectrum").cacheKey()
-        assert settings.application_icon() == "prism_spectrum" and w._application_icon_id == "prism_spectrum"
+        assert settings.application_icon() == "prism_spectrum" and w.application_icon_id == "prism_spectrum"
         assert w.windowIcon().cacheKey() == prism_key and qapp.windowIcon().cacheKey() == prism_key
         settings.sync()
         assert AppSettings(QSettings(str(path), QSettings.Format.IniFormat)).application_icon() == "prism_spectrum"
@@ -148,27 +148,33 @@ def test_view_menu_dialog_applies_only_after_accept_and_persists(qapp, qtbot, mo
         help_labels = [a.text() for a in help_menu.actions() if not a.isSeparator()]
         assert help_labels == ["&Third-Party Notices…", "&About"]
 
-        notices_dialog = w._build_third_party_notices_dialog()
-        qtbot.addWidget(notices_dialog)
-        try:
-            tabs = notices_dialog.findChild(QtWidgets.QTabWidget, "ThirdPartyNoticesTabs")
-            assert isinstance(tabs, QtWidgets.QTabWidget) and tabs.count() == 4
-            texts = {
-                tabs.tabText(i): tabs.widget(i).toPlainText()  # type: ignore[union-attr]
-                for i in range(tabs.count())
-            }
-            assert "PySide6" in texts["Notices"] and "LGPL-3.0" in texts["Notices"] and "OpenCV" not in texts["Notices"]
-            assert "SIL OPEN FONT LICENSE Version 1.1" in texts["Geist Font (OFL 1.1)"]
-            assert "GNU LESSER GENERAL PUBLIC LICENSE" in texts["Qt / PySide6 (LGPL-3.0)"]
-            assert "MIT License" in texts["IOPanel (MIT)"] and "[2025]" not in texts["IOPanel (MIT)"]
-        finally:
-            notices_dialog.close()
-
-        # Triggering the action opens/closes cleanly and is suppressed during shutdown.
+        # Triggering the action opens/closes cleanly, embeds all 4 notice tabs, and is suppressed during shutdown.
         notice_execs: list[str] = []
-        monkeypatch.setattr(QDialog, "exec", lambda dlg: (notice_execs.append(dlg.objectName()), 0)[1])
+        notice_texts: dict[str, str] = {}
+
+        def _inspect_notices_dialog(dlg: QDialog) -> int:
+            notice_execs.append(dlg.objectName())
+            tabs = dlg.findChild(QtWidgets.QTabWidget, "ThirdPartyNoticesTabs")
+            assert isinstance(tabs, QtWidgets.QTabWidget) and tabs.count() == 4
+            notice_texts.update(
+                {
+                    tabs.tabText(i): tabs.widget(i).toPlainText()  # type: ignore[union-attr]
+                    for i in range(tabs.count())
+                }
+            )
+            return 0
+
+        monkeypatch.setattr(QDialog, "exec", _inspect_notices_dialog)
         w.third_party_notices_action.trigger()
         assert notice_execs == ["ThirdPartyNoticesDialog"]
+        assert (
+            "PySide6" in notice_texts["Notices"]
+            and "LGPL-3.0" in notice_texts["Notices"]
+            and "OpenCV" not in notice_texts["Notices"]
+        )
+        assert "SIL OPEN FONT LICENSE Version 1.1" in notice_texts["Geist Font (OFL 1.1)"]
+        assert "GNU LESSER GENERAL PUBLIC LICENSE" in notice_texts["Qt / PySide6 (LGPL-3.0)"]
+        assert "MIT License" in notice_texts["IOPanel (MIT)"] and "[2025]" not in notice_texts["IOPanel (MIT)"]
         w.shutdown_coordinator.shutdown_requested = True
         w.third_party_notices_action.trigger()
         assert notice_execs == ["ThirdPartyNoticesDialog"]

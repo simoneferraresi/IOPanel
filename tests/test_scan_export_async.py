@@ -64,12 +64,12 @@ def _reset_window(window: main_window_module.MainWindow) -> main_window_module.M
     pw = window.plot_widget
     reset_plot_widget(pw)
     pw.last_scan_save_dir = Path.cwd()
-    pw.matlab_engine_manager._set_state(matlab_fig_export.MatlabEngineState.UNAVAILABLE)
+    pw.matlab_engine_manager.reset_for_test_reuse(available=False)
     window.scan_io_controller.update_scan_import_actions()
     window.statusBar().clearMessage()
     window.tab_widget.setCurrentIndex(0)
-    window.settings._settings.clear()
-    window.settings._settings.sync()
+    window.settings.backend.clear()
+    window.settings.backend.sync()
     return window
 
 
@@ -188,7 +188,7 @@ def test_export_is_nonblocking_and_direct_widget_close_defers(qtbot, monkeypatch
     try:
         widget.save_scan_data()
         qtbot.waitUntil(started.is_set, timeout=3000)
-        assert widget.scan_export_busy and widget._scan_export_task.worker_thread.parent() is widget
+        assert widget.scan_export_busy and widget.export_coordinator.active_task.worker_thread.parent() is widget
         assert widget.pending_saves == 1 and not widget.save_btn.isEnabled()
         processed = []
         QTimer.singleShot(0, lambda: processed.append(True))
@@ -200,7 +200,7 @@ def test_export_is_nonblocking_and_direct_widget_close_defers(qtbot, monkeypatch
     finally:
         release.set()
     qtbot.waitUntil(
-        lambda: not widget.scan_export_busy and not widget.isVisible() and not widget._owned_scan_export_tasks,
+        lambda: not widget.scan_export_busy and not widget.isVisible() and not widget.export_coordinator.owned_tasks,
         timeout=5000,
     )
     assert (
@@ -245,7 +245,7 @@ def test_new_measurement_remains_unsaved_after_prior_export_finishes(
     qtbot.waitUntil(lambda: not widget.scan_export_busy, timeout=5000)
     assert (
         widget.current_measurement is replacement
-        and widget._saved_measurement_ref() is original
+        and widget.export_coordinator.saved_measurement_ref() is original
         and widget.has_unsaved_acquisition()
     )
 
@@ -299,7 +299,7 @@ def test_scan_export_only_builds_schema_payload_when_csv_or_mat_is_selected(
         "build_scan_export_v2",
         lambda s, *, comment="": (build_calls.append((s, comment)), orig(s, comment=comment))[1],
     )
-    monkeypatch.setattr(widget, "_queue_matlab_fig", queued_figs.append)
+    monkeypatch.setattr(widget.matlab_controller, "queue_fig", queued_figs.append)
     _run_save(qtbot, widget)
 
     assert len(build_calls) == int(formats[0] or formats[1]) and len(queued_figs) == int(formats[2])
@@ -331,12 +331,12 @@ def test_fig_completion_never_marks_schema_v2_data_saved(
     if fail_mat:
         monkeypatch.setattr(sio, "savemat", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("MAT failed")))
     monkeypatch.setattr(
-        widget, "_queue_matlab_fig", lambda _r: setattr(widget, "pending_saves", widget.pending_saves + 1)
+        widget.matlab_controller, "queue_fig", lambda _r: setattr(widget, "pending_saves", widget.pending_saves + 1)
     )
 
     _run_save(qtbot, widget)
     assert widget.pending_saves == 1
-    widget._handle_matlab_save_finished("fig", fig_ok, str(tmp_path / "scan.fig"))
+    widget.matlab_controller.handle_save_finished("fig", fig_ok, str(tmp_path / "scan.fig"))
     assert widget.pending_saves == 0 and widget.has_unsaved_acquisition() is (not expected_saved)
     reports = [(t, b) for _k, _p, t, b in boxes.calls]
     assert any("scan.fig" in b for _t, b in reports) if fig_ok else not any(t == "Save Successful" for t, _b in reports)
@@ -351,18 +351,18 @@ def test_late_fig_completion_fig_startup_wait_overwrite_abort_and_settings(
     frozen = widget.reference_measurement
     _stub_save_dialog(monkeypatch, tmp_path, formats=(False, False, True), silence=True)
     monkeypatch.setattr(matlab_fig_export, "MATLAB_ENGINE_AVAILABLE", True)
-    monkeypatch.setattr(widget, "_queue_matlab_fig", lambda _r: setattr(widget, "pending_saves", 1))
+    monkeypatch.setattr(widget.matlab_controller, "queue_fig", lambda _r: setattr(widget, "pending_saves", 1))
     _run_save(qtbot, widget)
-    assert widget._export_measurement is original
+    assert widget.export_coordinator.export_measurement is original
     replacement = _scan(2, (Detector.DE_1,))
     widget.set_measurement(replacement)
-    widget._handle_matlab_save_finished("fig", True, str(tmp_path / "scan.fig"))
+    widget.matlab_controller.handle_save_finished("fig", True, str(tmp_path / "scan.fig"))
     assert widget.current_measurement is replacement and widget.has_unsaved_acquisition()
 
     imported = load_scan(save_scan_fixture(tmp_path, "saved", original, kind="csv"))
     _run_save(qtbot, widget)
     widget.set_imported_scan(imported)
-    widget._handle_matlab_save_finished("fig", True, str(tmp_path / "pending.fig"))
+    widget.matlab_controller.handle_save_finished("fig", True, str(tmp_path / "pending.fig"))
     assert widget.current_imported_scan is imported and widget.reference_measurement is frozen
     assert not widget.save_btn.isEnabled() and not widget.has_unsaved_acquisition()
 
@@ -379,7 +379,7 @@ def test_late_fig_completion_fig_startup_wait_overwrite_abort_and_settings(
     )
     boxes = stub_message_boxes(monkeypatch)
     _run_save(qtbot, widget)
-    assert widget.pending_saves == 1 and widget._pending_matlab_fig is not None
+    assert widget.pending_saves == 1 and widget.matlab_controller.pending_fig is not None
     assert (
         widget.matlab_status_label.text() == "Waiting for MATLAB…"
         and boxes.warnings == []
@@ -398,7 +398,7 @@ def test_late_fig_completion_fig_startup_wait_overwrite_abort_and_settings(
 
     monkeypatch.setattr(scan_export, "build_scan_export_v2", lambda *_a, **_k: pytest.fail("must not build"))
     _aborted(accepted=False)
-    assert not list(abort_dir.glob("*.csv")) and widget.settings._settings.value("Paths/scan_export") is None
+    assert not list(abort_dir.glob("*.csv")) and widget.settings.backend.value("Paths/scan_export") is None
 
     conflict = abort_dir / "scan.mat"
     conflict.write_bytes(b"original")
@@ -623,8 +623,13 @@ def test_import_confirms_unsaved_acquisition_and_preserves_reference(
     pw.set_measurement(acquired)
     pw.freeze_current_trace()
     frozen = pw.reference_measurement
-    pw.saved_files_list, pw.error_list, pw._export_measurement, pw.pending_saves = [], [], acquired, 1
-    pw._handle_matlab_save_finished("fig", True, str(tmp_path / "acquired.fig"))
+    pw.saved_files_list, pw.error_list, pw.export_coordinator.export_measurement, pw.pending_saves = (
+        [],
+        [],
+        acquired,
+        1,
+    )
+    pw.matlab_controller.handle_save_finished("fig", True, str(tmp_path / "acquired.fig"))
     assert pw.has_unsaved_acquisition()
 
     def _run_action(fn):

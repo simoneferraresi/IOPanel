@@ -29,14 +29,7 @@ RESOURCE = "GPIB0::12::INSTR"
 
 
 def _reset_edfa_panel(panel: EDFAReadOnlyPanel, *, resource_name: str = RESOURCE) -> None:
-    panel.resource_name = resource_name
-    panel._backend_state, panel._activity = EDFAState.DISCONNECTED, "Disconnected"
-    panel._operation_pending = panel._monitoring = panel._configuration_pending = False
-    panel._last_observations = panel._last_error = panel._last_configuration = None
-    panel._clear_telemetry()
-    panel.error_label.clear()
-    panel.error_label.hide()
-    panel._update_controls()
+    panel.reset_for_test_reuse(resource_name=resource_name)
 
 
 def _until(qtbot, pred, ms: int = 3000) -> None:
@@ -122,20 +115,20 @@ def test_inert_startup_error_observations_startup_bits_and_utc_rendering(sim_edf
     msgs: list[str] = []
     p.observations_changed.connect(msgs.append)
     try:
-        p._on_error("Simulated VISA failure")
+        p.handle_error("Simulated VISA failure")
         assert msgs[-1] == "EDFA [SIM]: Error — see EDFA tab" and "Simulated VISA failure" in p.error_label.text()
 
         # Startup bits (bit 5 + bit 14) prominently displayed and cleared cleanly.
-        p._backend_state = EDFAState.IDLE
+        p.worker.state_changed.emit(EDFAState.IDLE, "Connected / read-only")
         now = datetime.now(UTC)
         base_word = (1 << 0) | (1 << 21)
-        p._on_telemetry(
+        p.handle_telemetry(
             EDFATelemetry(EDFAStatus(base_word), None, 0.0, 25.0, now, output_power_non_numeric_reply="Off")
         )
         assert p.startup_banner_label.isHidden() and "Clear" in p.reading_labels["edfaEmissionStartingLabel"].text()
         assert p.reading_labels["edfaThreeSecondStartupLabel"].text() == "Clear"
 
-        p._on_telemetry(
+        p.handle_telemetry(
             EDFATelemetry(
                 EDFAStatus(base_word | (1 << 5) | (1 << 14)), EDFAOpticalPower(0.1, PowerUnit.W), 0.5, 26.0, now
             )
@@ -151,14 +144,14 @@ def test_inert_startup_error_observations_startup_bits_and_utc_rendering(sim_edf
         )
         assert "Emission starting" in msgs[-1] and "3-second startup" in msgs[-1]
 
-        p._clear_telemetry()
+        p.clear_telemetry()
         assert p.startup_banner_label.isHidden() and p.reading_labels["edfaEmissionStartingLabel"].text() == "—"
 
         # Non-UTC timestamps normalize with astimezone(UTC).
         dt_cest = datetime(2026, 12, 5, 14, 30, 0, tzinfo=timezone(timedelta(hours=2)))
         status = EDFAStatus(AGC_AVAILABLE)
-        p._on_telemetry(EDFATelemetry(status, None, 0.02, 24.0, dt_cest, output_power_non_numeric_reply="Off"))
-        p._on_configuration(
+        p.handle_telemetry(EDFATelemetry(status, None, 0.02, 24.0, dt_cest, output_power_non_numeric_reply="Off"))
+        p.handle_configuration(
             EDFAConfiguration(
                 status, EDFAOpticalPower(2.0, PowerUnit.W), 0.5, 1.2, dt_cest, gain_setpoint_db=15.0, gain_limit_db=30.0
             )
@@ -197,10 +190,10 @@ def test_simulation_worker_lifecycle_observations_and_extended_config(qtbot):
     )
 
     p.start_button.click()
-    _until(qtbot, lambda: p._monitoring)
+    _until(qtbot, lambda: p.status_snapshot().monitoring)
     assert not p.configuration_button.isEnabled() and "Disconnected" not in msgs[-1]
     p.stop_button.click()
-    _until(qtbot, lambda: not p._monitoring)
+    _until(qtbot, lambda: not p.status_snapshot().monitoring)
     assert "Disconnected" not in msgs[-1]
 
     p.request_disconnect()
@@ -221,8 +214,7 @@ def test_physical_confirmation_missing_resource_and_extended_confirmation(phys_e
     assert "resource" in p.error_label.text() and not p.task.worker_thread.isRunning()
 
     p.resource_name = RESOURCE
-    p._backend_state = EDFAState.IDLE
-    p._update_controls()
+    p.worker.state_changed.emit(EDFAState.IDLE, "Connected / read-only")
     requested: list[bool] = []
     p.configuration_requested.connect(lambda: requested.append(True))
     p.request_configuration()
@@ -239,7 +231,7 @@ def test_failed_telemetry_and_dark_offset_telemetry_on_worker(qtbot):
     _connect_idle(qtbot, p_fail)
     p_fail.start_button.click()
     _until(qtbot, lambda: "telemetry failed" in p_fail.error_label.text().lower())
-    assert not p_fail._monitoring
+    assert not p_fail.status_snapshot().monitoring
     _disconnect_and_shutdown(qtbot, p_fail)
 
     p_dark = EDFAReadOnlyPanel(
@@ -300,6 +292,6 @@ def test_unstarted_task_runner_non_leak_and_standalone_visible_reclose(qapp, qtb
     _connect_idle(qtbot, p2)
     assert p2.task.worker_thread.isRunning()
     p2.close()
-    assert not p2.shutdown_finished and p2._pending_widget_close and p2.isVisible()
+    assert not p2.shutdown_finished and p2.close_pending and p2.isVisible()
     _until(qtbot, lambda: p2.shutdown_finished and not p2.isVisible())
-    assert not p2._pending_widget_close
+    assert not p2.close_pending

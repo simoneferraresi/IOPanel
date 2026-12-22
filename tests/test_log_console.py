@@ -21,22 +21,7 @@ _LEVELS = (logging.DEBUG, logging.INFO, logging.WARNING, logging.ERROR, logging.
 
 
 def _reset_log_console(console: LogConsole) -> None:
-    console.hide()
-    console._updates_stopped = False
-    console._timer.setInterval(5)
-    console._paused = False
-    console.pause_button.setChecked(False)
-    console.level_filter.setCurrentText("All")
-    console.search.clear()
-    console.clear_display()
-    console._visible_entries.clear()
-    console._dropped_records = 0
-    console.overflow_notice.hide()
-    console.diagnostics_text.clear()
-    console.config_path = None
-    console.log_file = Path("lab_app.log")
-    console.tabs.setCurrentWidget(console.log_page)
-    _, console._cursor = console.handler.snapshot()
+    console.reset_for_test_reuse(poll_interval_ms=5)
 
 
 @pytest.fixture(scope="module")
@@ -45,7 +30,7 @@ def module_log_console(qapp):
         logger = logging.Logger(f"LabApp.test.shared_console.{next(_LOGGER_SEQ)}")  # noqa: LOG001
         logger.setLevel(logging.DEBUG)
         console = LogConsole(logger)
-        console._timer.setInterval(5)
+        console.poll_timer.setInterval(5)
         return console
 
     with module_widget_scope(qapp, _build, before_close=lambda c: c.stop_updates()) as console:
@@ -76,7 +61,7 @@ def test_concurrent_delivery_and_gui_filter_search_pause_clear(qtbot, shared_con
     worker.join(timeout=3)
     assert not worker.is_alive()
     qtbot.waitUntil(lambda: "worker record 39" in c.text.toPlainText(), timeout=3000)
-    assert len(c._visible_entries) <= log_console_module.MAX_LOG_RECORDS
+    assert len(c.visible_entries) <= log_console_module.MAX_LOG_RECORDS
     for level, name in zip(_LEVELS, ("debug", "info", "warning", "error", "critical"), strict=True):
         logger.log(level, "filter %s", name)
     qtbot.waitUntil(lambda: "filter critical" in c.text.toPlainText(), timeout=2000)
@@ -91,7 +76,7 @@ def test_concurrent_delivery_and_gui_filter_search_pause_clear(qtbot, shared_con
         shown = c.text.toPlainText().casefold()
         assert all(f"filter {w}" in shown for w in exp) and all(f"filter {w}" not in shown for w in hid)
     c.level_filter.setCurrentText("All")
-    assert "filter debug" in c.text.toPlainText() and any(e.levelno == logging.DEBUG for e in c._visible_entries)
+    assert "filter debug" in c.text.toPlainText() and any(e.levelno == logging.DEBUG for e in c.visible_entries)
 
     c.search.setText("worker record 39")
     assert "worker record 39" in c.text.toPlainText() and "worker record 2 |" not in c.text.toPlainText()
@@ -100,11 +85,11 @@ def test_concurrent_delivery_and_gui_filter_search_pause_clear(qtbot, shared_con
     assert c.text.toPlainText() == ""
     logger.error("later error")
     qtbot.waitUntil(lambda: "later error" in c.text.toPlainText(), timeout=2000)
-    c._toggle_pause()
+    c.toggle_pause()
     logger.error("paused error")
-    c._drain()
+    c.drain()
     assert "paused error" not in c.text.toPlainText()
-    c._toggle_pause()
+    c.toggle_pause()
     assert "paused error" in c.text.toPlainText()
 
 
@@ -231,37 +216,37 @@ def test_open_log_file_validates_suffix_and_resolved_target_before_open_url(shar
 def test_hidden_console_pauses_timer_and_flushes_queued_entries_on_show(qtbot):
     logger = _make_logger("LabApp.test.hidden.flush")
     console = LogConsole(logger)
-    console._timer.setInterval(5)
+    console.poll_timer.setInterval(5)
     qtbot.addWidget(console)
 
-    assert not console._timer.isActive()
+    assert not console.poll_timer.isActive()
     logger.info("queued while hidden 1")
     QApplication.processEvents()
     QCoreApplication.sendPostedEvents()
-    assert not console._timer.isActive()
+    assert not console.poll_timer.isActive()
     assert console.text.toPlainText() == ""
 
     console.show()
-    qtbot.waitUntil(lambda: console._timer.isActive() and "queued while hidden 1" in console.text.toPlainText())
+    qtbot.waitUntil(lambda: console.poll_timer.isActive() and "queued while hidden 1" in console.text.toPlainText())
 
     console.hide()
-    assert not console._timer.isActive()
+    assert not console.poll_timer.isActive()
     logger.warning("queued while hidden 2")
     QApplication.processEvents()
     QCoreApplication.sendPostedEvents()
-    assert not console._timer.isActive()
+    assert not console.poll_timer.isActive()
     assert "queued while hidden 2" not in console.text.toPlainText()
 
     console.show()
-    qtbot.waitUntil(lambda: console._timer.isActive() and "queued while hidden 2" in console.text.toPlainText())
+    qtbot.waitUntil(lambda: console.poll_timer.isActive() and "queued while hidden 2" in console.text.toPlainText())
 
     console.stop_updates()
-    assert not console._timer.isActive()
+    assert not console.poll_timer.isActive()
     console.hide()
     console.show()
-    assert not console._timer.isActive()
+    assert not console.poll_timer.isActive()
     console.close()
-    assert not console._timer.isActive()
+    assert not console.poll_timer.isActive()
 
 
 def test_empty_filter_fast_path_skips_casefold_and_preserves_filtering(shared_console):
@@ -279,12 +264,12 @@ def test_empty_filter_fast_path_skips_casefold_and_preserves_filtering(shared_co
         logger_name="LabApp.test.fastpath",
         message=_ForbiddenCasefoldStr("fast path probe"),
     )
-    assert console._matches(entry) is True
+    assert console.matches_entry(entry) is True
 
     console.level_filter.setCurrentText("ERROR+")
-    assert console._matches(entry) is False
+    assert console.matches_entry(entry) is False
     console.level_filter.setCurrentText("WARNING+")
-    assert console._matches(entry) is True
+    assert console.matches_entry(entry) is True
 
     normal_entry = LogEntry(
         sequence=2,
@@ -296,9 +281,9 @@ def test_empty_filter_fast_path_skips_casefold_and_preserves_filtering(shared_co
         exception_text="ValueError: overflow",
     )
     console.search.setText("VALUEERROR")
-    assert console._matches(normal_entry) is True
+    assert console.matches_entry(normal_entry) is True
     console.search.setText("nonexistent-token")
-    assert console._matches(normal_entry) is False
+    assert console.matches_entry(normal_entry) is False
 
 
 def test_overflow_appends_incrementally_with_maximum_block_count_and_idle_short_circuit(
@@ -316,18 +301,18 @@ def test_overflow_appends_incrementally_with_maximum_block_count_and_idle_short_
         # Fill to exact capacity first.
         for index in range(cap):
             logger.info("seed entry %d", index)
-        console._drain()
-        assert len(console._visible_entries) == cap and console.text.blockCount() == cap
+        console.drain()
+        assert len(console.visible_entries) == cap and console.text.blockCount() == cap
         assert console.overflow_notice.isHidden()
 
-        # Idle _drain() with no new logs must short-circuit via latest_sequence without snapshotting.
+        # Idle drain() with no new logs must short-circuit via latest_sequence without snapshotting.
         def _fail_snapshot(*_args, **_kwargs):
             raise AssertionError("Idle drain must not snapshot ring buffer when sequence has not advanced")
 
         with monkeypatch.context() as mp:
             mp.setattr(console.handler, "snapshot", _fail_snapshot)
             mp.setattr(console.handler, "snapshot_since", _fail_snapshot)
-            console._drain()
+            console.drain()
 
         # Post-overflow unfiltered drains must append incrementally via QTextCursor without setPlainText rebuilds.
         set_plain_calls, original_set_plain = 0, console.text.setPlainText
@@ -341,9 +326,9 @@ def test_overflow_appends_incrementally_with_maximum_block_count_and_idle_short_
 
         for index in range(10):
             logger.info("overflow entry %d", index)
-            console._drain()
+            console.drain()
 
-        assert set_plain_calls == 0 and len(console._visible_entries) == cap and console.text.blockCount() == cap
+        assert set_plain_calls == 0 and len(console.visible_entries) == cap and console.text.blockCount() == cap
         displayed = console.text.toPlainText()
         assert "seed entry 0\n" not in displayed and "overflow entry 9" in displayed
         assert not console.overflow_notice.isHidden()
@@ -354,10 +339,10 @@ def test_overflow_appends_incrementally_with_maximum_block_count_and_idle_short_
         console.level_filter.setCurrentText("ERROR+")
         assert set_plain_calls == 1 and console.text.toPlainText() == ""
         logger.info("non-matching info after filter")
-        console._drain()
+        console.drain()
         assert set_plain_calls == 1
         logger.error("matching error after filter")
-        console._drain()
+        console.drain()
         assert set_plain_calls == 1 and "matching error after filter" in console.text.toPlainText()
 
         # Restoring "All" rebuilds the full bounded history cleanly.

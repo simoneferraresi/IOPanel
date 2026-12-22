@@ -14,14 +14,14 @@ from tests.qt_helpers import make_settings
 
 def _set_values(settings: AppSettings, items: dict) -> None:
     for key, value in items.items():
-        settings._settings.setValue(key, value)
+        settings.backend.setValue(key, value)
 
 
 def test_schema_v1_defaults_round_trip_and_cold_ini_string_deserialization(tmp_path: Path) -> None:
     """IOP-059 / BLIND-009: defaults, typed writes, and cold-path INI copy defeating Qt's in-process QVariant cache."""
     path = tmp_path / "settings.ini"
     settings = make_settings(path)
-    assert settings.supported and settings._settings.value("_meta/schema_version") == 1
+    assert settings.supported and settings.backend.value("_meta/schema_version") == 1
     assert settings.active_tab(3) == 0 and settings.scan_detectors() == [1]
     assert settings.scan_export_formats() == (True, True, False)
     assert settings.power_monitor_export_directory() == Path.cwd()
@@ -157,9 +157,9 @@ def test_migrations_icons_directories_and_malformed_value_fallbacks(tmp_path: Pa
     # 1) Log-level legacy migration + unknown fallback.
     settings = make_settings(tmp_path / "misc.ini")
     for legacy, expected in (("DEBUG", "All"), ("INFO", "INFO+"), ("WARNING", "WARNING+"), ("ERROR", "ERROR+")):
-        settings._settings.setValue("MainWindow/log_console_level", legacy)
+        settings.backend.setValue("MainWindow/log_console_level", legacy)
         assert settings.log_console_level() == expected
-    settings._settings.setValue("MainWindow/log_console_level", "broken")
+    settings.backend.setValue("MainWindow/log_console_level", "broken")
     assert settings.log_console_level() == "All"
     settings.set_log_console_level("INFO+")
     assert settings.log_console_level() == "INFO+"
@@ -175,11 +175,10 @@ def test_migrations_icons_directories_and_malformed_value_fallbacks(tmp_path: Pa
         icon_settings.sync()
         restored = AppSettings(QSettings(str(icon_ini), QSettings.Format.IniFormat))
         assert (
-            restored.application_icon() == icon_id
-            and restored._settings.value("Appearance/application_icon") == icon_id
+            restored.application_icon() == icon_id and restored.backend.value("Appearance/application_icon") == icon_id
         )
     for bad in ("unknown", 42):
-        icon_settings._settings.setValue("Appearance/application_icon", bad)
+        icon_settings.backend.setValue("Appearance/application_icon", bad)
         assert icon_settings.application_icon() == "optical_burst"
     icon_settings.set_application_icon("unknown")
     assert icon_settings.application_icon() == "optical_burst"
@@ -189,20 +188,20 @@ def test_migrations_icons_directories_and_malformed_value_fallbacks(tmp_path: Pa
     for legacy_index, new_index in ((0, 1), (1, 0), (2, 2)):
         p = tmp_path / f"legacy-tab-{legacy_index}.ini"
         s = make_settings(p)
-        s._settings.setValue("MainWindow/active_tab", legacy_index)
+        s.backend.setValue("MainWindow/active_tab", legacy_index)
         assert s.active_tab(3) == new_index
         s.set_active_tab(new_index)
         s.sync()
         r = AppSettings(QSettings(str(p), QSettings.Format.IniFormat))
         assert (
             r.active_tab(3) == new_index
-            and r._settings.value("MainWindow/active_tab_id") == AppSettings.ACTIVE_TAB_IDS[new_index]
+            and r.backend.value("MainWindow/active_tab_id") == AppSettings.ACTIVE_TAB_IDS[new_index]
         )
     _set_values(settings, {"MainWindow/active_tab": 0, "MainWindow/active_tab_id": "unrecognized_page"})
     assert settings.active_tab(3, fallback=2) == 2 and settings.active_tab(3) == 0
     settings.set_active_tab(1)
-    settings._settings.setValue("MainWindow/active_tab", 0)
-    assert settings.active_tab(3) == 1 and settings._settings.value("MainWindow/active_tab_id") == "wavelength_scan"
+    settings.backend.setValue("MainWindow/active_tab", 0)
+    assert settings.active_tab(3) == 1 and settings.backend.value("MainWindow/active_tab_id") == "wavelength_scan"
 
     # 4) Independent directory path validation.
     dirs = {name: tmp_path / name for name in ("scan", "power-monitor", "plot", "camera-a", "camera-b")}
@@ -218,7 +217,7 @@ def test_migrations_icons_directories_and_malformed_value_fallbacks(tmp_path: Pa
     assert settings.plot_image_directory() == dirs["plot"].resolve()
     assert settings.camera_screenshot_directory("A") == dirs["camera-a"].resolve()
     assert settings.camera_screenshot_directory("B") == dirs["camera-b"].resolve()
-    settings._settings.setValue("Paths/plot_image", str(tmp_path / "missing"))
+    settings.backend.setValue("Paths/plot_image", str(tmp_path / "missing"))
     assert settings.plot_image_directory() == Path.cwd() and settings.scan_export_directory() == dirs["scan"].resolve()
 
     # 5) Malformed values fall back individually; detector normalization strips duplicates/invalid IDs.
@@ -253,7 +252,7 @@ def test_migrations_icons_directories_and_malformed_value_fallbacks(tmp_path: Pa
     assert bad_settings.scan_detectors() == [1, 2, 4]
     assert bad_settings.scan_export_formats() == (True, False, False)
     assert bad_settings.power_monitor_export_formats() == (True, False)
-    bad_settings._settings.setValue("MainWindow/splitter_sizes", [900_000, 900_000])
+    bad_settings.backend.setValue("MainWindow/splitter_sizes", [900_000, 900_000])
     assert bad_settings.splitter_sizes(2) is None
     assert bad_settings.pm5020_channel_preferences(1) == {
         "enabled": True,

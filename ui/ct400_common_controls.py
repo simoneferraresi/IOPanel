@@ -337,9 +337,23 @@ class CT400InstrumentPanelBase(QWidget):
         callback = self._lease_start_authorizer
         return callback is None or callback()
 
+    @property
+    def calibration_blocked(self) -> bool:
+        return self._calibration_blocked
+
     def set_calibration_blocked(self, blocked: bool) -> None:
         self._calibration_blocked = blocked
         self.on_instrument_connected(self.is_instrument_connected)
+
+    def reset_common_state_for_reuse(self, config: AppConfig) -> None:
+        """Reset shared CT400 connection, shutdown, and calibration latches for test reuse."""
+        self.config = config
+        self._shutdown_requested = False
+        self._calibration_blocked = False
+        self.connected_laser_input = None
+        self.connected_speed_nm_s = None
+        self.set_instrument(None)
+        self.set_ct400_operation_state("IDLE")
 
     def set_ct400_operation_state(self, state: str) -> None:
         self.ct400_operation_state = state
@@ -349,9 +363,6 @@ class CT400InstrumentPanelBase(QWidget):
         self.common_laser_group.set_laser_power_input(value_text, unit)
 
     def get_laser_power_mw(self) -> float:
-        return self._get_laser_power_mw()
-
-    def _get_laser_power_mw(self) -> float:
         return self.common_laser_group.laser_power_mw()
 
     def on_instrument_connected(self, is_connected: bool) -> None:

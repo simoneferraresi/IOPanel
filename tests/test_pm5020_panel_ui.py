@@ -66,9 +66,9 @@ def _reloaded(path) -> AppSettings:
 def _record_offline(p: PM5020Panel, *samples: tuple[PowerChannel, float, float], finish: bool = True) -> None:
     p.action_coordinator.on_monitoring_started(0, 1)
     for ch, watts, t_s in samples:
-        p._on_reading(PowerReading.now(ch, watts), t_s)
+        p.handle_reading(PowerReading.now(ch, watts), t_s)
     if finish:
-        p._on_activity_state("Connected / idle")
+        p.handle_activity_state("Connected / idle")
 
 
 def _reset_pm5020_panel(panel: PM5020Panel) -> None:
@@ -106,12 +106,13 @@ def _reset_pm5020_panel(panel: PM5020Panel) -> None:
 
     with QSignalBlocker(panel.interval_unit), QSignalBlocker(panel.interval), QSignalBlocker(panel.history):
         panel.interval_unit.setCurrentText("s")
-        panel._previous_interval_unit = "s"
         v = QDoubleValidator(0.25, 5.0, 3, panel.interval)
         v.setLocale(QLocale.c())
         panel.interval.setValidator(v)
         panel.interval.setText("1")
         panel.history.setCurrentIndex(0)
+
+    panel.reset_for_test_reuse()
 
     panel.interval.setToolTip("Requested polling interval; actual acquisition rate depends on USB/instrument latency")
     panel.configuration_timer.setInterval(0)
@@ -187,8 +188,8 @@ def test_offline_controls_units_clear_filters_axes_and_cached_icons(qtbot, share
     # Display unit rescaling + independent channel clear.
     p.show()
     assert p.ch1.plot.getAxis("left").labelUnits == "mW" and p.ch2.plot.getAxis("left").labelUnits == "nW"
-    p._on_reading(PowerReading.now(PowerChannel.CH1, 0.002), 0.3)
-    p._on_reading(PowerReading.now(PowerChannel.CH2, 8e-9), 0.3)
+    p.handle_reading(PowerReading.now(PowerChannel.CH1, 0.002), 0.3)
+    p.handle_reading(PowerReading.now(PowerChannel.CH2, 8e-9), 0.3)
     assert p.ch1.reading_label.text() == "2" and p.ch2.reading_label.text() == "8"
     _until(qtbot, lambda: not p.traces.redraw_pending)
     assert p.ch1.curve.getData()[1][-1] == pytest.approx(2) and p.ch2.curve.getData()[1][-1] == pytest.approx(8)
@@ -417,14 +418,14 @@ def test_preferences_save_restore_extremes_and_disabled_recovery(qtbot, shared_p
     dis_s = make_settings(tmp_path / "disabled.ini")
     dis_s.set_pm5020_channel_preferences(1, {"enabled": False})
     dis_s.set_pm5020_channel_preferences(2, {"enabled": False})
-    sp._restore_preferences(dis_s)
+    sp.restore_preferences(dis_s)
     assert sp.ch1.enabled.isChecked() and not sp.ch2.enabled.isChecked()
     assert not sp.session.configuration_applied and sp.session.pending_configuration is None
 
     for range_w, unit, expected_txt in ((1e-15, "W", None), (1e3, "W", None), (3.0 * 1e-9, "µW", "0.003")):
         ext_s = make_settings(tmp_path / f"range-{range_w}.ini")
         ext_s.set_pm5020_channel_preferences(1, {"auto_range": False, "power_range_w": range_w, "range_unit": unit})
-        sp._restore_preferences(ext_s)
+        sp.restore_preferences(ext_s)
         assert sp.ch1.manual_range.hasAcceptableInput() and sp.ch1.manual_range_w() == pytest.approx(range_w, rel=1e-12)
         if expected_txt is not None:
             assert sp.ch1.manual_range.text() == expected_txt
@@ -447,9 +448,9 @@ def test_inflight_poll_interval_revert_and_pause_edit_converge_trace_metadata(sh
         _edit(p.interval, "500")
         _edit(p.interval, "1000")
         assert emitted == [(1, 1, 1, 500), (1, 1, 2, 1000)]
-        p._on_monitor_interval_result(1, 1, 1, True, "")
+        p.handle_monitor_interval_result(1, 1, 1, True, "")
         assert p.session.acknowledged_interval_ms == 500 and p.traces.final_poll_ms == 500
-        p._on_monitor_interval_result(1, 1, 2, True, "")
+        p.handle_monitor_interval_result(1, 1, 2, True, "")
         assert p.session.acknowledged_interval_ms == 1000 and p.traces.final_poll_ms == 1000
         assert "confirmed at 1000 ms" in p.interval.toolTip()
 
@@ -459,11 +460,11 @@ def test_inflight_poll_interval_revert_and_pause_edit_converge_trace_metadata(sh
         p.session.paused = True
         _edit(p.interval, "250")
         assert len(emitted) == 3
-        p._on_monitor_interval_result(1, 1, 3, True, "")
+        p.handle_monitor_interval_result(1, 1, 3, True, "")
         assert p.session.acknowledged_interval_ms == 500 and p.traces.final_poll_ms == 500
         assert "confirmed at 500 ms" in p.interval.toolTip()
         p.session.resuming_interval_ms = 250
-        p._on_activity_state("Monitoring")
+        p.handle_activity_state("Monitoring")
         assert p.session.acknowledged_interval_ms == 250 and p.traces.final_poll_ms == 250
     finally:
         p.interval_update_requested.disconnect(cb)
@@ -490,9 +491,9 @@ def test_pm5020_skips_hidden_redraws_flushes_on_show_and_coalesces_multichannel_
     p.hide()
     for i in range(5):
         t_s = (i + 1) * 0.25
-        p._on_reading(PowerReading.now(PowerChannel.CH1, 0.003 + i * 1e-4), t_s)
-        p._on_reading(PowerReading.now(PowerChannel.CH2, 5e-9 + i * 1e-10), t_s + 0.01)
-        p._on_activity_state("Monitoring")
+        p.handle_reading(PowerReading.now(PowerChannel.CH1, 0.003 + i * 1e-4), t_s)
+        p.handle_reading(PowerReading.now(PowerChannel.CH2, 5e-9 + i * 1e-10), t_s + 0.01)
+        p.handle_activity_state("Monitoring")
     assert not p.traces.redraw_timer.isActive()
     flushed: list[bool] = []
     QTimer.singleShot(0, lambda: flushed.append(True))
@@ -503,13 +504,13 @@ def test_pm5020_skips_hidden_redraws_flushes_on_show_and_coalesces_multichannel_
     assert p.ch1.curve.getData()[1][-1] == pytest.approx(3.4) and p.ch2.curve.getData()[1][-1] == pytest.approx(5.4)
 
     # 2. Visible multichannel cycle flushes once on "Monitoring" and once via timer coalescing.
-    p._on_reading(PowerReading.now(PowerChannel.CH1, 0.004), 2.0)
-    p._on_reading(PowerReading.now(PowerChannel.CH2, 7e-9), 2.01)
+    p.handle_reading(PowerReading.now(PowerChannel.CH1, 0.004), 2.0)
+    p.handle_reading(PowerReading.now(PowerChannel.CH2, 7e-9), 2.01)
     assert counts == {"ch1": 1, "ch2": 1}
-    p._on_activity_state("Monitoring")
+    p.handle_activity_state("Monitoring")
     assert counts == {"ch1": 2, "ch2": 2}
-    p._on_reading(PowerReading.now(PowerChannel.CH1, 0.005), 2.25)
-    p._on_reading(PowerReading.now(PowerChannel.CH2, 8e-9), 2.26)
+    p.handle_reading(PowerReading.now(PowerChannel.CH1, 0.005), 2.25)
+    p.handle_reading(PowerReading.now(PowerChannel.CH2, 8e-9), 2.26)
     assert counts == {"ch1": 2, "ch2": 2}
     _until(qtbot, lambda: not p.traces.redraw_pending)
     assert counts == {"ch1": 3, "ch2": 3}
@@ -534,7 +535,7 @@ def test_failed_physical_close_quarantines_lease_and_recovers_via_panel_and_menu
     )
     panel, action, reg = window.pm5020_panel, window.pm5020_connect_action, window.device_lease_registry
     drivers = [FakeTLPMX(fail_close=True), FakeTLPMX(fail_close=True)]
-    panel.worker._physical_factory = lambda: TLPMXPM5020(driver_factory=lambda: drivers.pop(0))
+    panel.worker.set_backend_factories(physical_factory=lambda: TLPMXPM5020(driver_factory=lambda: drivers.pop(0)))
 
     assert not panel.task.worker_thread.isRunning() and action.text() == "Connect PM5020"
     action.trigger()
@@ -562,7 +563,7 @@ def test_failed_physical_close_quarantines_lease_and_recovers_via_panel_and_menu
 
     # Spurious "Disconnected" or reconnect while quarantined must never clear error_label.
     saved_error = panel.error_label.text()
-    for op in (lambda: panel._on_activity_state("Disconnected"), panel.request_connect):
+    for op in (lambda: panel.handle_activity_state("Disconnected"), panel.request_connect):
         op()
         assert panel.session.activity == "Recovery required" and panel.error_label.text() == saved_error
         assert not panel.error_label.isHidden()
@@ -611,10 +612,12 @@ def test_connection_generation_stays_synced_across_failed_connect_sync_reject_an
 
     # (a) Failed connect must not drift panel.session.connection_generation ahead of worker.
     fail_connect = {"once": True}
-    pm_panel.worker._simulator_factory = lambda: (
-        (fail_connect.__setitem__("once", False), DummyPM5020(fail_operations={"connect"}))[1]
-        if fail_connect["once"]
-        else DummyPM5020()
+    pm_panel.worker.set_backend_factories(
+        simulator_factory=lambda: (
+            (fail_connect.__setitem__("once", False), DummyPM5020(fail_operations={"connect"}))[1]
+            if fail_connect["once"]
+            else DummyPM5020()
+        )
     )
     pm_panel.request_connect()
     _until(
@@ -626,15 +629,15 @@ def test_connection_generation_stays_synced_across_failed_connect_sync_reject_an
         3000,
     )
     assert pm_panel.session.backend_state is PM5020State.DISCONNECTED
-    assert pm_panel.session.connection_generation == pm_panel.worker._connection_generation == 0
+    assert pm_panel.session.connection_generation == pm_panel.worker.connection_generation == 0
     assert pm_panel.session.next_connection_generation == 1
     shg.start_capture(destination_root=tmp_path / "run_after_failed_connect")
     _until(qtbot, lambda: finished_spy.count() == 1, 5000)
     assert finished_spy.at(0)[0] is True
 
-    # (b) F-05 connect rejected while _sync_token is held must not drift generation.
-    gen_before = pm_panel.worker._connection_generation
-    pm_panel.worker._sync_token = 777
+    # (b) F-05 connect rejected while sync_handoff.token is held must not drift generation.
+    gen_before = pm_panel.worker.connection_generation
+    pm_panel.worker.sync_handoff.token = 777
     pm_panel.request_connect()
     _until(
         qtbot,
@@ -644,8 +647,8 @@ def test_connection_generation_stays_synced_across_failed_connect_sync_reject_an
         ),
         3000,
     )
-    assert pm_panel.session.connection_generation == pm_panel.worker._connection_generation == gen_before
-    pm_panel.worker._sync_token = None
+    assert pm_panel.session.connection_generation == pm_panel.worker.connection_generation == gen_before
+    pm_panel.worker.sync_handoff.token = None
 
     # (c) Failed confirm_recovery keeps generations aligned, and subsequent recovery + SHG capture succeed.
     class FailCloseOnceDummyPM(DummyPM5020):
@@ -659,17 +662,19 @@ def test_connection_generation_stays_synced_across_failed_connect_sync_reject_an
             super().close()
 
     use_fail_close = {"once": True}
-    pm_panel.worker._simulator_factory = lambda: (
-        (use_fail_close.__setitem__("once", False), FailCloseOnceDummyPM())[1]
-        if use_fail_close["once"]
-        else DummyPM5020()
+    pm_panel.worker.set_backend_factories(
+        simulator_factory=lambda: (
+            (use_fail_close.__setitem__("once", False), FailCloseOnceDummyPM())[1]
+            if use_fail_close["once"]
+            else DummyPM5020()
+        )
     )
     pm_panel.request_connect()
     _until(qtbot, lambda: pm_panel.session.backend_state is PM5020State.IDLE, 3000)
-    assert pm_panel.session.connection_generation == pm_panel.worker._connection_generation
+    assert pm_panel.session.connection_generation == pm_panel.worker.connection_generation
     pm_panel.request_disconnect()
     _until(qtbot, lambda: pm_panel.is_quarantined and not pm_panel.session.connection_request_pending, 3000)
-    gen_after_q = pm_panel.worker._connection_generation
+    gen_after_q = pm_panel.worker.connection_generation
     assert pm_panel.session.connection_generation == gen_after_q
 
     real_confirm = window.device_lease_registry.confirm_recovery
@@ -688,7 +693,7 @@ def test_connection_generation_stays_synced_across_failed_connect_sync_reject_an
     )
     assert (
         pm_panel.is_quarantined
-        and pm_panel.session.connection_generation == pm_panel.worker._connection_generation == gen_after_q
+        and pm_panel.session.connection_generation == pm_panel.worker.connection_generation == gen_after_q
     )
 
     monkeypatch.setattr(window.device_lease_registry, "confirm_recovery", real_confirm)
@@ -702,7 +707,7 @@ def test_connection_generation_stays_synced_across_failed_connect_sync_reject_an
         ),
         3000,
     )
-    assert pm_panel.session.connection_generation == pm_panel.worker._connection_generation > gen_after_q
+    assert pm_panel.session.connection_generation == pm_panel.worker.connection_generation > gen_after_q
     shg.start_capture(destination_root=tmp_path / "run_after_recovery")
     _until(qtbot, lambda: finished_spy.count() == 2, 5000)
     assert finished_spy.at(1)[0] is True
@@ -726,14 +731,14 @@ def test_trace_clearing_single_channel_and_unsaved_overwrite_prompts(shared_pane
         and not p.ch2.trace_view.rows_snapshot()
         and len(p.traces.samples) == 0
     )
-    p._on_reading(PowerReading.now(PowerChannel.CH1, 2e-3), 0.25)
+    p.handle_reading(PowerReading.now(PowerChannel.CH1, 2e-3), 0.25)
     assert len(p.traces.samples) == 1
-    p._on_activity_state("Connected / idle")
+    p.handle_activity_state("Connected / idle")
     assert p.traces.completed_at_utc is not None and all(ch.save_traces_button.isEnabled() for ch in (p.ch1, p.ch2))
     p.action_coordinator.on_monitoring_started(0, 2)
     assert p.traces.recording_active and len(p.traces.samples) == 0
     assert all(not ch.save_traces_button.isEnabled() for ch in (p.ch1, p.ch2))
-    p._on_activity_state("Connected / idle")
+    p.handle_activity_state("Connected / idle")
 
     # Single-channel session records only selected channel.
     p.ch2.enabled.setChecked(False)
@@ -859,8 +864,8 @@ def test_pm5020_trace_buffer_is_bounded_and_exports_off_gui_thread_with_shutdown
     panel.action_coordinator.on_monitoring_started(0, 1)
     for i in range(10):
         ch = PowerChannel.CH1 if i % 2 == 0 else PowerChannel.CH2
-        panel._on_reading(PowerReading.now(ch, (i + 1) * 1e-3), i * 0.25)
-    panel._on_activity_state("Connected / idle")
+        panel.handle_reading(PowerReading.now(ch, (i + 1) * 1e-3), i * 0.25)
+    panel.handle_activity_state("Connected / idle")
 
     assert len(panel.traces.samples) == 6 and panel.traces.dropped_count() == 4
     tip = panel.ch1.save_traces_button.toolTip()
@@ -873,11 +878,11 @@ def test_pm5020_trace_buffer_is_bounded_and_exports_off_gui_thread_with_shutdown
         panel.close() is False
         and panel.shutdown_flag_set
         and not panel.shutdown_finished
-        and not panel._shutdown_complete
+        and not panel.shutdown_completed
     )
 
     release.set()
-    _until(qtbot, lambda: panel.shutdown_finished and panel._shutdown_complete, 10000)
+    _until(qtbot, lambda: panel.shutdown_finished and panel.shutdown_completed, 10000)
     assert not panel.traces.lifecycle.busy and boxes.informations == []
     csv_text = (tmp_path / "bounded_async.csv").read_text(encoding="utf-8")
     assert "# SampleCount: 6" in csv_text and "# DroppedSampleCount: 4" in csv_text

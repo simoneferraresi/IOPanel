@@ -61,7 +61,7 @@ def _task(w):
 
 def _reset_init_window(w) -> None:
     w.ct400_controller.error_reset_timer.stop()
-    w._lazy_init_timer.stop()
+    w.stop_lazy_init_timer()
     w.services.init_tasks.clear()
     for a in ("ct400_device", "piezo_left", "piezo_right", "ct400_task", "piezo_task"):
         setattr(w, a, None)
@@ -303,7 +303,7 @@ def test_mainwindow_clears_finished_init_task_and_refresh_restarts(qtbot, monkey
         qtbot.waitUntil(lambda: getattr(w, attr) is None, timeout=3000)
         assert not w.services.init_tasks.contains(first)
         qtbot.waitUntil(lambda: destroyed.count() == 1, timeout=3000)
-        w._on_refresh_instruments_triggered()
+        w.refresh_instruments()
         rep = getattr(w, attr)
         assert rep is not None and rep is not first
         qtbot.waitUntil(lambda: getattr(w, attr) is None and not w.services.init_tasks.has_active, timeout=3000)
@@ -432,7 +432,7 @@ def test_refresh_and_direct_init_are_blocked_while_init_close_pending(monkeypatc
     window, starts = init_window, []
     window.shutdown_coordinator.set_pending(PendingCloseFlag.INIT, True)
     monkeypatch.setattr(TaskRunner, "start", lambda _task: starts.append("started"))
-    window._on_refresh_instruments_triggered()
+    window.refresh_instruments()
     window.ct400_controller.init_coordinator.init_ct400_lazy()
     window.piezo_alignment_controller.init_piezos_lazy()
     assert starts == []

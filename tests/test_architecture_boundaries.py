@@ -117,61 +117,50 @@ LEGACY_PROD_PRIVATE_IMPORT_ALLOWLIST: frozenset[tuple[str, str, str]] = frozense
 LEGACY_TEST_PRIVATE_POKE_ALLOWLIST: dict[str, int] = {
     "tests/conftest.py": 3,
     "tests/pure_helpers.py": 3,
-    "tests/qt_helpers.py": 13,
-    "tests/test_alignment_worker.py": 17,
-    "tests/test_app_exception_handling.py": 9,
-    "tests/test_app_settings.py": 14,
-    "tests/test_camera_discovery_dialog.py": 6,
-    "tests/test_camera_display_diag_qt.py": 1,
+    "tests/qt_helpers.py": 1,
+    "tests/test_alignment_worker.py": 2,
+    "tests/test_app_exception_handling.py": 3,
+    "tests/test_app_settings.py": 2,
+    "tests/test_camera_discovery_dialog.py": 3,
     "tests/test_camera_driver.py": 21,
-    "tests/test_camera_panel_ui.py": 57,
-    "tests/test_camera_qt_lifecycle.py": 19,
+    "tests/test_camera_panel_ui.py": 20,
+    "tests/test_camera_qt_lifecycle.py": 6,
     "tests/test_camera_tools_cli.py": 4,
     "tests/test_ci_pytest_partition.py": 28,
-    "tests/test_control_panel_scan.py": 42,
-    "tests/test_ct400_connection_state.py": 10,
+    "tests/test_control_panel_scan.py": 24,
+    "tests/test_ct400_connection_state.py": 3,
     "tests/test_ct400_driver.py": 3,
-    "tests/test_ct400_safe_state_parity.py": 36,
-    "tests/test_ct400_supervised_campaign.py": 62,
-    "tests/test_edfa_panel.py": 24,
+    "tests/test_ct400_safe_state_parity.py": 10,
+    "tests/test_ct400_supervised_campaign.py": 7,
     "tests/test_edfa_readonly.py": 3,
-    "tests/test_export_dialog_shared.py": 11,
-    "tests/test_histogram_control_panel.py": 46,
-    "tests/test_laser_power_safety.py": 20,
-    "tests/test_lazy_alignment_viewer.py": 33,
-    "tests/test_log_console.py": 34,
-    "tests/test_mainwindow_camera_integration.py": 11,
-    "tests/test_mainwindow_concurrent_simulated_acquisition.py": 15,
-    "tests/test_mainwindow_ct400_shg_lifecycle.py": 38,
-    "tests/test_mainwindow_init_lifecycle.py": 17,
-    "tests/test_mainwindow_navigation.py": 30,
-    "tests/test_mainwindow_persistence.py": 2,
-    "tests/test_mainwindow_physical_camera_failures.py": 2,
-    "tests/test_mainwindow_shutdown_lifecycle.py": 11,
-    "tests/test_matlab_engine_manager.py": 77,
+    "tests/test_histogram_control_panel.py": 9,
+    "tests/test_laser_power_safety.py": 4,
+    "tests/test_mainwindow_camera_integration.py": 1,
+    "tests/test_mainwindow_concurrent_simulated_acquisition.py": 5,
+    "tests/test_mainwindow_ct400_shg_lifecycle.py": 5,
+    "tests/test_mainwindow_init_lifecycle.py": 14,
+    "tests/test_mainwindow_navigation.py": 4,
+    "tests/test_mainwindow_physical_camera_failures.py": 1,
+    "tests/test_mainwindow_shutdown_lifecycle.py": 3,
+    "tests/test_matlab_engine_manager.py": 9,
     "tests/test_piezo.py": 12,
-    "tests/test_piezo_replacement_ownership.py": 28,
+    "tests/test_piezo_replacement_ownership.py": 10,
     "tests/test_plot_3d_widget.py": 5,
-    "tests/test_plot_histogram_widget.py": 28,
-    "tests/test_plot_overlays.py": 7,
-    "tests/test_plot_scan_output_power.py": 1,
-    "tests/test_plot_scan_traces.py": 21,
+    "tests/test_plot_histogram_widget.py": 9,
     "tests/test_pm5020.py": 3,
-    "tests/test_pm5020_panel_ui.py": 39,
-    "tests/test_pm5020_worker_lifecycle.py": 21,
+    "tests/test_pm5020_worker_lifecycle.py": 2,
     "tests/test_power_monitor_core.py": 5,
-    "tests/test_power_monitor_trace_widget.py": 5,
+    "tests/test_power_monitor_trace_widget.py": 3,
     "tests/test_scan_export.py": 1,
-    "tests/test_scan_export_async.py": 21,
+    "tests/test_scan_export_async.py": 4,
     "tests/test_scan_import.py": 1,
-    "tests/test_scan_worker.py": 14,
-    "tests/test_shg_owner_integration_qt.py": 21,
-    "tests/test_shg_shutdown_lifecycle.py": 36,
+    "tests/test_scan_worker.py": 5,
+    "tests/test_shg_owner_integration_qt.py": 8,
+    "tests/test_shg_shutdown_lifecycle.py": 3,
     "tests/test_simulated_synchronized_acquisition.py": 3,
     "tests/test_task_runner_threading.py": 2,
-    "tests/test_ui_chrome.py": 5,
-    "tests/test_unsaved_prompts_and_leases.py": 22,
-    "tests/test_windows_packaging.py": 8,
+    "tests/test_ui_chrome.py": 2,
+    "tests/test_unsaved_prompts_and_leases.py": 2,
 }
 
 # Monotonic <= ratchet: default production file LOC <= 600; MainWindow composition shell <= 900; 0 legacy exceptions.
@@ -1103,7 +1092,24 @@ def test_test_suite_private_pokes_ratchet_and_zero_for_new_files() -> None:
             violations.append(f"{rel}: {len(hits)} private pokes > ceiling {ceiling} ({sample})")
 
     assert counts["tests/test_architecture_boundaries.py"] == 0
+    stale = [k for k, v in LEGACY_TEST_PRIVATE_POKE_ALLOWLIST.items() if v <= 0 or counts.get(k, 0) == 0]
+    assert not stale, f"Stale/zero-count LEGACY_TEST_PRIVATE_POKE_ALLOWLIST entries: {stale}"
     assert not violations, "Test private-poke ratchet exceeded:\n  - " + "\n  - ".join(violations)
+
+
+def test_permanent_iopanel_2_architecture_ratchets_locked() -> None:
+    """Lock permanent IOPanel 2.0 zero-debt production ratchets and <=400 test private-poke ceiling."""
+    assert LEGACY_PROD_PRIVATE_POKE_ALLOWLIST == {}
+    assert LEGACY_PROD_PRIVATE_IMPORT_ALLOWLIST == frozenset()
+    assert LEGACY_COMPLEX_FUNC_ALLOWLIST == {}
+    assert LEGACY_LARGE_FILE_ALLOWLIST == {}
+    assert DEFAULT_MAX_PROD_FILE_LOC <= 600
+    assert MAIN_WINDOW_MAX_LOC <= 900
+    assert LEGACY_PURE_HARDWARE_TO_LOGIC_ALLOWLIST == frozenset()
+    assert LEGACY_PROD_TO_TOOLS_ALLOWLIST == frozenset()
+    assert LEGACY_TYPE_CHECKING_SCC_ALLOWLIST == frozenset()
+    assert sum(LEGACY_TEST_PRIVATE_POKE_ALLOWLIST.values()) <= 400
+    assert LEGACY_TEST_PRIVATE_POKE_ALLOWLIST.get("tests/qt_helpers.py", 0) <= 10
 
 
 def test_production_file_size_and_function_complexity_ratchets() -> None:

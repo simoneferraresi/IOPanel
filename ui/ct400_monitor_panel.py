@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 import sys
 from collections.abc import Callable
-from datetime import datetime
 from typing import override
 
 from PySide6.QtCore import QMetaObject, QSignalBlocker, Qt, QThread, QTimer, Signal, Slot
@@ -19,7 +18,6 @@ from logic.ct400_panel_presenter import MonitorInputDraft, map_detector_powers_t
 from logic.ct400_workers import PowerFetchWorker
 from logic.laser_power import format_wavelength_nm, resolve_safe_disable_parameters
 from logic.power_monitor_recording import (
-    PowerMonitorAcquisitionSettings,
     PowerMonitorRecording,
     PowerMonitorRecordingSample,
     PowerMonitorRecordingStopReason,
@@ -91,55 +89,39 @@ class HistogramControlPanel(CT400InstrumentPanelBase):
 
     @property
     def last_recording(self) -> PowerMonitorRecording | None:
-        return self._recording.last_recording
+        return self.recording.last_recording
 
     @last_recording.setter
     def last_recording(self, value: PowerMonitorRecording | None) -> None:
-        self._recording.last_recording = value
+        self.recording.last_recording = value
 
     @property
-    def _recording_active(self) -> bool:
-        return self._recording.session.active
+    def monitor_stop_pending(self) -> bool:
+        return self._monitor_stop_pending
 
     @property
-    def _recording_settings(self) -> PowerMonitorAcquisitionSettings | None:
-        return self._recording.session.settings
+    def monitor_starting(self) -> bool:
+        return self._monitor_starting
 
     @property
-    def _recording_started_monotonic(self) -> float | None:
-        return self._recording.session.started_monotonic
-
-    @property
-    def _recording_started_at_utc(self) -> datetime | None:
-        return self._recording.session.started_at_utc
-
-    @property
-    def _recording_elapsed(self) -> list[float]:
-        return self._recording.session.elapsed_list()
-
-    @property
-    def _recording_pout(self) -> list[float]:
-        return self._recording.session.pout_list()
-
-    @property
-    def _recording_detector_values(self) -> list[list[float]]:
-        return self._recording.session.detector_values_list()
+    def safety_quarantined(self) -> bool:
+        return self._safety_quarantined
 
     def _init_ui(self) -> None:
         sections = build_monitor_panel_sections(self, self.config)
         self.wavelength_input, self.detector_cbs = sections.wavelength_input, sections.detector_cbs
-        self.monitor_btn, self._recording = sections.monitor_btn, sections.recording
-        self.record_btn = self._recording.record_btn
-        self._record_icon, self._stop_recording_icon = self._recording.record_icon, self._recording.stop_recording_icon
+        self.monitor_btn, self.recording = sections.monitor_btn, sections.recording
+        self.record_btn = self.recording.record_btn
+        self._record_icon, self._stop_recording_icon = self.recording.record_icon, self.recording.stop_recording_icon
         self.recording_elapsed_label, self.recording_error_label = (
-            self._recording.elapsed_label,
-            self._recording.error_label,
+            self.recording.elapsed_label,
+            self.recording.error_label,
         )
-        self._recording.recording_started.connect(self.recording_started)
-        self._recording.recording_sample_captured.connect(self.recording_sample_captured)
-        self._recording.recording_completed.connect(self.recording_completed)
-        self._recording.recording_discarded.connect(self.recording_discarded)
-        self._recording.recording_finalization_failed.connect(self.recording_finalization_failed)
+        self.recording.recording_started.connect(self.recording_started)
+        self.recording.recording_sample_captured.connect(self.recording_sample_captured)
+        self.recording.recording_completed.connect(self.recording_completed)
+        self.recording.recording_discarded.connect(self.recording_discarded)
+        self.recording.recording_finalization_failed.connect(self.recording_finalization_failed)
         for group in (sections.config_group, sections.detector_group, sections.operation_group):
             self.main_layout.addWidget(group)
         self.main_layout.addStretch(1)
@@ -239,14 +221,14 @@ class HistogramControlPanel(CT400InstrumentPanelBase):
 
     @Slot()
     def _toggle_monitoring(self) -> None:
-        self._stop_monitoring() if self.monitoring else self._start_monitoring()
+        self._stop_monitoring() if self.monitoring else self.start_monitoring()
 
     def _validate_and_command_monitor(self, ct400: AbstractCT400) -> None:
         params = validate_monitor_inputs(
             MonitorInputDraft(
                 wavelength_text=self.wavelength_input.text(),
                 wavelength_acceptable=self.wavelength_input.hasAcceptableInput(),
-                laser_power_mw=self._get_laser_power_mw(),
+                laser_power_mw=self.get_laser_power_mw(),
                 input_port=self.input_port.currentData(),
                 detector_flags=tuple(cb.isChecked() for cb in self.detector_cbs),
                 min_wavelength_nm=self.config.scan_defaults.min_wavelength_nm,
@@ -304,7 +286,7 @@ class HistogramControlPanel(CT400InstrumentPanelBase):
             or not self._lease_start_allowed()
         )
 
-    def _start_monitoring(self) -> None:
+    def start_monitoring(self) -> None:
         if not self._can_start_monitoring():
             return
         ct400 = self._require_connected_ct400(
@@ -337,7 +319,7 @@ class HistogramControlPanel(CT400InstrumentPanelBase):
     def _stop_monitoring(self, instrument_error_or_disconnect: bool = False) -> None:
         if (not self.monitoring and not instrument_error_or_disconnect) or self._monitor_stop_pending:
             return
-        if self._recording_active:
+        if self.recording.session.active:
             reason = (
                 PowerMonitorRecordingStopReason.MONITORING_ERROR
                 if instrument_error_or_disconnect
@@ -435,7 +417,7 @@ class HistogramControlPanel(CT400InstrumentPanelBase):
     def _handle_worker_data_ready(self, power_data_tuple: PowerData) -> None:
         if not self.monitoring:
             return
-        self._recording.try_capture_and_emit(power_data_tuple)
+        self.recording.try_capture_and_emit(power_data_tuple)
         try:
             emit_data = map_detector_powers_to_ui(power_data_tuple, [cb.isChecked() for cb in self.detector_cbs])
             self.power_data_ready.emit(emit_data)
@@ -443,26 +425,26 @@ class HistogramControlPanel(CT400InstrumentPanelBase):
             logger.exception("Monitor Panel (Main Thread): Error processing worker data")
 
     def set_unsaved_recording_checker(self, checker: Callable[[], bool] | None) -> None:
-        self._recording.set_unsaved_checker(checker)
+        self.recording.set_unsaved_checker(checker)
 
     def has_active_recording_samples(self) -> bool:
         """Return True when an active recording session already has captured samples."""
-        return self._recording.session.active and self._recording.session.sample_count > 0
+        return self.recording.session.active and self.recording.session.sample_count > 0
 
     def has_unsaved_acquisition(self) -> bool:
-        return self._recording.has_unsaved_acquisition()
+        return self.recording.has_unsaved_acquisition()
 
     def discard_last_recording(self) -> None:
-        self._recording.discard_last_recording()
+        self.recording.discard_last_recording()
 
     def _show_recording_error_banner(self, message: str) -> None:
-        self._recording.show_error_banner(message)
+        self.recording.show_error_banner(message)
 
     def _clear_recording_error_banner(self) -> None:
-        self._recording.clear_error_banner()
+        self.recording.clear_error_banner()
 
     def _toggle_recording(self) -> None:
-        if self._recording_active:
+        if self.recording.session.active:
             self._finalize_recording_safely(PowerMonitorRecordingStopReason.USER_STOPPED)
         else:
             self._start_recording()
@@ -471,7 +453,7 @@ class HistogramControlPanel(CT400InstrumentPanelBase):
         return (
             self.monitoring
             and not self._monitor_stop_pending
-            and not self._recording_active
+            and not self.recording.session.active
             and not self.is_shutting_down()
         )
 
@@ -491,9 +473,9 @@ class HistogramControlPanel(CT400InstrumentPanelBase):
     def _start_recording(self) -> None:
         if not self._can_start_recording():
             return
-        self._recording.start_from_draft(
+        self.recording.start_from_draft(
             input_port=self.input_port.currentData(),
-            resolve_power_mw=self._get_laser_power_mw,
+            resolve_power_mw=self.get_laser_power_mw,
             build_draft=self._build_recording_draft,
             still_valid=self._can_start_recording,
             monitoring=self.monitoring,
@@ -501,15 +483,15 @@ class HistogramControlPanel(CT400InstrumentPanelBase):
         )
 
     def _capture_recording_sample(self, power_data: PowerData) -> PowerMonitorRecordingSample | None:
-        return self._recording.capture_sample(power_data)
+        return self.recording.capture_sample(power_data)
 
     def _finalize_recording(self, reason: PowerMonitorRecordingStopReason) -> None:
-        self._recording.finalize(
+        self.recording.finalize(
             reason, ct400=self.ct400, monitoring=self.monitoring, stop_pending=self._monitor_stop_pending
         )
 
     def _finalize_recording_safely(self, reason: PowerMonitorRecordingStopReason) -> None:
-        self._recording.finalize_safely(
+        self.recording.finalize_safely(
             reason, ct400=self.ct400, monitoring=self.monitoring, stop_pending=self._monitor_stop_pending
         )
 
@@ -519,10 +501,22 @@ class HistogramControlPanel(CT400InstrumentPanelBase):
         self._clear_recording_error_banner()
 
     def _clear_recording_state(self) -> None:
-        self._recording.clear_state(monitoring=self.monitoring, stop_pending=self._monitor_stop_pending)
+        self.recording.clear_state(monitoring=self.monitoring, stop_pending=self._monitor_stop_pending)
 
     def _update_recording_button(self) -> None:
-        self._recording.update_button(monitoring=self.monitoring, stop_pending=self._monitor_stop_pending)
+        self.recording.update_button(monitoring=self.monitoring, stop_pending=self._monitor_stop_pending)
+
+    def reset_for_test_reuse(self, config: AppConfig) -> None:
+        """Reset transient monitoring, recording, and safety state for module-scoped test reuse."""
+        self.timer.stop()
+        self._worker_shutdown_requested = self._monitor_stop_pending = self._monitor_starting = self.monitoring = False
+        self._active_monitor_device = self._active_monitor_laser_input = None
+        self._monitor_laser_active = False
+        self.reset_common_state_for_reuse(config)
+        self.clear_safety_quarantine()
+        self.discard_last_recording()
+        self.clear_recording_state()
+        self.load_defaults_from_config(config)
 
     @Slot(str)
     def _handle_worker_error(self, error_msg: str) -> None:

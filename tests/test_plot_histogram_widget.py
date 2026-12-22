@@ -19,16 +19,8 @@ _EQ = np.testing.assert_array_equal
 
 
 def _reset_shared_histogram(widget: HistogramWidget) -> None:
-    widget.hide()
+    widget.reset_for_test_reuse()
     widget.resize(640, 480)
-    widget._pending_power_data = None
-    widget._is_visible = False
-    widget.reset_btn.click()
-    for text in widget.current_texts:
-        if text is not None:
-            text.setText("")
-            text.setVisible(False)
-    widget.plot_widget.setYRange(*widget._DEFAULT_Y_RANGE, padding=0)
 
 
 @pytest.fixture(scope="module")
@@ -99,9 +91,9 @@ def test_power_monitor_reset_overlay_position_and_reset_behavior(qtbot, shared_h
         center = btn.mapTo(w.plot_container, btn.rect().center())
         assert center.x() > w.plot_container.width() * 0.8 and center.y() < 40
     assert w.plot_widget.geometry().height() == w.plot_container.height()
-    w._update_values(np.array([-18.0]))
+    w.schedule_update({"detectors": {"Det 1": -18.0}})
+    w.process_pending_update()
     assert w.current_values.tolist() == [-18.0] and w.max_values.tolist() == [-18.0]
-    w._update_y_axis_scale()
     before_reset_range = w.plot_widget.getViewBox().viewRange()[1]
     w.reset_btn.click()
     assert np.isnan(w.current_values[0]) and np.isneginf(w.max_values[0])
@@ -126,9 +118,8 @@ def test_power_monitor_histogram_label_pixel_gap_survives_resize_and_y_range_cha
     w.resize(640, 700)
     w.show()
     qtbot.waitExposed(w)
-    w._update_values(np.array([-20.0]))
-    w._update_y_axis_scale()
-    w._update_visual_elements()
+    w.schedule_update({"detectors": {"Det 1": -20.0}})
+    w.process_pending_update()
     QCoreApplication.processEvents()
 
     def check_gaps(include_max: bool = True) -> None:
@@ -136,10 +127,10 @@ def test_power_monitor_histogram_label_pixel_gap_survives_resize_and_y_range_cha
         px_h = abs(w.plot_widget.getViewBox().viewPixelSize()[1])
         curr_gap = (w.current_values[0] - w.current_texts[0].pos().y()) / px_h
         assert w.current_texts[0].pos().y() == pytest.approx(w.current_values[0])
-        assert curr_gap == pytest.approx(w._VALUE_LABEL_GAP_PX, abs=0.1)
+        assert curr_gap == pytest.approx(w.VALUE_LABEL_GAP_PX, abs=0.1)
         if include_max:
             max_gap = (w.max_texts[0].pos().y() - w.max_values[0]) / px_h
-            assert max_gap == pytest.approx(w._VALUE_LABEL_GAP_PX, abs=0.1)
+            assert max_gap == pytest.approx(w.VALUE_LABEL_GAP_PX, abs=0.1)
             assert w.max_texts[0].pos().y() == pytest.approx(w.max_values[0])
 
     check_gaps()
@@ -151,8 +142,8 @@ def test_power_monitor_histogram_label_pixel_gap_survives_resize_and_y_range_cha
     w.reset_maxima()
     QCoreApplication.processEvents()
     assert not w.current_texts[0].isVisible() and not w.max_texts[0].isVisible()
-    w._update_values(np.array([-15.0]))
-    w._update_visual_elements()
+    w.schedule_update({"detectors": {"Det 1": -15.0}})
+    w.process_pending_update()
     check_gaps(include_max=False)
     assert w.current_texts[0].isVisible()
 
@@ -162,9 +153,8 @@ def test_power_monitor_value_annotation_bounds_stay_inside_viewbox_when_resized(
     w.resize(640, 600)
     w.show()
     qtbot.waitExposed(w)
-    w._update_values(np.array([9.5, -89.5, np.nan, np.nan]))
-    w._update_y_axis_scale()
-    w._update_visual_elements()
+    w.schedule_update({"detectors": {"Det 1": 9.5, "Det 2": -89.5}})
+    w.process_pending_update()
     QCoreApplication.processEvents()
     tall_range = w.plot_widget.getViewBox().viewRange()[1]
     short_range = tall_range
@@ -193,7 +183,7 @@ def test_histogram_omits_disabled_nonfinite_and_bool_detectors_without_zero_sent
     assert len(w.bars.opts["height"]) == 0 and all(not t.isVisible() for t in w.current_texts)
 
     w.schedule_update({"pout": 1.0, "detectors": {"Det 1": -35.0, "Det 2": float("nan"), "Det 3": None}})
-    w._process_pending_update()
+    w.process_pending_update()
     assert w.current_values[0] == pytest.approx(-35.0) and w.max_values[0] == pytest.approx(-35.0)
     assert all(np.isnan(w.current_values[i]) and np.isneginf(w.max_values[i]) for i in (1, 2, 3))
     _EQ(w.bars.opts["x"], [0.0])
@@ -207,7 +197,7 @@ def test_histogram_omits_disabled_nonfinite_and_bool_detectors_without_zero_sent
 
     w.reset_maxima()
     w.schedule_update({"detectors": {"Det 1": True, "Det 2": False, "Det 3": np.bool_(True), "Det 4": -15.5}})
-    w._process_pending_update()
+    w.process_pending_update()
     for i in (0, 1, 2):
         assert np.isnan(w.current_values[i]) and np.isneginf(w.max_values[i]) and not w.current_texts[i].isVisible()
     assert w.current_values[3] == pytest.approx(-15.5) and w.max_values[3] == pytest.approx(-15.5)
@@ -267,7 +257,7 @@ def test_histogram_layout_none_guard_dedup_y_scale_and_singular_viewbox(shared_h
     finally:
         w.max_texts[0], w.current_texts[0] = orig_max0, orig_cur0
 
-    monkeypatch.setattr(w, "_VALUE_LABEL_GAP_PX", 4.0)
+    monkeypatch.setattr(w, "VALUE_LABEL_GAP_PX", 4.0)
     with warnings.catch_warnings():
         warnings.simplefilter("error", DeprecationWarning)
         w._handle_view_box_resized()
@@ -290,7 +280,7 @@ def test_histogram_layout_none_guard_dedup_y_scale_and_singular_viewbox(shared_h
     monkeypatch.setattr(w, "_update_y_axis_scale", counted_scale)
     w._is_visible = True
     w.schedule_update({"pout": 0.0, "detectors": {"Det 1": -25.0, "Det 2": float("nan")}})
-    w._process_pending_update()
+    w.process_pending_update()
     assert scale_calls == 1
     scale_calls = 0
     w.reset_maxima()

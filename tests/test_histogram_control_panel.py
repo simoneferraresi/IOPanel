@@ -18,16 +18,10 @@ from ui.control_panel import HistogramControlPanel
 
 
 def _reset_histogram_panel(panel: HistogramControlPanel) -> None:
-    panel.timer.stop()
-    panel.monitoring = panel._monitor_starting = panel._monitor_stop_pending = False
-    panel.clear_recording_state()
-    panel._clear_recording_error_banner()
-    panel.last_recording = None
+    panel.reset_for_test_reuse(make_in_memory_config())
     panel.set_instrument(DummyCT400(scan_duration=0))
-    panel.ct400_operation_state = "IDLE"
     panel.wavelength_input.setText("1550")
-    panel.laser_power.setText("1.0")
-    panel.power_unit.setCurrentText("dBm")
+    panel.set_laser_power_input("1.0", "dBm")
     panel.input_port.setCurrentIndex(0)
     for index, checked in enumerate((True, False, True, False)):
         with QSignalBlocker(panel.detector_cbs[index]):
@@ -56,8 +50,8 @@ def hist_panel(module_histogram_panel: HistogramControlPanel):
 def _start_active_recording(panel: HistogramControlPanel) -> None:
     panel.monitoring = True
     panel.timer.start()
-    panel._update_recording_button()
-    panel._start_recording()
+    panel.recording.update_button(monitoring=True, stop_pending=panel.monitor_stop_pending)
+    panel.record_btn.click()
 
 
 def _connect_temp(stack: ExitStack, signal, slot) -> None:
@@ -74,17 +68,22 @@ def test_monitor_start_rejects_missing_ct400_when_connected_flag_is_true(hist_pa
     with ExitStack() as stack:
         _connect_temp(stack, panel.operation_started, lambda: starts.append(True))
         assert panel._apply_monitoring_settings() is False
-        panel._start_monitoring()
+        panel.start_monitoring()
         assert boxes.warnings == [(panel, "Not Connected", "CT400 device is not connected.")] and boxes.criticals == []
-        assert not panel.monitoring and not panel._monitor_starting and starts == []
+        assert not panel.monitoring and not panel.monitor_starting and starts == []
         assert panel.power_fetch_worker.ct400 is None and not panel.timer.isActive()
         assert "CT400 device reference is unavailable" in caplog.text
 
 
 def test_recording_captures_irregular_samples_and_manual_stop_keeps_monitoring(hist_panel, monkeypatch):
     panel, device = hist_panel
-    assert not panel._recording_active and not panel.record_btn.isEnabled() and panel.record_btn.text() == "Record"
-    assert panel.record_btn.icon().cacheKey() == panel._record_icon.cacheKey() and not panel._record_icon.isNull()
+    assert (
+        not panel.recording.session.active and not panel.record_btn.isEnabled() and panel.record_btn.text() == "Record"
+    )
+    assert (
+        panel.record_btn.icon().cacheKey() == panel.recording.record_icon.cacheKey()
+        and not panel.recording.record_icon.isNull()
+    )
     assert panel.recording_elapsed_label.isHidden() and panel.last_recording is None
     times = iter([100.0, 100.25, 100.63, 101.0])
     monkeypatch.setattr(time, "monotonic", lambda: next(times))
@@ -100,11 +99,11 @@ def test_recording_captures_irregular_samples_and_manual_stop_keeps_monitoring(h
         _start_active_recording(panel)
         device.get_all_powers = lambda: reads.append(True) or PowerData(1.0, {})
 
-        assert panel._recording_active and panel.record_btn.text() == "Stop Recording"
-        assert panel.record_btn.icon().cacheKey() == panel._stop_recording_icon.cacheKey()
+        assert panel.recording.session.active and panel.record_btn.text() == "Stop Recording"
+        assert panel.record_btn.icon().cacheKey() == panel.recording.stop_recording_icon.cacheKey()
         assert not panel.recording_elapsed_label.isHidden()
-        assert panel._recording_settings.detectors == (Detector.DE_1, Detector.DE_3)
-        assert started == [panel._recording_settings]
+        assert panel.recording.session.settings.detectors == (Detector.DE_1, Detector.DE_3)
+        assert started == [panel.recording.session.settings]
 
         panel._handle_worker_data_ready(PowerData(10.0, {Detector.DE_1: 11.0, Detector.DE_3: 13.0}))
         panel._handle_worker_data_ready(PowerData(20.0, {Detector.DE_1: 21.0}))
@@ -118,7 +117,12 @@ def test_recording_captures_irregular_samples_and_manual_stop_keeps_monitoring(h
         assert np.isnan(displayed[-1]["detectors"]["Det 3"])
         assert np.isnan(displayed[-1]["detectors"]["Det 4"])
 
-        panel._finalize_recording(PowerMonitorRecordingStopReason.USER_STOPPED)
+        panel.recording.finalize(
+            PowerMonitorRecordingStopReason.USER_STOPPED,
+            ct400=panel.ct400,
+            monitoring=panel.monitoring,
+            stop_pending=panel.monitor_stop_pending,
+        )
         rec = panel.last_recording
         assert rec is emitted[0] and rec.stop_reason is PowerMonitorRecordingStopReason.USER_STOPPED
         assert rec.detector_unit == "dBm" and rec.pout_unit == "dBm"
@@ -127,7 +131,8 @@ def test_recording_captures_irregular_samples_and_manual_stop_keeps_monitoring(h
         assert rec.detector_data[1, 1] != rec.detector_data[1, 1]
         assert panel.monitoring and panel.timer.isActive() and panel.record_btn.isEnabled()
         assert (
-            panel.record_btn.text() == "Record" and panel.record_btn.icon().cacheKey() == panel._record_icon.cacheKey()
+            panel.record_btn.text() == "Record"
+            and panel.record_btn.icon().cacheKey() == panel.recording.record_icon.cacheKey()
         )
         assert panel.recording_elapsed_label.isHidden() and reads == []
 
@@ -144,8 +149,8 @@ def test_monitor_stop_auto_finalizes_and_keeps_zero_sample_recording(qtbot, hist
         assert samples == [] and len(emitted) == 1
         assert emitted[0].stop_reason is PowerMonitorRecordingStopReason.MONITORING_STOPPED
         assert emitted[0].elapsed_s.shape == (0,) and emitted[0].pout_data.shape == (0,)
-        assert emitted[0].detector_data.shape == (2, 0) and not panel._recording_active
-        qtbot.waitUntil(lambda: not panel._monitor_stop_pending, timeout=3000)
+        assert emitted[0].detector_data.shape == (2, 0) and not panel.recording.session.active
+        qtbot.waitUntil(lambda: not panel.monitor_stop_pending, timeout=3000)
 
 
 def test_monitor_error_auto_finalizes_captured_samples(qtbot, hist_panel, monkeypatch):
@@ -160,7 +165,7 @@ def test_monitor_error_auto_finalizes_captured_samples(qtbot, hist_panel, monkey
         panel.stop_monitoring(instrument_error_or_disconnect=True)
         assert len(emitted) == 1 and emitted[0].stop_reason is PowerMonitorRecordingStopReason.MONITORING_ERROR
         np.testing.assert_array_equal(emitted[0].pout_data, [1.0])
-        qtbot.waitUntil(lambda: not panel._monitor_stop_pending, timeout=3000)
+        qtbot.waitUntil(lambda: not panel.monitor_stop_pending, timeout=3000)
 
 
 def test_malformed_recording_sample_does_not_break_live_display_or_partially_append(hist_panel, monkeypatch):
@@ -176,13 +181,21 @@ def test_malformed_recording_sample_does_not_break_live_display_or_partially_app
         malformed = PowerData(3.0, cast(dict[Detector, float], {Detector.DE_1: "not numeric", Detector.DE_3: 9.0}))
         panel._handle_worker_data_ready(malformed)
         assert displayed[-1]["pout"] == 3.0 and displayed[-1]["detectors"]["Det 1"] == "not numeric"
-        assert panel.monitoring and panel._recording_active and panel._recording_elapsed == []
-        assert panel._recording_pout == [] and panel._recording_detector_values == [[], []] and samples == []
+        assert panel.monitoring and panel.recording.session.active and panel.recording.session.elapsed_list() == []
+        assert (
+            panel.recording.session.pout_list() == []
+            and panel.recording.session.detector_values_list() == [[], []]
+            and samples == []
+        )
 
         panel._handle_worker_data_ready(PowerData(4.0, {Detector.DE_1: 5.0, Detector.DE_3: 6.0}))
-        assert panel._recording_elapsed and len(panel._recording_elapsed) == 1 and panel._recording_pout == [4.0]
-        assert panel._recording_detector_values == [[5.0], [6.0]] and len(samples) == 1
-        panel._toggle_recording()
+        assert (
+            panel.recording.session.elapsed_list()
+            and len(panel.recording.session.elapsed_list()) == 1
+            and panel.recording.session.pout_list() == [4.0]
+        )
+        assert panel.recording.session.detector_values_list() == [[5.0], [6.0]] and len(samples) == 1
+        panel.record_btn.click()
 
 
 @pytest.mark.parametrize("stop_mode", ["monitor_stop", "manual_stop"])
@@ -198,7 +211,12 @@ def test_recording_stop_recovers_when_finalization_fails(qtbot, hist_panel, monk
             # Pre-seed an existing recording to verify failed finalization clears stale last_recording too.
             _start_active_recording(panel)
             panel._handle_worker_data_ready(PowerData(1.0, {Detector.DE_1: -10.0, Detector.DE_3: -20.0}))
-            panel._finalize_recording_safely(PowerMonitorRecordingStopReason.USER_STOPPED)
+            panel.recording.finalize_safely(
+                PowerMonitorRecordingStopReason.USER_STOPPED,
+                ct400=panel.ct400,
+                monitoring=panel.monitoring,
+                stop_pending=panel.monitor_stop_pending,
+            )
             assert panel.last_recording is not None
         monkeypatch.setattr(
             "ui.ct400_monitor_recording.PowerMonitorRecording",
@@ -208,19 +226,19 @@ def test_recording_stop_recovers_when_finalization_fails(qtbot, hist_panel, monk
         if stop_mode == "monitor_stop":
             panel.stop_monitoring()
             assert not panel.monitoring and not panel.timer.isActive() and discarded == [True]
-            qtbot.waitUntil(lambda: not panel._monitor_stop_pending, timeout=3000)
+            qtbot.waitUntil(lambda: not panel.monitor_stop_pending, timeout=3000)
             assert finished == [True] and not panel.record_btn.isEnabled()
         else:
-            panel._toggle_recording()
+            panel.record_btn.click()
             assert panel.monitoring and panel.timer.isActive() and panel.record_btn.isEnabled()
-        assert not panel._recording_active and panel._recording_settings is None
+        assert not panel.recording.session.active and panel.recording.session.settings is None
         assert len(errors) == 1 and "controlled recording construction failure" in errors[0]
         assert (len(emitted) == (1 if stop_mode == "manual_stop" else 0)) and panel.record_btn.text() == "Record"
         assert not panel.recording_error_label.isHidden()
         assert "controlled recording construction failure" in panel.recording_error_label.text()
         assert panel.last_recording is None
         if stop_mode == "manual_stop":
-            panel._start_recording()
+            panel.record_btn.click()
             assert panel.recording_error_label.isHidden()
             panel.clear_recording_state()
 
@@ -239,14 +257,14 @@ def test_backward_ntp_step_preserves_power_monitor_recording_and_logs_warning(hi
         _connect_temp(stack, panel.recording_discarded, lambda: discarded.append(True))
         panel.monitoring = True
         panel.timer.start()
-        panel._update_recording_button()
+        panel.recording.update_button(monitoring=True, stop_pending=panel.monitor_stop_pending)
 
         t_start = datetime(2026, 12, 5, 12, 0, 10, 500000, tzinfo=UTC)
         t_stepped_back = t_start - timedelta(milliseconds=50)
 
         with patch("ui.ct400_monitor_recording.datetime") as mock_dt:
             mock_dt.now.return_value = t_start
-            panel._start_recording()
+            panel.record_btn.click()
 
         panel._handle_worker_data_ready(PowerData(10.0, {Detector.DE_1: -12.0, Detector.DE_3: -15.0}))
         panel._handle_worker_data_ready(PowerData(10.1, {Detector.DE_1: -12.2, Detector.DE_3: -15.2}))
@@ -256,7 +274,12 @@ def test_backward_ntp_step_preserves_power_monitor_recording_and_logs_warning(hi
             patch("ui.ct400_monitor_recording.datetime") as mock_dt,
         ):
             mock_dt.now.return_value = t_stepped_back
-            panel._finalize_recording_safely(PowerMonitorRecordingStopReason.USER_STOPPED)
+            panel.recording.finalize_safely(
+                PowerMonitorRecordingStopReason.USER_STOPPED,
+                ct400=panel.ct400,
+                monitoring=panel.monitoring,
+                stop_pending=panel.monitor_stop_pending,
+            )
 
         assert len(completed) == 1
         assert discarded == []

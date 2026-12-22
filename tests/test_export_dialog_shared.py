@@ -99,14 +99,14 @@ def _assert_shared_dialog_contracts(
 
     # Browse cancel and accept update only directory.
     monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *_args: "")
-    dialog._browse_directory()
+    dialog.browse_button.click()
     assert dialog.directory_edit.text() == str(tmp_path) and dialog.base_name_edit.text() == "experiment"
     assert dialog.export_request is None
 
     chosen = tmp_path / "chosen"
     chosen.mkdir(exist_ok=True)
     monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *_args: str(chosen))
-    dialog._browse_directory()
+    dialog.browse_button.click()
     assert Path(dialog.directory_edit.text()) == chosen and dialog.base_name_edit.text() == "experiment"
     assert dialog.export_request is None
     dialog.directory_edit.setText(str(tmp_path))
@@ -114,7 +114,7 @@ def _assert_shared_dialog_contracts(
     for invalid_name in invalid_names:
         dialog.base_name_edit.setText(invalid_name)
         assert not dialog.save_button.isEnabled() and dialog.validation_label.text() != "", invalid_name
-        dialog._accept_request()
+        dialog.save_button.clicked.emit()
         assert dialog.result() == QDialog.DialogCode.Rejected and dialog.export_request is None, invalid_name
 
     for valid_name in _VALID_RESERVED_LOOKALIKES:
@@ -127,13 +127,13 @@ def _assert_shared_dialog_contracts(
 
     for raw_name, expected_base in (("recording.raw", "recording.raw"), ("scan.csv.mat", "scan")):
         dialog.base_name_edit.setText(raw_name)
-        dialog._accept_request()
+        dialog.save_button.click()
         assert dialog.result() == QDialog.DialogCode.Accepted and dialog.export_request is not None
         assert dialog.export_request.base_name == expected_base
 
     dialog.base_name_edit.setText("experiment.CSV")
     dialog.comment_edit.setPlainText("line one µ\r\nline two")
-    dialog._accept_request()
+    dialog.save_button.click()
     assert dialog.result() == QDialog.DialogCode.Accepted and dialog.export_request is not None
     assert (dialog.export_request.directory, dialog.export_request.base_name, dialog.export_request.comment) == (
         tmp_path,
@@ -152,7 +152,7 @@ def test_scan_and_power_monitor_export_dialog_contracts(qtbot, monkeypatch, tmp_
     fig_ok = ScanExportDialog(tmp_path, "figure.FIG", (False, False, True), matlab_available=True)
     qtbot.addWidget(fig_ok)
     assert fig_ok.fig_checkbox.isChecked() and fig_ok.fig_checkbox.isEnabled() and fig_ok.save_button.isEnabled()
-    fig_ok._accept_request()
+    fig_ok.save_button.click()
     assert fig_ok.export_request is not None and fig_ok.export_request.base_name == "figure"
     assert (fig_ok.export_request.csv, fig_ok.export_request.mat, fig_ok.export_request.fig) == (False, False, True)
     assert fig_ok.export_request.fig_preference is True
@@ -162,21 +162,21 @@ def test_scan_and_power_monitor_export_dialog_contracts(qtbot, monkeypatch, tmp_
     assert fig_no_ml.fig_checkbox.isChecked() and not fig_no_ml.fig_checkbox.isEnabled()
     assert "MATLAB Engine is not available" in fig_no_ml.fig_checkbox.toolTip()
     assert not fig_no_ml.save_button.isEnabled()
-    fig_no_ml._accept_request()
+    fig_no_ml.save_button.clicked.emit()
     assert fig_no_ml.export_request is None
     fig_no_ml.csv_checkbox.setChecked(True)
-    fig_no_ml._accept_request()
+    fig_no_ml.save_button.click()
     assert fig_no_ml.export_request is not None and fig_no_ml.export_request.csv
     assert not fig_no_ml.export_request.fig and fig_no_ml.export_request.fig_preference
 
     # W2-07: drive-root directory rejects '..csv' and stripping 'C:\\' never raises ValueError.
-    assert ExportDialogBase._strip_recognized_suffix("C:\\", frozenset({".csv", ".mat", ".fig"})) == "C:\\"
+    assert ExportDialogBase.strip_recognized_suffix("C:\\", frozenset({".csv", ".mat", ".fig"})) == "C:\\"
     drive_root = Path("C:\\")
     if drive_root.is_dir():
         drive_dlg = ScanExportDialog(drive_root, "..csv", (True, False, False), matlab_available=False)
         qtbot.addWidget(drive_dlg)
         assert not drive_dlg.save_button.isEnabled() and drive_dlg.validation_label.text() != ""
-        drive_dlg._accept_request()
+        drive_dlg.save_button.clicked.emit()
         assert drive_dlg.export_request is None
         drive_dlg.base_name_edit.setText("C:\\")
         assert not drive_dlg.save_button.isEnabled() and "path separators" in drive_dlg.validation_label.text()
@@ -187,5 +187,5 @@ def test_scan_and_power_monitor_export_dialog_contracts(qtbot, monkeypatch, tmp_
     qtbot.addWidget(pm_dlg)
     _assert_shared_dialog_contracts(pm_dlg, monkeypatch, tmp_path, invalid_names=_PM_INVALID_SMOKE_NAMES)
     pm_dlg.base_name_edit.setText("trace.fig")
-    pm_dlg._accept_request()
+    pm_dlg.save_button.click()
     assert pm_dlg.export_request is not None and pm_dlg.export_request.base_name == "trace.fig"

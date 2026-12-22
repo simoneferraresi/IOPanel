@@ -17,7 +17,6 @@ from PySide6.QtWidgets import QLabel, QMessageBox, QSizePolicy, QToolButton, QVB
 
 from app_settings import AppSettings
 from hardware.ct400_types import Detector
-from logic.export_task_lifecycle import ExportTaskLifecycle
 from logic.power_monitor_display import DEFAULT_DISPLAY_POINT_LIMIT, PowerMonitorDisplayHistory
 from logic.power_monitor_export import (
     build_power_monitor_export_v1,
@@ -30,7 +29,6 @@ from logic.power_monitor_recording import (
     PowerMonitorRecording,
     PowerMonitorRecordingSample,
 )
-from logic.task_runner import TaskRunner
 from ui.assets import ui_icon
 from ui.plots.canvas import (
     POWER_MONITOR_DETECTOR_BORDER_COLOR_BY_ID,
@@ -116,9 +114,9 @@ class PowerMonitorTraceWidget(QWidget):
         self._export_recording: PowerMonitorRecording | None = None
         self.recording_active = False
         self._user_hidden = False
-        self._export_runner = AsyncExportRunner[PowerMonitorExportOutcome](self)
-        self._export_runner.completed.connect(self._on_power_monitor_export_completed)
-        self._export_runner.became_idle.connect(self._on_power_monitor_export_idle)
+        self.export_runner = AsyncExportRunner[PowerMonitorExportOutcome](self)
+        self.export_runner.completed.connect(self._on_power_monitor_export_completed)
+        self.export_runner.became_idle.connect(self._on_power_monitor_export_idle)
         self._pending_power_monitor_export_close = False
         self._closing_for_power_monitor_export = False
 
@@ -491,23 +489,11 @@ class PowerMonitorTraceWidget(QWidget):
         self._export_recording = recording
         self.save_recording_button.setEnabled(False)
         self._set_status("Saving Power Monitor recording…")
-        self._export_runner.start(worker)
-
-    @property
-    def _power_monitor_export_lifecycle(self) -> ExportTaskLifecycle[PowerMonitorExportOutcome]:
-        return self._export_runner.lifecycle
-
-    @property
-    def _power_monitor_export_task(self) -> TaskRunner | None:
-        return self._export_runner.active_task
-
-    @property
-    def _owned_power_monitor_export_tasks(self) -> dict[int, TaskRunner]:
-        return self._export_runner.owned_tasks
+        self.export_runner.start(worker)
 
     @property
     def power_monitor_export_busy(self) -> bool:
-        return self._export_runner.busy
+        return self.export_runner.busy
 
     def request_power_monitor_export_close(self) -> None:
         """Suppress completion dialogs and new exports while MainWindow defers shutdown."""

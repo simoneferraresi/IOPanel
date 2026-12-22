@@ -105,6 +105,14 @@ class SimulatedCamera(BaseQtCamera):
     def is_simulated(self) -> bool:
         return True
 
+    @property
+    def frame_thread(self) -> threading.Thread | None:
+        return self._frame_thread
+
+    @property
+    def frame_count(self) -> int:
+        return self._frame_count
+
     @override
     def open(self) -> bool:
         """Start deterministic frame delivery without loading the Vimba SDK."""

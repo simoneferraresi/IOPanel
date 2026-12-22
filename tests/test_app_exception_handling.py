@@ -395,7 +395,7 @@ def test_emergency_safe_state_and_live_receiver_bound_init_slots(qtbot, monkeypa
     from hardware import ct400_init_worker as ct400_init_worker_module
 
     monkeypatch.setattr(ct400_init_worker_module, "CT400InitWorker", ControlledCT400InitWorker)
-    window._ct400_attempt_status.connect(lambda *_a: observed_tids.append(threading.get_ident()))
+    window.ct400_controller.attempt_status.connect(lambda *_a: observed_tids.append(threading.get_ident()))
     window.ct400_controller.init_coordinator.init_ct400_lazy()
     assert status_emitted.wait(timeout=3.0)
     qtbot.waitUntil(lambda: len(observed_tids) == 1, timeout=3000)
@@ -551,14 +551,13 @@ def test_deleted_mainwindow_and_plotwidget_receiver_bound_slots_auto_disconnect(
     plot = PlotWidget(ScanSettings())
     plot.matlab_engine_manager._engine = object()
     plot.matlab_engine_manager._set_state(MatlabEngineState.READY)
-    plot._pending_matlab_fig = ("{}", str(tmp_path / "out.fig"), "Title", "X", "Y")
-    plot._start_pending_matlab_fig()
+    plot.matlab_controller.pending_fig = ("{}", str(tmp_path / "out.fig"), "Title", "X", "Y")
+    plot.matlab_controller.start_pending()
     fake_fig_thread = plot.matlab_save_thread
     assert isinstance(fake_fig_thread, FakeThread)
 
-    plot.matlab_save_thread = plot.matlab_save_worker = plot._fig_engine_lease = None
-    plot.matlab_engine_manager._engine = None
-    plot.matlab_engine_manager._set_state(MatlabEngineState.SHUT_DOWN)
+    plot.matlab_save_thread = plot.matlab_save_worker = plot.matlab_controller.fig_engine_lease = None
+    plot.matlab_engine_manager.reset_for_test_reuse(available=False)
     plot.close()
     plot.deleteLater()
     _drain_deferred_deletes(qapp)

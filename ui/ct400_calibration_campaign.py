@@ -101,17 +101,15 @@ class CT400SupervisedCampaignDialog(QtWidgets.QDialog):
             layout.addWidget(box)
 
         row, speed_row = QtWidgets.QHBoxLayout(), QtWidgets.QHBoxLayout()
-        self.start_button = _btn(row, "Start supervised campaign", self._start)
-        self.continue_button = _btn(row, "Continue next run", self._continue)
+        self.start_button = _btn(row, "Start supervised campaign", self.start_campaign)
+        self.continue_button = _btn(row, "Continue next run", self.continue_campaign)
         self.pause_button = _btn(row, "Pause after current run", self._pause)
-        self.stop_button = _btn(row, "Stop campaign", self._stop)
+        self.stop_button = _btn(row, "Stop campaign", self.stop_campaign)
         self.prepare_initial_speed_button = _btn(
-            speed_row, "Set next Connect to 10 nm/s", self._prepare_initial_connect_speed
+            speed_row, "Set next Connect to 10 nm/s", self.prepare_initial_connect_speed
         )
-        self.prepare_speed_button = _btn(speed_row, "Set next Connect to 5 nm/s", self._prepare_next_connect_speed)
-        self.ack_speed_button = _btn(
-            speed_row, "Confirm reconnected speed + resume", self._acknowledge_speed_checkpoint
-        )
+        self.prepare_speed_button = _btn(speed_row, "Set next Connect to 5 nm/s", self.prepare_next_connect_speed)
+        self.ack_speed_button = _btn(speed_row, "Confirm reconnected speed + resume", self.acknowledge_speed_checkpoint)
         layout.addLayout(row)
         layout.addLayout(speed_row)
         self.close_button = _btn(layout, "Close", self.close)
@@ -128,7 +126,7 @@ class CT400SupervisedCampaignDialog(QtWidgets.QDialog):
 
     _is_closing_or_shutting_down = is_shutdown_requested
 
-    def _physical_ready(self, required_speed: float) -> bool:
+    def is_physical_ready(self, required_speed: float) -> bool:
         snap = self.host.ct400_connection_snapshot()
         closing, phys = self._is_closing_or_shutting_down(), isinstance(snap.device, CT400)
         sel, dev, inp = self.panel.input_port.currentData(), self._device, self._laser_input
@@ -139,7 +137,7 @@ class CT400SupervisedCampaignDialog(QtWidgets.QDialog):
     def _validate_preflight(self) -> None:
         cfg = self.host.config.scan_defaults
         closing, safe = self._is_closing_or_shutting_down(), self.confirm_safe.isChecked()
-        ready = self._physical_ready(self.runs[self.next_index].speed_block_nm_s)
+        ready = self.is_physical_ready(self.runs[self.next_index].speed_block_nm_s)
         lo, hi = cfg.min_wavelength_nm, cfg.max_wavelength_nm
         pwr, out, cid = self.panel.get_laser_power_mw(), self.export_directory.text(), self.campaign.campaign_id
         power, _ = ctrl.validate_campaign_preflight(
@@ -151,7 +149,7 @@ class CT400SupervisedCampaignDialog(QtWidgets.QDialog):
 
     def _can_commit_start(self) -> bool:
         spd = self.runs[self.next_index].speed_block_nm_s
-        return self._can_act("ready") and self.confirm_safe.isChecked() and self._physical_ready(spd)
+        return self._can_act("ready") and self.confirm_safe.isChecked() and self.is_physical_ready(spd)
 
     def _can_act(self, expected_state: str) -> bool:
         return self.state == expected_state and not self._stop_requested and not self._is_closing_or_shutting_down()
@@ -169,7 +167,7 @@ class CT400SupervisedCampaignDialog(QtWidgets.QDialog):
             "detectors": tuple(p.selected_scan_detectors()),
         }
 
-    def _start(self) -> None:
+    def start_campaign(self) -> None:
         if self.state != "ready" or self._is_closing_or_shutting_down():
             return
         try:
@@ -209,7 +207,7 @@ class CT400SupervisedCampaignDialog(QtWidgets.QDialog):
         ctx = ctrl.DispatchContext(
             st, own, active, stop, cl, safe, ext, self.next_index, self.runs, self._speed_checkpoint_approved
         )
-        dec = ctrl.evaluate_next_dispatch(ctx, is_physical_ready=self._physical_ready)
+        dec = ctrl.evaluate_next_dispatch(ctx, is_physical_ready=self.is_physical_ready)
         if dec.action == "noop":
             return
         if dec.action == "finish":
@@ -302,7 +300,7 @@ class CT400SupervisedCampaignDialog(QtWidgets.QDialog):
             logger.exception("Supervised CT400 calibration journal failure")
             self._finish("failed", f"Journal write failed; inspect JSONL before any new scan: {exc}")
 
-    def _continue(self) -> None:
+    def continue_campaign(self) -> None:
         blocked = self.active_run is not None or self._stop_requested or self._is_closing_or_shutting_down()
         if self.state != "paused" or blocked:
             return
@@ -319,7 +317,7 @@ class CT400SupervisedCampaignDialog(QtWidgets.QDialog):
         self._status("Campaign paused; current ScanWorker is not interrupted")
         self._refresh_controls()
 
-    def _stop(self) -> None:
+    def stop_campaign(self) -> None:
         if ctrl.is_stop_ignored_state(self.state):
             return
         self._next_timer.stop()
@@ -338,7 +336,7 @@ class CT400SupervisedCampaignDialog(QtWidgets.QDialog):
         self._shutdown_requested = True
         self._close_guard.mark_close_pending()
         self._resume_window_close_on_finish = self._owns_panel
-        self._stop()
+        self.stop_campaign()
         if not self._owns_panel and not self._closing_or_closed:
             self.close()
 
@@ -357,23 +355,23 @@ class CT400SupervisedCampaignDialog(QtWidgets.QDialog):
             self.host.set_ct400_next_connect_speed_override(spec.target_speed_nm_s)
             self._status(spec.configured_status)
 
-    def _prepare_initial_connect_speed(self) -> None:
+    def prepare_initial_connect_speed(self) -> None:
         self._prepare_connect_speed(ctrl.INITIAL_CONNECT_SPEED_SPEC)
 
-    def _prepare_next_connect_speed(self) -> None:
+    def prepare_next_connect_speed(self) -> None:
         self._prepare_connect_speed(ctrl.CHECKPOINT_CONNECT_SPEED_SPEC)
 
-    def _acknowledge_speed_checkpoint(self) -> None:
+    def acknowledge_speed_checkpoint(self) -> None:
         if not self._can_act("checkpoint"):
             return
         if not self.confirm_safe.isChecked():
             self._status("Fresh operator optical safety confirmation required for the new speed block")
             return
         spd = self.runs[self.next_index].speed_block_nm_s
-        if not self._physical_ready(spd):
+        if not self.is_physical_ready(spd):
             self._status("Not ready: ordinary Connect must succeed at the new configured speed and same input")
             return
-        valid = lambda: self._can_act("checkpoint") and self.confirm_safe.isChecked() and self._physical_ready(spd)
+        valid = lambda: self._can_act("checkpoint") and self.confirm_safe.isChecked() and self.is_physical_ready(spd)
         msg = ctrl.format_checkpoint_approval_message(spd)
         if confirm_guarded_action(self, "Approve reconnected speed block", msg, still_valid=valid, context="ack_speed"):
             self._speed_checkpoint_approved, self.state = spd, "running"
@@ -438,7 +436,7 @@ class CT400SupervisedCampaignDialog(QtWidgets.QDialog):
         self._close_guard.mark_close_pending()
         self._in_close_deferral = True
         try:
-            self._stop()
+            self.stop_campaign()
         finally:
             self._in_close_deferral = False
         return self._owns_panel

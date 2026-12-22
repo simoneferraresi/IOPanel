@@ -34,10 +34,6 @@ _PROGRESS_LOG_INTERVAL_S = 0.5
 _LIVE_ALIGNMENT_THREADS: set[QThread] = set()
 
 
-def _host_prop(attr: str) -> property:
-    return property(lambda self: getattr(self._plot_host, attr), lambda self, v: setattr(self._plot_host, attr, v))
-
-
 class _AlignmentThreadTracker(QObject):
     """Track an app-owned AlignmentWorker QThread through native retirement (after retire_worker_on_thread_finish)."""
 
@@ -102,11 +98,10 @@ class AlignmentPanel(QWidget):
         c.bind_to_panel(self)
         self.input_port_combo = c.input_port_combo
         self.colorbar_widget = ColorBarWidget()
-        vf = lambda _h: self._create_plot3d_widget()
-        self._plot_host = LazyPlot3DHost(colorbar_widget=self.colorbar_widget, viewer_factory=vf, parent=self)
-        self._plot_host_layout, self._plot_placeholder = self._plot_host.host_layout, self._plot_host.placeholder
+        vf = lambda _h: self.create_plot3d_widget()
+        self.plot_host = LazyPlot3DHost(colorbar_widget=self.colorbar_widget, viewer_factory=vf, parent=self)
         main_layout.addWidget(c)
-        main_layout.addWidget(self._plot_host, stretch=1)
+        main_layout.addWidget(self.plot_host, stretch=1)
         main_layout.addWidget(self.colorbar_widget)
         c.map_bounds_changed.connect(self._update_map_points_summary)
         self.input_port_combo.currentIndexChanged.connect(self.refresh_control_availability)
@@ -118,35 +113,36 @@ class AlignmentPanel(QWidget):
 
     @property
     def plot_3d_widget(self) -> Any | None:
-        return self._plot_host.viewer
+        return self.plot_host.viewer
 
     @property
     def plot_placeholder(self) -> QLabel:
-        return self._plot_host.placeholder
+        return self.plot_host.placeholder
+
+    @property
+    def hardware_ready(self) -> bool:
+        return self._hardware_ready
 
     suppress_modals = property(lambda self: self._suppress_modals)
     is_operation_active = property(lambda self: self._is_operation_active())
     active_mode = property(lambda self: self._active_mode)
     ct400_operation_state = property(lambda self: self._ct400_operation_state)
-    plot3d_widget = property(lambda self: self._plot_host.ensure_viewer())
-    shutdown_finished = property(lambda self: not self._is_operation_active() and not self._has_live_worker_threads())
-    _plot3d_widget = _host_prop("viewer")
-    _plot3d_initializing = _host_prop("is_initializing")
-    _pending_mapping = _host_prop("pending_mapping")
+    plot3d_widget = property(lambda self: self.plot_host.ensure_viewer())
+    shutdown_finished = property(lambda self: not self._is_operation_active() and not self.has_live_worker_threads())
     _close_pending = property(
         lambda self: self._close_guard.close_pending,
         lambda self, v: self._close_guard.mark_close_pending() if v else self._close_guard.clear_close_pending(),
     )
 
-    def _create_plot3d_widget(self) -> Any:
+    def create_plot3d_widget(self) -> Any:
         from ui.plot_3d_widget import Plot3DWidget
 
-        return Plot3DWidget(self._plot_host)
+        return Plot3DWidget(self.plot_host)
 
     @override
     def showEvent(self, event) -> None:
         super().showEvent(event)
-        self._plot_host.handle_show_event()
+        self.plot_host.handle_show_event()
 
     def _show_panel_modal(self, severity: ModalSeverity, title: str, message: str, *, context: str) -> None:
         suppressed = self._suppress_modals or is_widget_shutting_down(self, self._shutdown_requested)
@@ -250,7 +246,7 @@ class AlignmentPanel(QWidget):
         owned = self._active_mode is not None or self._ct400_operation_state == "ALIGNMENT"
         return bool(owned or (worker is not None and worker.is_running))
 
-    def _has_live_worker_threads(self) -> bool:
+    def has_live_worker_threads(self) -> bool:
         self._retiring_threads = {t for t in self._retiring_threads if shiboken6.isValid(t)}
         live_cur = self.worker_thread is not None and shiboken6.isValid(self.worker_thread)
         return bool(self._retiring_threads or live_cur)
@@ -319,6 +315,18 @@ class AlignmentPanel(QWidget):
         self._active_mode, self._ct400_operation_state = None, "IDLE"
         self._shutdown_requested = self._shutdown_complete_emitted = False
         self._close_guard.clear_close_pending()
+
+    def reset_for_test_reuse(self) -> None:
+        """Reset transient shutdown, worker-mode, progress, hardware, and 3D host state for test reuse."""
+        self.clear_safety_quarantine()
+        self.reset_shutdown_state()
+        self._stop_requested = False
+        self._last_mapping_progress_percent, self._last_progress_log_time, self._last_progress_log_message = -1, 0.0, ""
+        self._last_mapping_result = None
+        self.clear_hardware()
+        self.plot_host.reset_for_reuse()
+        self.input_port_combo.setCurrentIndex(0)
+        self.reset_buttons()
 
     def _current_availability(self) -> am.AlignmentAvailabilityState:
         shut = is_widget_shutting_down(self, self._shutdown_requested)
@@ -390,7 +398,7 @@ class AlignmentPanel(QWidget):
         return None
 
     def toggle_spiral_alignment(self) -> None:
-        build = lambda: (self._alignment_settings(), aw.SpiralSearchSettings(*self._controls.spiral_bounds()))
+        build = lambda: (self.alignment_settings(), aw.SpiralSearchSettings(*self._controls.spiral_bounds()))
         if (pair := self._prepare_start("spiral", build, "Please check spiral or laser settings.")) is not None:
             self._start_worker_operation(self.start_spiral_alignment_requested.emit, pair[0], pair[1])
 
@@ -401,7 +409,7 @@ class AlignmentPanel(QWidget):
             repolish_widget(btn)
             return
         err = "Please check laser settings."
-        if (s := self._prepare_start("fine alignment", self._alignment_settings, err, button=btn)) is not None:
+        if (s := self._prepare_start("fine alignment", self.alignment_settings, err, button=btn)) is not None:
             self._controls.set_button_running(btn, True, "Stop Alignment")
             self._start_worker_operation(self.start_alignment_requested.emit, s)
 
@@ -426,10 +434,10 @@ class AlignmentPanel(QWidget):
     def set_laser_power_input(self, value_text: str, unit: str) -> None:
         self._controls.set_laser_power_input(value_text, unit)
 
-    def _get_laser_power_mw(self) -> float:
+    def get_laser_power_mw(self) -> float:
         return self._controls.get_laser_power_mw()
 
-    def _alignment_settings(self) -> aw.AlignmentSettings:
+    def alignment_settings(self) -> aw.AlignmentSettings:
         return aw.AlignmentSettings(**self._controls.alignment_kwargs())
 
     def _on_worker_safety_uncertain(self, issue: CT400SafetyIssue) -> None:
@@ -501,7 +509,7 @@ class AlignmentPanel(QWidget):
             logger.warning("Ignoring empty mapping result.")
             self._controls.status_label.setText("Status: Mapping returned no data.")
             return
-        render_failed = not self._plot_host.set_mapping_result(x_coords, y_coords, z_power_grid, summary.title)
+        render_failed = not self.plot_host.set_mapping_result(x_coords, y_coords, z_power_grid, summary.title)
         self._controls.status_label.setText("Status: Finishing laser cleanup…")
         msg = am.format_mapping_completion_message(render_failed=render_failed, clamped_points=summary.clamped_points)
         self._show_panel_modal("information", "Map Complete", msg, context="map_complete")
@@ -521,14 +529,14 @@ class AlignmentPanel(QWidget):
         return True
 
     def _begin_close_shutdown(self) -> None:
-        if self._request_shutdown_stop() and self._has_live_worker_threads():
+        if self._request_shutdown_stop() and self.has_live_worker_threads():
             self._teardown_worker()
 
     def cleanup(self) -> bool:
         if not self._request_shutdown_stop():
             logger.warning("Alignment cleanup deferred until its CT400 operation has completed.")
             return False
-        self._plot_host.cleanup()
+        self.plot_host.cleanup()
         self._teardown_worker()
         self._emit_shutdown_complete_if_ready()
         return True
@@ -537,5 +545,5 @@ class AlignmentPanel(QWidget):
     def closeEvent(self, event: QCloseEvent) -> None:
         g, ready, begin = self._close_guard, lambda: self.shutdown_finished, self._begin_close_shutdown
         if g.handle_close_event(event, is_ready_to_close=ready, begin_shutdown=begin):
-            self._plot_host.cleanup()
+            self.plot_host.cleanup()
             super().closeEvent(event)

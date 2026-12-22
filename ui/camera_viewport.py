@@ -509,6 +509,12 @@ class CameraFrameDisplayBridge:
             self.latest_frame = None
             self.custom_pixmap_override = value
 
+    def reset(self) -> None:
+        self.set_compat_pixmap(None)
+        self.latest_qimage = self.last_frame_size = None
+        self.notification_pending = False
+        self.coalesced_images = self.max_pending_images = 0
+
 
 @dataclass(frozen=True)
 class ScreenshotPromptContext:

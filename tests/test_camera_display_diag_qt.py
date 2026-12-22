@@ -260,7 +260,7 @@ def test_bounded_shutdown_defers_diagnostic_window_and_orders_producers_before_c
         and threads_stopped == dict.fromkeys(cam_ids, True)
     )
     for cid in cam_ids:
-        assert cameras[cid]._frame_thread is None and not cameras[cid].is_streaming
+        assert cameras[cid].frame_thread is None and not cameras[cid].is_streaming
         assert panels[cid].is_conversion_shutdown_complete and panels[cid].conversion_thread is not None
         assert not panels[cid].conversion_thread.isRunning()
     assert not outer.isVisible() and outer.close_errors == []

@@ -133,10 +133,10 @@ class CameraPanel(CameraPanelCompatMixin, QFrame):
         self._button_flash_states = self._flasher.states
         self._build_layout()
         if camera is not None:
-            camera.disconnected.connect(self._cancel_pending_parameter_updates)
+            camera.disconnected.connect(self.cancel_pending_parameter_updates)
         self.controls_container.setVisible(self.controls_visible)
         self.clear_status_indicators()
-        self._refresh_view_mode_from_camera()
+        self.refresh_view_mode()
 
     def _build_layout(self) -> None:
         obj_name = f"cameraPanel_{self.camera.identifier if self.camera else self._panel_title.replace(' ', '_')}"
@@ -171,18 +171,16 @@ class CameraPanel(CameraPanelCompatMixin, QFrame):
             parent=self,
         )
         self.video_container: QWidget = area
-        self.viewport = self.video_label = area.viewport
-        self.overlay_actions = area.overlay_actions
+        self.viewport, self.video_label, self.overlay_actions = area.viewport, area.viewport, area.overlay_actions
         self.screenshot_btn, self.settings_button = area.screenshot_btn, area.settings_button
         self.main_layout.addWidget(area, stretch=1)
 
-    @property
-    def auto_operation_active(self) -> bool:
-        return self.recovery_state.auto_op_active
-
-    @property
-    def is_conversion_shutdown_complete(self) -> bool:
-        return self.conversion_pipeline.shutdown_complete
+    panel_title = property(lambda self: self._panel_title)
+    active_view_mode_worker = property(lambda self: getattr(self, "_active_view_mode_worker", None))
+    button_flash_states = property(lambda self: self._button_flash_states)
+    resize_timer = property(lambda self: self._resize_timer)
+    auto_operation_active = property(lambda self: self.recovery_state.auto_op_active)
+    is_conversion_shutdown_complete = property(lambda self: self.conversion_pipeline.shutdown_complete)
 
     @property
     def _conversion_close_pending(self) -> bool:
@@ -201,7 +199,7 @@ class CameraPanel(CameraPanelCompatMixin, QFrame):
         )
 
     def _emit_status_update(self) -> None:
-        self._update_control_availability()
+        self.update_control_availability()
         self.status_changed.emit()
 
     def set_camera(self, camera: Any) -> None:
@@ -211,18 +209,18 @@ class CameraPanel(CameraPanelCompatMixin, QFrame):
                 logger.warning("CameraPanel for %s is already assigned a camera.", self._panel_title)
             return
         self.camera = camera
-        camera.disconnected.connect(self._cancel_pending_parameter_updates)
-        self._cancel_pending_parameter_updates()
+        camera.disconnected.connect(self.cancel_pending_parameter_updates)
+        self.cancel_pending_parameter_updates()
         self.status_changed.emit()
         self.setObjectName(f"cameraPanel_{camera.identifier}")
         self._start_conversion_worker()
         self.conversion_pipeline.sync_source(camera)
         self._set_presentation_enabled(self.isVisible())
         self._update_controls_from_camera()
-        self._refresh_view_mode_from_camera()
-        self._update_control_availability()
+        self.refresh_view_mode()
+        self.update_control_availability()
 
-    def _update_control_availability(self) -> None:
+    def update_control_availability(self) -> None:
         available = self.recovery_state.controls_available
         if self._controls_available_state == available:
             return
@@ -251,7 +249,7 @@ class CameraPanel(CameraPanelCompatMixin, QFrame):
                 self.recovery_requested.emit(self.camera.identifier)
 
     def recovery_started(self) -> None:
-        self._cancel_pending_parameter_updates()
+        self.cancel_pending_parameter_updates()
         self.recovery_state.begin_recovery()
         self.display_bridge.set_compat_pixmap(None)
         self._show_recovery_warning("Recovering camera…")
@@ -261,7 +259,7 @@ class CameraPanel(CameraPanelCompatMixin, QFrame):
             return
         self.conversion_pipeline.sync_source(self.camera)
         self.viewport.setText("Camera reopened; waiting for frames…")
-        self._refresh_view_mode_from_camera()
+        self.refresh_view_mode()
         self._emit_status_update()
         self.arm_watchdog()
 
@@ -286,7 +284,7 @@ class CameraPanel(CameraPanelCompatMixin, QFrame):
         if self.camera is not None:
             self._controls_drawer.apply_snapshot(camera_presenter.extract_camera_control_snapshot(self.camera))
 
-    def _refresh_view_mode_from_camera(self, *, roi: ROI | None = None) -> None:
+    def refresh_view_mode(self, *, roi: ROI | None = None) -> None:
         self.view_mode_state.refresh(self.camera, backend=self.config.backend, busy=self.recovery_state.busy, roi=roi)
 
     def _update_view_mode_availability(self, *_args: object) -> None:
@@ -297,7 +295,7 @@ class CameraPanel(CameraPanelCompatMixin, QFrame):
     def _apply_selected_view_mode(self) -> None:
         if self.recovery_state.panel_closing or self.camera is None or self.recovery_state.mode_change_active:
             return
-        self._cancel_pending_parameter_updates()
+        self.cancel_pending_parameter_updates()
         worker = self.view_mode_state.create_worker(
             self.camera,
             on_missing_baseline=self._show_view_mode_feedback,
@@ -309,7 +307,7 @@ class CameraPanel(CameraPanelCompatMixin, QFrame):
         self.recovery_state.mode_change_active = True
         self.watchdog_timer.stop()
         self.viewport.setText("Applying camera mode…")
-        self._update_control_availability()
+        self.update_control_availability()
         self._active_view_mode_worker: ViewModeWorker | None = worker
         self._thread_pool.start(worker)
 
@@ -338,7 +336,7 @@ class CameraPanel(CameraPanelCompatMixin, QFrame):
             if self.camera is not None and not self.camera.is_streaming:
                 self.recovery_started()
                 self.recovery_requested.emit(self.camera.identifier)
-        self._update_control_availability()
+        self.update_control_availability()
         self.arm_watchdog()
         self.auto_operation_finished.emit()
 
@@ -358,7 +356,7 @@ class CameraPanel(CameraPanelCompatMixin, QFrame):
             self.camera, can_apply_fn=lambda c: self.recovery_state.can_accept_user_control(has_camera=c is not None)
         )
 
-    def _cancel_pending_parameter_updates(self) -> None:
+    def cancel_pending_parameter_updates(self) -> None:
         self._param_debouncer.cancel()
 
     def handle_camera_error_message(self, message: str) -> None:
@@ -411,12 +409,12 @@ class CameraPanel(CameraPanelCompatMixin, QFrame):
     def _start_auto_op(self, op_type: str) -> None:
         if not self.recovery_state.can_accept_user_control(has_camera=self.camera is not None):
             return
-        self._cancel_pending_parameter_updates()
+        self.cancel_pending_parameter_updates()
         if not self._controls_drawer.begin_auto_op(op_type):
             return
         self.recovery_state.auto_op_active = True
         self.watchdog_timer.stop()
-        self._update_control_availability()
+        self.update_control_availability()
         self._thread_pool.start(AutoOpWorker(self.camera, op_type, self))
 
     @Slot(str)
@@ -425,7 +423,7 @@ class CameraPanel(CameraPanelCompatMixin, QFrame):
         self.recovery_state.auto_op_active = False
         if not self.recovery_state.panel_closing:
             self._controls_drawer.set_auto_buttons_enabled(True)
-            self._update_control_availability()
+            self.update_control_availability()
             self.arm_watchdog()
         self.auto_operation_finished.emit()
 
@@ -529,13 +527,40 @@ class CameraPanel(CameraPanelCompatMixin, QFrame):
             self._last_resize_time = now
         self._resize_timer.start(ui_constants.CAMERA_RESIZE_UPDATE_DELAY_MS)
 
+    def reset_for_test_reuse(self, *, title: str | None = None, config: CameraConfig | None = None) -> None:
+        """Reset transient timers, camera attachment, recovery flags, and display state for test reuse."""
+        self.hide()
+        for timer in (self._resize_timer, self._param_debouncer.timer, self.watchdog_timer):
+            timer.stop()
+        self._flasher.stop_all()
+        self._button_flash_states.clear()
+        if self.camera is not None:
+            try:
+                self.camera.disconnected.disconnect(self.cancel_pending_parameter_updates)
+            except (TypeError, RuntimeError):
+                pass
+        self.camera = self._controls_available_state = None
+        if hasattr(self, "_active_view_mode_worker"):
+            del self._active_view_mode_worker
+        self._camera_shutdown_prepared = False
+        if config is not None:
+            self.config, self.camera_identifier = config, config.identifier
+        if title is not None:
+            self._panel_title = title
+        self.recovery_state = CameraRecoveryStateMachine()
+        self._param_debouncer.pending_updates.clear()
+        self.display_bridge.reset()
+        self.viewport.aspect_ratio = None
+        self.clear_status_indicators()
+        self.update_control_availability()
+
     def prepare_camera_shutdown(self) -> None:
         """Restore camera view-mode baseline and halt new panel work before producer teardown."""
         if self._camera_shutdown_prepared:
             return
         self._camera_shutdown_prepared = True
         self.recovery_state.panel_closing = True
-        self._cancel_pending_parameter_updates()
+        self.cancel_pending_parameter_updates()
         self.view_mode_state.restore_baseline_if_needed(self.camera)
         self._set_presentation_enabled(False)
         self.watchdog_timer.stop()

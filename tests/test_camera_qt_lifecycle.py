@@ -8,7 +8,18 @@ from threading import get_ident
 import numpy as np
 import pytest
 import shiboken6
-from PySide6.QtCore import QCoreApplication, QEvent, QMetaObject, QObject, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtCore import (
+    QCoreApplication,
+    QEvent,
+    QMetaObject,
+    QObject,
+    Qt,
+    QThread,
+    QThreadPool,
+    QTimer,
+    Signal,
+    Slot,
+)
 from PySide6.QtGui import QCloseEvent, QPixmap
 from PySide6.QtTest import QSignalSpy
 from PySide6.QtWidgets import QApplication
@@ -248,36 +259,15 @@ def test_closed_placeholder_rejects_late_camera_assignment(qtbot):
 
 
 def _reset_no_worker_panel(panel: CameraPanel, identifier: str) -> None:
-    panel.hide()
-    for timer in (panel.watchdog_timer, panel._resize_timer, panel.controls_container.param_debouncer.timer):
-        timer.stop()
-    if panel.camera is not None:
-        try:
-            panel.camera.disconnected.disconnect(panel._cancel_pending_parameter_updates)
-        except (TypeError, RuntimeError):
-            pass
-    panel.camera = None
-    panel.display_bridge.compat_pixmap = None
-    panel._controls_available_state = None
-    panel.config = CameraConfig(identifier=identifier, enabled=True, name=identifier.title(), backend="simulation")
-    panel.camera_identifier, panel._panel_title = identifier, identifier.title()
-    state = panel.recovery_state
-    state.camera_error_active = False
-    state.automatic_recovery_used = False
-    state.recovery_active = False
-    state.recovery_failed = False
-    state.auto_op_active = False
-    state.mode_change_active = False
-    state.panel_closing = False
-    panel._camera_shutdown_prepared = False
-    panel.controls_container.param_debouncer.pending_updates.clear()
+    panel.reset_for_test_reuse(
+        title=identifier.title(),
+        config=CameraConfig(identifier=identifier, enabled=True, name=identifier.title(), backend="simulation"),
+    )
     panel.exposure_btn.setEnabled(True)
     panel.gain_btn.setEnabled(True)
-    panel.clear_status_indicators()
     panel.video_label.setPixmap(QPixmap())
     panel.video_label.setText("")
     panel.video_label.setStyleSheet("background-color: transparent; color: grey;")
-    panel._update_control_availability()
 
 
 def _make_no_worker_panel() -> CameraPanel:
@@ -385,16 +375,16 @@ def test_panel_serializes_auto_ops_suppresses_watchdog_and_releases_on_error(
 ):
     p = _use_no_worker_panel(shared_no_worker_panel, SimulatedCamera(identifier="auto", width=8, height=8))
     started: list[object] = []
-    monkeypatch.setattr(p._thread_pool, "start", started.append)
+    monkeypatch.setattr(QThreadPool.globalInstance(), "start", started.append)
     p.watchdog_timer.start()
     p.recovery_started()
-    p._start_auto_op("auto_exposure")
+    p.controls_container.auto_op_requested.emit("auto_exposure")
     assert started == []
     p.recovery_failed("recovery active guard probe")
     p.process_new_frame_data(np.zeros((8, 8), dtype=np.uint8))
 
-    p._start_auto_op("auto_exposure")
-    p._start_auto_op("auto_gain")
+    p.controls_container.auto_op_requested.emit("auto_exposure")
+    p.controls_container.auto_op_requested.emit("auto_gain")
     assert len(started) == 1 and p.auto_operation_active and not p.watchdog_timer.isActive()
     assert not p.exposure_btn.isEnabled() and not p.gain_btn.isEnabled()
     p.handle_auto_finished("auto_exposure")
@@ -691,7 +681,7 @@ def test_simulated_camera_init_conversion_fps_throttle_and_error_recovery(qtbot,
     frames = QSignalSpy(inst.new_frame)
     qtbot.waitUntil(lambda: frames.count() >= 1, timeout=1500)
     assert frames.at(0)[0].shape == (48, 64)
-    ft = inst._frame_thread
+    ft = inst.frame_thread
     inst.close()
     assert ft is not None and not ft.is_alive()
 
@@ -720,7 +710,7 @@ def test_simulated_camera_init_conversion_fps_throttle_and_error_recovery(qtbot,
         (im0.width(), im0.height()) == (8, 6) and im0.pixelColor(0, 0).red() == 24 and im0.pixelColor(7, 5).red() == 216
     )
     qtbot.waitUntil(lambda: panel.has_rendered_frame())
-    ft2 = cam._frame_thread
+    ft2 = cam.frame_thread
     cam.close()
     panel.close()
     qtbot.waitUntil(lambda: panel.is_conversion_shutdown_complete)
@@ -747,6 +737,6 @@ def test_simulated_camera_init_conversion_fps_throttle_and_error_recovery(qtbot,
     ok_frames = QSignalSpy(err_cam.new_frame)
     assert err_cam.open()
     qtbot.waitUntil(lambda: ok_frames.count() >= 1, timeout=1500)
-    ft3 = err_cam._frame_thread
+    ft3 = err_cam.frame_thread
     err_cam.close()
     assert ft3 is not None and not ft3.is_alive() and not err_cam.is_streaming

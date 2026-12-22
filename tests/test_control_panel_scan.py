@@ -172,8 +172,8 @@ def test_scan_activity_initial_indeterminate_elapsed_and_idempotent_reset(scan_p
         p._update_scan_elapsed()
         assert p.scan_elapsed_label.text() == f"Elapsed: {expected}    Estimated remaining: unavailable"
 
-    p._reset_scan_ui()
-    p._reset_scan_ui()
+    p.reset_scan_ui()
+    p.reset_scan_ui()
     _assert_activity_reset(p)
     assert p._scan_started_at is None and p._scan_estimated_duration_seconds is None
     assert (p.progress_bar.minimum(), p.progress_bar.maximum(), p.progress_bar.value()) == (0, 100, 0)
@@ -210,12 +210,12 @@ def test_stopping_state_calibrated_tooltip_and_perf_counter_skew(scan_panel, mon
     p._update_scan_elapsed()
     assert p.scan_elapsed_label.text() == "Elapsed: 00:03    Stopping…"
 
-    p._reset_scan_ui()
+    p.reset_scan_ui()
     p._scan_eta_calibrated, p._scan_estimated_duration_seconds = True, 9.66
     p._start_scan_activity_ui()
     assert "Lab-calibrated" in p.scan_elapsed_label.toolTip()
     assert "Calibrated ETA remaining: 00:10" in p.scan_elapsed_label.text()
-    p._reset_scan_ui()
+    p.reset_scan_ui()
     assert not p._scan_eta_calibrated and p.scan_elapsed_label.toolTip() == ""
 
     # Under monotonic vs perf_counter skew, elapsed/ETA still follows perf_counter.
@@ -232,7 +232,7 @@ def test_stopping_state_calibrated_tooltip_and_perf_counter_skew(scan_panel, mon
 def test_invalid_scan_validation_does_not_start_activity(scan_panel, monkeypatch):
     scan_panel.final_wl.setText("1549")
     stub_message_boxes(monkeypatch)
-    scan_panel._start_scan()
+    scan_panel.start_scan()
     assert not scan_panel.scanning
     _assert_activity_reset(scan_panel)
 
@@ -252,7 +252,7 @@ def test_simulated_scan_eta_is_unavailable_logs_speed_source_and_exports_edited_
     p.scan_data_ready.connect(measurements.append)
     try:
         with caplog.at_level(logging.INFO, logger="LabApp.control_panel"):
-            p._start_scan()
+            p.start_scan()
             active_label = p.scan_elapsed_label.text()
             active_range = (p.progress_bar.minimum(), p.progress_bar.maximum())
             qtbot.waitUntil(lambda: not p.scanning and len(measurements) == 1, timeout=3000)
@@ -283,7 +283,7 @@ def test_status_lifecycle_success_replaces_previous_outcome_and_resets_activity(
     for _ in range(2):
         entered, release = _gated_scan(device, 0)
         try:
-            p._start_scan()
+            p.start_scan()
             assert p.scan_status_label.text() == MSG_SCAN_SCANNING and entered.wait(2)
             assert p._scan_elapsed_timer.isActive() and p.progress_bar.isVisible()
             release.set()
@@ -304,9 +304,9 @@ def test_stop_keeps_stopping_ui_until_cancelled_thread_finishes(qtbot, scan_pane
         device.stop_scan = lambda: (_ for _ in ()).throw(RuntimeError("stop request failed"))
     boxes = stub_message_boxes(monkeypatch)
     try:
-        p._start_scan()
+        p.start_scan()
         assert entered.wait(2) and p.progress_bar.isVisible() and p._scan_elapsed_timer.isActive()
-        p._toggle_scan()
+        p.scan_btn.click()
 
         assert p.scan_status_label.text() == MSG_SCAN_STOPPING and p.scan_btn.text() == "Stopping Scan…"
         assert not p.scan_btn.isEnabled() and p.progress_bar.isVisible()
@@ -333,7 +333,7 @@ def test_warning_outcome_keeps_detailed_warning_signal_and_resets_activity(qtbot
     warnings = []
     p.scan_warning.connect(warnings.append)
     try:
-        p._start_scan()
+        p.start_scan()
         assert entered.wait(2) and p.progress_bar.isVisible()
         release.set()
         _wait_for_finish(qtbot, p)
@@ -359,7 +359,7 @@ def test_terminal_error_is_failed_preserves_critical_dialog_and_resets_activity(
     entered, release = _gated_scan(p.ct400, result_code, "controlled error")
     boxes = stub_message_boxes(monkeypatch)
     try:
-        p._start_scan()
+        p.start_scan()
         assert entered.wait(2) and p.progress_bar.isVisible()
         release.set()
         _wait_for_finish(qtbot, p)
@@ -379,7 +379,7 @@ def test_terminal_error_is_failed_preserves_critical_dialog_and_resets_activity(
 def test_generic_exception_sets_failed_after_critical_dialog(qtbot, scan_panel, monkeypatch):
     scan_panel.ct400.set_sampling_res = lambda _r: (_ for _ in ()).throw(RuntimeError("sampling setup broke"))
     boxes = stub_message_boxes(monkeypatch)
-    scan_panel._start_scan()
+    scan_panel.start_scan()
     _wait_for_finish(qtbot, scan_panel)
     assert scan_panel.scan_status_label.text() == MSG_SCAN_FAILED
     assert (
@@ -411,7 +411,7 @@ def test_scan_gui_duration_and_elapsed_ignore_monotonic_perf_counter_skew(
     scan_panel.scan_timing_ready.connect(timings.append)
     try:
         wall_start = real_perf()
-        scan_panel._start_scan()
+        scan_panel.start_scan()
         qtbot.waitUntil(lambda: not scan_panel.scanning and len(timings) == 1, timeout=5000)
         wall_elapsed = real_perf() - wall_start
         _wait_for_finish(qtbot, scan_panel)
@@ -452,8 +452,8 @@ def test_physical_motor_speed_tooltip_explains_connect_time_speed_source(scan_pa
 def test_scan_detector_selection_is_identity_based_ordered_and_excludes_de5(scan_panel, selected, expected):
     for detector in (Detector.DE_2, Detector.DE_3, Detector.DE_4):
         scan_panel.scan_detector_cbs[detector].setChecked(detector in selected)
-    assert scan_panel._selected_scan_detectors() == expected
-    assert Detector.DE_5 not in scan_panel._selected_scan_detectors()
+    assert scan_panel.selected_scan_detectors() == expected
+    assert Detector.DE_5 not in scan_panel.selected_scan_detectors()
 
 
 def test_scan_detector_controls_defaults_states_and_monitor_independence(qtbot, scan_panel):
@@ -488,10 +488,10 @@ def test_scan_detector_controls_defaults_states_and_monitor_independence(qtbot, 
 
 
 def test_simulated_scan_freezes_detector_selection_and_applies_one_array_write(qtbot, scan_panel):
+    gate = threading.Event()
+    reset_ct400_panel(scan_panel, DummyCT400(scan_duration=0, wait_gate=gate))
     p, device = scan_panel, scan_panel.ct400
     assert isinstance(device, DummyCT400)
-    gate = threading.Event()
-    device._wait_gate = gate
     writes, requests, measurements = [], [], []
     orig_data = device.get_data_points
     device.set_detector_array = lambda *flags: writes.append(flags)
@@ -505,7 +505,7 @@ def test_simulated_scan_freezes_detector_selection_and_applies_one_array_write(q
     assert writes == []
 
     try:
-        p._start_scan()
+        p.start_scan()
         qtbot.waitUntil(lambda: len(writes) == 1, timeout=2000)
         assert writes == [(Enable.DISABLE, Enable.ENABLE, Enable.DISABLE, Enable.DISABLE)]
         assert all(not p.scan_detector_cbs[d].isEnabled() for d in p.scan_detector_cbs)
@@ -529,7 +529,7 @@ def test_simulated_scan_freezes_detector_selection_and_applies_one_array_write(q
         p.scan_detector_cbs[Detector.DE_2].setChecked(True)
         p.scan_detector_cbs[Detector.DE_3].setChecked(False)
         p.scan_detector_cbs[Detector.DE_4].setChecked(True)
-        p._start_scan()
+        p.start_scan()
         qtbot.waitUntil(lambda: len(writes) == 2, timeout=2000)
         assert writes[1] == (Enable.ENABLE, Enable.DISABLE, Enable.ENABLE, Enable.DISABLE)
         gate.set()

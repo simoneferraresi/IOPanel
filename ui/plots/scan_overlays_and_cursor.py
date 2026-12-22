@@ -423,6 +423,11 @@ class ScanCrosshairController:
         self.refresh_timer.stop()
         self.latest_mouse_position = None
 
+    def reset(self) -> None:
+        self.stop()
+        self.cursor_label.setText("")
+        self.last_crosshair_text = None
+
     def _set_cursor_text(self, text: str) -> None:
         if text != self.last_crosshair_text:
             self.cursor_label.setText(text)

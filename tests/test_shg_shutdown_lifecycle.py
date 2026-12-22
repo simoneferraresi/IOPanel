@@ -46,7 +46,7 @@ def _make_window(
 
 
 def test_pm5020_worker_shutdown_quarantines_sync_lease_on_close_error(qtbot):
-    """IOP-038B/QT-013B: backend.close() failure during PM5020MonitorWorker.shutdown must quarantine _sync_lease."""
+    """IOP-038B/QT-013B: backend.close() failure during PM5020MonitorWorker.shutdown must quarantine sync_handoff.lease."""
     registry = DeviceLeaseRegistry()
     lease = registry.acquire("synchronized-acquisition", (DeviceResource.CT400, DeviceResource.PM5020))
 
@@ -57,7 +57,7 @@ def test_pm5020_worker_shutdown_quarantines_sync_lease_on_close_error(qtbot):
     worker = PM5020MonitorWorker(simulator_factory=FailingCloseDummyPM, lease_registry=registry)
     worker.allow_simulated_sync()
     worker.initialize()
-    worker._sync_token, worker._sync_generation = 1, 0
+    worker.sync_handoff.token, worker.sync_handoff.generation = 1, 0
     worker.arm_synchronized(1, 0, lease, BurstAcquisitionConfig())
     worker.shutdown()
     snapshots = {item.resource: item for item in registry.snapshot()}
@@ -85,12 +85,12 @@ def test_pm5020_worker_sync_arm_and_retrieve_reject_uncertain_or_cancelled_lease
     w_arm = PM5020MonitorWorker(simulator_factory=tracking_factory, lease_registry=reg_arm)
     w_arm.allow_simulated_sync()
     w_arm.initialize()
-    w_arm._sync_token, w_arm._sync_generation = 1, 0
+    w_arm.sync_handoff.token, w_arm.sync_handoff.generation = 1, 0
     armed_spy = QSignalSpy(w_arm.synchronized_armed)
     w_arm.arm_synchronized(1, 0, lease_arm, BurstAcquisitionConfig())
     assert armed_spy.count() == 1 and armed_spy.at(0)[:3] == [1, 0, False]
     assert "missing active synchronized pm reservation" in armed_spy.at(0)[3].lower()
-    assert factory_calls == 0 and w_arm._backend is None and w_arm._sync_lease is None
+    assert factory_calls == 0 and w_arm.backend is None and w_arm.sync_handoff.lease is None
     w_arm.shutdown()
 
     reg_ret = DeviceLeaseRegistry()
@@ -106,11 +106,11 @@ def test_pm5020_worker_sync_arm_and_retrieve_reject_uncertain_or_cancelled_lease
     w_ret = PM5020MonitorWorker(simulator_factory=SpyBurstDummyPM, lease_registry=reg_ret)
     w_ret.allow_simulated_sync()
     w_ret.initialize()
-    w_ret._sync_token, w_ret._sync_generation = 2, 0
+    w_ret.sync_handoff.token, w_ret.sync_handoff.generation = 2, 0
     arm_ok_spy = QSignalSpy(w_ret.synchronized_armed)
     w_ret.arm_synchronized(2, 0, lease_ret, BurstAcquisitionConfig())
     assert arm_ok_spy.count() == 1 and arm_ok_spy.at(0) == [2, 0, True, ""]
-    assert w_ret._backend is not None and w_ret._backend.state is PM5020State.ARMED
+    assert w_ret.backend is not None and w_ret.backend.state is PM5020State.ARMED
     (
         reg_ret.mark_uncertain(lease_ret, "quarantined")
         if invalidate_mode == "uncertain"
@@ -120,7 +120,7 @@ def test_pm5020_worker_sync_arm_and_retrieve_reject_uncertain_or_cancelled_lease
     w_ret.retrieve_synchronized(2, 0)
     assert data_spy.count() == 1 and data_spy.at(0)[:3] == [2, 0, None]
     assert "missing active synchronized pm reservation" in data_spy.at(0)[3].lower()
-    assert retrieve_calls == 0 and w_ret._backend.state is PM5020State.ARMED
+    assert retrieve_calls == 0 and w_ret.backend.state is PM5020State.ARMED
     w_ret.shutdown()
 
 
@@ -144,8 +144,10 @@ def test_shg_organic_pm_cleanup_failure_and_timeout_operator_recovery_restores_p
                 super().close()
 
     use_fail = {"once": True}
-    pm.worker._simulator_factory = lambda: (
-        (use_fail.__setitem__("once", False), FailCloseOnceDummyPM())[1] if use_fail["once"] else DummyPM5020()
+    pm.worker.set_backend_factories(
+        simulator_factory=lambda: (
+            (use_fail.__setitem__("once", False), FailCloseOnceDummyPM())[1] if use_fail["once"] else DummyPM5020()
+        )
     )
     finished_spy = QSignalSpy(shg.finished)
     arm_entered, release_arm = threading.Event(), threading.Event()
@@ -163,7 +165,9 @@ def test_shg_organic_pm_cleanup_failure_and_timeout_operator_recovery_restores_p
             finished_spy.at(0)[0] is False and not shg.active and shg.quarantined is True and pm.is_quarantined is True
         )
         assert (
-            shg.quarantined_request is not None and pm.worker._sync_token is not None and pm.worker._backend is not None
+            shg.quarantined_request is not None
+            and pm.worker.sync_handoff.token is not None
+            and pm.worker.backend is not None
         )
         assert (
             not action.isEnabled()
@@ -181,7 +185,11 @@ def test_shg_organic_pm_cleanup_failure_and_timeout_operator_recovery_restores_p
 
         assert shg.confirm_operator_recovery(operator_confirmed=True) is True
         qtbot.waitUntil(
-            lambda: pm.worker._sync_token is None and pm.worker._sync_lease is None and pm.worker._backend is None,
+            lambda: (
+                pm.worker.sync_handoff.token is None
+                and pm.worker.sync_handoff.lease is None
+                and pm.worker.backend is None
+            ),
             timeout=3000,
         )
         assert discard_calls == [True] and shg.quarantined_request is None
@@ -196,14 +204,16 @@ def test_shg_organic_pm_cleanup_failure_and_timeout_operator_recovery_restores_p
                 super().start_burst()
 
         use_slow = {"once": True}
-        pm.worker._simulator_factory = lambda: (
-            (use_slow.__setitem__("once", False), SlowArmDummyPM())[1] if use_slow["once"] else DummyPM5020()
+        pm.worker.set_backend_factories(
+            simulator_factory=lambda: (
+                (use_slow.__setitem__("once", False), SlowArmDummyPM())[1] if use_slow["once"] else DummyPM5020()
+            )
         )
         shg.start_capture(destination_root=tmp_path / "run2")
         qtbot.waitUntil(arm_entered.is_set, timeout=3000)
         shg._on_timeout()
         release_arm.set()
-        qtbot.waitUntil(lambda: finished_spy.count() == 2 and pm.worker._sync_token is None, timeout=5000)
+        qtbot.waitUntil(lambda: finished_spy.count() == 2 and pm.worker.sync_handoff.token is None, timeout=5000)
         assert (
             finished_spy.at(1)[0] is False and not shg.active and shg.quarantined is True and pm.is_quarantined is True
         )
@@ -213,7 +223,7 @@ def test_shg_organic_pm_cleanup_failure_and_timeout_operator_recovery_restores_p
         )
 
         assert shg.confirm_operator_recovery(operator_confirmed=True) is True
-        qtbot.waitUntil(lambda: pm.worker._sync_token is None and pm.worker._backend is None, timeout=3000)
+        qtbot.waitUntil(lambda: pm.worker.sync_handoff.token is None and pm.worker.backend is None, timeout=3000)
         _assert_recovered()
 
         pm.request_connect()
@@ -252,14 +262,19 @@ def test_shg_pre_quiesce_timeout_rejected_connect_and_delayed_quiesce_close_fail
                     raise RuntimeError("delayed quiesce close failure")
             super().close()
 
-    pm.worker._simulator_factory = SlowCloseDummyPM
+    pm.worker.set_backend_factories(simulator_factory=SlowCloseDummyPM)
 
     try:
         # 1) Clean pre-quiesce timeout unwinds without quarantine, self-cleans delayed & orphaned quiesce, and clears rejected connect.
         pm.request_connect()
         qtbot.waitUntil(lambda: pm.session.backend_state is PM5020State.IDLE, timeout=3000)
         shg.start_capture(destination_root=tmp_path / "pre_quiesce")
-        assert close_entered.wait(timeout=3.0) and shg.active and not shg._pm_quiesced and not shg.has_lease_request
+        assert (
+            close_entered.wait(timeout=3.0)
+            and shg.active
+            and not shg.sync_state_snapshot().pm_quiesced
+            and not shg.has_lease_request
+        )
         shg._on_timeout()
         assert not shg.active and not shg.quarantined
         assert (
@@ -276,20 +291,24 @@ def test_shg_pre_quiesce_timeout_rejected_connect_and_delayed_quiesce_close_fail
             lambda: (
                 quiesced_spy.count() >= 1
                 and cleaned_spy.count() >= 1
-                and pm.worker._sync_token is None
+                and pm.worker.sync_handoff.token is None
                 and pm.session.backend_state is PM5020State.DISCONNECTED
             ),
             timeout=3000,
         )
         qb, cb = quiesced_spy.count(), cleaned_spy.count()
-        pm.sync_quiesce_requested.emit(999, pm.worker._connection_generation)
+        pm.sync_quiesce_requested.emit(999, pm.worker.connection_generation)
         qtbot.waitUntil(
-            lambda: quiesced_spy.count() >= qb + 1 and cleaned_spy.count() >= cb + 1 and pm.worker._sync_token is None,
+            lambda: (
+                quiesced_spy.count() >= qb + 1
+                and cleaned_spy.count() >= cb + 1
+                and pm.worker.sync_handoff.token is None
+            ),
             timeout=3000,
         )
 
-        prior_gen = pm.worker._connection_generation
-        pm.worker._sync_token = 777
+        prior_gen = pm.worker.connection_generation
+        pm.worker.sync_handoff.token = 777
         pm.request_connect()
         assert (
             pm.session.connection_request_pending is True
@@ -300,8 +319,8 @@ def test_shg_pre_quiesce_timeout_rejected_connect_and_delayed_quiesce_close_fail
             window.pm5020_connect_action.text() == "Connect PM5020" and window.pm5020_connect_action.isEnabled() is True
         )
         assert "reserved for synchronized acquisition" in pm.error_label.text().lower()
-        assert pm.worker._connection_generation == prior_gen
-        pm.worker._sync_token = None
+        assert pm.worker.connection_generation == prior_gen
+        pm.worker.sync_handoff.token = None
 
         # 2) R2-03: Late quiesce close failure after pre-quiesce timeout surfaces quarantine in PM & MainWindow UI.
         close_entered.clear()
@@ -313,9 +332,16 @@ def test_shg_pre_quiesce_timeout_rejected_connect_and_delayed_quiesce_close_fail
             lambda: pm.session.backend_state is PM5020State.IDLE and pm.session.configuration_applied, timeout=3000
         )
         shg.start_capture(destination_root=tmp_path / "late_quiesce_fail")
-        assert close_entered.wait(timeout=3.0) and shg.active and not shg._pm_quiesced and not shg.has_lease_request
+        assert (
+            close_entered.wait(timeout=3.0)
+            and shg.active
+            and not shg.sync_state_snapshot().pm_quiesced
+            and not shg.has_lease_request
+        )
         shg._on_timeout()
-        assert not shg.active and shg._token is None and not shg.quarantined and not pm.is_quarantined
+        assert (
+            not shg.active and shg.sync_state_snapshot().token is None and not shg.quarantined and not pm.is_quarantined
+        )
 
         qb2, error_spy = quiesced_spy.count(), QSignalSpy(pm.worker.error_occurred)
         release_close.set()
@@ -347,7 +373,7 @@ def test_shg_pre_quiesce_timeout_rejected_connect_and_delayed_quiesce_close_fail
         )
     finally:
         release_close.set()
-        pm.worker._sync_token = None
+        pm.worker.sync_handoff.token = None
         window.close()
         qtbot.waitUntil(lambda: window.is_shutdown_complete(), timeout=5000)
 

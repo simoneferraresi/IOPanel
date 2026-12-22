@@ -70,7 +70,9 @@ def _move_plot_cursor(widget: PlotWidget, x: float, y: float) -> None:
     QCoreApplication.processEvents()
     view_box = widget.plot_widget.plotItem.vb
     (x_min, x_max), (y_min, y_max) = view_box.viewRange()
-    widget._on_mouse_moved(view_box.mapViewToScene(QPointF(min(max(x, x_min), x_max), min(max(y, y_min), y_max))))
+    widget.crosshair.on_mouse_moved(
+        view_box.mapViewToScene(QPointF(min(max(x, x_min), x_max), min(max(y, y_min), y_max)))
+    )
 
 
 def _freeze_live_and_move(shared_plot: PlotWidget, reference, live, cursor_x: float) -> None:
@@ -121,9 +123,9 @@ def test_plot_widget_load_overlay_emits_signal_and_status_toggles(shared_plot):
     spy = QSignalSpy(p.open_scan_requested)
     p.load_btn.click()
     assert spy.count() == 1 and p.matlab_status_label.isHidden()
-    p._set_matlab_status("Queueing scan.fig save...")
+    p.set_matlab_status("Queueing scan.fig save...")
     assert p.matlab_status_label.isVisible() and p.matlab_status_label.text() == "Queueing scan.fig save..."
-    p._clear_matlab_status()
+    p.clear_matlab_status()
     assert p.matlab_status_label.isHidden()
 
 
@@ -179,29 +181,29 @@ def test_update_plot_autoranges_finite_skips_empty_and_filters_nonfinite_without
 def test_status_clear_and_crosshair_timers_are_owned_coalesced_and_stopped_on_cleanup(qtbot, monkeypatch):
     w = PlotWidget(ScanSettings())
     qtbot.addWidget(w)
-    lbl, tmr = w.matlab_status_label, w._status_clear_timer
+    lbl, tmr = w.matlab_status_label, w.status_clear_timer
     label_destroyed, timeout_count = QSignalSpy(lbl.destroyed), QSignalSpy(tmr.timeout)
     start_calls, orig_start = [], tmr.start
     monkeypatch.setattr(tmr, "start", lambda *a: (start_calls.append(a), orig_start(*a))[1])
     w.pending_saves, w.saved_files_list, w.error_list = 0, [], []
     lbl.setText("scan.csv saved.")
-    w._check_all_saves_done()
+    w.export_coordinator.check_all_saves_done()
     assert tmr.parent() is w and tmr.isSingleShot() and tmr.interval() == 3000 and tmr.isActive()
     lbl.setText("mat.csv saved.")
-    w._check_all_saves_done()
+    w.export_coordinator.check_all_saves_done()
     assert len(start_calls) == 2 and tmr.isActive()
 
     positions: list[QPointF] = []
-    monkeypatch.setattr(w, "_on_mouse_moved", positions.append)
+    monkeypatch.setattr(w.crosshair, "on_mouse_moved", positions.append)
     for x in range(10):
-        w._queue_mouse_moved(QPointF(float(x), 1.0))
-    assert w._crosshair_refresh_timer.isActive() and w._latest_mouse_position == QPointF(9.0, 1.0)
+        w.crosshair.queue_mouse_moved(QPointF(float(x), 1.0))
+    assert w.crosshair.refresh_timer.isActive() and w.crosshair.latest_mouse_position == QPointF(9.0, 1.0)
     qtbot.waitUntil(lambda: len(positions) == 1, timeout=250)
     assert positions == [QPointF(9.0, 1.0)]
 
-    w._queue_mouse_moved(QPointF(10.0, 1.0))
+    w.crosshair.queue_mouse_moved(QPointF(10.0, 1.0))
     w.cleanup()
-    assert not w._crosshair_refresh_timer.isActive() and w._latest_mouse_position is None
+    assert not w.crosshair.refresh_timer.isActive() and w.crosshair.latest_mouse_position is None
     w.close()
     assert not tmr.isActive()
     w.deleteLater()
@@ -232,15 +234,15 @@ def test_scan_lookup_cache_lifecycle_tracks_live_reference_and_clear(shared_plot
     p = shared_plot
     first, second = _meas([1.0, 2.0, 3.0], [[1, 2, 3]], (Detector.DE_1,)), _meas([4.0, 5.0], [[4, 5]], (Detector.DE_1,))
     p.set_measurement(first)
-    _EQ(p._current_wavelength_lookup.finite_wavelengths, first.wavelengths_nm)
+    _EQ(p.crosshair.current_wavelength_lookup.finite_wavelengths, first.wavelengths_nm)
     p.freeze_current_trace()
-    _EQ(p._reference_wavelength_lookup.finite_wavelengths, first.wavelengths_nm)
+    _EQ(p.crosshair.reference_wavelength_lookup.finite_wavelengths, first.wavelengths_nm)
     p.set_measurement(second)
-    _EQ(p._current_wavelength_lookup.finite_wavelengths, second.wavelengths_nm)
-    _EQ(p._reference_wavelength_lookup.finite_wavelengths, first.wavelengths_nm)
+    _EQ(p.crosshair.current_wavelength_lookup.finite_wavelengths, second.wavelengths_nm)
+    _EQ(p.crosshair.reference_wavelength_lookup.finite_wavelengths, first.wavelengths_nm)
     p.clear_plot()
-    assert p._current_wavelength_lookup.finite_wavelengths.size == 0
-    assert p._reference_wavelength_lookup.finite_wavelengths.size == 0
+    assert p.crosshair.current_wavelength_lookup.finite_wavelengths.size == 0
+    assert p.crosshair.reference_wavelength_lookup.finite_wavelengths.size == 0
 
 
 def test_detector_scan_live_and_frozen_colors_and_legend_toggle(shared_plot):
@@ -277,7 +279,7 @@ def test_detector_curves_clip_downsample_and_share_readonly_arrays_and_lookup(sh
     m = _meas(wl, pw, (Detector.DE_1, Detector.DE_2, Detector.DE_3, Detector.DE_4))
     assert p.set_measurement(m)
     p.freeze_current_trace()
-    assert p._reference_wavelength_lookup is p._current_wavelength_lookup
+    assert p.crosshair.reference_wavelength_lookup is p.crosshair.current_wavelength_lookup
     for item in (*p.detector_plot_items.values(), *p.reference_detector_plot_items.values()):
         assert item.opts["clipToView"] is True and item.opts["autoDownsample"] is True
         assert item.opts["autoDownsampleFactor"] == 1.0 and item.opts["downsampleMethod"] == "peak"

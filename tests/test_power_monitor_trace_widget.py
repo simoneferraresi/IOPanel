@@ -461,13 +461,13 @@ def test_power_monitor_export_is_nonblocking_and_widget_close_defers(qtbot, monk
     try:
         w.save_recording()
         qtbot.waitUntil(started.is_set, timeout=3000)
-        assert w.power_monitor_export_busy and w._power_monitor_export_task.worker_thread.parent() is w
+        assert w.power_monitor_export_busy and w.export_runner.active_task.worker_thread.parent() is w
         assert not w.save_recording_button.isEnabled()
         processed = []
         QTimer.singleShot(0, lambda: processed.append(True))
         qtbot.waitUntil(lambda: bool(processed), timeout=500)
         w.save_recording()
-        assert len(w._owned_power_monitor_export_tasks) == 1
+        assert len(w.export_runner.owned_tasks) == 1
         w.close()
         assert w.isVisible()
     finally:

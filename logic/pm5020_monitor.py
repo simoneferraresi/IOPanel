@@ -20,6 +20,13 @@ logger = logging.getLogger("LabApp.pm5020_monitor")
 __all__ = ["DISPLAY_UNITS", "ConfigurationRequest", "PM5020MonitorWorker", "convert_power", "format_power"]
 
 
+class _UnsetType:
+    pass
+
+
+_UNSET = _UnsetType()
+
+
 class PM5020MonitorWorker(BaseWorker):
     """Long-lived service worker; the backend is created and used only in its thread."""
 
@@ -57,42 +64,48 @@ class PM5020MonitorWorker(BaseWorker):
         self._timer: QTimer | None = None
         self._monitoring = self._paused = self._poll_in_progress = False
         self._monitor_started_at, self._channels = 0.0, (PowerChannel.CH1, PowerChannel.CH2)
-        self._connection_generation, self._monitor_session_id, self._sync_handoff = 0, 0, _h.PM5020SyncHandoff()
+        self._connection_generation, self._monitor_session_id, self.sync_handoff = 0, 0, _h.PM5020SyncHandoff()
 
     @property
-    def _sync_token(self) -> int | None:
-        return self._sync_handoff.token
-
-    @_sync_token.setter
-    def _sync_token(self, value: int | None) -> None:
-        self._sync_handoff.token = value
+    def lease_registry(self) -> _dlr.DeviceLeaseRegistry:
+        return self._lease_registry
 
     @property
-    def _sync_generation(self) -> int:
-        return self._sync_handoff.generation
-
-    @_sync_generation.setter
-    def _sync_generation(self, value: int) -> None:
-        self._sync_handoff.generation = value
+    def connection_generation(self) -> int:
+        return self._connection_generation
 
     @property
-    def _sync_lease(self) -> _dlr.DeviceLease | None:
-        return self._sync_handoff.lease
+    def backend(self) -> AbstractPM5020 | None:
+        return self._backend
 
-    @_sync_lease.setter
-    def _sync_lease(self, value: _dlr.DeviceLease | None) -> None:
-        self._sync_handoff.lease = value
+    @property
+    def poll_timer(self) -> QTimer | None:
+        return self._timer
+
+    def set_backend_factories(
+        self,
+        *,
+        simulator_factory: Callable[[], AbstractPM5020] | _UnsetType = _UNSET,
+        physical_factory: Callable[[], AbstractPM5020] | None | _UnsetType = _UNSET,
+    ) -> None:
+        """Override simulator and/or physical PM5020 backend factories before connecting."""
+        if not isinstance(simulator_factory, _UnsetType):
+            self._simulator_factory = simulator_factory
+        if not isinstance(physical_factory, _UnsetType):
+            self._physical_factory = physical_factory
 
     @property
     def has_synchronized_state(self) -> bool:
         """Whether the owner thread still retains any synchronized token, lease, or backend."""
-        return bool(self._sync_token is not None or self._sync_lease is not None or self._backend is not None)
+        return bool(
+            self.sync_handoff.token is not None or self.sync_handoff.lease is not None or self._backend is not None
+        )
 
     def allow_simulated_sync(self) -> None:
         """Configured before QThread startup; never authorizes a physical PM5020."""
         if self._timer is not None or self._backend is not None:
             raise RuntimeError("Synchronized mode must be configured before worker startup")
-        self._sync_handoff.allow_simulation()
+        self.sync_handoff.allow_simulation()
 
     @Slot(int, int)
     def quiesce_for_synchronized(self, token: int, generation: int) -> None:
@@ -104,7 +117,7 @@ class PM5020MonitorWorker(BaseWorker):
             lambda: self._poll_in_progress,
             self._release_connection_lease,
         )
-        res = self._sync_handoff.quiesce(token, generation, ctx)
+        res = self.sync_handoff.quiesce(token, generation, ctx)
         if res.ok:
             self._backend = None
             self._emit_state("Disconnected")
@@ -130,7 +143,7 @@ class PM5020MonitorWorker(BaseWorker):
         req = _h.SyncArmRequest(
             lease, config, channel_configs, self._lease_registry, self._simulator_factory, self._backend
         )
-        res = self._sync_handoff.arm(token, generation, req)
+        res = self.sync_handoff.arm(token, generation, req)
         if res.backend_assigned:
             self._backend = res.backend
         if res.ok:
@@ -140,18 +153,18 @@ class PM5020MonitorWorker(BaseWorker):
     @Slot(int, int, int)
     def deliver_synchronized_triggers(self, token: int, generation: int, pulse_count: int) -> None:
         """Deliver simulated CT400 trigger pulses on the PM owner thread while ARMED."""
-        self._sync_handoff.deliver_triggers(
+        self.sync_handoff.deliver_triggers(
             token, generation, pulse_count, backend=self._backend, lease_registry=self._lease_registry
         )
 
     @Slot(int, int)
     def retrieve_synchronized(self, token: int, generation: int) -> None:
-        res = self._sync_handoff.retrieve(token, generation, backend=self._backend, lease_registry=self._lease_registry)
+        res = self.sync_handoff.retrieve(token, generation, backend=self._backend, lease_registry=self._lease_registry)
         self.synchronized_data.emit(token, generation, res.data, res.error)
 
     @Slot(int, int)
     def cleanup_synchronized(self, token: int, generation: int) -> None:
-        res = self._sync_handoff.cleanup(token, generation, backend=self._backend, stop_timer=self._stop_timer)
+        res = self.sync_handoff.cleanup(token, generation, backend=self._backend, stop_timer=self._stop_timer)
         if res is None:
             return
         if res.ok:
@@ -162,7 +175,7 @@ class PM5020MonitorWorker(BaseWorker):
     @Slot(bool)
     def recover_synchronized(self, operator_confirmed: bool) -> None:
         """Clear wedged synchronized PM state on the owner thread after operator confirmation."""
-        if self._sync_handoff.recover(operator_confirmed, backend=self._backend, stop_timer=self._stop_timer):
+        if self.sync_handoff.recover(operator_confirmed, backend=self._backend, stop_timer=self._stop_timer):
             self._backend = None
             self._emit_state("Disconnected")
 
@@ -235,7 +248,7 @@ class PM5020MonitorWorker(BaseWorker):
     @Slot(str, str, int)
     def connect_instrument(self, mode: str, resource_name: str, generation: int) -> None:
         if rej := _h.validate_pm5020_connect_request(
-            self._sync_token is not None, self._connected(), mode, resource_name
+            self.sync_handoff.token is not None, self._connected(), mode, resource_name
         ):
             self._reject_connect_request(rej[0], announce_connecting=rej[1])
             return
@@ -256,7 +269,7 @@ class PM5020MonitorWorker(BaseWorker):
 
     @Slot(object)
     def configure_channels(self, request: ConfigurationRequest) -> None:
-        if self._sync_token is not None or request.generation != self._connection_generation:
+        if self.sync_handoff.token is not None or request.generation != self._connection_generation:
             return
         if (backend := self._ready_backend()) is None:
             self.configuration_result.emit(
@@ -275,7 +288,7 @@ class PM5020MonitorWorker(BaseWorker):
 
     @Slot(object)
     def set_channels(self, channels: Sequence[PowerChannel]) -> None:
-        if self._sync_token is None:
+        if self.sync_handoff.token is None:
             self._channels = tuple(coerce_power_channel(channel) for channel in channels)
 
     def _begin_polling(self, interval_ms: int, *, emit_started: bool) -> None:
@@ -288,7 +301,7 @@ class PM5020MonitorWorker(BaseWorker):
 
     @Slot(int)
     def start_monitoring(self, interval_ms: int) -> None:
-        if self._sync_token is not None or self._ready_backend() is None or self._timer is None:
+        if self.sync_handoff.token is not None or self._ready_backend() is None or self._timer is None:
             return
         if not self._channels:
             self.error_occurred.emit("Enable at least one channel for monitoring.")
@@ -299,14 +312,14 @@ class PM5020MonitorWorker(BaseWorker):
 
     @Slot()
     def pause_monitoring(self) -> None:
-        if self._sync_token is None and self._monitoring and self._timer is not None:
+        if self.sync_handoff.token is None and self._monitoring and self._timer is not None:
             self._timer.stop()
             self._paused = True
             self.activity_state.emit("Paused")
 
     @Slot(int)
     def resume_monitoring(self, interval_ms: int) -> None:
-        if self._sync_token is not None or not self._monitoring or not self._paused or self._timer is None:
+        if self.sync_handoff.token is not None or not self._monitoring or not self._paused or self._timer is None:
             return
         if self._ready_backend() is not None:
             self._paused = False
@@ -315,7 +328,7 @@ class PM5020MonitorWorker(BaseWorker):
     @Slot(int, int, int, int)
     def update_monitor_interval(self, generation: int, session_id: int, request_id: int, interval_ms: int) -> None:
         """Update the active worker timer without restarting its monitoring session."""
-        if self._sync_token is not None:
+        if self.sync_handoff.token is not None:
             return
         same = (generation, session_id) == (self._connection_generation, self._monitor_session_id)
         live = same and self._monitoring and not self._paused and self._timer is not None
@@ -332,13 +345,13 @@ class PM5020MonitorWorker(BaseWorker):
 
     @Slot()
     def stop_monitoring(self) -> None:
-        if self._sync_token is None:
+        if self.sync_handoff.token is None:
             self._stop_timer()
             self.activity_state.emit(_h.activity_for_pm5020_state(self._backend, quarantined=self._is_quarantined()))
 
     @Slot(int)
     def disconnect_instrument(self, generation: int) -> None:
-        if self._sync_token is not None:
+        if self.sync_handoff.token is not None:
             return
         self._connection_generation = generation
         self._stop_timer()
@@ -361,11 +374,11 @@ class PM5020MonitorWorker(BaseWorker):
     @Slot(int, bool)
     def confirm_operator_recovery(self, generation: int, operator_confirmed: bool) -> None:
         """Clear a quarantined PM5020 owner lease ONLY after explicit operator confirmation."""
-        if self._sync_token is None and operator_confirmed is True:
+        if self.sync_handoff.token is None and operator_confirmed is True:
             self._stop_timer()
         snap = None if self._connection_lease is not None else self.pm5020_lease_snapshot()
         if rej := _h.validate_operator_recovery_request(
-            self._sync_token is not None, operator_confirmed, self._connection_lease is not None, snap
+            self.sync_handoff.token is not None, operator_confirmed, self._connection_lease is not None, snap
         ):
             self._emit_recovery_done(generation, False, rej[0], emit_error=rej[1])
             return
@@ -385,11 +398,15 @@ class PM5020MonitorWorker(BaseWorker):
 
     @Slot()
     def shutdown(self) -> None:
-        if self._sync_token is not None:
-            self.cleanup_synchronized(self._sync_token, self._sync_generation)
+        if self.sync_handoff.token is not None:
+            self.cleanup_synchronized(self.sync_handoff.token, self.sync_handoff.generation)
         self._stop_timer()
         self._connection_lease, _ = _h.close_and_reconcile_monitor_backend(
-            self._backend, self._lease_registry, self._connection_lease, self._sync_lease, _h.CLOSE_FOR_SHUTDOWN
+            self._backend,
+            self._lease_registry,
+            self._connection_lease,
+            self.sync_handoff.lease,
+            _h.CLOSE_FOR_SHUTDOWN,
         )
         self._publish_state()
         self.shutdown_complete.emit()

@@ -152,7 +152,7 @@ class MainWindow(QMainWindow):
                 show_camera_discovery=lambda: self.camera_controller.show_camera_discovery_dialog(),
                 show_third_party_notices=self._show_third_party_notices_dialog,
                 show_about=self._show_about_dialog,
-                refresh_instruments=self._on_refresh_instruments_triggered,
+                refresh_instruments=self.refresh_instruments,
                 retry_ct400=lambda: self.ct400_controller.init_coordinator.retry_initialization(),
                 ct400_connect=self._handle_ct400_connect_action_triggered,
                 pm5020_connect=lambda: self.chrome_controller.handle_pm5020_connect_action_triggered(),
@@ -170,7 +170,7 @@ class MainWindow(QMainWindow):
         self.cinema_mode_banner = parts.cinema_mode_banner
         self.cinema_mode_banner_label = parts.cinema_mode_banner_label
         self.exit_cinema_mode_btn = parts.exit_cinema_mode_btn
-        self._cinema_mode_escape_shortcut = parts.cinema_mode_escape_shortcut
+        self.cinema_mode_escape_shortcut = parts.cinema_mode_escape_shortcut
         self.main_splitter = parts.main_splitter
         self.camera_container = parts.camera_container
         self.camera_layout = parts.camera_layout
@@ -739,6 +739,18 @@ class MainWindow(QMainWindow):
         finally:
             dialog.deleteLater()
 
+    @property
+    def cinema_mode(self) -> bool:
+        return self._cinema_mode
+
+    @property
+    def lazy_init_started(self) -> bool:
+        return self._lazy_init_started
+
+    @property
+    def application_icon_id(self) -> str:
+        return self._application_icon_id
+
     @Slot(bool)
     def set_cinema_mode(self, enabled: bool) -> None:
         enabled = bool(enabled)
@@ -746,7 +758,7 @@ class MainWindow(QMainWindow):
         self.control_container.setVisible(not enabled)
         self.statusBar().setVisible(not enabled)
         self.cinema_mode_banner.setVisible(enabled)
-        self._cinema_mode_escape_shortcut.setEnabled(enabled)
+        self.cinema_mode_escape_shortcut.setEnabled(enabled)
         if hasattr(self, "cinema_mode_action"):
             with QSignalBlocker(self.cinema_mode_action):
                 self.cinema_mode_action.setChecked(enabled)
@@ -790,7 +802,7 @@ class MainWindow(QMainWindow):
             self.camera_controller.init_cameras_lazy()
 
     @Slot()
-    def _on_refresh_instruments_triggered(self) -> None:
+    def refresh_instruments(self) -> None:
         logger.info("Manual Instrument Refresh requested.")
         if (
             self.is_shutdown_requested()

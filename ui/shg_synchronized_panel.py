@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -32,6 +33,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("LabApp.shg_simulation")
 __all__ = [
+    "SHGSyncStateSnapshot",
     "SimulatedCT400SyncWorker",
     "SimulatedSHGArchiveOutcome",
     "SimulatedSHGArchiveWorker",
@@ -43,6 +45,27 @@ _RECOVER_MSG = (
     "Synchronized CT400/PM5020 resources are quarantined after an unconfirmed cleanup or timeout.\n\n"
     "Have you verified both instruments are in a safe state and ready to release the quarantine?"
 )
+
+
+@dataclass(frozen=True, slots=True)
+class SHGSyncStateSnapshot:
+    """Immutable read-only snapshot of synchronized SHG acquisition lifecycle state."""
+
+    token: int | None
+    pm_generation: int | None
+    pm_quiesced: bool
+    pm_cleanup_requested: bool
+    pm_ack: bool
+    ct_ack: bool
+    ct_worker_active: bool
+    ct_thread_active: bool
+    cancelled: bool
+    timed_out: bool
+    closing: bool
+    active: bool
+    archiving: bool
+    quarantined: bool
+    has_lease_request: bool
 
 
 class SimulatedSHGPanel(QWidget):
@@ -147,6 +170,26 @@ class SimulatedSHGPanel(QWidget):
     @property
     def has_lease_request(self) -> bool:
         return self._request is not None
+
+    def sync_state_snapshot(self) -> SHGSyncStateSnapshot:
+        """Return an immutable snapshot of the synchronized SHG lifecycle state."""
+        return SHGSyncStateSnapshot(
+            token=self._token,
+            pm_generation=self._pm_generation,
+            pm_quiesced=self._pm_quiesced,
+            pm_cleanup_requested=self._pm_cleanup_requested,
+            pm_ack=self._pm_ack,
+            ct_ack=self._ct_ack,
+            ct_worker_active=self._ct_worker is not None,
+            ct_thread_active=self._ct_thread is not None,
+            cancelled=self._cancelled,
+            timed_out=self._timed_out,
+            closing=self._closing,
+            active=self.active,
+            archiving=self.archiving,
+            quarantined=self.quarantined,
+            has_lease_request=self.has_lease_request,
+        )
 
     def is_shutdown_requested(self) -> bool:
         return self._closing or self.host.is_shutdown_requested()

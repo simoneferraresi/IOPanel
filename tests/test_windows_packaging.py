@@ -133,14 +133,14 @@ def test_source_and_frozen_path_resolution_and_writable_output_isolation(
     normal = app.create_application_settings(smoke_test=False, log_file=tmp_path / "normal.log")
     normal.set_application_icon("prism_spectrum")
     normal.sync()
-    original = {key: normal._settings.value(key) for key in normal._settings.allKeys()}
+    original = {key: normal.backend.value(key) for key in normal.backend.allKeys()}
     smoke = app.create_application_settings(smoke_test=True, log_file=tmp_path / "smoke.log")
-    assert smoke.application_icon() == "optical_burst" and smoke._settings.format() == QSettings.Format.IniFormat
-    assert Path(smoke._settings.fileName()) == tmp_path / "smoke-settings.ini"
-    assert smoke._settings.fileName() != normal._settings.fileName()
+    assert smoke.application_icon() == "optical_burst" and smoke.backend.format() == QSettings.Format.IniFormat
+    assert Path(smoke.backend.fileName()) == tmp_path / "smoke-settings.ini"
+    assert smoke.backend.fileName() != normal.backend.fileName()
     smoke.set_active_tab(2)
     smoke.sync()
-    assert {key: normal._settings.value(key) for key in normal._settings.allKeys()} == original
+    assert {key: normal.backend.value(key) for key in normal.backend.allKeys()} == original
 
 
 # --- 2. Simulation smoke-mode guard, template integrity, and piezo whitespace alignment ---
