@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from typing import TypedDict, Unpack
 
 import numpy as np
 
@@ -370,25 +371,60 @@ def _background_metrics(
     }
 
 
+_ANALYSIS_OPTION_FIELDS = frozenset(
+    {"signal_roi", "background_roi", "saturation_threshold", "near_zero_threshold", "centroid", "bit_depth"}
+)
+
+
+@dataclass(frozen=True)
+class FrameAnalysisOptions:
+    """Optional ROI, clipping threshold, centroid, and bit-depth settings for ``analyze_frames``."""
+
+    signal_roi: tuple[int, int, int, int] | None = None
+    background_roi: tuple[int, int, int, int] | None = None
+    saturation_threshold: float | None = None
+    near_zero_threshold: float = 2.0
+    centroid: bool = False
+    bit_depth: int | None = None
+
+
+class _FrameAnalysisKwargs(TypedDict, total=False):
+    signal_roi: tuple[int, int, int, int] | None
+    background_roi: tuple[int, int, int, int] | None
+    saturation_threshold: float | None
+    near_zero_threshold: float
+    centroid: bool
+    bit_depth: int | None
+
+
+def _resolve_analysis_options(
+    options: FrameAnalysisOptions | None,
+    kwargs: _FrameAnalysisKwargs,
+) -> FrameAnalysisOptions:
+    unknown = set(kwargs) - _ANALYSIS_OPTION_FIELDS
+    if unknown:
+        unexpected = ", ".join(sorted(unknown))
+        raise TypeError(f"analyze_frames() got unexpected keyword argument(s): {unexpected}")
+    base = options if options is not None else FrameAnalysisOptions()
+    return replace(base, **kwargs) if kwargs else base
+
+
 def analyze_frames(
     frames: Iterable[np.ndarray],
     *,
-    signal_roi: tuple[int, int, int, int] | None = None,
-    background_roi: tuple[int, int, int, int] | None = None,
-    saturation_threshold: float | None = None,
-    near_zero_threshold: float = 2.0,
-    centroid: bool = False,
-    bit_depth: int | None = None,
+    options: FrameAnalysisOptions | None = None,
+    **kwargs: Unpack[_FrameAnalysisKwargs],
 ) -> dict[str, float | int | None]:
     """Compute temporal intensity/noise, clipping, contrast, and optional centroid metrics."""
-    (sy, sx), temporal, signal_stats, centroid_acc = _accumulate_stream(frames, signal_roi, centroid)
+    opts = _resolve_analysis_options(options, kwargs)
+    (sy, sx), temporal, signal_stats, centroid_acc = _accumulate_stream(frames, opts.signal_roi, opts.centroid)
     effective_saturation, near_zero = _resolve_thresholds(
-        signal_stats.promoted_dtype, saturation_threshold, near_zero_threshold, bit_depth
+        signal_stats.promoted_dtype, opts.saturation_threshold, opts.near_zero_threshold, opts.bit_depth
     )
     mean_map, std_map = temporal.finalize()
     mean_img = float(mean_map[sy, sx].mean())
     sigma_img = float(std_map[sy, sx].mean())
-    full_sigma = sigma_img if signal_roi is None else float(std_map.mean())
+    full_sigma = sigma_img if opts.signal_roi is None else float(std_map.mean())
     median_img, near_zero_frac, near_sat_frac = signal_stats.finalize(near_zero, effective_saturation)
     result: dict[str, float | int | None] = {
         "frame_count": temporal.count,
@@ -401,8 +437,8 @@ def analyze_frames(
         "near_saturated_fraction": near_sat_frac,
         "full_frame_temporal_sigma": full_sigma,
     }
-    if background_roi is not None:
-        result.update(_background_metrics(mean_map, std_map, background_roi, mean_img))
+    if opts.background_roi is not None:
+        result.update(_background_metrics(mean_map, std_map, opts.background_roi, mean_img))
     if centroid_acc is not None:
         result.update(centroid_acc.to_metrics())
     return result

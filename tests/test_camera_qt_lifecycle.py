@@ -692,7 +692,13 @@ def test_simulated_camera_init_conversion_fps_throttle_and_error_recovery(qtbot,
     assert cam.open()
     qtbot.waitUntil(lambda: raw_frames.count() >= 2 and converted.count() >= 2, timeout=1500)
     r0, r1, im0 = raw_frames.at(0)[0], raw_frames.at(1)[0], converted.at(0)[0]
-    assert cam.frame_buffer.buffer.maxlen == 1 and r0.shape == (6, 8) and r0.dtype == np.uint8
+    assert (
+        not hasattr(cam, "frame_buffer")
+        and cam.flip_handled_by_viewport is True
+        and not np.may_share_memory(r0, r1)
+        and r0.shape == (6, 8)
+        and r0.dtype == np.uint8
+    )
     assert [int(r0[y, x]) for y, x in ((0, 0), (0, 7), (5, 0), (5, 7))] == [24, 88, 152, 216]
     assert [int(r1[y, x]) for y, x in ((0, 0), (0, 7), (5, 0), (5, 7))] == [28, 92, 156, 220]
     assert (

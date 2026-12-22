@@ -5,7 +5,7 @@ from typing import override
 
 from PySide6.QtCore import Signal, Slot
 
-from hardware.camera import VimbaCam
+from hardware.camera import BaseQtCamera
 from logic.task_runner import BaseWorker, TaskRunner
 
 logger = logging.getLogger("LabApp.CameraRecovery")
@@ -16,7 +16,7 @@ class CameraRecoveryWorker(BaseWorker):
 
     recovery_finished = Signal(str, bool, str, object)
 
-    def __init__(self, camera: VimbaCam, identifier: str, parent=None):
+    def __init__(self, camera: BaseQtCamera, identifier: str, parent=None):
         super().__init__(parent)
         self.camera = camera
         self.identifier = identifier

@@ -173,6 +173,7 @@ _MODULE_RUNTIME_WEIGHTS: dict[str, float] = {
     "test_camera_discovery_dialog.py": 0.16,
     "test_app_settings.py": 0.14,
     "test_alignment_engine.py": 0.12,
+    "test_camera_controls.py": 0.12,
 }
 
 

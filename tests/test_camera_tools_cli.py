@@ -729,7 +729,7 @@ def test_cli_launchers_and_vmbpy_adapter_import_boundaries_in_single_batched_sub
 
         reset()
         vmbpy = types.ModuleType("vmbpy")
-        names = "COLOR_PIXEL_FORMATS MONO_PIXEL_FORMATS OPENCV_PIXEL_FORMATS Camera Frame FrameStatus PixelFormat Stream VmbCameraError VmbSystem VmbSystemError intersect_pixel_formats".split()
+        names = "Camera Frame FrameStatus Stream VmbCameraError VmbSystem VmbSystemError".split()
         for name in names:
             setattr(vmbpy, name, () if name.endswith("FORMATS") else type(name, (), {}))
         sys.modules["vmbpy"] = vmbpy

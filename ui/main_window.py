@@ -83,7 +83,7 @@ from ui.shell.shutdown_orchestrator import ShutdownHooks, WindowShutdownOrchestr
 if TYPE_CHECKING:
     from PySide6.QtWidgets import QDockWidget
 
-    from hardware.camera import VimbaCam
+    from hardware.camera import BaseQtCamera
     from ui.alignment_panel import AlignmentPanel
     from ui.camera_widgets import CameraPanel
     from ui.ct400_calibration_campaign import CT400SupervisedCampaignDialog
@@ -688,7 +688,7 @@ class MainWindow(QMainWindow):
     )
     _ct400_error_reset_timer: ForwardAttr[QTimer] = ForwardAttr("_ct400", "error_reset_timer", read_only=True)
 
-    cameras: ForwardAttr[list[VimbaCam]] = ForwardAttr("_camera", "cameras")
+    cameras: ForwardAttr[list[BaseQtCamera]] = ForwardAttr("_camera", "cameras")
     camera_panels: ForwardAttr[dict[str, CameraPanel]] = ForwardAttr("_camera", "camera_panels")
     _camera_shutdown_panels: ForwardAttr[list[CameraPanel]] = ForwardAttr("_camera", "shutdown_panels")
     vmb_instance: ForwardAttr[Any | None] = ForwardAttr("_camera", "vmb_instance")

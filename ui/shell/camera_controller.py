@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import sys
-import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
@@ -105,7 +104,6 @@ class CameraLifecycleController(QObject):
         self.vmb_instance: Any | None = None
         self.vimba_init_task: TaskRunner | None = None
         self.camera_recovery_tasks: dict[str, TaskRunner] = {}
-        self._recovery_cancel_events: dict[int, threading.Event] = {}
         self._vimba_init_thread_contexts: dict[int, tuple[TaskRunner, list[Any]]] = {}
         self._camera_recovery_thread_contexts: dict[int, tuple[str, TaskRunner]] = {}
         self.active_discovery_dialogs: set[CameraDiscoveryDialog] = set()
@@ -332,10 +330,9 @@ class CameraLifecycleController(QObject):
             return
         if not panel.camera_status_snapshot().recovery_active:
             panel.recovery_started()
-        cancel_event = threading.Event()
-        if callable(getattr(camera, "set_discovery_cancel_event", None)):
-            camera.set_discovery_cancel_event(cancel_event)
-            self._recovery_cancel_events[id(camera)] = cancel_event
+        clear_cancel = getattr(camera, "clear_discovery_cancel", None)
+        if callable(clear_cancel):
+            clear_cancel()
         from hardware.camera_recovery_worker import CameraRecoveryWorker
 
         worker = CameraRecoveryWorker(camera, identifier)
@@ -378,21 +375,11 @@ class CameraLifecycleController(QObject):
         self._hooks.notify_work_finished(PendingCloseFlag.CAMERA_LIFECYCLE, self.is_camera_lifecycle_busy())
 
     def _cancel_camera_discovery_wait(self, camera: Any) -> None:
-        if camera is None:
-            return
-        existing = self._recovery_cancel_events.get(id(camera))
-        if existing is not None:
-            existing.set()
-            return
-        if callable(getattr(camera, "set_discovery_cancel_event", None)):
-            cancelled = threading.Event()
-            cancelled.set()
-            camera.set_discovery_cancel_event(cancelled)
-            self._recovery_cancel_events[id(camera)] = cancelled
+        cancel_fn = getattr(camera, "cancel_discovery", None)
+        if callable(cancel_fn):
+            cancel_fn()
 
     def cancel_active_camera_recoveries(self) -> None:
-        for event in tuple(self._recovery_cancel_events.values()):
-            event.set()
         for task in tuple(self.camera_recovery_tasks.values()):
             self._cancel_camera_discovery_wait(getattr(getattr(task, "worker", None), "camera", None))
         for camera in tuple(self.cameras):
@@ -550,7 +537,6 @@ class CameraLifecycleController(QObject):
         self.shutdown_panels.clear()
         self.cameras.clear()
         self.camera_panels.clear()
-        self._recovery_cancel_events.clear()
         coord.mark_camera_cleanup_complete()
         logger.info("Camera cleanup finished.")
 
@@ -571,7 +557,6 @@ class CameraLifecycleController(QObject):
             self.retired_discovery_dialogs,
             self._vimba_init_thread_contexts,
             self._camera_recovery_thread_contexts,
-            self._recovery_cancel_events,
             self._signal_connected_panels,
         ):
             collection.clear()
@@ -584,7 +569,6 @@ class CameraLifecycleController(QObject):
             self.camera_panels,
             self.shutdown_panels,
             self.camera_recovery_tasks,
-            self._recovery_cancel_events,
             self._vimba_init_thread_contexts,
             self._camera_recovery_thread_contexts,
             self.active_discovery_dialogs,

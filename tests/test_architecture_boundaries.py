@@ -53,11 +53,7 @@ EXPLICIT_QT_ROOT_MODULES = frozenset({"app", "app_opengl_smoke", "app_settings",
 # Legacy boundary allowlists (monotonic: may only shrink; new violations fail immediately).
 LEGACY_PURE_HARDWARE_TO_LOGIC_ALLOWLIST: frozenset[tuple[str, str]] = frozenset()
 LEGACY_PROD_TO_TOOLS_ALLOWLIST: frozenset[tuple[str, str]] = frozenset()
-PROD_CV2_ALLOWLIST = frozenset(
-    {
-        "hardware/camera.py",
-    }
-)
+PROD_CV2_ALLOWLIST: frozenset[str] = frozenset()
 LEGACY_TYPE_CHECKING_SCC_ALLOWLIST: frozenset[tuple[str, ...]] = frozenset()
 
 # Standard Python / stdlib / namedtuple / ctypes / enum single-underscore APIs.
@@ -117,12 +113,8 @@ LEGACY_PROD_PRIVATE_POKE_ALLOWLIST: dict[str, int] = {
     "ui/unsaved_prompts.py": 4,
 }
 
-# Monotonic <= ratchet: 1 production cross-module private import (0 for unlisted).
-LEGACY_PROD_PRIVATE_IMPORT_ALLOWLIST: frozenset[tuple[str, str, str]] = frozenset(
-    {
-        ("hardware/camera.py", "hardware.camera_capabilities", "_safe_call"),
-    }
-)
+# Monotonic <= ratchet: 0 production cross-module private imports.
+LEGACY_PROD_PRIVATE_IMPORT_ALLOWLIST: frozenset[tuple[str, str, str]] = frozenset()
 
 # Monotonic <= ratchet: unified test private pokes (direct obj._attr + getattr/setattr/hasattr/delattr
 # + monkeypatch.setattr / patch.object). Strict 0 ceiling for any unlisted / newly added test file.
@@ -135,8 +127,8 @@ LEGACY_TEST_PRIVATE_POKE_ALLOWLIST: dict[str, int] = {
     "tests/test_app_settings.py": 14,
     "tests/test_camera_discovery_dialog.py": 7,
     "tests/test_camera_display_diag_qt.py": 1,
-    "tests/test_camera_driver.py": 23,
-    "tests/test_camera_panel_ui.py": 59,
+    "tests/test_camera_driver.py": 21,
+    "tests/test_camera_panel_ui.py": 57,
     "tests/test_camera_qt_lifecycle.py": 63,
     "tests/test_camera_tools_cli.py": 4,
     "tests/test_check_environment.py": 2,
@@ -187,24 +179,15 @@ LEGACY_TEST_PRIVATE_POKE_ALLOWLIST: dict[str, int] = {
     "tests/test_windows_packaging.py": 10,
 }
 
-# Monotonic <= ratchet: default production file LOC <= 600; 2 legacy monoliths allowlisted (0 in logic/).
+# Monotonic <= ratchet: default production file LOC <= 600; 1 legacy monolith allowlisted (0 in hardware/, 0 in logic/).
 DEFAULT_MAX_PROD_FILE_LOC = 600
 LEGACY_LARGE_FILE_ALLOWLIST: dict[str, int] = {
-    "hardware/camera.py": 1546,  # Post-R-04 surgical lock hotfix; shrinks to <=500 in R-24
     "ui/main_window.py": 1137,
 }
 
 # Monotonic <= ratchet: default prod function limits (McCabe CC, Sonar Cognitive, Block Nesting, Effective Params).
 DEFAULT_COMPLEXITY_LIMITS: tuple[int, int, int, int] = (15, 25, 4, 6)
 LEGACY_COMPLEX_FUNC_ALLOWLIST: dict[str, tuple[int, int, int, int]] = {
-    "hardware/camera.py::VimbaCam._frame_handler": (17, 23, 5, 3),
-    "hardware/camera.py::VimbaCam.apply_view_mode": (28, 27, 4, 3),
-    "hardware/camera.py::VimbaCam.set_frame_rate": (3, 47, 2, 1),
-    "hardware/camera_analysis.py::analyze_frames": (6, 5, 1, 7),
-    "hardware/camera_discovery.py::poll_camera_list": (10, 14, 3, 7),
-    "hardware/camera_discovery.py::wait_for_cameras_by_id": (17, 20, 3, 9),
-    "hardware/camera_init_worker.py::CameraInitWorker.run": (16, 25, 3, 0),
-    "hardware/simulated_camera.py::SimulatedCamera.__init__": (9, 7, 1, 9),
     "logic/ct400_calibration.py::CalibrationCase.__post_init__": (20, 11, 1, 0),
     "logic/matlab_engine_manager.py::_dispose_engine": (10, 20, 5, 1),
     "logic/pm5020_trace_export.py::_assemble_pm5020_trace_payload": (9, 7, 2, 12),

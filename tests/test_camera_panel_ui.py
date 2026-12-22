@@ -752,16 +752,36 @@ def test_camera_panel_gamma_range_before_value_none_gain_flash_and_zero_sdk_stor
     assert dp.exposure_btn.findChildren(QTimer) == []
 
     # 2. Gamma setRange runs before setValue; get_gain() -> None disables gain cleanly.
+    class _GammaNoneGainStub(QObject):
+        disconnected = Signal()
+        new_frame = Signal(np.ndarray)
+        identifier = "gamma-none-gain"
+        camera_name = "Gamma None Gain"
+        is_mono = True
+        is_streaming = True
+        is_simulated = False
+        pixel_format = "Mono8"
+        flip_horizontal = False
+        flip_handled_by_viewport = True
+        exposure_us = 10000.0
+        gamma = 3.2
+        gain_db = 0.0
+
+        def get_gain(self):
+            return None
+
+        def get_feature_range(self, name: str):
+            return (0.2, 4.0) if name == "Gamma" else (10.0, 100000.0) if "Exposure" in name else (0.0, 24.0)
+
+        def is_feature_writable(self, _name: str) -> bool:
+            return False
+
+        def get_feature_capability(self, _name: str):
+            return None
+
     monkeypatch.setattr(dp, "_start_conversion_worker", lambda: None)
-    sim_cam = SimulatedCamera("gamma-none-gain", width=16, height=12)
-    sim_cam.settings.gamma = 3.2
-    monkeypatch.setattr(sim_cam, "get_gain", lambda: None)
-    monkeypatch.setattr(
-        sim_cam,
-        "get_feature_range",
-        lambda name: (0.2, 4.0) if name == "Gamma" else (10.0, 100000.0) if "Exposure" in name else (0.0, 24.0),
-    )
-    dp.set_camera(sim_cam)
+    stub_cam = _GammaNoneGainStub()
+    dp.set_camera(stub_cam)
     assert dp.gamma_control.min_val == pytest.approx(0.2) and dp.gamma_control.max_val == pytest.approx(4.0)
     assert dp.gamma_control.value() == pytest.approx(3.2, abs=0.005) and dp.gamma_control.edit.text() == "3.20"
     assert dp.gain_control.isEnabled() is False
@@ -785,7 +805,7 @@ def test_camera_panel_gamma_range_before_value_none_gain_flash_and_zero_sdk_stor
     )
     vcam = VimbaCam("DEV_COUNT", camera_name="Counted")
     vcam.device = device
-    vcam._update_settings_cache()
+    vcam.refresh_settings_cache()
     device.reset_sdk_calls()
 
     pp = shared_physical_panel
@@ -798,7 +818,7 @@ def test_camera_panel_gamma_range_before_value_none_gain_flash_and_zero_sdk_stor
         pp._refresh_view_mode_from_camera()
         pp._refresh_view_mode_from_camera()
         assert device.sdk_calls == 0
-        vcam._invalidate_capability_caches()
+        vcam.invalidate_capability_caches()
         pp._refresh_view_mode_from_camera()
         assert 0 < device.sdk_calls <= 30
     finally:
@@ -1030,48 +1050,61 @@ def test_perf_a6_zero_copy_pinned_frame_formats_hflip_weakref_and_zero_cv2(qtbot
             p.end()
     assert flip_canvas == ref_canvas
 
-    # 3. save_latest_frame() applies horizontal flip to match viewport AND live CameraPanel leaves image_ready unconnected.
-    class _ProtocolViewportFlipCam(QObject):
-        new_frame = Signal(np.ndarray)
-        disconnected = Signal()
-        identifier = "proto-flip"
-        camera_name = "Protocol Flip"
-        is_mono = False
-        is_streaming = True
-        is_simulated = True
-        pixel_format = "Rgb8"
-        flip_horizontal = True
-        flip_handled_by_viewport = True
-        exposure_us = 10000.0
-        gamma = 1.0
-        gain_db = 0.0
-
-        def get_feature_range(self, _name: str):
-            return None
-
-        def get_gain(self) -> float:
-            return 0.0
-
-    proto_cam = _ProtocolViewportFlipCam()
-    panel = CameraPanel(
-        None, "Proto Flip", CameraConfig(identifier="proto-flip", name="Proto Flip", backend="simulation")
+    # 3. Single-flip end-to-end (NOT double-flipped!) for BOTH SimulatedCamera and VimbaCam through CameraPanel + save_latest_frame().
+    sim_flip = SimulatedCamera("sim-flip-e2e", width=4, height=2, flip_horizontal=True, frame_interval=0.005)
+    assert sim_flip.flip_handled_by_viewport is True
+    raw_sim_frames: list[np.ndarray] = []
+    sim_flip.new_frame.connect(raw_sim_frames.append, Qt.ConnectionType.DirectConnection)
+    sim_panel = CameraPanel(
+        None, "Sim Flip [SIMULATED]", CameraConfig(identifier="sim-flip-e2e", name="Sim Flip", backend="simulation")
     )
-    qtbot.addWidget(panel)
-    panel.show()
-    panel.set_camera(proto_cam)
-    assert panel.conversion_worker is not None
-    assert not panel.conversion_worker.isSignalConnected(QMetaMethod.fromSignal(panel.conversion_worker.image_ready))
-    proto_cam.new_frame.emit(strip.copy())
-    qtbot.waitUntil(panel.has_rendered_frame, timeout=2000)
-    saved_path = tmp_path / "flipped-save.png"
-    assert panel.save_latest_frame(saved_path)
-    saved = QImage(str(saved_path))
-    saved_cols = [
-        (saved.pixelColor(x, 0).red(), saved.pixelColor(x, 0).green(), saved.pixelColor(x, 0).blue()) for x in range(4)
+    qtbot.addWidget(sim_panel)
+    sim_panel.show()
+    sim_panel.set_camera(sim_flip)
+    assert sim_panel.conversion_worker is not None
+    assert not sim_panel.conversion_worker.isSignalConnected(
+        QMetaMethod.fromSignal(sim_panel.conversion_worker.image_ready)
+    )
+    assert sim_flip.open()
+    try:
+        qtbot.waitUntil(lambda: bool(raw_sim_frames) and sim_panel.has_rendered_frame(), timeout=2000)
+    finally:
+        sim_flip.close()
+    # Raw emitted frame must be UNFLIPPED (right - left == +64 mod 256); saved image must be SINGLE-FLIPPED (left - right == +64 mod 256).
+    assert (int(raw_sim_frames[0][0, 3]) - int(raw_sim_frames[0][0, 0])) % 256 == 64
+    sim_saved_path = tmp_path / "sim-flipped-save.png"
+    assert sim_panel.save_latest_frame(sim_saved_path)
+    sim_saved = QImage(str(sim_saved_path))
+    assert (sim_saved.pixelColor(0, 0).red() - sim_saved.pixelColor(3, 0).red()) % 256 == 64
+    sim_panel.close()
+    qtbot.waitUntil(lambda: sim_panel.is_conversion_shutdown_complete, timeout=2000)
+
+    vimba_flip = VimbaCam("vimba-flip-e2e", camera_name="Vimba Flip", flip_horizontal=True)
+    vimba_flip.is_mono = False
+    vimba_flip.settings.pixel_format = "Rgb8"
+    assert vimba_flip.flip_handled_by_viewport is True and vimba_flip.pixel_format == "Rgb8"
+    vimba_panel = CameraPanel(
+        None, "Vimba Flip", CameraConfig(identifier="vimba-flip-e2e", name="Vimba Flip", backend="vimba")
+    )
+    qtbot.addWidget(vimba_panel)
+    vimba_panel.show()
+    vimba_panel.set_camera(vimba_flip)
+    assert vimba_panel.conversion_worker is not None
+    assert not vimba_panel.conversion_worker.isSignalConnected(
+        QMetaMethod.fromSignal(vimba_panel.conversion_worker.image_ready)
+    )
+    vimba_flip.new_frame.emit(strip.copy())
+    qtbot.waitUntil(vimba_panel.has_rendered_frame, timeout=2000)
+    vimba_saved_path = tmp_path / "vimba-flipped-save.png"
+    assert vimba_panel.save_latest_frame(vimba_saved_path)
+    vimba_saved = QImage(str(vimba_saved_path))
+    vimba_saved_cols = [
+        (vimba_saved.pixelColor(x, 0).red(), vimba_saved.pixelColor(x, 0).green(), vimba_saved.pixelColor(x, 0).blue())
+        for x in range(4)
     ]
-    assert saved_cols == [(255, 255, 255), (0, 0, 255), (0, 255, 0), (255, 0, 0)]
-    panel.close()
-    qtbot.waitUntil(lambda: panel.is_conversion_shutdown_complete, timeout=2000)
+    assert vimba_saved_cols == [(255, 255, 255), (0, 0, 255), (0, 255, 0), (255, 0, 0)]
+    vimba_panel.close()
+    qtbot.waitUntil(lambda: vimba_panel.is_conversion_shutdown_complete, timeout=2000)
 
     # 4. weakref.ref(arr) stays alive while PinnedFrame lives and collects once PinnedFrame is released.
     for is_mono, fmt_name, shape in (
@@ -1094,8 +1127,17 @@ def test_perf_a6_zero_copy_pinned_frame_formats_hflip_weakref_and_zero_cv2(qtbot
         gc.collect()
         assert ref() is None
 
-    # 5. Zero cv2 imported or referenced on camera UI/worker/presenter path.
+    # 5. Zero cv2 imported or referenced on camera driver/controls/UI/worker/presenter path.
     assert sys.modules.get("cv2") is None
-    for mod_name in ("logic.camera_presenter", "ui.camera_workers", "ui.camera_viewport", "ui.camera_widgets"):
+    for mod_name in (
+        "hardware.camera_frame_utils",
+        "hardware.camera_controls",
+        "hardware.camera",
+        "hardware.simulated_camera",
+        "logic.camera_presenter",
+        "ui.camera_workers",
+        "ui.camera_viewport",
+        "ui.camera_widgets",
+    ):
         mod = sys.modules.get(mod_name)
         assert mod is not None and "cv2" not in vars(mod)

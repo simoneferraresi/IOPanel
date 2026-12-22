@@ -15,8 +15,9 @@ import pytest
 from PySide6.QtCore import Qt
 
 from hardware import camera
-from hardware.camera import FrameBuffer, VimbaCam
+from hardware.camera import BaseQtCamera, VimbaCam
 from hardware.camera_capabilities import ROI, FeatureCapability, resolve_feature_aliases
+from hardware.camera_frame_utils import extract_detached_frame
 from hardware.simulated_camera import SimulatedCamera
 from tests.pure_helpers import FakeDevice, FakeFeature, RecordingFeature, StreamingFakeCamera
 
@@ -86,26 +87,6 @@ def _make_lifecycle_camera(monkeypatch, device):
 # =============================================================================
 # 1. Configuration, Frame Rate, View-Mode Safe Rate Step-Down & Pixel Formats
 # =============================================================================
-
-
-def test_missing_optional_genicam_features_do_not_abort_camera_configuration(monkeypatch, caplog):
-    acq_mode, trigger_mode = FakeFeature("SingleFrame", writable=True), FakeFeature("On", writable=False)
-    cam = VimbaCam("fake-config")
-    cam.device = FakeDevice({"AcquisitionMode": acq_mode, "TriggerMode": trigger_mode})
-    pixel_calls: list[bool] = []
-    monkeypatch.setattr(cam, "_set_pixel_format", lambda: pixel_calls.append(True))
-    with caplog.at_level("INFO", logger="LabApp.camera"):
-        cam._configure_camera()
-    assert pixel_calls == [True] and acq_mode.value == "Continuous" and trigger_mode.value == "On"
-    assert cam.device is not None and any("ExposureAuto" in r.getMessage() for r in caplog.records)
-    assert any("Gamma" in r.getMessage() for r in caplog.records)
-
-    empty = VimbaCam("fake-empty-config")
-    empty.device = FakeDevice({})
-    empty_calls: list[bool] = []
-    monkeypatch.setattr(empty, "_set_pixel_format", lambda: empty_calls.append(True))
-    empty._configure_camera()
-    assert empty_calls == [True] and empty.device is not None
 
 
 @pytest.mark.parametrize(
@@ -225,14 +206,15 @@ def test_view_mode_enlargement_restore_and_rollback_lower_rate_safely():
     )
 
 
-def test_exposure_alias_non_finite_bool_rejections_and_frame_buffer():
-    """IOP-028 / HW-009 / BLIND-002: SFNC alias resolution, strict numeric rejection, and detached FrameBuffer."""
+def test_exposure_alias_non_finite_bool_rejections_and_detached_frame_invariants():
+    """IOP-028 / HW-009 / BLIND-002: SFNC alias resolution, strict numeric rejection, and detached DMA frame copy."""
     assert resolve_feature_aliases("ExposureTimeAbs") == ("ExposureTimeAbs", "ExposureTime")
     exp = FakeFeature(1500.0, (10.0, 100000.0), 1.0)
     gain = FakeFeature(4.0, (0.0, 24.0), 0.5)
     gamma = FakeFeature(1.0, (0.4, 2.4), 0.01)
     rate = FakeFeature(20.0, (1.0, 30.0), 0.1)
     cam = VimbaCam("sfnc-cam")
+    assert isinstance(cam, BaseQtCamera) and cam.flip_handled_by_viewport is True and cam.is_simulated is False
     cam.device = FakeDevice({"ExposureTime": exp, "Gain": gain, "Gamma": gamma, "AcquisitionFrameRate": rate})
     assert cam.get_feature_range("ExposureTimeAbs") == (10.0, 100000.0) and cam.is_feature_writable("ExposureTimeAbs")
     assert cam.set_exposure(2500.0) and exp.value == pytest.approx(2500.0)
@@ -246,22 +228,16 @@ def test_exposure_alias_non_finite_bool_rejections_and_frame_buffer():
         assert cam.set_frame_rate(bad) is False  # type: ignore[arg-type]
     assert (exp.set_calls, gain.set_calls, gamma.set_calls, rate.set_calls) == (exp_calls, gain_calls, 0, 0)
 
-    buf = FrameBuffer()
-    assert buf.get_latest_frame() is None and buf.buffer.maxlen == 1
-    first, second = np.array([[1, 2], [3, 4]], dtype=np.uint8), np.array([[5, 6], [7, 8]], dtype=np.uint8)
-    buf.add_frame(first)
-    buf.add_frame(second)
-    copied = buf.get_latest_frame()
-    assert len(buf.buffer) == 1 and copied is not None and not np.shares_memory(copied, second)
-    np.testing.assert_array_equal(copied, second)
-    copied[0, 0] = 99
-    assert second[0, 0] == 5
-    buf.clear()
-    assert buf.get_latest_frame() is None
+    raw_mono = np.array([[[1], [2]], [[3], [4]]], dtype=np.uint8)
+    detached = extract_detached_frame(raw_mono)
+    assert detached is not None and detached.shape == (2, 2) and not np.may_share_memory(detached, raw_mono)
+    assert not hasattr(cam, "frame_buffer") and not hasattr(cam, "get_latest_frame")
+    detached[0, 0] = 99
+    assert raw_mono[0, 0, 0] == 1
 
 
-def test_set_pixel_format_prefers_mono8_and_pascal_case_bgr8_no_rgb8_swap(monkeypatch):
-    """IOP-029 / TEST-004: PascalCase VmbPy PixelFormat.Bgr8 selected cleanly without RGB8 swap."""
+def test_open_selects_preferred_pixel_format_and_propagates_canonical_name(monkeypatch):
+    """IOP-029 / TEST-004: PascalCase VmbPy pixel formats select cleanly without OPENCV_PIXEL_FORMATS."""
 
     class _Fmt:
         def __init__(self, name: str):
@@ -271,14 +247,10 @@ def test_set_pixel_format_prefers_mono8_and_pascal_case_bgr8_no_rgb8_swap(monkey
             return f"PixelFormat.{self.name}"
 
     mono8, rgb8, bgr8, bgra8 = _Fmt("Mono8"), _Fmt("Rgb8"), _Fmt("Bgr8"), _Fmt("Bgra8")
-    monkeypatch.setattr(camera, "PixelFormat", types.SimpleNamespace(Mono8=mono8, Bgr8=bgr8, Bgra8=bgra8))
-    monkeypatch.setattr(camera, "OPENCV_PIXEL_FORMATS", (mono8, bgr8, bgra8))
-    monkeypatch.setattr(camera, "MONO_PIXEL_FORMATS", (mono8,))
-    monkeypatch.setattr(camera, "COLOR_PIXEL_FORMATS", (rgb8, bgr8, bgra8))
-    monkeypatch.setattr(camera, "intersect_pixel_formats", lambda a, b: tuple(x for x in a if x in b))
 
-    class _PixelDev:
-        def __init__(self, fmts):
+    class _PixelDev(StreamingFakeCamera):
+        def __init__(self, cid: str, fmts: list[_Fmt]):
+            super().__init__({}, device_id=cid)
             self._fmts, self.selected = fmts, None
 
         def get_pixel_formats(self):
@@ -287,15 +259,23 @@ def test_set_pixel_format_prefers_mono8_and_pascal_case_bgr8_no_rgb8_swap(monkey
         def set_pixel_format(self, fmt):
             self.selected = fmt
 
-    for cid, fmts, expected, expected_mono in (
-        ("color-pascal", [rgb8, bgra8, bgr8], bgr8, False),
-        ("color-bgra", [rgb8, bgra8], bgra8, False),
-        ("mono-pascal", [mono8, bgr8], mono8, True),
+    monkeypatch.setattr(camera, "VIMBA_AVAILABLE", True)
+    for cid, fmts, expected, expected_name, expected_mono in (
+        ("color-pascal", [rgb8, bgra8, bgr8], bgr8, "Bgr8", False),
+        ("color-bgra", [rgb8, bgra8], bgra8, "Bgra8", False),
+        ("color-rgb8", [rgb8], rgb8, "Rgb8", False),
+        ("mono-pascal", [mono8, bgr8], mono8, "Mono8", True),
     ):
-        dev, cam = _PixelDev(fmts), VimbaCam(cid)
-        cam.device = dev
-        cam._set_pixel_format()
-        assert dev.selected is expected and cam.is_mono is expected_mono
+        dev = _PixelDev(cid, fmts)
+        inst = type("Inst", (), {"get_all_cameras": lambda _s, _d=dev: [_d]})()
+        monkeypatch.setattr(camera, "VmbSystem", type("Sys", (), {"get_instance": staticmethod(lambda _i=inst: _i)}))
+        cam = VimbaCam(cid)
+        try:
+            assert cam.open() is True
+            assert dev.selected is expected and cam.is_mono is expected_mono and cam.pixel_format == expected_name
+        finally:
+            cam.close()
+        assert cam.pixel_format == "" and cam.is_mono is None
 
 
 # =============================================================================
@@ -407,18 +387,25 @@ def test_camera_close_waits_for_inflight_frame_callback_before_device_exit(monke
     assert not closer.is_alive() and device.exit_calls == 1
 
 
-def test_frame_handler_decoupled_from_feature_lock_and_avoids_dead_buffer(monkeypatch):
-    """IOP-021 / IOP-051: _frame_handler requeues without self.lock, skips frame_buffer, detaches on flip."""
+def test_frame_handler_decoupled_from_feature_lock_and_emits_unflipped_detached_copy(monkeypatch):
+    """IOP-021 / IOP-051 / R-24: _frame_handler requeues without _device_lock and detaches unflipped DMA frame."""
     monkeypatch.setattr(camera, "FrameStatus", types.SimpleNamespace(Complete="Complete"))
     cam = VimbaCam("decoupled", flip_horizontal=True)
+    assert cam.flip_handled_by_viewport is True
     cam.device = object()
     with cam._frame_callback_condition:
         cam._is_closing, cam._stream_accepting_frames = False, True
-    source = np.arange(16, dtype=np.uint8).reshape(4, 4)
+    source = np.arange(16, dtype=np.uint8).reshape(4, 4, 1)
+    expected_2d = source[:, :, 0].copy()
     emitted, requeued, worker_error, done = [], [], [], threading.Event()
     cam.new_frame.connect(emitted.append, Qt.ConnectionType.DirectConnection)
-    fake_frame = types.SimpleNamespace(get_status=lambda: camera.FrameStatus.Complete, as_opencv_image=lambda: source)
-    fake_arg = types.SimpleNamespace(queue_frame=requeued.append)
+    fake_frame = types.SimpleNamespace(get_status=lambda: camera.FrameStatus.Complete, as_numpy_ndarray=lambda: source)
+
+    def _queue_and_overwrite(frame: Any) -> None:
+        requeued.append(frame)
+        source[:] = 0
+
+    fake_arg = types.SimpleNamespace(queue_frame=_queue_and_overwrite)
 
     def _run():
         try:
@@ -428,17 +415,15 @@ def test_frame_handler_decoupled_from_feature_lock_and_avoids_dead_buffer(monkey
         finally:
             done.set()
 
-    cam.lock.lock()
-    try:
+    with cam._device_lock:
         t = threading.Thread(target=_run, daemon=True)
         t.start()
-        assert done.wait(timeout=2.0), "_frame_handler deadlocked waiting on cam.lock!"
+        assert done.wait(timeout=2.0), "_frame_handler deadlocked waiting on _device_lock!"
         t.join(timeout=2.0)
-    finally:
-        cam.lock.unlock()
     assert worker_error == [] and len(requeued) == 1 and len(emitted) == 1
-    assert np.array_equal(emitted[0], np.fliplr(source)) and not np.may_share_memory(emitted[0], source)
-    assert cam.frame_buffer.get_latest_frame() is None
+    assert emitted[0].shape == (4, 4) and np.array_equal(emitted[0], expected_2d)
+    assert not np.may_share_memory(emitted[0], source)
+    assert not hasattr(cam, "frame_buffer")
 
 
 def test_vimba_cam_concurrent_open_close_and_cancel_recover_once(monkeypatch):
@@ -660,10 +645,6 @@ def _patch_public_vimba_env(
     mono8 = _FakePixelFormat("Mono8")
     monkeypatch.setattr(camera, "VIMBA_AVAILABLE", True)
     monkeypatch.setattr(camera, "FrameStatus", types.SimpleNamespace(Complete="Complete"))
-    monkeypatch.setattr(camera, "OPENCV_PIXEL_FORMATS", (mono8,))
-    monkeypatch.setattr(camera, "MONO_PIXEL_FORMATS", (mono8,))
-    monkeypatch.setattr(camera, "COLOR_PIXEL_FORMATS", ())
-    monkeypatch.setattr(camera, "intersect_pixel_formats", lambda a, b: tuple(x for x in a if x in b))
     inst = type("Inst", (), {"get_all_cameras": lambda _s: device_provider()})()
     monkeypatch.setattr(camera, "VmbSystem", type("Sys", (), {"get_instance": staticmethod(lambda: inst)}))
     return mono8
@@ -789,9 +770,10 @@ def test_open_stalled_in_start_streaming_concurrent_close_stops_before_exit(monk
         try:
             open_thread.start()
             assert dev.start_entered.wait(timeout=2.0)
-            # D3 invariant: self.lock MUST be released across blocking start_streaming().
-            assert cam.lock.tryLock() is True
-            cam.lock.unlock()
+            # D3 invariant: _device_lock MUST be released across blocking start_streaming().
+            device_lock = cam._device_lock
+            assert device_lock.acquire(blocking=False) is True
+            device_lock.release()
 
             close_thread.start()
             assert close_initiated.wait(timeout=2.0)
@@ -846,7 +828,7 @@ def test_open_stalled_in_start_streaming_with_concurrent_foreign_frame_callback_
     requeued: list[Any] = []
     source = np.zeros((4, 4), dtype=np.uint8)
 
-    def _stalled_as_opencv() -> np.ndarray:
+    def _stalled_as_numpy() -> np.ndarray:
         cb_entered.set()
         assert cb_release.wait(timeout=3.0), "cb_release barrier timed out"
         events.append(("callback_done",))
@@ -854,7 +836,7 @@ def test_open_stalled_in_start_streaming_with_concurrent_foreign_frame_callback_
 
     stalled_frame = types.SimpleNamespace(
         get_status=lambda: camera.FrameStatus.Complete,
-        as_opencv_image=_stalled_as_opencv,
+        as_numpy_ndarray=_stalled_as_numpy,
     )
     fake_cam_arg = types.SimpleNamespace(queue_frame=requeued.append)
 
@@ -923,7 +905,7 @@ def test_open_stalled_in_start_streaming_with_concurrent_foreign_frame_callback_
     sync_emitted: list[np.ndarray] = []
     sync_frame = types.SimpleNamespace(
         get_status=lambda: camera.FrameStatus.Complete,
-        as_opencv_image=lambda: np.full((4, 4), 7, dtype=np.uint8),
+        as_numpy_ndarray=lambda: np.full((4, 4), 7, dtype=np.uint8),
     )
     sync_cam_arg = types.SimpleNamespace(queue_frame=sync_requeued.append)
     sync_dev = _ConcurrencyDevice(
@@ -960,8 +942,9 @@ def test_apply_view_mode_stalled_in_start_and_stop_window_concurrent_close():
         try:
             t_vm1.start()
             assert dev1.start_entered.wait(timeout=2.0)
-            assert cam1.lock.tryLock() is True
-            cam1.lock.unlock()
+            lock1 = cam1._device_lock
+            assert lock1.acquire(blocking=False) is True
+            lock1.release()
             writes_before_close = sum(1 for e in events1 if e[0] == "write")
 
             t_cl1.start()
@@ -1189,7 +1172,7 @@ def test_open_retry_after_failure_cancellation_and_concurrent_close_resets_closi
         ev_unwind.append(("callback_done",))
         return np.zeros((4, 4), dtype=np.uint8)
 
-    cb_frame = types.SimpleNamespace(get_status=lambda: camera.FrameStatus.Complete, as_opencv_image=_cb_image)
+    cb_frame = types.SimpleNamespace(get_status=lambda: camera.FrameStatus.Complete, as_numpy_ndarray=_cb_image)
     open_res: list[bool] = []
     t_open = threading.Thread(target=lambda: open_res.append(cam.open()), daemon=True)
     t_cb = threading.Thread(
@@ -1357,3 +1340,75 @@ def test_simulated_camera_resets_frame_monitor_on_open_and_suppresses_post_stop_
     finally:
         cam3.close()
     assert cam3.is_streaming is False and cam3.has_frame_thread() is False
+
+
+def test_open_logs_discovery_wait_and_feature_validation_error_formatting(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """R-24 polish: discovery wait logs INFO callback; ValueError omits traceback and ROI keeps 'ROI error:' prefix."""
+
+    class _WaitDev(StreamingFakeCamera):
+        def get_pixel_formats(self) -> list[str]:
+            return ["Mono8"]
+
+        def set_pixel_format(self, _fmt: Any) -> None:
+            return None
+
+    dev = _WaitDev({}, device_id="fake-slow")
+    polls = 0
+
+    def _get_all(_self: Any) -> list[Any]:
+        nonlocal polls
+        polls += 1
+        return [] if polls == 1 else [dev]
+
+    monkeypatch.setattr(camera, "VIMBA_AVAILABLE", True)
+    inst = type("Inst", (), {"get_all_cameras": _get_all})()
+    monkeypatch.setattr(camera, "VmbSystem", type("Sys", (), {"get_instance": staticmethod(lambda: inst)}))
+    real_wait = camera.wait_for_camera_by_id
+    monkeypatch.setattr(
+        camera,
+        "wait_for_camera_by_id",
+        lambda vmb, cid, **kw: real_wait(vmb, cid, poll_interval_s=0.001, sleeper=lambda _d: None, **kw),
+    )
+
+    slow_cam = VimbaCam("fake-slow")
+    with caplog.at_level(logging.INFO, logger="LabApp.camera"):
+        try:
+            assert slow_cam.open() is True
+        finally:
+            slow_cam.close()
+    assert any(
+        "Waiting up to 10.0s for camera fake-slow to become discoverable." in r.getMessage() for r in caplog.records
+    )
+
+    cam = VimbaCam("roi-val")
+    cam.device = FakeDevice(
+        {
+            "Width": FakeFeature(1292, (16, 1292), 4),
+            "Height": FakeFeature(964, (16, 964), 4),
+            "OffsetX": FakeFeature(0, (0, 1292), 4),
+            "OffsetY": FakeFeature(0, (0, 964), 4),
+            "AcquisitionFrameRate": FakeFeature(30.0, (1.0, 60.0), 0.5),
+        }
+    )
+    errors: list[str] = []
+    cam.error.connect(errors.append)
+    caplog.clear()
+    with caplog.at_level(logging.ERROR, logger="LabApp.camera"):
+        assert cam.set_roi(ROI(0, 0, 0, 0)) is False
+        assert cam.set_frame_rate(60.1) is False
+    assert errors[0].startswith("ROI error: ")
+    assert errors[1].startswith("Error setting AcquisitionFrameRate: ")
+    val_records = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(val_records) == 2 and all(not r.exc_info for r in val_records)
+
+    boom_feat = FakeFeature(30.0, (1.0, 60.0), 0.5)
+    boom_feat.set = lambda _v: (_ for _ in ()).throw(RuntimeError("boom"))  # type: ignore[method-assign]
+    cam.device = FakeDevice({"ExposureTime": boom_feat})
+    caplog.clear()
+    errors.clear()
+    with caplog.at_level(logging.ERROR, logger="LabApp.camera"):
+        assert cam.set_exposure(20.0) is False
+    assert errors == ["Unexpected error setting Exposure: boom"]
+    assert any(r.levelno == logging.ERROR and bool(r.exc_info) for r in caplog.records)
