@@ -359,11 +359,13 @@ def test_pm5020_sync_handoff_operator_recovery_uses_protocol_without_physical_cl
     assert phys_err is None and not phys.is_connected() and phys.resource_name is None
     assert reg_phys.snapshot_for(DeviceResource.PM5020).state is None
 
-    # 3. Minimal AbstractPM5020 double lacking discard_after_operator_recovery skips discard gracefully.
+    # 3. Minimal AbstractPM5020 double inherits concrete default discard_after_operator_recovery from AbstractPM5020.
     reg_min = DeviceLeaseRegistry()
     min_lease = reg_min.acquire("pm5020-owner-worker", (DeviceResource.PM5020,))
     minimal = _MinimalNoDiscardPM5020()
-    assert not isinstance(minimal, SupportsPM5020OperatorRecovery)
+    assert isinstance(minimal, SupportsPM5020OperatorRecovery)
+    with pytest.raises(PM5020StateError, match="Explicit operator recovery confirmation"):
+        minimal.discard_after_operator_recovery(operator_confirmed=False)
     close_and_reconcile_monitor_backend(minimal, reg_min, min_lease, None, CLOSE_FOR_DISCONNECT)
     min_err = execute_operator_recovery(minimal, min_lease, reg_min)
     assert min_err is None and minimal.close_calls == 2

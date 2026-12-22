@@ -13,7 +13,7 @@ import pytest
 from pydantic import ValidationError
 
 from config_model import AppConfig
-from hardware import pm5020
+from hardware import pm5020_sdk_loader
 from hardware.dummy_pm5020 import DummyPM5020
 from hardware.pm5020 import (
     TLPMXPM5020,
@@ -24,8 +24,13 @@ from hardware.pm5020 import (
     PM5020Error,
     PM5020StateError,
     ViBoolean,
-    _file_sha256,
-    _load_thorlabs_factory,
+)
+from hardware.pm5020_sdk_loader import (
+    KNOWN_BROKEN_PM5020_DLL_X64_SHA256,
+    VERIFIED_PM5020_DLL_X64_SHA256,
+    file_sha256,
+    load_thorlabs_factory,
+    replace_staged_file,
 )
 from hardware.pm5020_types import (
     BurstAcquisitionConfig,
@@ -67,9 +72,9 @@ def _make_connected_backend(backend: str, *, sample_count: int = 400):
     return meter, None
 
 
-def _patch_sdk_loader(monkeypatch, loader, sha256: str = pm5020._VERIFIED_PM5020_DLL_X64_SHA256) -> None:
-    monkeypatch.setattr(pm5020, "_load_thorlabs_factory", loader)
-    monkeypatch.setattr(pm5020, "_file_sha256", lambda _path: sha256)
+def _patch_sdk_loader(monkeypatch, loader, sha256: str = VERIFIED_PM5020_DLL_X64_SHA256) -> None:
+    monkeypatch.setattr(pm5020_sdk_loader, "load_thorlabs_factory", loader)
+    monkeypatch.setattr(pm5020_sdk_loader, "file_sha256", lambda _path: sha256)
 
 
 # =============================================================================
@@ -78,11 +83,15 @@ def _patch_sdk_loader(monkeypatch, loader, sha256: str = pm5020._VERIFIED_PM5020
 
 
 def test_backend_import_is_vendor_driver_free_and_missing_or_partial_sdk_rejected(monkeypatch):
-    monkeypatch.setattr(pm5020.importlib, "import_module", lambda _n: pytest.fail("Implicit imports are not allowed"))
-    with pytest.raises(PM5020DependencyError, match="explicitly configured"):
-        _load_thorlabs_factory(None, None)
     monkeypatch.setattr(
-        pm5020, "_load_thorlabs_factory", lambda *_args: pytest.fail("Missing verified DLL must not load the SDK")
+        pm5020_sdk_loader.importlib, "import_module", lambda _n: pytest.fail("Implicit imports are not allowed")
+    )
+    with pytest.raises(PM5020DependencyError, match="explicitly configured"):
+        load_thorlabs_factory(None, None)
+    monkeypatch.setattr(
+        pm5020_sdk_loader,
+        "load_thorlabs_factory",
+        lambda *_args: pytest.fail("Missing verified DLL must not load the SDK"),
     )
     for kwargs in ({}, {"dll_path": "vendor.dll"}, {"wrapper_path": "vendor.py"}):
         meter = TLPMXPM5020(**kwargs)
@@ -104,9 +113,7 @@ def test_dll_search_handles_release_order_and_failed_native_cleanup(monkeypatch,
         else (type("H", (), {"close": lambda _s: events.append("handle.close")})(),)
     )
     _patch_sdk_loader(monkeypatch, lambda _w, _d, **_kw: (lambda: fake, handles))
-    meter = TLPMXPM5020(
-        wrapper_path="vendor.py", dll_path="native.dll", wrapper_sha256=pm5020._VERIFIED_PM5020_DLL_X64_SHA256
-    )
+    meter = TLPMXPM5020(wrapper_path="vendor.py", dll_path="native.dll", wrapper_sha256=VERIFIED_PM5020_DLL_X64_SHA256)
     if mode == "fail_open":
         with pytest.raises(PM5020CommunicationError, match="Could not open"):
             meter.connect("USB0::TEST::INSTR")
@@ -136,8 +143,8 @@ def test_configured_sdk_files_staged_cache_invalidates_and_missing_reported(tmp_
     dll.write_bytes(b"native-sdk-v1")
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "cache"))
 
-    factory, _ = _load_thorlabs_factory(
-        wrapper, dll, expected_wrapper_sha256=_file_sha256(wrapper), expected_dll_sha256=_file_sha256(dll)
+    factory, _ = load_thorlabs_factory(
+        wrapper, dll, expected_wrapper_sha256=file_sha256(wrapper), expected_dll_sha256=file_sha256(dll)
     )
     module = sys.modules[factory.__module__]
     staged_dir = Path(module.__file__).parent
@@ -145,8 +152,8 @@ def test_configured_sdk_files_staged_cache_invalidates_and_missing_reported(tmp_
     assert (staged_dir / "TLPMX_64.dll").read_bytes() == dll.read_bytes()
 
     dll.write_bytes(b"native-sdk-v2")
-    replacement_factory, _ = _load_thorlabs_factory(
-        wrapper, dll, expected_wrapper_sha256=_file_sha256(wrapper), expected_dll_sha256=_file_sha256(dll)
+    replacement_factory, _ = load_thorlabs_factory(
+        wrapper, dll, expected_wrapper_sha256=file_sha256(wrapper), expected_dll_sha256=file_sha256(dll)
     )
     replacement_module = sys.modules[replacement_factory.__module__]
     assert replacement_module.__file__ != module.__file__
@@ -156,7 +163,7 @@ def test_configured_sdk_files_staged_cache_invalidates_and_missing_reported(tmp_
         backup = missing.read_bytes()
         missing.unlink()
         with pytest.raises(PM5020DependencyError, match="was not found"):
-            _load_thorlabs_factory(wrapper, dll)
+            load_thorlabs_factory(wrapper, dll)
         missing.write_bytes(backup)
 
 
@@ -164,8 +171,8 @@ def test_configured_sdk_files_staged_cache_invalidates_and_missing_reported(tmp_
 def test_physical_pm5020_requires_verified_dll_before_any_native_connection(monkeypatch, dll_version):
     fake, load_calls = FakeTLPMX(sample_count=205), []
     hashes = {
-        "verified": pm5020._VERIFIED_PM5020_DLL_X64_SHA256,
-        "known-broken": pm5020._KNOWN_BROKEN_PM5020_DLL_X64_SHA256,
+        "verified": VERIFIED_PM5020_DLL_X64_SHA256,
+        "known-broken": KNOWN_BROKEN_PM5020_DLL_X64_SHA256,
         "unverified": "0" * 64,
     }
     _patch_sdk_loader(
@@ -174,7 +181,7 @@ def test_physical_pm5020_requires_verified_dll_before_any_native_connection(monk
     meter = TLPMXPM5020(
         wrapper_path="vendor-wrapper.py",
         dll_path="vendor-native.dll",
-        wrapper_sha256=pm5020._VERIFIED_PM5020_DLL_X64_SHA256,
+        wrapper_sha256=VERIFIED_PM5020_DLL_X64_SHA256,
     )
     if dll_version == "verified":
         meter.connect("USB0::TEST::INSTR")
@@ -197,9 +204,11 @@ def test_wrapper_sha256_pinning_rejects_tampered_and_unpinned_wrapper_before_exe
     )
     dll.write_bytes(b"placeholder-dll")
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
-    real_sha = pm5020._file_sha256
+    real_sha = pm5020_sdk_loader.file_sha256
     monkeypatch.setattr(
-        pm5020, "_file_sha256", lambda p: pm5020._VERIFIED_PM5020_DLL_X64_SHA256 if p == dll else real_sha(p)
+        pm5020_sdk_loader,
+        "file_sha256",
+        lambda p: VERIFIED_PM5020_DLL_X64_SHA256 if p == dll else real_sha(p),
     )
 
     with pytest.raises(PM5020DependencyError, match="pm5020_wrapper_sha256"):
@@ -207,7 +216,7 @@ def test_wrapper_sha256_pinning_rejects_tampered_and_unpinned_wrapper_before_exe
     with pytest.raises(PM5020DependencyError, match="unverified Python wrapper"):
         TLPMXPM5020(wrapper_path=wrapper, dll_path=dll, wrapper_sha256="a" * 64).connect("USB0::TEST::INSTR")
     with pytest.raises(PM5020DependencyError, match="pm5020_wrapper_sha256"):
-        _load_thorlabs_factory(wrapper, dll)
+        load_thorlabs_factory(wrapper, dll)
     assert not marker.exists()
 
 
@@ -215,30 +224,30 @@ def test_staging_rehashes_temporary_file_before_replace_and_refuses_tempdir_fall
     wrapper, dll = tmp_path / "TLPMX.py", tmp_path / "TLPMX_64.dll"
     wrapper.write_text("class TLPMX:\n    pass\n", encoding="utf-8")
     dll.write_bytes(b"dll-bytes")
-    wrapper_sha, dll_sha = _file_sha256(wrapper), _file_sha256(dll)
+    wrapper_sha, dll_sha = file_sha256(wrapper), file_sha256(dll)
 
     monkeypatch.delenv("LOCALAPPDATA", raising=False)
     temp_stage = tmp_path / "shared_tmp"
     temp_stage.mkdir()
     monkeypatch.setattr(tempfile, "gettempdir", lambda: str(temp_stage))
     with pytest.raises(PM5020DependencyError, match="LOCALAPPDATA"):
-        _load_thorlabs_factory(wrapper, dll, expected_wrapper_sha256=wrapper_sha, expected_dll_sha256=dll_sha)
+        load_thorlabs_factory(wrapper, dll, expected_wrapper_sha256=wrapper_sha, expected_dll_sha256=dll_sha)
     assert list(temp_stage.iterdir()) == []
 
     monkeypatch.setenv("LOCALAPPDATA", "relative/cache")
     with pytest.raises(PM5020DependencyError, match="absolute path"):
-        _load_thorlabs_factory(wrapper, dll, expected_wrapper_sha256=wrapper_sha, expected_dll_sha256=dll_sha)
+        load_thorlabs_factory(wrapper, dll, expected_wrapper_sha256=wrapper_sha, expected_dll_sha256=dll_sha)
 
     stage_dir = tmp_path / "stage"
     stage_dir.mkdir()
     target = stage_dir / "TLPMX.py"
     monkeypatch.setattr(
-        pm5020.shutil,
+        pm5020_sdk_loader.shutil,
         "copyfile",
         lambda _s, dst: dst.write_text("class TLPMX:\n    tampered = True\n", encoding="utf-8"),
     )
     with pytest.raises(PM5020DependencyError, match="failed SHA-256 verification before activation"):
-        pm5020._replace_staged_file(wrapper, target, wrapper_sha)
+        replace_staged_file(wrapper, target, wrapper_sha)
     assert not target.exists() and list(stage_dir.glob("*.tmp")) == []
 
 

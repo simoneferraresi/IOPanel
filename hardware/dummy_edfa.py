@@ -5,9 +5,9 @@ from __future__ import annotations
 import math
 import threading
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from datetime import UTC, datetime
-from types import TracebackType
-from typing import Self, override
+from typing import Self, TypedDict, Unpack, override
 
 from hardware.edfa_types import (
     CONFIGURATION_CONSISTENCY_BITS,
@@ -28,6 +28,31 @@ from hardware.interfaces import AbstractEDFA
 _DEFAULT_STATUS = (1 << 0) | (1 << 21) | (1 << 22)  # APC selected, monitors available; emission not inferred.
 
 
+@dataclass(frozen=True, slots=True)
+class DummyEDFAOptions:
+    """Configuration options for ``DummyEDFA``."""
+
+    status_word: int = _DEFAULT_STATUS
+    fail_operations: set[str] | None = None
+    identity: str = "IPG,EAD-2K-C,SIMULATED"
+    output_off: bool = False
+    input_dark_offset_mw: float | None = None
+    mid_snapshot_status_word: int | None = None
+    mid_snapshot_hook: Callable[[], None] | None = None
+
+
+class DummyEDFAKwargs(TypedDict, total=False):
+    """Keyword arguments accepted by ``DummyEDFA.__init__``."""
+
+    status_word: int
+    fail_operations: set[str] | None
+    identity: str
+    output_off: bool
+    input_dark_offset_mw: float | None
+    mid_snapshot_status_word: int | None
+    mid_snapshot_hook: Callable[[], None] | None
+
+
 class DummyEDFA(AbstractEDFA):
     """Simulates *queries* only; deliberately has no emission/setpoint API.
 
@@ -39,27 +64,25 @@ class DummyEDFA(AbstractEDFA):
     def __init__(
         self,
         *,
-        status_word: int = _DEFAULT_STATUS,
-        fail_operations: set[str] | None = None,
-        identity: str = "IPG,EAD-2K-C,SIMULATED",
-        output_off: bool = False,
-        input_dark_offset_mw: float | None = None,
-        mid_snapshot_status_word: int | None = None,
-        mid_snapshot_hook: Callable[[], None] | None = None,
+        options: DummyEDFAOptions | None = None,
+        **kwargs: Unpack[DummyEDFAKwargs],
     ) -> None:
-        if not isinstance(output_off, bool):
+        if options is not None and kwargs:
+            raise TypeError("Pass either options or keyword arguments, not both")
+        opts = options if options is not None else DummyEDFAOptions(**kwargs)
+        if not isinstance(opts.output_off, bool):
             raise TypeError("output_off must be a bool")
-        if mid_snapshot_hook is not None and not callable(mid_snapshot_hook):
+        if opts.mid_snapshot_hook is not None and not callable(opts.mid_snapshot_hook):
             raise TypeError("mid_snapshot_hook must be callable or None")
-        self._status = EDFAStatus(status_word)
-        self._fail_operations = set(fail_operations or ())
-        self._identity = identity
-        self._output_off = output_off
-        self._input_dark_offset_mw = self._validate_dark_offset(input_dark_offset_mw)
+        self._status = EDFAStatus(opts.status_word)
+        self._fail_operations = set(opts.fail_operations or ())
+        self._identity = opts.identity
+        self._output_off = opts.output_off
+        self._input_dark_offset_mw = self._validate_dark_offset(opts.input_dark_offset_mw)
         self._pending_mid_snapshot_status: EDFAStatus | None = (
-            EDFAStatus(mid_snapshot_status_word) if mid_snapshot_status_word is not None else None
+            EDFAStatus(opts.mid_snapshot_status_word) if opts.mid_snapshot_status_word is not None else None
         )
-        self._mid_snapshot_hook = mid_snapshot_hook
+        self._mid_snapshot_hook = opts.mid_snapshot_hook
         self._state = EDFAState.DISCONNECTED
         self._lock = threading.RLock()
 
@@ -206,18 +229,11 @@ class DummyEDFA(AbstractEDFA):
             self._fail("close")
             self._state = EDFAState.DISCONNECTED
 
+    @override
     def __enter__(self) -> Self:
         with self._lock:
             self._require_idle()
             return self
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        tb: TracebackType | None,
-    ) -> None:
-        self.close()
 
     def _apply_mid_snapshot_check(self, *, start_status: EDFAStatus, consistency_bits: int, message: str) -> None:
         if self._pending_mid_snapshot_status is not None:

@@ -17,6 +17,8 @@ from typing import Protocol, Self, override
 
 from hardware.edfa_gpib import EXTENDED_READ_QUERIES, GPIBQuerySession, GPIBReadOnlyReader, parse_status
 from hardware.edfa_types import (
+    CONFIGURATION_CONSISTENCY_BITS,
+    TELEMETRY_CONSISTENCY_BITS,
     EDFACommunicationError,
     EDFAConfiguration,
     EDFAProtocolError,
@@ -32,8 +34,6 @@ logger = logging.getLogger("LabApp.IPGEAD2KC")
 GPIB_RESOURCE_PATTERN = r"GPIB(?:0|[1-9][0-9]*)::(?:[1-9]|[12][0-9]|30)::INSTR"
 _GPIB_RESOURCE = re.compile(GPIB_RESOURCE_PATTERN)
 _REQUIRED_IDENTITY_TOKEN = "EAD-2K-C"
-_CONSISTENCY_BITS = (1 << 18) | (1 << 21) | (1 << 22)
-_CONFIGURATION_CONSISTENCY_BITS = _CONSISTENCY_BITS | (1 << 0) | (1 << 9) | (1 << 16) | (1 << 20)
 _TERMINATIONS = {"none": None, "lf": "\n", "cr": "\r", "crlf": "\r\n"}
 
 # Standard NI-VISA viGpibControlREN operation codes (VISA specification / PyVISA RENLineOperation).
@@ -205,7 +205,7 @@ class IPGEAD2KCGPIB(AbstractEDFA):
                 # changed while the sequential responses were being collected.
                 # Matching endpoints still cannot establish true atomicity.
                 end_status = parse_status(session.query("SOUR:POW:STAT?"))
-                if (result.status.raw_word ^ end_status.raw_word) & _CONSISTENCY_BITS:
+                if (result.status.raw_word ^ end_status.raw_word) & TELEMETRY_CONSISTENCY_BITS:
                     raise EDFAProtocolError(
                         "EDFA power-unit or monitor-capability status changed during a multi-query snapshot"
                     )
@@ -224,7 +224,7 @@ class IPGEAD2KCGPIB(AbstractEDFA):
             try:
                 report = GPIBReadOnlyReader(session).read_configuration()
                 end_status = parse_status(session.query("SOUR:POW:STAT?"))
-                if (report.status.raw_word ^ end_status.raw_word) & _CONFIGURATION_CONSISTENCY_BITS:
+                if (report.status.raw_word ^ end_status.raw_word) & CONFIGURATION_CONSISTENCY_BITS:
                     raise EDFAProtocolError("EDFA mode, units or capabilities changed during configuration readback")
                 return report
             except Exception as exc:
@@ -249,7 +249,7 @@ class IPGEAD2KCGPIB(AbstractEDFA):
                     raise EDFAProtocolError("AGC capability is not advertised; refusing gain readback")
                 result = GPIBReadOnlyReader(session).read_qualification_value(command)
                 end = parse_status(session.query("SOUR:POW:STAT?"))
-                if (start.raw_word ^ end.raw_word) & _CONFIGURATION_CONSISTENCY_BITS:
+                if (start.raw_word ^ end.raw_word) & CONFIGURATION_CONSISTENCY_BITS:
                     raise EDFAProtocolError("EDFA mode, units or capabilities changed during qualification readback")
                 return (*result, start)
             except Exception as exc:
@@ -332,10 +332,8 @@ class IPGEAD2KCGPIB(AbstractEDFA):
                 self._manager = None
         return problems
 
+    @override
     def __enter__(self) -> Self:
         with self._lock:
             self._require_idle()
             return self
-
-    def __exit__(self, exc_type, exc, tb) -> None:
-        self.close()

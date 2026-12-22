@@ -37,6 +37,7 @@ def test_repository_modules_partition_across_five_disjoint_groups_exactly_once()
     assert len(modules) == len(set(selected)) and set(selected) == set(modules) and all(groups.values())
 
     for pure_mod in (
+        "tests/test_alignment_engine.py",
         "tests/test_architecture_boundaries.py",
         "tests/test_ci_pytest_partition.py",
         "tests/test_startup_import_boundaries.py",
@@ -1023,10 +1024,10 @@ def test_dependency_manifest_and_pm5020_dll_sha256_single_source_parity() -> Non
     )
 
     pm5020_verified = _extract_top_level_literal_assignment(
-        repo / "hardware" / "pm5020.py", "_VERIFIED_PM5020_DLL_X64_SHA256"
+        repo / "hardware" / "pm5020_sdk_loader.py", "VERIFIED_PM5020_DLL_X64_SHA256"
     )
     pm5020_broken = _extract_top_level_literal_assignment(
-        repo / "hardware" / "pm5020.py", "_KNOWN_BROKEN_PM5020_DLL_X64_SHA256"
+        repo / "hardware" / "pm5020_sdk_loader.py", "KNOWN_BROKEN_PM5020_DLL_X64_SHA256"
     )
     dll_diag_verified = _extract_top_level_literal_assignment(
         repo / "logic" / "dll_diagnostics.py", "VERIFIED_PM5020_DLL_X64_SHA256"

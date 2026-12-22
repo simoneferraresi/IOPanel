@@ -7,39 +7,27 @@ import math
 import threading
 from datetime import UTC, datetime
 from threading import Event
-from types import TracebackType
-from typing import Self, override
+from typing import override
 
 from hardware.interfaces import AbstractPM5020
-from hardware.pm5020 import PM5020AcquisitionError, PM5020Cancelled, PM5020CommunicationError, PM5020StateError
 from hardware.pm5020_types import (
     BurstAcquisitionConfig,
     BurstPowerData,
     ChannelConfig,
+    PM5020AcquisitionError,
+    PM5020Cancelled,
+    PM5020CommunicationError,
     PM5020State,
+    PM5020StateError,
     PowerChannel,
     PowerReading,
     coerce_power_channel,
     resolve_burst_capacity,
     validate_burst_max_samples_arg,
+    validate_visa_resource_name,
 )
 
 logger = logging.getLogger("LabApp.DummyPM5020")
-
-
-def _validate_resource_name(resource_name: str | None) -> str | None:
-    if resource_name is None:
-        return None
-    if not isinstance(resource_name, str) or not resource_name.strip():
-        raise ValueError("A non-empty USB/VISA resource name is required")
-    normalized = resource_name.strip()
-    if "\0" in normalized:
-        raise ValueError("resource_name cannot contain a NUL character")
-    try:
-        normalized.encode("ascii")
-    except UnicodeEncodeError as exc:
-        raise ValueError("VISA resource names must contain only ASCII characters") from exc
-    return normalized
 
 
 class DummyPM5020(AbstractPM5020):
@@ -119,7 +107,7 @@ class DummyPM5020(AbstractPM5020):
 
     @override
     def connect(self, resource_name: str | None = None) -> None:
-        normalized = _validate_resource_name(resource_name)
+        normalized = validate_visa_resource_name(resource_name, allow_none=True)
         with self._io_lock:
             if self._connected:
                 raise PM5020StateError("PM5020 simulator is already connected")
@@ -273,6 +261,7 @@ class DummyPM5020(AbstractPM5020):
             self._channel_configs.clear()
             self.resource_name = None
 
+    @override
     def discard_after_operator_recovery(self, *, operator_confirmed: bool = False) -> None:
         """Release a simulated handle ONLY after explicit operator recovery confirmation."""
         if operator_confirmed is not True:
@@ -284,19 +273,6 @@ class DummyPM5020(AbstractPM5020):
             self._received_trigger_count = None
             self._channel_configs.clear()
             self.resource_name = None
-
-    def __enter__(self) -> Self:
-        if not self.is_connected():
-            raise PM5020StateError("Connect PM5020 simulator before entering its context manager")
-        return self
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        tb: TracebackType | None,
-    ) -> None:
-        self.close()
 
     def _require_idle(self) -> None:
         if not self._connected:

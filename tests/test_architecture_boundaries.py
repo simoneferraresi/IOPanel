@@ -111,10 +111,8 @@ STDLIB_PRIVATE_RECEIVERS = frozenset(
     }
 )
 
-# Monotonic <= ratchet: 8 production cross-object private pokes across 4 files (0 for unlisted).
+# Monotonic <= ratchet: 6 production cross-object private pokes across 2 files (0 for unlisted).
 LEGACY_PROD_PRIVATE_POKE_ALLOWLIST: dict[str, int] = {
-    "hardware/piezo.py": 1,
-    "ui/alignment_panel.py": 1,
     "ui/discovery_dialog.py": 2,
     "ui/unsaved_prompts.py": 4,
 }
@@ -132,7 +130,7 @@ LEGACY_TEST_PRIVATE_POKE_ALLOWLIST: dict[str, int] = {
     "tests/conftest.py": 3,
     "tests/pure_helpers.py": 3,
     "tests/qt_helpers.py": 15,
-    "tests/test_alignment_worker.py": 34,
+    "tests/test_alignment_worker.py": 17,
     "tests/test_app_exception_handling.py": 22,
     "tests/test_app_settings.py": 14,
     "tests/test_camera_discovery_dialog.py": 7,
@@ -171,7 +169,7 @@ LEGACY_TEST_PRIVATE_POKE_ALLOWLIST: dict[str, int] = {
     "tests/test_plot_overlays.py": 8,
     "tests/test_plot_scan_output_power.py": 1,
     "tests/test_plot_scan_traces.py": 21,
-    "tests/test_pm5020.py": 15,
+    "tests/test_pm5020.py": 3,
     "tests/test_pm5020_panel_ui.py": 42,
     "tests/test_pm5020_worker_lifecycle.py": 21,
     "tests/test_power_monitor_core.py": 5,
@@ -189,22 +187,16 @@ LEGACY_TEST_PRIVATE_POKE_ALLOWLIST: dict[str, int] = {
     "tests/test_windows_packaging.py": 10,
 }
 
-# Monotonic <= ratchet: default production file LOC <= 600; 5 legacy monoliths allowlisted (0 in logic/).
+# Monotonic <= ratchet: default production file LOC <= 600; 2 legacy monoliths allowlisted (0 in logic/).
 DEFAULT_MAX_PROD_FILE_LOC = 600
 LEGACY_LARGE_FILE_ALLOWLIST: dict[str, int] = {
-    "hardware/alignment_worker.py": 1006,
     "hardware/camera.py": 1546,  # Post-R-04 surgical lock hotfix; shrinks to <=500 in R-24
-    "hardware/ct400.py": 754,
-    "hardware/pm5020.py": 610,
     "ui/main_window.py": 1137,
 }
 
 # Monotonic <= ratchet: default prod function limits (McCabe CC, Sonar Cognitive, Block Nesting, Effective Params).
 DEFAULT_COMPLEXITY_LIMITS: tuple[int, int, int, int] = (15, 25, 4, 6)
 LEGACY_COMPLEX_FUNC_ALLOWLIST: dict[str, tuple[int, int, int, int]] = {
-    "hardware/alignment_worker.py::AlignmentWorker._climb_hill": (15, 27, 3, 4),
-    "hardware/alignment_worker.py::AlignmentWorker._find_coarse_peak_spiral": (18, 28, 2, 7),
-    "hardware/alignment_worker.py::AlignmentWorker.run_mapping": (21, 24, 5, 1),
     "hardware/camera.py::VimbaCam._frame_handler": (17, 23, 5, 3),
     "hardware/camera.py::VimbaCam.apply_view_mode": (28, 27, 4, 3),
     "hardware/camera.py::VimbaCam.set_frame_rate": (3, 47, 2, 1),
@@ -212,14 +204,6 @@ LEGACY_COMPLEX_FUNC_ALLOWLIST: dict[str, tuple[int, int, int, int]] = {
     "hardware/camera_discovery.py::poll_camera_list": (10, 14, 3, 7),
     "hardware/camera_discovery.py::wait_for_cameras_by_id": (17, 20, 3, 9),
     "hardware/camera_init_worker.py::CameraInitWorker.run": (16, 25, 3, 0),
-    "hardware/ct400.py::CT400.set_laser": (5, 4, 1, 7),
-    "hardware/dummy_ct400.py::DummyCT400.set_laser": (2, 1, 1, 7),
-    "hardware/dummy_edfa.py::DummyEDFA.__init__": (6, 5, 1, 7),
-    "hardware/dummy_piezo.py::DummyPiezo.__init__": (10, 10, 2, 8),
-    "hardware/interfaces.py::AbstractCT400.set_laser": (1, 0, 0, 7),
-    "hardware/pm5020.py::TLPMXPM5020.connect": (16, 23, 5, 1),
-    "hardware/pm5020.py::TLPMXPM5020.retrieve_burst": (18, 18, 3, 2),
-    "hardware/pm5020.py::_load_thorlabs_factory": (20, 22, 2, 4),
     "hardware/simulated_camera.py::SimulatedCamera.__init__": (9, 7, 1, 9),
     "logic/ct400_calibration.py::CalibrationCase.__post_init__": (20, 11, 1, 0),
     "logic/matlab_engine_manager.py::_dispose_engine": (10, 20, 5, 1),
@@ -1091,7 +1075,7 @@ def test_production_import_graph_has_zero_runtime_cycles_and_ratcheted_type_chec
 
 
 def test_production_cross_object_private_pokes_and_private_imports_ratchet() -> None:
-    """Monotonically ratchet cross-object private pokes (<=8 across 4 files) and private imports (<=1)."""
+    """Monotonically ratchet cross-object private pokes (<=6 across 2 files) and private imports (<=1)."""
     modules = _repo_production_modules()
 
     poke_violations: list[str] = []
