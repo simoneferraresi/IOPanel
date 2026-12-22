@@ -228,6 +228,10 @@ excludes = [
     "matlabengine",
     "vmbpy",
     "pyvisa.testsuite",
+    # PyOpenGL 4.0.0's bundled PyInstaller hook otherwise pulls Tcl/Tk into pure-PySide6 builds.
+    "tkinter",
+    "_tkinter",
+    "OpenGL.Tk",
     "PySide6.QtNetwork",
     "PySide6.QtPdf",
     "PySide6.QtPdfWidgets",

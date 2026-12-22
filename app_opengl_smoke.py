@@ -69,6 +69,12 @@ def _acquire_offscreen_context(logger: logging.Logger) -> tuple[Any, Any] | None
 
 def _probe_offscreen_opengl(logger: logging.Logger) -> dict[str, object] | None:
     """Verify offscreen OpenGL 2.0+ capability without mutating backend policy."""
+    import OpenGL
+
+    # Disable PyOpenGL 4+ GL_KHR_debug callbacks before the first OpenGL.GL import
+    # so pure-Python ctypes retains deterministic per-call glGetError() across Qt
+    # offscreen-probe and viewer context lifecycles.
+    OpenGL.ERROR_DEBUG_OUTPUT = False
     from OpenGL import GL
     from OpenGL.error import GLError
 
