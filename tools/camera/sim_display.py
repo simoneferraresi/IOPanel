@@ -209,7 +209,7 @@ def characterize(*, camera_count: int, duration: float, width: int, height: int,
                     "converter_ownership": "ImageConversionWorker receives ndarray from signal and emits detached QImage copy",
                 }
             )
-        result["process"] = {
+        process_info: dict[str, Any] = {
             "wall_seconds": wall,
             "cpu_seconds": cpu,
             "cpu_wall_ratio": cpu / wall if wall else 0,
@@ -228,6 +228,7 @@ def characterize(*, camera_count: int, duration: float, width: int, height: int,
             ),
             **process_memory_mb(),
         }
+        result["process"] = process_info
         probe = cameras[0]._make_frame(0)
         copy_durations: list[float] = []
         for _ in range(100):
@@ -236,7 +237,7 @@ def characterize(*, camera_count: int, duration: float, width: int, height: int,
             copy_durations.append(time.perf_counter() - copy_started)
             if copied.shape != probe.shape:
                 raise AssertionError("NumPy frame copy changed image dimensions")
-        result["process"]["owned_array_copy_probe"] = {
+        process_info["owned_array_copy_probe"] = {
             "duration": duration_summary(copy_durations),
             "bytes_per_copy": int(probe.nbytes),
             "scope": "100 NumPy uint8 mono array copies; memory-copy proxy, not an SDK-owned-buffer timing",

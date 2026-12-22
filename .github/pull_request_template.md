@@ -6,7 +6,7 @@
 
 - Exact base/head SHA:
 - Native Windows / Python / Qt version (if relevant):
-- Ruff, format, Pyright:
+- Ruff, format, ty:
 - Exact full-suite pytest collection & hygiene parity (`tools.ci_pytest_partition --verify` across `pure`/`core`/`instruments`/`camera`/`plot`):
 - Supervised child and supervisor exit codes (not only pytest assertion summary):
 - Frozen smoke and OpenGL qualification, or why not applicable:

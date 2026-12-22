@@ -49,7 +49,7 @@ lint = [
     "ruff==0.17.8",
 ]
 typecheck = [
-    "pyright[nodejs]==1.1.414",
+    "ty==1.5.0",
 ]
 packaging = [
     "PyInstaller>=6.0.0",
@@ -104,7 +104,7 @@ constraint-dependencies = [
 # CI and driver-free users explicitly pass --no-default-groups.
 default-groups = ["lab"]
 
-[tool.pyright]
+[tool.ty.src]
 include = [
     # 100% of root production entrypoints
     "app.py",
@@ -122,11 +122,15 @@ include = [
     "tools",
 ]
 exclude = ["tools/icons"]
-pythonVersion = "3.12"
-pythonPlatform = "Windows"
-typeCheckingMode = "basic"
-reportIncompatibleMethodOverride = "error"
-reportImplicitOverride = "error"
+
+[tool.ty.environment]
+python-version = "3.12"
+python-platform = "win32"
+
+[tool.ty.rules]
+incompatible-method-override = "error"
+invalid-explicit-override = "error"
+missing-override-decorator = "error"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

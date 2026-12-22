@@ -17,7 +17,7 @@ logger = logging.getLogger("LabApp.matlab_deferred_start")
 
 def _import_engine_module() -> Any:
     # Retain a static import so PyInstaller sees this optional lab dependency.
-    import matlab.engine  # pyright: ignore[reportMissingImports] - optional vendor SDK absent from CI.
+    import matlab.engine  # ty: ignore[import-not-found] - optional vendor SDK absent from CI.
 
     return matlab.engine
 

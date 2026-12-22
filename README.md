@@ -139,7 +139,7 @@ vendor drivers:
 uv sync --locked --no-default-groups --group test --group typecheck --group lint
 uv run --no-default-groups --no-sync pytest -q
 uv run --no-default-groups --no-sync ruff check .
-uv run --no-default-groups --no-sync pyright
+uv run --no-default-groups --no-sync ty check
 ~~~
 
 For scoped PRs, test expectations, and handling physical hardware safely,

@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
-from collections.abc import Iterator
+from collections.abc import Generator
 from typing import Any
 
 from PySide6.QtWidgets import QMessageBox, QWidget
@@ -60,7 +60,7 @@ def unsaved_prompts_suppressed(widget: QWidget | None = None) -> bool:
 
 
 @contextlib.contextmanager
-def suppress_unsaved_prompts(suppressed: bool = True) -> Iterator[None]:
+def suppress_unsaved_prompts(suppressed: bool = True) -> Generator[None, None, None]:
     """Temporarily override process-wide unsaved-acquisition modal suppression."""
     previous = set_unsaved_prompts_suppressed(suppressed)
     try:

@@ -260,7 +260,7 @@ class ScanExportCoordinator:
         if self.is_shutting_down() or self._owner.pending_saves or self.busy:
             logger.info("Aborting scan export after dialog because shutdown or another export is active.")
             return None
-        request = cast(ScanExportRequest | None, dialog.export_request)
+        request = dialog.export_request
         if request is None or not (request.csv or request.mat or request.fig):
             return None
         targets = derive_scan_export_targets(

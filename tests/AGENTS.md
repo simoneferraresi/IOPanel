@@ -41,7 +41,7 @@ Direct `MainWindow(...)` constructor calls in `tests/test_*.py` are rejected by 
 ```powershell
 uv run --no-sync ruff check .
 uv run --no-sync ruff format --check .
-uv run --no-sync pyright
+uv run --no-sync ty check
 uv run --no-sync python -m tools.ci_pytest_partition --verify
 uv run --no-sync pytest --reverse-order <modified_test_files>
 uv run --no-sync python -m tools.ci_pytest_partition --run-parallel

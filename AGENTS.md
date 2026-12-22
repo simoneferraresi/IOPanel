@@ -36,7 +36,7 @@ These instructions apply to the entire repository, including future tests and PR
 
 ## Required checks before proposing a merge
 
-1. `uv run --no-sync ruff check .`, `uv run --no-sync ruff format --check .`, and `uv run --no-sync pyright` (after locked dev environment sync).
+1. `uv run --no-sync ruff check .`, `uv run --no-sync ruff format --check .`, and `uv run --no-sync ty check` (after locked dev environment sync).
 2. `uv run --no-sync python -m tools.ci_pytest_partition --verify`, then the complete hardware-independent `pure`, `core`, `instruments`, `camera` and `plot` partitions in separate supervised processes (or `--run-parallel` locally during iteration).
 3. For GUI/QThread/fixture/Qt runtime/plot lifecycle changes, repeat native Windows processes using `tools.qt_reliability_campaign` at a proportionate scale, with **every** process and supervisor exit code zero; run frozen smoke/OpenGL qualifications as appropriate and document limitations.
 4. Compare before/after evidence and provide exact SHAs, commands, test counts, warnings, skips, native-exit results and unresolved problems. Do not operate real hardware or deploy to the lab PC without authorization.

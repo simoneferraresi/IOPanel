@@ -104,11 +104,11 @@ class _CsvTraceAccumulator:
             new_cap = min(self._max_rows, max(needed, 8192))
         else:
             new_cap = min(self._max_rows, max(needed, self._capacity + (self._capacity >> 1)))
-        self._wavelengths.resize(new_cap, refcheck=False)
-        for col in self._detector_cols:
-            col.resize(new_cap, refcheck=False)
+        self._wavelengths = _reallocate_float64(self._wavelengths, self._size, new_cap)
+        for slot in range(len(self._detector_cols)):
+            self._detector_cols[slot] = _reallocate_float64(self._detector_cols[slot], self._size, new_cap)
         if self._has_power:
-            self._power.resize(new_cap, refcheck=False)
+            self._power = _reallocate_float64(self._power, self._size, new_cap)
         self._capacity = new_cap
 
     def append_2d(self, block: np.ndarray) -> None:
@@ -140,28 +140,35 @@ class _CsvTraceAccumulator:
             raise ScanImportError("CSV contains no wavelength samples.")
         wl = self._wavelengths
         self._wavelengths = np.empty(0, dtype=np.float64)
-        wl.resize(n, refcheck=False)
+        if wl.shape[0] != n:
+            wl = np.array(wl[:n], dtype=np.float64, copy=True)
         frozen_wl = validate_wavelength_vector(wl, own_buffer=True)
 
         frozen_power: np.ndarray | None = None
         if self._has_power:
             power = self._power
             self._power = np.empty(0, dtype=np.float64)
-            power.resize(n, refcheck=False)
+            if power.shape[0] != n:
+                power = np.array(power[:n], dtype=np.float64, copy=True)
             power.setflags(write=False)
             frozen_power = power
-
-        for col in self._detector_cols:
-            col.resize(n, refcheck=False)
 
         detectors = np.empty((len(self._detector_cols), n), dtype=np.float64)
         for slot in range(len(self._detector_cols)):
             buf = self._detector_cols[slot]
             self._detector_cols[slot] = np.empty(0, dtype=np.float64)
-            detectors[slot, :] = buf
+            detectors[slot, :] = buf[:n]
             del buf
         detectors.setflags(write=False)
         return frozen_wl, detectors, frozen_power
+
+
+def _reallocate_float64(buf: np.ndarray, size: int, new_cap: int) -> np.ndarray:
+    """Grow a 1-D float64 buffer without deprecated NumPy 2.5 in-place ndarray.resize."""
+    resized = np.empty(new_cap, dtype=np.float64)
+    if size:
+        resized[:size] = buf[:size]
+    return resized
 
 
 class _CsvQuoteFrameTracker:
