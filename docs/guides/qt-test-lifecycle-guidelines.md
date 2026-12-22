@@ -49,7 +49,7 @@ Static test hygiene is enforced in `checks-and-collection` via test-scoped Ruff 
 For any test/Qt change:
 
 1. Explain fixtures, native ownership, thread affinity, shutdown boundary and why the test cannot inadvertently operate hardware.
-2. Run Ruff, formatting, Pyright, exact collection parity, all mandatory partitions and packaged smoke where impacted.
+2. Run Ruff, formatting, ty, exact collection parity, all mandatory partitions and packaged smoke where impacted.
 3. If changing QObject/QThread/QTimer/GUI/plot lifetime, run repeated independent **native Windows** processes with `python -m tools.qt_reliability_campaign --output <new-folder>`. Never overwrite failed evidence.
 4. Record all process/supervisor exits, skip reasons, Qt versions, commands and exact SHAs. If hardware or real vendor SDK testing is required, mark it **not performed** until explicitly authorized.
 

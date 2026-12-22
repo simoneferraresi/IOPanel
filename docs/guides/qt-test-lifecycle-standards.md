@@ -36,7 +36,7 @@ From a **separate driver-free environment**, on the exact PR head and without to
 uv sync --locked --no-default-groups --group test --group lint --group typecheck
 uv run --no-sync ruff check .
 uv run --no-sync ruff format --check .
-uv run --no-sync pyright
+uv run --no-sync ty check
 uv run --no-sync python -m tools.ci_pytest_partition --verify
 ```
 
@@ -61,7 +61,7 @@ For packaging/GL changes, separately qualify frozen simulation smoke and **real*
 
 Record in the PR:
 - [ ] Exact tested commit SHA, Windows/Python/PySide/Qt versions, Qt platform, driver-free profile and changed scope
-- [ ] Ruff, formatting, Pyright, exact collection and all five partition results, including **skips and supervisor/child exit codes**
+- [ ] Ruff, formatting, ty, exact collection and all five partition results, including **skips and supervisor/child exit codes**
 - [ ] Lifecycle ownership/affinity and accepted close/native destruction boundaries for new GUI objects
 - [ ] Deterministic regressions of success, cancellation, errors, late callbacks and shutdown where applicable
 - [ ] Repeated native process evidence and frozen GL qualification **when applicable**

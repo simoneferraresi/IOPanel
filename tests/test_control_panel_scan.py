@@ -82,7 +82,7 @@ def _assert_activity_reset(panel):
     assert panel.scan_elapsed_label.text() == "Elapsed: 00:00"
 
 
-def test_ct400_panels_compose_common_laser_group_without_qabcmeta_or_pyright_ignores(qtbot, scan_panel):
+def test_ct400_panels_compose_common_laser_group_without_qabcmeta_or_type_ignores(qtbot, scan_panel):
     assert not inspect.isabstract(CT400CommonLaserGroup)
     assert not inspect.isabstract(CT400ControlPanel) and not inspect.isabstract(HistogramControlPanel)
     assert isinstance(scan_panel.common_laser_group, CT400CommonLaserGroup)
@@ -111,6 +111,8 @@ def test_ct400_panels_compose_common_laser_group_without_qabcmeta_or_pyright_ign
         source = (ui_dir / filename).read_text(encoding="utf-8")
         assert "QABCMeta" not in source, filename
         assert "pyright: ignore" not in source, filename
+        assert "ty: ignore" not in source, filename
+        assert "type: ignore" not in source, filename
 
 
 def test_shutdown_suppresses_validation_and_connection_modals_on_both_ct400_panels(qtbot, monkeypatch):

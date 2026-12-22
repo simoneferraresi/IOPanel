@@ -405,7 +405,9 @@ class ScanCrosshairController:
 
     def queue_mouse_moved(self, pos: object) -> None:
         """Coalesce a burst of scene mouse events into at most 25 cursor refreshes/s."""
-        self.latest_mouse_position = QtCore.QPointF(pos)  # type: ignore[arg-type]
+        if not isinstance(pos, (QtCore.QPointF, QtCore.QPoint)):
+            return
+        self.latest_mouse_position = QtCore.QPointF(pos)
         if not self.refresh_timer.isActive():
             self.refresh_timer.start()
 

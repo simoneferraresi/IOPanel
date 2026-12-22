@@ -803,10 +803,13 @@ def test_ci_supply_chain_uv_policy_ruff_dependabot_and_docs_sync() -> None:
     assert 'dependency-name: "pyside6"' not in dependabot
     assert '"pytest-cov"' not in dependabot
     assert '"prek"' in dependabot and '"pre-commit"' not in dependabot
+    assert '"ty"' in dependabot and '"pyright"' not in dependabot
     icons_block = dependabot.split('directory: "/tools/icons"', 1)[1]
     assert 'day: "monday"' in icons_block
 
     assert "prek" in locked_versions and "pre-commit" not in locked_versions
+    assert "ty" in locked_versions
+    assert not ({"pyright", "nodejs-wheel-binaries", "nodeenv"} & set(locked_versions))
     assert "filelock" not in locked_versions and "virtualenv" not in locked_versions
     constraints = pyproject["tool"]["uv"].get("constraint-dependencies", [])
     assert not any(c.lower().startswith(("filelock", "virtualenv")) for c in constraints)
@@ -845,26 +848,33 @@ def test_ci_supply_chain_uv_policy_ruff_dependabot_and_docs_sync() -> None:
     assert 'fmt="%.6f"' not in perf_doc and 'fmt="%.17g"' in perf_doc
 
 
-def test_pyright_covers_all_production_modules_and_uses_active_venv() -> None:
+def test_ty_covers_all_production_modules_and_uses_active_venv() -> None:
     repo = partitions.REPOSITORY_ROOT
     pyproject = tomllib.loads((repo / "pyproject.toml").read_text(encoding="utf-8"))
-    pyright_cfg = pyproject["tool"]["pyright"]
+    assert "pyright" not in pyproject["tool"], "Legacy [tool.pyright] must be removed after ty cutover."
+    ty_cfg = pyproject["tool"]["ty"]
+    ty_env = ty_cfg["environment"]
+    ty_rules = ty_cfg["rules"]
+    ty_src = ty_cfg["src"]
 
-    # Active VIRTUAL_ENV / UV_PROJECT_ENVIRONMENT must drive Pyright without hardcoded .venv paths.
-    assert "venvPath" not in pyright_cfg and "venv" not in pyright_cfg
-    assert pyright_cfg["reportIncompatibleMethodOverride"] == "error"
-    assert pyright_cfg["reportImplicitOverride"] == "error"
+    # Active VIRTUAL_ENV / UV_PROJECT_ENVIRONMENT must drive ty without hardcoded .venv paths.
+    assert "python" not in ty_env
+    assert ty_env["python-version"] == "3.12"
+    assert ty_env["python-platform"] == "win32"
+    assert ty_rules["incompatible-method-override"] == "error"
+    assert ty_rules["invalid-explicit-override"] == "error"
+    assert ty_rules["missing-override-decorator"] == "error"
 
-    include = pyright_cfg["include"]
-    exclude = pyright_cfg.get("exclude", [])
+    include = ty_src["include"]
+    exclude = ty_src.get("exclude", [])
     assert {"hardware", "logic", "ui", "tools"}.issubset(include), (
-        "Production packages and maintained tools/ must be included at directory level so new modules cannot escape Pyright."
+        "Production packages and maintained tools/ must be included at directory level so new modules cannot escape ty."
     )
-    assert "tools/icons" in exclude, "tools/icons must stay excluded from default Pyright checks."
+    assert "tools/icons" in exclude, "tools/icons must stay excluded from default ty checks."
 
     include_paths = [(repo / entry).resolve() for entry in include]
     for entry, path in zip(include, include_paths, strict=True):
-        assert path.exists(), f"[tool.pyright] include entry {entry!r} does not exist"
+        assert path.exists(), f"[tool.ty.src] include entry {entry!r} does not exist"
 
     exclude_paths = [(repo / entry).resolve() for entry in exclude]
 
@@ -884,7 +894,7 @@ def test_pyright_covers_all_production_modules_and_uses_active_venv() -> None:
     )
     assert len(prod_files) >= 84
     uncovered = [p.relative_to(repo).as_posix() for p in prod_files if not _is_covered(p)]
-    assert not uncovered, f"Production modules escaped [tool.pyright]: {uncovered}"
+    assert not uncovered, f"Production modules escaped [tool.ty.src]: {uncovered}"
 
     tools_files = sorted(
         p
@@ -893,20 +903,29 @@ def test_pyright_covers_all_production_modules_and_uses_active_venv() -> None:
     )
     assert len(tools_files) >= 20
     uncovered_tools = [p.relative_to(repo).as_posix() for p in tools_files if not _is_covered(p)]
-    assert not uncovered_tools, f"Maintained tools modules escaped [tool.pyright]: {uncovered_tools}"
+    assert not uncovered_tools, f"Maintained tools modules escaped [tool.ty.src]: {uncovered_tools}"
 
     assert {"app_smoke.py", "app_opengl_smoke.py"}.issubset(include)
     assert "tools/frozen_opengl_viewer.py" not in include
     assert "tools/qt_test_lifecycle.py" not in include
 
-    bare_ignore_re = re.compile(r"#\s*pyright:\s*ignore(?!\[[^\]]+\])")
+    bare_ignore_re = re.compile(r"#\s*(?:ty|type):\s*ignore(?!\[[^\]]+\])")
+    stale_pyright_re = re.compile(r"#\s*pyright:")
     bare_ignores = [
         f"{p.relative_to(repo).as_posix()}:{idx + 1}"
         for p in (*prod_files, *tools_files)
         for idx, line in enumerate(p.read_text(encoding="utf-8").splitlines())
         if bare_ignore_re.search(line)
     ]
-    assert not bare_ignores, f"Bare # pyright: ignore directives without bracketed rule codes: {bare_ignores}"
+    assert not bare_ignores, f"Bare # ty: ignore / # type: ignore directives without rule codes: {bare_ignores}"
+
+    stale_pyright = [
+        f"{p.relative_to(repo).as_posix()}:{idx + 1}"
+        for p in (*prod_files, *tools_files)
+        for idx, line in enumerate(p.read_text(encoding="utf-8").splitlines())
+        if stale_pyright_re.search(line)
+    ]
+    assert not stale_pyright, f"Stale # pyright: directives remaining after ty cutover: {stale_pyright}"
 
 
 _MD_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")

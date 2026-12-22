@@ -7,7 +7,7 @@ import time
 from collections import deque
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Self, overload
 
 import numpy as np
 
@@ -47,8 +47,14 @@ class CameraSettingAttr[T]:
     def __init__(self, field_name: str) -> None:
         self._field_name = field_name
 
-    def __get__(self, instance: Any | None, _owner: type | None = None) -> T:
-        return getattr(instance.settings, self._field_name) if instance is not None else self  # type: ignore[return-value]
+    @overload
+    def __get__(self, instance: None, _owner: type | None = None) -> Self: ...
+
+    @overload
+    def __get__(self, instance: Any, _owner: type | None = None) -> T: ...
+
+    def __get__(self, instance: Any | None, _owner: type | None = None) -> T | Self:
+        return getattr(instance.settings, self._field_name) if instance is not None else self
 
     def __set__(self, instance: Any, _value: T) -> None:
         raise AttributeError(f"property '{self._field_name}' of '{type(instance).__name__}' object has no setter")

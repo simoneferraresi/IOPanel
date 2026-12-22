@@ -15,7 +15,7 @@ updates:
       python-development-tools:
         patterns:
           - "ruff"
-          - "pyright"
+          - "ty"
           - "pytest"
           - "pytest-qt"
           - "prek"

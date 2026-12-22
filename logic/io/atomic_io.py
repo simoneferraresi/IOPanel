@@ -6,7 +6,7 @@ import hashlib
 import hmac
 import os
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -123,7 +123,7 @@ def staged_external_file(
     overwrite_confirmed: bool = True,
     require_non_empty: bool = True,
     os_module: Any = os,
-) -> Iterator[Path]:
+) -> Generator[Path, None, None]:
     """Yield a closed sibling temp path for external writers, then fsync and atomically publish it."""
     dest = Path(destination)
     resolved_suffix = suffix if suffix is not None else (dest.suffix or ".tmp")

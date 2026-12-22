@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import math
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from logic.io.schemas import require_aware_utc
 
@@ -87,7 +87,7 @@ def encode_csv_header_json(
 def format_utc_iso(
     value: datetime,
     *,
-    timespec: str = "auto",
+    timespec: Literal["auto", "hours", "minutes", "seconds", "milliseconds", "microseconds"] = "auto",
     use_z_suffix: bool = False,
 ) -> str:
     """Format a timezone-aware datetime as a canonical UTC ISO-8601 string."""

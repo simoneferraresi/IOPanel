@@ -91,7 +91,8 @@ campaigns, Phase D/E validation logs, and F04/F05/F06 performance notes are
 archived in `docs/reports/` (for example,
 [Qt lifecycle corrections (2026-10-22)](reports/qt-lifecycle-corrections-2026-10-22.md),
 [Scan I/O memory characterization](reports/scan-io-memory-characterization.md),
-and [Phase D Pyright baseline](reports/typecheck-phase-d-baseline.md)). Their
+[Phase D Pyright baseline](reports/typecheck-phase-d-baseline.md),
+and [Pyright-to-ty migration baseline (2026-12-22)](reports/typecheck-ty-migration-2026-12-22.md)). Their
 conclusions remain scoped to the commits, software versions, and dates they
 document.
 

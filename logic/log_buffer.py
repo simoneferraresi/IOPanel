@@ -204,7 +204,7 @@ def install_log_handler(
             if isinstance(handler, BoundedLogHandler):
                 _handlers[target.name] = handler
                 return handler
-        capacity = int(max_records()) if callable(max_records) else int(max_records)
+        capacity = int(max_records) if isinstance(max_records, int) else int(max_records())
         handler = BoundedLogHandler(capacity=capacity)
         target.addHandler(handler)
         _handlers[target.name] = handler

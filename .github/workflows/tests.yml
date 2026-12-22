@@ -19,7 +19,7 @@ jobs:
       - run: uv sync --locked --no-default-groups --group test --group typecheck --group lint
       - run: uv run --no-sync ruff check .
       - run: uv run --no-sync ruff format --check .
-      - run: uv run --no-sync pyright
+      - run: uv run --no-sync ty check
       # Compare exact pytest node IDs against the unpartitioned collection.
       # This gate fails if a module or parametrized case is lost or duplicated.
       - name: Verify exact full-suite test collection coverage

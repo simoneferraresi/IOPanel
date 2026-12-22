@@ -426,7 +426,7 @@ class PowerMonitorTraceWidget(QWidget):
                 "Aborting Power Monitor recording export after dialog because shutdown or another export is active."
             )
             return None
-        request = cast(PowerMonitorExportRequest | None, dialog.export_request)
+        request = dialog.export_request
         if request is None or not (request.csv or request.mat):
             return None
         self.app_settings.set_power_monitor_export_directory(request.directory)

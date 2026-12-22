@@ -18,7 +18,7 @@ from typing import Any, cast
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6 import QtCore, QtWidgets
+from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtTest import QTest
 from scipy.io import savemat
 
@@ -208,7 +208,8 @@ def _profile_plot(
                         skipFiniteCheck=True,
                     )
                 if dash:
-                    pen = item.opts["pen"]
+                    raw_pen = item.opts["pen"]
+                    pen = raw_pen if isinstance(raw_pen, QtGui.QPen) else pg.mkPen(raw_pen)
                     style = pen.style()
                     target_width = pen_width
                     target_cosmetic = cosmetic

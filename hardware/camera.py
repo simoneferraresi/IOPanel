@@ -18,7 +18,7 @@ from hardware.camera_discovery import CameraDiscoveryCancelled, wait_for_camera_
 from hardware.camera_frame_utils import CameraSettingAttr, CameraSettings, FrameRateMonitor, is_finite_number
 
 try:
-    from vmbpy import FrameStatus, VmbCameraError, VmbSystem, VmbSystemError  # pyright: ignore[reportMissingImports]
+    from vmbpy import FrameStatus, VmbCameraError, VmbSystem, VmbSystemError  # ty: ignore[import-not-found]
 
     VIMBA_AVAILABLE, VIMBA_IMPORT_ERROR = True, None
 except Exception as exc:

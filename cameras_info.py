@@ -14,7 +14,7 @@ import sys
 def list_cameras() -> None:
     """Print the vendor's camera descriptions while its system context is open."""
     # Optional VmbPy is intentionally imported only by an explicit invocation.
-    from vmbpy import VmbSystem  # pyright: ignore[reportMissingImports]  # Optional lab dependency.
+    from vmbpy import VmbSystem  # ty: ignore[import-not-found]  # Optional lab dependency.
 
     with VmbSystem.get_instance() as system:
         for camera in system.get_all_cameras():

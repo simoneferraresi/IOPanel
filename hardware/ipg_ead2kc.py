@@ -13,7 +13,7 @@ import re
 import threading
 from collections.abc import Callable
 from enum import Enum
-from typing import Protocol, Self, override
+from typing import Protocol, Self, cast, override
 
 from hardware.edfa_gpib import EXTENDED_READ_QUERIES, GPIBQuerySession, GPIBReadOnlyReader, parse_status
 from hardware.edfa_types import (
@@ -89,7 +89,7 @@ def _default_manager_factory() -> VisaResourceManager:
             "Verify PyVISA is installed (or bundled in frozen builds) along with a compatible VISA runtime."
         ) from exc
     try:
-        return pyvisa.ResourceManager()
+        return cast(VisaResourceManager, pyvisa.ResourceManager())
     except Exception as exc:
         logger.warning("Failed to initialize VISA resource manager: %s: %s", type(exc).__name__, exc)
         raise EDFACommunicationError(

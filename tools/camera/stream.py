@@ -17,7 +17,7 @@ import os
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from importlib.metadata import version
 from itertools import pairwise
@@ -132,7 +132,7 @@ def compare_value(label: str, current: Any, baseline: Any) -> str:
 
 
 @contextmanager
-def managed_context(resource: Any, result: dict[str, Any], closed_key: str, label: str) -> Iterator[Any]:
+def managed_context(resource: Any, result: dict[str, Any], closed_key: str, label: str) -> Generator[Any, None, None]:
     """Make SDK context cleanup explicit and report failures during exit."""
     resource.__enter__()
     try:
