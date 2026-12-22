@@ -70,6 +70,8 @@ DEFERRED_STARTUP_MODULES = (
     "ui.plots.matlab_fig_export",
     "hardware.alignment_worker",
     "hardware.camera",
+    "hardware.camera_controls",
+    "hardware.camera_frame_utils",
     "hardware.camera_init_worker",
     "hardware.camera_recovery_worker",
     "hardware.ct400",

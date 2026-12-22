@@ -802,8 +802,14 @@ def _ast_imported_roots(path: Path) -> set[str]:
     return roots
 
 
-def test_camera_protocols_zero_qt_structural_and_ast_r24_gap_contract() -> None:
-    """CameraProtocol & SupportsCameraControls stay zero-Qt and document the exact R-24 driver gap."""
+def _ast_class_bases(source_path: Path, class_name: str) -> set[str]:
+    tree = ast.parse(source_path.read_text(encoding="utf-8-sig"), filename=str(source_path))
+    class_node = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == class_name)
+    return {ast.unparse(base) for base in class_node.bases}
+
+
+def test_camera_protocols_zero_qt_structural_and_ast_r24_contract() -> None:
+    """CameraProtocol & SupportsCameraControls stay zero-Qt and close all R-24 BaseQtCamera/driver gaps."""
     interfaces_imports = _ast_imported_roots(REPOSITORY_ROOT / "hardware" / "interfaces.py")
     assert interfaces_imports.isdisjoint({"PySide6", "shiboken6", "pyqtgraph", "OpenGL", "ui", "app", "app_settings"})
     assert CameraProtocol.__module__ == "hardware.interfaces"
@@ -839,22 +845,18 @@ def test_camera_protocols_zero_qt_structural_and_ast_r24_gap_contract() -> None:
     assert not isinstance(_IncompleteCamera(), CameraProtocol)
     assert not isinstance(_IncompleteCamera(), SupportsCameraControls)
 
-    vimba_members = _ast_declared_class_members(REPOSITORY_ROOT / "hardware" / "camera.py", "VimbaCam")
-    sim_own_members = _ast_declared_class_members(
-        REPOSITORY_ROOT / "hardware" / "simulated_camera.py", "SimulatedCamera"
-    )
-    sim_effective_members = vimba_members | sim_own_members
+    camera_path = REPOSITORY_ROOT / "hardware" / "camera.py"
+    sim_path = REPOSITORY_ROOT / "hardware" / "simulated_camera.py"
+    base_members = _ast_declared_class_members(camera_path, "BaseQtCamera")
+    vimba_members = _ast_declared_class_members(camera_path, "VimbaCam")
+    sim_own_members = _ast_declared_class_members(sim_path, "SimulatedCamera")
 
-    # Untouched VimbaCam already declares every SupportsCameraControls member.
-    assert control_members - vimba_members == set()
+    assert "BaseQtCamera" in _ast_class_bases(camera_path, "VimbaCam")
+    assert "BaseQtCamera" in _ast_class_bases(sim_path, "SimulatedCamera")
+    assert "VimbaCam" not in _ast_class_bases(sim_path, "SimulatedCamera")
 
-    # Exact documented R-11 -> R-24 CameraProtocol gap on untouched camera drivers.
-    expected_vimba_gap = {
-        "flip_handled_by_viewport",
-        "pixel_format",
-        "is_simulated",
-        "cancel_discovery",
-        "clear_discovery_cancel",
-    }
-    assert camera_members - vimba_members == expected_vimba_gap
-    assert camera_members - sim_effective_members == expected_vimba_gap - {"pixel_format"}
+    # Zero CameraProtocol gap on both VimbaCam and SimulatedCamera; zero VmbPy control leak onto SimulatedCamera.
+    assert camera_members - (base_members | vimba_members) == set()
+    assert camera_members - (base_members | sim_own_members) == set()
+    assert control_members - (base_members | vimba_members) == set()
+    assert not (control_members & (base_members | sim_own_members))

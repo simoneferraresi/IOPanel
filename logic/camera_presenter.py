@@ -248,19 +248,23 @@ def _read_camera_control_fields(camera: Any) -> dict[str, Any]:
             "gain_name": metadata.get("gain_name"),
         }
 
-    gain_range = camera.get_feature_range("gain")
+    range_getter = getattr(camera, "get_feature_range", None)
+    if not callable(range_getter):
+        return {}
+    gain_range = range_getter("gain")
     writable_checker = getattr(camera, "is_feature_writable", None)
     gain_writable = bool(writable_checker("gain")) if callable(writable_checker) else True
     cap_getter = getattr(camera, "get_feature_capability", None)
     gain_cap = cap_getter("gain") if callable(cap_getter) else None
+    gain_getter = getattr(camera, "get_gain", None)
     return {
-        "exposure_range": camera.get_feature_range("exposure") or camera.get_feature_range("ExposureTimeAbs"),
-        "exposure_us": camera.exposure_us,
-        "gamma_range": camera.get_feature_range("Gamma"),
-        "gamma": camera.gamma,
+        "exposure_range": range_getter("exposure") or range_getter("ExposureTimeAbs"),
+        "exposure_us": getattr(camera, "exposure_us", None),
+        "gamma_range": range_getter("Gamma"),
+        "gamma": getattr(camera, "gamma", None),
         "gain_range": gain_range,
         "gain_writable": gain_writable,
-        "gain_db": camera.get_gain() if gain_range else None,
+        "gain_db": gain_getter() if gain_range and callable(gain_getter) else None,
         "gain_unit": getattr(gain_cap, "unit", None),
         "gain_name": getattr(gain_cap, "name", None),
     }
@@ -271,6 +275,8 @@ def extract_camera_control_snapshot(camera: Any) -> CameraControlSnapshot:
     if camera is None:
         return CameraControlSnapshot()
     fields = _read_camera_control_fields(camera)
+    if not fields:
+        return CameraControlSnapshot()
     exposure_range = _coerce_range(fields["exposure_range"]) or DEFAULT_EXPOSURE_RANGE_US
     gamma_range = _coerce_range(fields["gamma_range"])
     gain_range = _coerce_range(fields["gain_range"])
@@ -420,7 +426,7 @@ def resolve_camera_pixel_format(camera: Any) -> str | None:
     if camera is None:
         return None
     raw = getattr(camera, "pixel_format", None)
-    if raw is None:
+    if not raw:
         settings = getattr(camera, "settings", None)
         raw = getattr(settings, "pixel_format", None) if settings is not None else None
     return normalize_pixel_format(raw)
@@ -467,31 +473,47 @@ def resolve_camera_roi_and_features(camera: Any, roi: Any = None) -> tuple[Any, 
 
 def capture_view_mode_baseline(camera: Any) -> dict[str, Any] | None:
     """Capture a camera's pre-change ROI and frame-rate baseline dict, or ``None`` if unavailable."""
-    if camera is None:
+    cap_getter: Any = getattr(camera, "get_frame_rate_capability", None)
+    roi_getter: Any = getattr(camera, "get_roi", None)
+    if camera is None or not callable(cap_getter) or not callable(roi_getter):
         return None
-    capability = camera.get_frame_rate_capability()
+    capability: Any = cap_getter()
     feature = capability.get("feature") if isinstance(capability, dict) else None
     if feature is None or feature.value is None:
         return None
     return {
-        "roi": camera.get_roi(),
+        "roi": roi_getter(),
         "rate": feature.value,
         "enable": capability.get("enable_feature"),
     }
 
 
+def _read_camera_revert_field(camera: Any, attr: str, *, callable_attr: str | None = None) -> float | None:
+    if callable_attr is not None:
+        getter: Any = getattr(camera, callable_attr, None)
+        if callable(getter):
+            val: Any = getter()
+            return float(val) if is_finite_number(val) else None
+    raw: Any = getattr(camera, attr, None)
+    return float(raw) if is_finite_number(raw) else None
+
+
 def apply_camera_parameter(camera: Any, name: str, value: float) -> tuple[bool, float | None]:
     """Apply a manual camera parameter write and return ``(success, reverted_value_on_failure)``."""
-    if name == "gamma":
-        success = bool(camera.set_gamma(value))
-        return (success, None if success else camera.gamma)
-    if name == "exposure":
-        success = bool(camera.set_exposure(value))
-        return (success, None if success else camera.exposure_us)
-    if name == "gain":
-        success = bool(camera.set_gain(value))
-        return (success, None if success else camera.get_gain())
-    raise KeyError(f"Unhandled parameter change: {name}")
+    dispatch = {
+        "gamma": ("set_gamma", "gamma", None),
+        "exposure": ("set_exposure", "exposure_us", None),
+        "gain": ("set_gain", "gain_db", "get_gain"),
+    }
+    if name not in dispatch:
+        raise KeyError(f"Unhandled parameter change: {name}")
+    setter_name, revert_attr, revert_getter = dispatch[name]
+    setter = getattr(camera, setter_name, None)
+    if not callable(setter):
+        return (False, _read_camera_revert_field(camera, revert_attr, callable_attr=revert_getter))
+    success = bool(setter(value))
+    reverted = None if success else _read_camera_revert_field(camera, revert_attr, callable_attr=revert_getter)
+    return (success, reverted)
 
 
 class RecoveryFlagDescriptor:
@@ -525,7 +547,9 @@ def read_auto_revert_value(camera: Any, op_type: str, *, auto_exposure_key: str 
     """Read current camera exposure/gain value to revert UI after an auto-operation error."""
     if camera is None:
         return None
-    return camera.exposure_us if op_type == auto_exposure_key else camera.get_gain()
+    if op_type == auto_exposure_key:
+        return _read_camera_revert_field(camera, "exposure_us")
+    return _read_camera_revert_field(camera, "gain_db", callable_attr="get_gain")
 
 
 class CameraPanelCompatMixin:

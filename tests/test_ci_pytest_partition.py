@@ -48,6 +48,7 @@ def test_repository_modules_partition_across_five_disjoint_groups_exactly_once()
         "tests/test_laser_power.py",
         "tests/test_ct400_driver.py",
         "tests/test_camera_analysis.py",
+        "tests/test_camera_controls.py",
         "tests/test_camera_tools_cli.py",
         "tests/test_packaging_contracts.py",
     ):

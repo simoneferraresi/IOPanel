@@ -205,7 +205,7 @@ def characterize(*, camera_count: int, duration: float, width: int, height: int,
                         "preview_scaling_and_fps_overlay": duration_summary(panel.preview_scale_durations),
                     },
                     "simulated_frame_payload_bytes": width * height,
-                    "simulated_source_ownership": "newly allocated uint8 mono array retained by FrameBuffer; no SDK buffer reuse",
+                    "simulated_source_ownership": "newly allocated uint8 mono array delivered directly via new_frame; no SDK buffer reuse",
                     "converter_ownership": "ImageConversionWorker receives ndarray from signal and emits detached QImage copy",
                 }
             )

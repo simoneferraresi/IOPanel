@@ -5,25 +5,77 @@ from __future__ import annotations
 import logging
 import math
 import threading
-from typing import override
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, TypedDict, Unpack, override
 
 import numpy as np
-from PySide6.QtCore import QMutexLocker
 
-from hardware.camera import VimbaCam
+from hardware.camera import BaseQtCamera
+from hardware.camera_frame_utils import SUPPORTED_SIMULATED_PIXEL_FORMATS, generate_simulated_frame
+
+if TYPE_CHECKING:
+    from PySide6.QtCore import QObject
 
 logger = logging.getLogger("LabApp.SimulatedCamera")
 
-_SUPPORTED_SIMULATED_FORMATS = frozenset({"Mono8", "Mono8_3D", "Mono16", "Bgr8", "Bgr16", "Bgra8"})
+_MONO_SIMULATED_FORMATS = frozenset({"Mono8", "Mono8_3D", "Mono16"})
+_SIMULATED_CONFIG_FIELDS = frozenset(
+    {"width", "height", "frame_interval", "fail_after_frames", "parent", "pixel_format"}
+)
 
 
-class SimulatedCamera(VimbaCam):
-    """A deterministic software camera implementing the signals and methods used by the GUI.
+@dataclass(frozen=True)
+class SimulatedCameraConfig:
+    """Optional geometry, timing, fault-injection, and format configuration for ``SimulatedCamera``."""
 
-    Each frame is a four-quadrant intensity target plus a small sequence offset.
-    It makes orientation and frame updates easy to inspect without modeling a
-    physical sensor. ``fail_after_frames`` is intended for deterministic tests,
-    and ``pixel_format`` supports exercising 8/16-bit mono and color pipelines.
+    width: int = 64
+    height: int = 48
+    frame_interval: float = 0.05
+    fail_after_frames: int | None = None
+    parent: QObject | None = None
+    pixel_format: str = "Mono8"
+
+
+class _SimulatedCameraKwargs(TypedDict, total=False):
+    width: int
+    height: int
+    frame_interval: float
+    fail_after_frames: int | None
+    parent: QObject | None
+    pixel_format: str
+
+
+def _resolve_simulated_config(
+    config: SimulatedCameraConfig | None,
+    kwargs: _SimulatedCameraKwargs,
+) -> SimulatedCameraConfig:
+    unknown = set(kwargs) - _SIMULATED_CONFIG_FIELDS
+    if unknown:
+        unexpected = ", ".join(sorted(unknown))
+        raise TypeError(f"SimulatedCamera.__init__() got unexpected keyword argument(s): {unexpected}")
+    base = config if config is not None else SimulatedCameraConfig()
+    resolved = replace(base, **kwargs) if kwargs else base
+    if resolved.width <= 1 or resolved.height <= 1:
+        raise ValueError("Simulated frame width and height must be greater than one pixel")
+    if (
+        isinstance(resolved.frame_interval, bool)
+        or not math.isfinite(resolved.frame_interval)
+        or resolved.frame_interval <= 0
+    ):
+        raise ValueError("frame_interval must be positive")
+    if resolved.fail_after_frames is not None and resolved.fail_after_frames < 1:
+        raise ValueError("fail_after_frames must be positive")
+    if resolved.pixel_format not in SUPPORTED_SIMULATED_PIXEL_FORMATS:
+        raise ValueError(f"Unsupported simulated pixel format: {resolved.pixel_format!r}")
+    return resolved
+
+
+class SimulatedCamera(BaseQtCamera):
+    """A deterministic software camera implementing ``BaseQtCamera`` without physical VmbPy controls.
+
+    Each frame is an unflipped four-quadrant intensity target plus a small sequence offset;
+    horizontal flip is delegated to the viewport (``flip_handled_by_viewport = True``) in parity
+    with ``VimbaCam``.
     """
 
     def __init__(
@@ -31,39 +83,33 @@ class SimulatedCamera(VimbaCam):
         identifier: str,
         camera_name: str | None = None,
         flip_horizontal: bool = False,
-        width: int = 64,
-        height: int = 48,
-        frame_interval: float = 0.05,
-        fail_after_frames: int | None = None,
-        parent=None,
         *,
-        pixel_format: str = "Mono8",
-    ):
-        if width <= 1 or height <= 1:
-            raise ValueError("Simulated frame width and height must be greater than one pixel")
-        if isinstance(frame_interval, bool) or not math.isfinite(frame_interval) or frame_interval <= 0:
-            raise ValueError("frame_interval must be positive")
-        if fail_after_frames is not None and fail_after_frames < 1:
-            raise ValueError("fail_after_frames must be positive")
-        if pixel_format not in _SUPPORTED_SIMULATED_FORMATS:
-            raise ValueError(f"Unsupported simulated pixel format: {pixel_format!r}")
-        super().__init__(identifier, camera_name, flip_horizontal, parent)
-        self.width = width
-        self.height = height
-        self.frame_interval = frame_interval
-        self.fail_after_frames = fail_after_frames
-        self.pixel_format = pixel_format
-        self.is_mono = pixel_format in {"Mono8", "Mono8_3D", "Mono16"}
+        config: SimulatedCameraConfig | None = None,
+        **kwargs: Unpack[_SimulatedCameraKwargs],
+    ) -> None:
+        resolved = _resolve_simulated_config(config, kwargs)
+        super().__init__(identifier, camera_name, flip_horizontal, resolved.parent)
+        self.width: int = resolved.width
+        self.height: int = resolved.height
+        self.frame_interval: float = resolved.frame_interval
+        self.fail_after_frames: int | None = resolved.fail_after_frames
+        self._pixel_format = resolved.pixel_format
+        self.is_mono = resolved.pixel_format in _MONO_SIMULATED_FORMATS
         self._stop_event = threading.Event()
         self._frame_thread: threading.Thread | None = None
         self._frame_count = 0
         self._is_open = False
 
+    @property
+    @override
+    def is_simulated(self) -> bool:
+        return True
+
     @override
     def open(self) -> bool:
         """Start deterministic frame delivery without loading the Vimba SDK."""
         with self._stream_transition_lock:
-            with QMutexLocker(self.lock):
+            with self._device_lock:
                 if self.is_streaming:
                     return True
             prior_thread = self._frame_thread
@@ -79,12 +125,11 @@ class SimulatedCamera(VimbaCam):
             self._stop_event = stop_event
             self._frame_count = 0
             self.frame_monitor.reset()
-            self.frame_buffer.clear()
             with self._frame_callback_condition:
                 self._is_closing = False
                 self._stream_accepting_frames = True
-            with QMutexLocker(self.lock):
-                self.is_mono = self.pixel_format in {"Mono8", "Mono8_3D", "Mono16"}
+            with self._device_lock:
+                self.is_mono = self._pixel_format in _MONO_SIMULATED_FORMATS
                 self.is_streaming = True
                 self._is_open = True
             self._frame_thread = threading.Thread(
@@ -102,33 +147,7 @@ class SimulatedCamera(VimbaCam):
         return True
 
     def _make_frame(self, sequence: int) -> np.ndarray:
-        middle_y = self.height // 2
-        middle_x = self.width // 2
-        base = np.empty((self.height, self.width), dtype=np.uint8)
-        base[:middle_y, :middle_x] = 24
-        base[:middle_y, middle_x:] = 88
-        base[middle_y:, :middle_x] = 152
-        base[middle_y:, middle_x:] = 216
-        base = ((base.astype(np.uint16) + sequence * 4) % 256).astype(np.uint8)
-
-        if self.pixel_format == "Mono8":
-            frame: np.ndarray = base
-        elif self.pixel_format == "Mono8_3D":
-            frame = base[:, :, np.newaxis]
-        elif self.pixel_format == "Mono16":
-            frame = base.astype(np.uint16) * np.uint16(257)
-        elif self.pixel_format == "Bgr8":
-            frame = np.stack((base, np.roll(base, 1, axis=1), (255 - base).astype(np.uint8)), axis=-1)
-        elif self.pixel_format == "Bgr16":
-            bgr8 = np.stack((base, np.roll(base, 1, axis=1), (255 - base).astype(np.uint8)), axis=-1)
-            frame = bgr8.astype(np.uint16) * np.uint16(257)
-        else:  # Bgra8
-            alpha = np.full((self.height, self.width), 255, dtype=np.uint8)
-            frame = np.stack((base, np.roll(base, 1, axis=1), (255 - base).astype(np.uint8), alpha), axis=-1)
-
-        if self.flip_horizontal:
-            frame = np.fliplr(frame).copy()
-        return frame
+        return generate_simulated_frame(self.width, self.height, sequence, pixel_format=self._pixel_format)
 
     def _deliver_frames(self, stop_event: threading.Event | None = None) -> None:
         event = self._stop_event if stop_event is None else stop_event
@@ -146,7 +165,7 @@ class SimulatedCamera(VimbaCam):
             if fps is not None:
                 self.fps_updated.emit(fps)
             if self.fail_after_frames is not None and self._frame_count >= self.fail_after_frames:
-                with QMutexLocker(self.lock):
+                with self._device_lock:
                     self.is_streaming = False
                 if event.is_set():
                     return
@@ -155,7 +174,7 @@ class SimulatedCamera(VimbaCam):
 
     @override
     def close(self) -> None:
-        """Stop frame delivery and release buffered images; safe to call repeatedly."""
+        """Stop frame delivery cleanly; safe to call repeatedly."""
         with self._frame_callback_condition:
             self._is_closing = True
             self._stream_accepting_frames = False
@@ -168,7 +187,7 @@ class SimulatedCamera(VimbaCam):
                     self._is_closing = True
                     self._stream_accepting_frames = False
                 self._stop_event.set()
-                with QMutexLocker(self.lock):
+                with self._device_lock:
                     was_open = self._is_open
                     self._is_open = False
                 thread = self._frame_thread
@@ -177,10 +196,9 @@ class SimulatedCamera(VimbaCam):
                     if thread.is_alive():
                         logger.error("Simulated camera frame thread did not stop within its timeout")
                 self._frame_thread = None
-                with QMutexLocker(self.lock):
+                with self._device_lock:
                     self.is_streaming = False
                     self.is_mono = None
         finally:
-            self.frame_buffer.clear()
             if was_open:
                 self.disconnected.emit()

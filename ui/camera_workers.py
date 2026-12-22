@@ -362,23 +362,26 @@ class AutoOpWorker(QRunnable):
 
     def _execute_auto_op(self) -> float:
         if self.op_type == OP_AUTO_EXPOSURE:
-            logger.debug("Worker: Calling camera.set_auto_exposure_once() for %s", self.camera.camera_name)
-            ok = bool(self.camera.set_auto_exposure_once())
-            getter = self.camera.get_exposure
+            setter: Any = getattr(self.camera, "set_auto_exposure_once", None)
+            getter: Any = getattr(self.camera, "get_exposure", None)
             label = "ExposureAuto"
         elif self.op_type == OP_AUTO_GAIN:
-            logger.debug("Worker: Calling camera.set_auto_gain_once() for %s", self.camera.camera_name)
-            ok = bool(self.camera.set_auto_gain_once())
-            getter = self.camera.get_gain
+            setter = getattr(self.camera, "set_auto_gain_once", None)
+            getter = getattr(self.camera, "get_gain", None)
             label = "GainAuto"
         else:
             raise ValueError(f"Unknown auto operation type: {self.op_type}")
 
-        if not ok:
+        if setter is None or not callable(setter):
+            raise RuntimeError(f"Camera '{self.camera.camera_name}' does not support {label} controls.")
+        logger.debug("Worker: Calling %s once for %s", label, self.camera.camera_name)
+        if not bool(setter()):
             raise RuntimeError(f"Camera method for {self.op_type} reported failure to set 'Once' mode.")
+        if getter is None or not callable(getter):
+            raise RuntimeError(f"Camera '{self.camera.camera_name}' does not expose readback for {label}.")
         logger.info("Worker: %s - %s 'Once' mode set. Waiting for adjustment...", self.camera.camera_name, label)
         time.sleep(1)
-        result_value = getter()
+        result_value: Any = getter()
         logger.info("Worker: %s - %s adjustment finished. New value: %s", self.camera.camera_name, label, result_value)
         if result_value is None:
             raise RuntimeError(f"Camera method for {self.op_type} set 'Once' mode, but failed to retrieve new value.")
