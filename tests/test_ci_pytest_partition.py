@@ -768,7 +768,7 @@ def test_ci_supply_chain_uv_policy_ruff_dependabot_and_docs_sync() -> None:
     assert "uv run --no-default-groups --no-sync --python 3.13" in py313_block
     uv_audit_block = tests_wf.split("uv-audit:", 1)[1]
     assert "continue-on-error: true" in uv_audit_block
-    assert "uv audit --locked --no-default-groups" in uv_audit_block
+    assert "uv audit --locked --no-group lab" in uv_audit_block
 
     win_pkg_wf = (WORKFLOWS_DIR / "windows-package.yml").read_text(encoding="utf-8")
     assert "--no-default-groups --group packaging --group test" in win_pkg_wf
