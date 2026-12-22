@@ -16,7 +16,7 @@ from logic.ct400_panel_presenter import ScanRequest
 from logic.laser_power import resolve_laser_source, resolve_safe_disable_parameters
 
 if TYPE_CHECKING:
-    from logic.ct400_scan_worker import ScanSafetyIssue, ScanWorker
+    from logic.ct400_scan_worker import ScanWorker
 
 logger = logging.getLogger("LabApp.control_panel")
 
@@ -25,7 +25,6 @@ __all__ = [
     "CT400ConnectionWorker",
     "PowerFetchWorker",
     "ScanRequest",
-    "ScanSafetyIssue",
     "ScanWorker",
 ]
 
@@ -198,10 +197,10 @@ class PowerFetchWorker(QObject):
 
 
 def __getattr__(name: str) -> Any:
-    if name in ("ScanSafetyIssue", "ScanWorker"):
+    if name == "ScanWorker":
         from logic import ct400_scan_worker
 
-        value = getattr(ct400_scan_worker, name)
+        value = ct400_scan_worker.ScanWorker
         globals()[name] = value
         return value
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

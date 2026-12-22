@@ -43,7 +43,6 @@ from ui.ct400_common_controls import (
     build_ct400_toggle_button,
     build_detector_checkbox_group,
     confirm_unsaved_overwrite_guarded,
-    resolve_control_panel_attr,
 )
 from ui.primitives.numeric_inputs import create_double_validator
 from ui.primitives.styling import StatusBannerLabel
@@ -219,8 +218,7 @@ class PowerMonitorRecordingController(QObject):
             return
         self.last_recording = None
         self.clear_error_banner()
-        dt_cls = resolve_control_panel_attr("datetime", datetime)
-        self.session.start(settings, monotonic_now=time.monotonic(), started_at_utc=dt_cls.now(UTC))
+        self.session.start(settings, monotonic_now=time.monotonic(), started_at_utc=datetime.now(UTC))
         self.elapsed_label.setText("Recording: 00:00")
         self.elapsed_label.show()
         self.update_button(monitoring=monitoring, stop_pending=stop_pending)
@@ -259,14 +257,12 @@ class PowerMonitorRecordingController(QObject):
     ) -> None:
         if not self.session.active:
             return
-        dt_cls = resolve_control_panel_attr("datetime", datetime)
-        recording_cls = resolve_control_panel_attr("PowerMonitorRecording", PowerMonitorRecording)
         recording = self.session.finalize(
             reason,
             ct400=ct400,
             monotonic_now=time.monotonic(),
-            completed_at_utc=dt_cls.now(UTC),
-            recording_cls=recording_cls,
+            completed_at_utc=datetime.now(UTC),
+            recording_cls=PowerMonitorRecording,
         )
         if recording is None:
             logger.error("Monitor Panel: Active recording state is incomplete; clearing it safely.")

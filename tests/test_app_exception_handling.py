@@ -31,9 +31,9 @@ from logic.scan_settings import ScanSettings
 from logic.task_runner import BaseWorker, TaskRunner
 from tests.qt_helpers import build_test_mainwindow, stub_message_boxes
 from tools.qt_stall_stress_supervisor import _terminate_process_tree
-from ui import plot_widgets as plot_widgets_module
 from ui.camera_widgets import CameraPanel
 from ui.plot_widgets import PlotWidget
+from ui.plots import matlab_fig_export
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -109,7 +109,7 @@ iopanel_app.register_emergency_safe_state_hook(lambda: safe_calls.append(threadi
 piezo = SimpleNamespace(VOLTS_PER_NM=0.001, port="COM_FAKE", get_min_voltage=lambda _a: 0.0,
     get_max_voltage=lambda _a: 75.0, get_voltage=lambda _a: 10.0, set_voltage=lambda _a, _v: None)
 aw = AlignmentWorker(DummyCT400(), piezo, piezo)
-aw._finish_operation = lambda _s: (_ for _ in ()).throw(RuntimeError("Simulated AlignmentWorker fault"))
+aw.engine.finish_operation = lambda _s: (_ for _ in ()).throw(RuntimeError("Simulated AlignmentWorker fault"))
 at = QThread()
 aw.moveToThread(at)
 aw.begin_operation()
@@ -396,7 +396,7 @@ def test_emergency_safe_state_and_live_receiver_bound_init_slots(qtbot, monkeypa
 
     monkeypatch.setattr(ct400_init_worker_module, "CT400InitWorker", ControlledCT400InitWorker)
     window._ct400_attempt_status.connect(lambda *_a: observed_tids.append(threading.get_ident()))
-    window._init_ct400_lazy()
+    window.ct400_controller.init_coordinator.init_ct400_lazy()
     assert status_emitted.wait(timeout=3.0)
     qtbot.waitUntil(lambda: len(observed_tids) == 1, timeout=3000)
     assert observed_tids == [gui_tid]
@@ -404,7 +404,7 @@ def test_emergency_safe_state_and_live_receiver_bound_init_slots(qtbot, monkeypa
     qtbot.waitUntil(lambda: window.ct400_task is None and not window.services.init_tasks.has_active, timeout=3000)
 
     task = TaskRunner(BaseWorker())
-    window._track_init_task(task)
+    window.shutdown_orchestrator.track_init_task(task)
     assert window.services.init_tasks.contains(task)
     task.worker_thread.finished.emit()
     assert not window.services.init_tasks.contains(task)
@@ -413,7 +413,7 @@ def test_emergency_safe_state_and_live_receiver_bound_init_slots(qtbot, monkeypa
     monkeypatch.setattr(
         PiezoInitWorker, "run", lambda self: (self.piezos_initialized.emit(None, None), self.finished.emit())
     )
-    window._init_piezos_lazy()
+    window.piezo_alignment_controller.init_piezos_lazy()
     assert window.piezo_task is not None
     qtbot.waitUntil(lambda: window.piezo_task is None and not window.services.init_tasks.has_active, timeout=3000)
 
@@ -431,8 +431,9 @@ def test_emergency_safe_state_and_live_receiver_bound_init_slots(qtbot, monkeypa
 
     device = FakePhysicalCT400()
     window.ct400_device = device
-    window.is_ct400_connected_state = window._ct400_connection_configured = True
-    window._ct400_cleanup_laser_input = LaserInput.LI_1
+    window.is_ct400_connected_state = True
+    window.ct400_controller.set_fsm_field("connection_configured", True)
+    window.ct400_controller.set_fsm_field("cleanup_laser_input", LaserInput.LI_1)
     failing_hook = lambda: (_ for _ in ()).throw(RuntimeError("earlier hook failed"))
     app.register_emergency_safe_state_hook(failing_hook)
     app.register_emergency_safe_state_hook(window.emergency_hardware_safe_state)
@@ -502,24 +503,24 @@ def test_deleted_mainwindow_and_plotwidget_receiver_bound_slots_auto_disconnect(
         stub_vimba=False,
         register_qtbot=False,
     )
-    window._init_ct400_lazy()
-    window._init_piezos_lazy()
-    window._start_vimbasystem()
-    ct_task, pz_task, vimba_task = window.ct400_task, window.piezo_task, window._vimba_init_task
+    window.ct400_controller.init_coordinator.init_ct400_lazy()
+    window.piezo_alignment_controller.init_piezos_lazy()
+    window.camera_controller.start_vimbasystem()
+    ct_task, pz_task, vimba_task = window.ct400_task, window.piezo_task, window.camera_controller.vimba_init_task
     assert ct_task is not None and pz_task is not None and vimba_task is not None
 
-    panel = window._create_camera_panel(
+    panel = window.camera_controller.create_camera_panel(
         None, CameraConfig(identifier="cam-del", enabled=True, name="cam-del", backend="simulation")
     )
     cam = SimulatedCamera(identifier="cam-del", width=8, height=8)
     panel.set_camera(cam)
     window.camera_panels["cam-del"] = panel
     window.cameras.append(cam)
-    window._request_camera_recovery("cam-del")
-    recovery_task = window._camera_recovery_tasks["cam-del"]
+    window.camera_controller.request_camera_recovery("cam-del")
+    recovery_task = window.camera_controller.camera_recovery_tasks["cam-del"]
 
     window.services.init_tasks.clear()
-    window._camera_recovery_tasks.clear()
+    window.camera_controller.camera_recovery_tasks.clear()
     window.close()
     qtbot.waitUntil(window.is_shutdown_complete, timeout=3000)
     window.deleteLater()
@@ -542,10 +543,10 @@ def test_deleted_mainwindow_and_plotwidget_receiver_bound_slots_auto_disconnect(
         def moveToThread(self, _t):
             return True
 
-    monkeypatch.setattr(plot_widgets_module, "QThread", FakeThread)
-    monkeypatch.setattr(plot_widgets_module, "MatlabSaveWorker", FakeMatlabWorker)
-    monkeypatch.setattr(plot_widgets_module, "retire_worker_on_thread_finish", lambda *_a, **_kw: None)
-    monkeypatch.setattr(plot_widgets_module.QMetaObject, "invokeMethod", lambda *_a, **_kw: True)
+    monkeypatch.setattr(matlab_fig_export, "QThread", FakeThread)
+    monkeypatch.setattr(matlab_fig_export, "MatlabSaveWorker", FakeMatlabWorker)
+    monkeypatch.setattr(matlab_fig_export, "retire_worker_on_thread_finish", lambda *_a, **_kw: None)
+    monkeypatch.setattr(matlab_fig_export.QMetaObject, "invokeMethod", lambda *_a, **_kw: True)
 
     plot = PlotWidget(ScanSettings())
     plot.matlab_engine_manager._engine = object()

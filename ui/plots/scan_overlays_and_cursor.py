@@ -29,7 +29,6 @@ from ui.plots.canvas import (
     configure_plot_legend_entry,
     create_plot_legend,
     mask_nonfinite_x_for_plot,
-    resolve_plot_compat,
     update_plot_legend_hidden_state,
 )
 
@@ -199,8 +198,7 @@ class ScanOverlayManager:
 
     def handle_legend_sample_clicked(self, item: pg.PlotDataItem) -> None:
         if self.detector_legend is not None:
-            updater = resolve_plot_compat("_update_plot_legend_hidden_state", update_plot_legend_hidden_state)
-            updater(self.detector_legend, item)
+            update_plot_legend_hidden_state(self.detector_legend, item)
 
     def refresh_scan_legend(self) -> None:
         legend = self.ensure_detector_legend()
@@ -274,8 +272,7 @@ class ScanOverlayManager:
                 self.set_overlay_visible(overlay.identity, True)
                 return False
         if len(self.scan_overlays) >= MAX_OVERLAY_SCANS:
-            message_box_cls = resolve_plot_compat("QMessageBox", QMessageBox)
-            answer = message_box_cls.question(
+            answer = QMessageBox.question(
                 self._owner,
                 "Overlay Limit Reached",
                 f"The plot supports up to {MAX_OVERLAY_SCANS} imported overlays. Manage existing overlays now?",
@@ -318,7 +315,6 @@ class ScanOverlayManager:
             self._invalidate_crosshair()
 
     def set_overlay_visible(self, identity: str, visible: bool) -> None:
-        updater = resolve_plot_compat("_update_plot_legend_hidden_state", update_plot_legend_hidden_state)
         for overlay in self.scan_overlays:
             if overlay.identity != identity:
                 continue
@@ -326,7 +322,7 @@ class ScanOverlayManager:
             for item in overlay.items.values():
                 item.setVisible(visible)
                 if self.detector_legend is not None:
-                    updater(self.detector_legend, item)
+                    update_plot_legend_hidden_state(self.detector_legend, item)
             if not visible and self.focused_overlay_id == identity:
                 self.focused_overlay_id = next(
                     (entry.identity for entry in reversed(self.scan_overlays) if entry.visible), None

@@ -22,7 +22,7 @@ from tests.qt_helpers import (
     qt_thread_stopped,
     stub_message_boxes,
 )
-from ui import main_window as main_window_module
+from ui.shell import camera_controller
 
 
 def _start_application(qtbot, monkeypatch, tmp_path, *, show: bool = True):
@@ -38,7 +38,7 @@ def _start_application(qtbot, monkeypatch, tmp_path, *, show: bool = True):
     monkeypatch.setattr(camera_init_worker, "SimulatedCamera", FastSimulatedCamera)
     vimba_start_attempts: list[bool] = []
     monkeypatch.setattr(
-        main_window_module.MainWindow, "_start_vimbasystem", lambda _w: vimba_start_attempts.append(True)
+        camera_controller.CameraLifecycleController, "start_vimbasystem", lambda _c: vimba_start_attempts.append(True)
     )
     kw: dict[str, object] = {"disable_lazy_init": False, "stub_vimba": False}
     if show:
@@ -219,7 +219,7 @@ def test_cancel_and_close_stop_scan_without_stopping_camera_early(qtbot, monkeyp
     physical_device.cmd_laser = lambda **kw: physical_events.append(("disable_during_scan", _running(), kw))
     window.ct400_device = physical_device
     window.is_ct400_connected_state = True
-    window._ct400_cleanup_laser_input = LaserInput(window.config.scan_defaults.input_port)
+    window.ct400_controller.set_fsm_field("cleanup_laser_input", LaserInput(window.config.scan_defaults.input_port))
     scan_terminations, orig_terminate = [], QThread.terminate
     monkeypatch.setattr(
         QThread,

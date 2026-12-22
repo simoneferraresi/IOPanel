@@ -33,7 +33,6 @@ from ui.ct400_common_controls import (
     build_detector_checkbox_group,
     build_labeled_line_edit_group,
     confirm_unsaved_overwrite_guarded,
-    resolve_control_panel_attr,
 )
 from ui.primitives.modals import show_modal_unless_shutting_down
 from ui.primitives.numeric_inputs import create_double_validator, create_int_validator
@@ -410,8 +409,7 @@ class CT400ControlPanel(CT400InstrumentPanelBase):
 
         # S-VETO-2: keep ScanWorker directly on retire_worker_on_thread_finish(..., delete=False)
         # + manual post-inspection deleteLater() in _scan_thread_finished (never TaskRunner).
-        worker_cls = resolve_control_panel_attr("ScanWorker", ScanWorker)
-        thread, worker = QThread(self), worker_cls(ct400, request)
+        thread, worker = QThread(self), ScanWorker(ct400, request)
         self.scan_thread, self.scan_worker = thread, worker
         worker.moveToThread(thread)
         retire_worker_on_thread_finish(thread, worker, delete=False)

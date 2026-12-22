@@ -28,7 +28,7 @@ from hardware.pm5020_types import ChannelConfig, PowerChannel, PowerReading
 from logic.device_lease_registry import DeviceResource, LeaseState
 from logic.edfa_monitor import EDFAMonitorWorker
 from logic.matlab_engine_manager import MatlabEngineManager, MatlabEngineState
-from logic.shutdown_coordinator import ActiveWorkReason, PendingCloseFlag, ShutdownPhase
+from logic.shutdown_coordinator import ActiveWorkReason, PendingCloseFlag, ShutdownCoordinator, ShutdownPhase
 from logic.task_runner import TaskRunner
 from tests.pure_helpers import FakeAlignmentPiezo, make_pm_recording, make_scan_measurement
 from tests.qt_helpers import (
@@ -39,11 +39,11 @@ from tests.qt_helpers import (
     stub_dialog_exec,
     stub_message_boxes,
 )
-from ui import plot_widgets as plot_widgets_module
 from ui import pm5020_panel as pm5020_panel_module
 from ui.control_panel import PowerFetchWorker
 from ui.edfa_panel import EDFAReadOnlyPanel
 from ui.main_window import CT400Status, MainWindow
+from ui.plots import matlab_fig_export, power_monitor_trace, scan_export
 from ui.pm5020_panel import PM5020Panel
 
 
@@ -55,7 +55,7 @@ def _make_window(
     *,
     stub_monitor_thread: bool = True,
 ) -> MainWindow:
-    monkeypatch.setattr(plot_widgets_module, "MATLAB_ENGINE_AVAILABLE", False)
+    monkeypatch.setattr(matlab_fig_export, "MATLAB_ENGINE_AVAILABLE", False)
     instruments: dict[str, object] = {"ct400_backend": "simulation"}
     if extra_instruments:
         instruments.update(extra_instruments)
@@ -96,7 +96,7 @@ def test_matlab_shutdown_failure_executes_hardware_cleanups_and_emergency_safe_s
     mgr = MatlabEngineManager(
         available=True, start_engine=lambda background=True: failing_future, poll_interval_ms=10, parent=window
     )
-    mgr.state_changed.connect(window._refresh_global_status)
+    mgr.state_changed.connect(window.chrome_controller.refresh_global_status)
     window.matlab_engine_manager = mgr
     mgr.prewarm()
     qtbot.waitUntil(lambda: mgr.state is MatlabEngineState.READY, timeout=3000)
@@ -111,9 +111,9 @@ def test_matlab_shutdown_failure_executes_hardware_cleanups_and_emergency_safe_s
 
     device.cmd_laser = fake_cmd_laser
     device.close = lambda: calls.__setitem__("ct400_close", calls["ct400_close"] + 1)
-    window._on_ct400_initialized(device)
+    window.ct400_controller.init_coordinator.on_ct400_initialized(device)
     window.control_panel.input_port.setCurrentIndex(window.control_panel.input_port.findData(LaserInput.LI_1))
-    window._handle_ct400_connection_success("Connected", LaserInput.LI_1)
+    window.ct400_controller.handle_connection_success("Connected", LaserInput.LI_1)
     window.piezo_left = SimpleNamespace(
         is_connected=lambda: True,
         disconnect=lambda: calls.__setitem__("piezo_disconnect", calls["piezo_disconnect"] + 1),
@@ -170,11 +170,11 @@ def test_shutdown_suppresses_alignment_modals(qtbot, monkeypatch, tmp_path):
             release_power.wait(timeout=3.0)
             return super().get_all_powers()
 
-    window._on_ct400_initialized(SlowCT400())
+    window.ct400_controller.init_coordinator.on_ct400_initialized(SlowCT400())
     stub_piezo = FakeAlignmentPiezo("COM1", initial_voltage=10.0)
     window.piezo_left = window.piezo_right = stub_piezo  # type: ignore[assignment]
     align = window.alignment_tab
-    window._sync_alignment_hardware()
+    window.piezo_alignment_controller.sync_alignment_hardware()
 
     try:
         align.align_button.setChecked(True)
@@ -204,7 +204,7 @@ def test_scan_stop_failure_in_close_event_suppresses_modal_and_resumes_close(qtb
             release_scan.wait(timeout=3.0)
             return ScanWaitResult(0, "")
 
-    window._on_ct400_initialized(StopFailCT400())
+    window.ct400_controller.init_coordinator.on_ct400_initialized(StopFailCT400())
     window.control_panel._start_scan()
     assert scan_started.wait(timeout=3.0)
     try:
@@ -225,27 +225,27 @@ def test_deferred_piezo_close_suppresses_modal_blocks_unvisited_lazy_menus_and_s
     """BLIND-018 Mode B + IOP-008 + lazy-menu guard: sync piezo failure inside closeEvent suppresses modal & resumes."""
     boxes = stub_message_boxes(monkeypatch)
     window = _make_window(qtbot, monkeypatch, tmp_path)
-    window._piezo_operations_in_flight.add("left")
-    orig_defer = window._defer_close_for_active_work
+    window.piezo_alignment_controller.piezo_operations_in_flight.add("left")
+    orig_defer = window.shutdown_orchestrator.defer_close_for_active_work
 
     def defer_then_check_and_sync_fail(event):
         deferred = orig_defer(event)
-        if deferred and "left" in window._piezo_operations_in_flight:
+        if deferred and "left" in window.piezo_alignment_controller.piezo_operations_in_flight:
             assert window.shutdown_coordinator.is_pending(PendingCloseFlag.PIEZO_OPERATION)
             assert not window.pm5020_connect_action.isEnabled() and not window.edfa_connect_action.isEnabled()
-            window._handle_pm5020_connect_action_triggered()
-            window._handle_edfa_connect_action_triggered()
-            window._show_ct400_calibration()
+            window.chrome_controller.handle_pm5020_connect_action_triggered()
+            window.chrome_controller.handle_edfa_connect_action_triggered()
+            window.ct400_controller.init_coordinator.show_calibration_dialog()
             assert (
                 window.initialized_panel("pm5020") is None
                 and window.initialized_panel("edfa") is None
                 and window.initialized_panel("scan") is None
             )
             # Trigger piezo failure synchronously while closeEvent() is still on the C++ call stack.
-            window._on_piezo_connection_failed("left", "simulated piezo failure")
+            window.piezo_alignment_controller.on_piezo_connection_failed("left", "simulated piezo failure")
         return deferred
 
-    monkeypatch.setattr(window, "_defer_close_for_active_work", defer_then_check_and_sync_fail)
+    monkeypatch.setattr(window.shutdown_orchestrator, "defer_close_for_active_work", defer_then_check_and_sync_fail)
     window.show()
     assert window.close() is False
     qtbot.waitUntil(lambda: window.is_shutdown_complete(), timeout=3000)
@@ -274,9 +274,9 @@ def test_monitor_laser_disable_failure_suppresses_modal_during_shutdown_while_qu
             raise CT400Error("simulated disable timeout")
 
     device.cmd_laser = cmd_laser
-    window._on_ct400_initialized(device)
+    window.ct400_controller.init_coordinator.on_ct400_initialized(device)
     window.histogram_control.input_port.setCurrentIndex(window.histogram_control.input_port.findData(LaserInput.LI_1))
-    window._handle_ct400_connection_success("Connected", LaserInput.LI_1)
+    window.ct400_controller.handle_connection_success("Connected", LaserInput.LI_1)
     window.histogram_control._start_monitoring()
     window.histogram_control.timer.stop()
     assert window.ct400_connection_snapshot().operation_state_name == "MONITORING"
@@ -302,7 +302,7 @@ def test_scanning_close_race_defers_until_scan_thread_finished_completes(qtbot, 
         ),
         orig_close(),
     )[1]
-    window._on_ct400_initialized(device)
+    window.ct400_controller.init_coordinator.on_ct400_initialized(device)
     window.is_ct400_connected_state = True
     cp = window.control_panel
     cp._start_scan()
@@ -341,11 +341,11 @@ def test_post_modal_toctou_guards_across_edfa_exporters_and_ct400_connect(qtbot,
         resource_name="GPIB0::16::INSTR",
         worker=EDFAMonitorWorker(physical_factory=lambda res, *_a: (connect_calls.append(res), DummyEDFA())[1]),
     )
-    window._edfa_panel = edfa
+    window.lazy_tabs.edfa_panel = edfa
 
     rec = _sample_recording()
-    window._handle_power_monitor_recording_started(rec.settings)
-    window._handle_power_monitor_recording_completed(rec)
+    window.scan_io_controller.handle_power_monitor_recording_started(rec.settings)
+    window.scan_io_controller.handle_power_monitor_recording_completed(rec)
     trace = window.power_monitor_trace_widget
     assert trace is not None
     pm_exports: list[object] = []
@@ -363,18 +363,19 @@ def test_post_modal_toctou_guards_across_edfa_exporters_and_ct400_connect(qtbot,
     replacement_c = CT400.__new__(CT400)
     replacement_c.handle = 202
     replacement_c.close = lambda: setattr(replacement_c, "handle", None)
-    window._on_ct400_initialized(device_c)
+    window.ct400_controller.init_coordinator.on_ct400_initialized(device_c)
     lease_c = window.device_lease_registry.acquire("ct400-scan", (DeviceResource.CT400,))
     window.device_lease_registry.mark_uncertain(lease_c, "uncertain before shutdown")
-    window._ct400_operation_lease = lease_c
-    window._ct400_scan_state_uncertain = window._ct400_recovery_disconnect_completed = True
-    window._ct400_cleanup_laser_input = LaserInput.LI_1
-    window._pending_ct400_device_replacement = replacement_c
-    window._update_ct400_visuals(CT400Status.RECOVERY_CONFIRMATION_REQUIRED)
+    window.ct400_controller.set_fsm_field("operation_lease", lease_c)
+    window.ct400_controller.set_fsm_field("scan_state_uncertain", True)
+    window.ct400_controller.set_fsm_field("recovery_disconnect_completed", True)
+    window.ct400_controller.set_fsm_field("cleanup_laser_input", LaserInput.LI_1)
+    window.ct400_controller.init_tracker.pending_device_replacement = replacement_c
+    window.ct400_controller.update_visuals(CT400Status.RECOVERY_CONFIRMATION_REQUIRED)
 
     stub_dialog_exec(
         monkeypatch,
-        plot_widgets_module,
+        power_monitor_trace,
         "PowerMonitorExportDialog",
         request_factory=lambda *_a, **_kw: SimpleNamespace(
             directory=tmp_path, base_name="after_close", csv=True, mat=False, comment=""
@@ -383,7 +384,7 @@ def test_post_modal_toctou_guards_across_edfa_exporters_and_ct400_connect(qtbot,
     )
     stub_dialog_exec(
         monkeypatch,
-        plot_widgets_module,
+        scan_export,
         "ScanExportDialog",
         request_factory=lambda *_a, **_kw: SimpleNamespace(
             directory=tmp_path,
@@ -394,7 +395,7 @@ def test_post_modal_toctou_guards_across_edfa_exporters_and_ct400_connect(qtbot,
             fig_preference=False,
             comment="",
         ),
-        on_exec=lambda: window._handle_ct400_connect_action_triggered(True),
+        on_exec=lambda: window.ct400_controller.handle_connect_action_triggered(True),
     )
 
     question_steps = iter(
@@ -462,32 +463,27 @@ def test_post_modal_toctou_guards_across_edfa_exporters_and_ct400_connect(qtbot,
 
 
 def test_scan_import_shutdown_in_progress_honors_all_pending_flags():
-    """IOP-013: Every MainWindow shutdown / pending-close flag must block scan imports."""
-    fake = SimpleNamespace()
-    assert MainWindow._scan_import_shutdown_in_progress(fake) is False  # type: ignore[arg-type]
-    for flag in (
-        "_shutdown_requested",
-        "_shutdown_complete",
-        "_hardware_cleanup_complete",
-        "_pending_scan_close",
-        "_pending_scan_import_close",
-        "_pending_scan_export_close",
-        "_pending_power_monitor_export_close",
-        "_pending_init_close",
-        "_pending_camera_lifecycle_close",
-        "_pending_camera_discovery_close",
-        "_pending_ct400_operation_close",
-        "_pending_piezo_operation_close",
-        "_pending_pm5020_close",
-        "_pending_edfa_close",
-        "_camera_cleanup_requested",
-        "_camera_cleanup_complete",
+    """IOP-013: Every ShutdownCoordinator shutdown / pending-close flag must block scan imports."""
+    coord = ShutdownCoordinator()
+    assert coord.is_shutdown_in_progress is False
+    for attr in (
+        "shutdown_requested",
+        "shutdown_complete",
+        "hardware_cleanup_complete",
+        "camera_cleanup_requested",
+        "camera_cleanup_complete",
     ):
-        setattr(fake, flag, True)
+        setattr(coord, attr, True)
         try:
-            assert MainWindow._scan_import_shutdown_in_progress(fake) is True, f"Flag {flag} was ignored"  # type: ignore[arg-type]
+            assert coord.is_shutdown_in_progress is True, f"Flag {attr} was ignored"
         finally:
-            setattr(fake, flag, False)
+            setattr(coord, attr, False)
+    for flag in PendingCloseFlag:
+        coord.set_pending(flag, True)
+        try:
+            assert coord.is_shutdown_in_progress is True, f"PendingCloseFlag {flag} was ignored"
+        finally:
+            coord.set_pending(flag, False)
 
 
 def test_late_init_callbacks_and_worker_stop_during_shutdown(qtbot, monkeypatch, tmp_path):
@@ -503,25 +499,27 @@ def test_late_init_callbacks_and_worker_stop_during_shutdown(qtbot, monkeypatch,
 
     tasks = [TaskRunner(ct_worker), TaskRunner(pz_worker), TaskRunner(cam_worker)]
     for task in tasks:
-        window._track_init_task(task)
+        window.shutdown_orchestrator.track_init_task(task)
     assert window.close() is False and set(calls) == {"ct400.stop", "piezo.stop", "camera.cancel"}
 
     window.shutdown_coordinator.set_pending(PendingCloseFlag.INIT, False)
-    window._active_ct400_init_attempt_id = 7
+    window.ct400_controller.init_tracker.active_init_attempt_id = 7
     late_ct = CT400.__new__(CT400)
     late_ct.handle = 77
     closed_late_ct: list[bool] = []
     late_ct.close = lambda: (closed_late_ct.append(True), setattr(late_ct, "handle", None))
-    window._on_ct400_init_task_finished(7, tasks[0], CT400InitOutcome(late_ct, "DISCONNECTED", "late"))
+    window.ct400_controller.init_coordinator.on_init_task_finished(
+        7, tasks[0], CT400InitOutcome(late_ct, "DISCONNECTED", "late")
+    )
     assert window.ct400_device is None and closed_late_ct == [True]
 
     disconnected_late_piezo: list[str] = []
     late_piezo = SimpleNamespace(is_connected=lambda: True, disconnect=lambda: disconnected_late_piezo.append("left"))
-    window._on_piezos_initialized(late_piezo, None)  # type: ignore[arg-type]
+    window.piezo_alignment_controller.on_piezos_initialized(late_piezo, None)  # type: ignore[arg-type]
     assert window.piezo_left is None and disconnected_late_piezo == ["left"]
 
     prev_msg = window.statusBar().currentMessage()
-    window._on_piezo_init_failed("late piezo failure")
+    window.piezo_alignment_controller.on_piezo_init_failed("late piezo failure")
     assert window.statusBar().currentMessage() == prev_msg
 
     for task in window.services.init_tasks.snapshot():
@@ -615,19 +613,22 @@ def test_mainwindow_close_awaits_alignment_panel_async_retirement(qtbot, monkeyp
             self._ct400_operation_state = state
 
     stub_alignment = StubAlignmentPanel()
-    window._alignment_tab = stub_alignment  # type: ignore[assignment]
-    window._lazy_tab_placeholders.pop(2, None)
+    window.lazy_tabs.alignment_tab = stub_alignment  # type: ignore[assignment]
+    window.lazy_tabs.placeholders.pop(2, None)
     device = CT400.__new__(CT400)
     device.handle = 61
     device.cmd_laser = lambda *_a, **_kw: None
     device.close = lambda: (events.append("ct400.close"), setattr(device, "handle", None))
-    window._on_ct400_initialized(device)
+    window.ct400_controller.init_coordinator.on_ct400_initialized(device)
     window.piezo_left = SimpleNamespace(is_connected=lambda: True, disconnect=lambda: events.append("piezo.disconnect"))
     window.shutdown_complete.connect(lambda: events.append("window.shutdown_complete"))
 
     try:
         assert window.close() is False and window.close() is False
-        assert window._alignment_shutdown_signal_connected is True and stub_alignment.cleanup_calls == 1
+        assert (
+            window.shutdown_orchestrator.alignment_shutdown_signal_connected is True
+            and stub_alignment.cleanup_calls == 1
+        )
         assert "Waiting for alignment worker retirement" in window.statusBar().currentMessage()
         assert not window.shutdown_coordinator.hardware_cleanup_complete and not window.is_shutdown_complete()
         assert (
@@ -667,14 +668,15 @@ def test_mainwindow_shutdown_coordinator_delegation_and_public_host_facades(qtbo
     assert not window.is_shutdown_in_progress()
     assert not window.is_shutdown_complete()
 
-    # Compatibility property shims read and mutate the single ShutdownCoordinator source of truth.
-    window._pending_edfa_close = True
+    # ShutdownCoordinator is the single source of truth shared by MainWindow and ScanIOController.
+    coord.set_pending(PendingCloseFlag.EDFA, True)
     assert coord.is_pending(PendingCloseFlag.EDFA) is True
     assert window.is_shutdown_in_progress() is True
-    assert window._scan_import_shutdown_in_progress() is True
-    window._pending_edfa_close = False
+    assert window.scan_io_controller.is_shutdown_in_progress() is True
+    coord.set_pending(PendingCloseFlag.EDFA, False)
     assert coord.is_pending(PendingCloseFlag.EDFA) is False
     assert window.is_shutdown_in_progress() is False
+    assert window.scan_io_controller.is_shutdown_in_progress() is False
 
     # Public host facades must never trigger lazy tab construction.
     assert window.initialized_pm5020_panel() is None
@@ -683,7 +685,7 @@ def test_mainwindow_shutdown_coordinator_delegation_and_public_host_facades(qtbo
     assert window.initialized_panel("scan") is None and window.initialized_panel("alignment") is None
     assert window.is_ct400_campaign_active() is False
 
-    window._on_ct400_initialized(DummyCT400(scan_duration=0))
+    window.ct400_controller.init_coordinator.on_ct400_initialized(DummyCT400(scan_duration=0))
     snap = window.ct400_connection_snapshot()
     assert snap.device is window.ct400_device
     assert snap.operation_state_name == "IDLE"
@@ -702,9 +704,9 @@ def test_mainwindow_shutdown_coordinator_delegation_and_public_host_facades(qtbo
     assert window.histogram_control.ct400_operation_state == "IDLE"
 
     # Timeout and MATLAB failure hooks record diagnostics on ShutdownCoordinator.
-    window._on_pm5020_shutdown_timeout("pm timeout")
-    window._on_edfa_shutdown_timeout("edfa timeout")
-    window._report_matlab_shutdown_failure("matlab error")
+    window.shutdown_orchestrator.on_pm5020_shutdown_timeout("pm timeout")
+    window.shutdown_orchestrator.on_edfa_shutdown_timeout("edfa timeout")
+    window.shutdown_orchestrator.report_matlab_shutdown_failure("matlab error")
     assert coord.deferral_timeouts == {
         ActiveWorkReason.PM5020: "pm timeout",
         ActiveWorkReason.EDFA: "edfa timeout",
@@ -715,7 +717,7 @@ def test_mainwindow_shutdown_coordinator_delegation_and_public_host_facades(qtbo
     coord.reset()
     window.close()
     qtbot.waitUntil(lambda: window.is_shutdown_complete(), timeout=3000)
-    assert coord.phase is ShutdownPhase.COMPLETE and window._shutdown_complete is True
+    assert coord.phase is ShutdownPhase.COMPLETE and coord.shutdown_complete is True
 
 
 def test_live_laser_exit_safety_alerts_bypass_modal_suppression_during_shutdown(qtbot, monkeypatch, tmp_path):

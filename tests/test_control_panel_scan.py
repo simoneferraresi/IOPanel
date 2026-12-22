@@ -6,6 +6,7 @@ import inspect
 import json
 import logging
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -158,7 +159,7 @@ def test_scan_settings_contract_reexports_and_shared_mutation(qtbot, scan_panel)
 def test_scan_activity_initial_indeterminate_elapsed_and_idempotent_reset(scan_panel, monkeypatch):
     p, now = scan_panel, [100.0]
     _assert_activity_reset(p)
-    monkeypatch.setattr(control_panel_module.time, "perf_counter", lambda: now[0])
+    monkeypatch.setattr(time, "perf_counter", lambda: now[0])
     p._start_scan_activity_ui()
 
     assert p.progress_bar.isVisible() and (p.progress_bar.minimum(), p.progress_bar.maximum()) == (0, 0)
@@ -189,7 +190,7 @@ def test_scan_activity_initial_indeterminate_elapsed_and_idempotent_reset(scan_p
 )
 def test_eta_uses_snapshot_and_reports_overrun(scan_panel, monkeypatch, elapsed, expected):
     now = [10.0]
-    monkeypatch.setattr(control_panel_module.time, "perf_counter", lambda: now[0])
+    monkeypatch.setattr(time, "perf_counter", lambda: now[0])
     scan_panel._scan_estimated_duration_seconds = 2
     scan_panel._start_scan_activity_ui()
     scan_panel.motor_speed.setText("99")
@@ -201,7 +202,7 @@ def test_eta_uses_snapshot_and_reports_overrun(scan_panel, monkeypatch, elapsed,
 
 def test_stopping_state_calibrated_tooltip_and_perf_counter_skew(scan_panel, monkeypatch):
     p, now = scan_panel, [10.0]
-    monkeypatch.setattr(control_panel_module.time, "perf_counter", lambda: now[0])
+    monkeypatch.setattr(time, "perf_counter", lambda: now[0])
     p._scan_estimated_duration_seconds = 50
     p._start_scan_activity_ui()
     p._scan_stopping = True
@@ -219,7 +220,7 @@ def test_stopping_state_calibrated_tooltip_and_perf_counter_skew(scan_panel, mon
 
     # Under monotonic vs perf_counter skew, elapsed/ETA still follows perf_counter.
     now[0] = 1000.0
-    monkeypatch.setattr(control_panel_module.time, "monotonic", lambda: 5000.0)
+    monkeypatch.setattr(time, "monotonic", lambda: 5000.0)
     p._scan_estimated_duration_seconds = 10.0
     p._start_scan_activity_ui()
     assert p.scan_elapsed_label.text() == "Elapsed: 00:00    Estimated remaining: 00:10"
@@ -401,10 +402,10 @@ def test_scan_gui_duration_and_elapsed_ignore_monotonic_perf_counter_skew(
 ):
     """IOP-014 / SCI-001: _scan_started_at and completion timing stay on time.perf_counter()."""
     reset_ct400_panel(scan_panel, DummyCT400(scan_duration=0.002))
-    real_perf = control_panel_module.time.perf_counter
+    real_perf = time.perf_counter
     origin = real_perf()
-    monkeypatch.setattr(control_panel_module.time, "monotonic", lambda: monotonic_base + (real_perf() - origin))
-    monkeypatch.setattr(control_panel_module.time, "perf_counter", lambda: perf_base + (real_perf() - origin))
+    monkeypatch.setattr(time, "monotonic", lambda: monotonic_base + (real_perf() - origin))
+    monkeypatch.setattr(time, "perf_counter", lambda: perf_base + (real_perf() - origin))
 
     timings: list[dict] = []
     scan_panel.scan_timing_ready.connect(timings.append)

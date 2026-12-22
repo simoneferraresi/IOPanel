@@ -29,9 +29,11 @@ from tools._common.json_io import write_json
 from tools._common.qt_cli import ensure_qapplication
 from tools._common.synthetic_scans import build_synthetic_io_scan
 from tools.benchmarks.scan_io import timed_on_qt_thread
+from ui import ct400_init_coordinator, plot_widgets
 from ui import main_window as main_window_module
-from ui import plot_widgets
+from ui.plots import scan_export
 from ui.scan_export_dialog import ScanExportRequest
+from ui.shell import camera_controller
 from ui.shell.app_services import AppServices, UiWidgetFactories
 
 
@@ -84,9 +86,9 @@ def characterize(points: list[int], detectors: list[int], output: Path) -> list[
 
     with (
         tempfile.TemporaryDirectory(prefix="iopanel-mainwindow-io-") as temp,
-        patch.object(main_window_module.MainWindow, "_begin_lazy_init", lambda _window: None),
-        patch.object(main_window_module.MainWindow, "_init_ct400_lazy", _unexpected_prompt),
-        patch.object(main_window_module.MainWindow, "_start_vimbasystem", _unexpected_prompt),
+        patch.object(main_window_module.MainWindow, "begin_lazy_init", lambda _window: None),
+        patch.object(ct400_init_coordinator.CT400InitCoordinator, "init_ct400_lazy", _unexpected_prompt),
+        patch.object(camera_controller.CameraLifecycleController, "start_vimbasystem", _unexpected_prompt),
         patch.object(QtWidgets.QMessageBox, "warning", _unexpected_prompt),
         patch.object(QtWidgets.QMessageBox, "question", _unexpected_prompt),
         patch.object(QtWidgets.QMessageBox, "information", lambda *_args, **_kwargs: None),
@@ -130,7 +132,7 @@ def characterize(points: list[int], detectors: list[int], output: Path) -> list[
                         "getOpenFileName",
                         return_value=(str(path), "IOPanel scan"),
                     ):
-                        target_window._open_scan_file()
+                        target_window.scan_io_controller.open_scan_file()
                     _wait_for_background_import(target_window, app)
                     imported = target_window.plot_widget.current_imported_scan
                     if imported is None or imported.source_path != path.resolve():
@@ -143,7 +145,7 @@ def characterize(points: list[int], detectors: list[int], output: Path) -> list[
                         "getOpenFileName",
                         return_value=(str(path), "IOPanel scan"),
                     ):
-                        target_window._add_scan_to_plot()
+                        target_window.scan_io_controller.add_scan_to_plot()
                     _wait_for_background_import(target_window, app)
                     if len(target_window.plot_widget.scan_overlays) != before + 1:
                         raise AssertionError("MainWindow scan overlay import did not complete")
@@ -180,7 +182,7 @@ def characterize(points: list[int], detectors: list[int], output: Path) -> list[
                             "benchmark note",
                         )
                         with patch.object(
-                            plot_widgets,
+                            scan_export,
                             "ScanExportDialog",
                             side_effect=lambda *_args, request=export_request, **_kwargs: _AcceptedExportDialog(
                                 request

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from contextlib import ExitStack
 from typing import cast
 
@@ -86,7 +87,7 @@ def test_recording_captures_irregular_samples_and_manual_stop_keeps_monitoring(h
     assert panel.record_btn.icon().cacheKey() == panel._record_icon.cacheKey() and not panel._record_icon.isNull()
     assert panel.recording_elapsed_label.isHidden() and panel.last_recording is None
     times = iter([100.0, 100.25, 100.63, 101.0])
-    monkeypatch.setattr("ui.control_panel.time.monotonic", lambda: next(times))
+    monkeypatch.setattr(time, "monotonic", lambda: next(times))
     emitted, displayed, started, samples, reads = [], [], [], [], []
     with ExitStack() as stack:
         for sig, buf in (
@@ -133,7 +134,7 @@ def test_recording_captures_irregular_samples_and_manual_stop_keeps_monitoring(h
 
 def test_monitor_stop_auto_finalizes_and_keeps_zero_sample_recording(qtbot, hist_panel, monkeypatch):
     panel, _ = hist_panel
-    monkeypatch.setattr("ui.control_panel.time.monotonic", lambda: 20.0)
+    monkeypatch.setattr(time, "monotonic", lambda: 20.0)
     emitted, samples = [], []
     with ExitStack() as stack:
         _connect_temp(stack, panel.recording_completed, emitted.append)
@@ -150,7 +151,7 @@ def test_monitor_stop_auto_finalizes_and_keeps_zero_sample_recording(qtbot, hist
 def test_monitor_error_auto_finalizes_captured_samples(qtbot, hist_panel, monkeypatch):
     panel, _ = hist_panel
     times = iter([10.0, 10.5, 11.0])
-    monkeypatch.setattr("ui.control_panel.time.monotonic", lambda: next(times))
+    monkeypatch.setattr(time, "monotonic", lambda: next(times))
     emitted = []
     with ExitStack() as stack:
         _connect_temp(stack, panel.recording_completed, emitted.append)
@@ -165,7 +166,7 @@ def test_monitor_error_auto_finalizes_captured_samples(qtbot, hist_panel, monkey
 def test_malformed_recording_sample_does_not_break_live_display_or_partially_append(hist_panel, monkeypatch):
     panel, _ = hist_panel
     times = iter([30.0, 30.25, 30.5, 30.8])
-    monkeypatch.setattr("ui.control_panel.time.monotonic", lambda: next(times))
+    monkeypatch.setattr(time, "monotonic", lambda: next(times))
     displayed, samples = [], []
     with ExitStack() as stack:
         _connect_temp(stack, panel.power_data_ready, displayed.append)
@@ -200,7 +201,7 @@ def test_recording_stop_recovers_when_finalization_fails(qtbot, hist_panel, monk
             panel._finalize_recording_safely(PowerMonitorRecordingStopReason.USER_STOPPED)
             assert panel.last_recording is not None
         monkeypatch.setattr(
-            "ui.control_panel.PowerMonitorRecording",
+            "ui.ct400_monitor_recording.PowerMonitorRecording",
             lambda **_kw: (_ for _ in ()).throw(RuntimeError("controlled recording construction failure")),
         )
         _start_active_recording(panel)
@@ -231,7 +232,7 @@ def test_backward_ntp_step_preserves_power_monitor_recording_and_logs_warning(hi
 
     panel, _ = hist_panel
     times = iter([100.0, 100.25, 100.75, 101.2])
-    monkeypatch.setattr("ui.control_panel.time.monotonic", lambda: next(times))
+    monkeypatch.setattr(time, "monotonic", lambda: next(times))
     completed, discarded = [], []
     with ExitStack() as stack:
         _connect_temp(stack, panel.recording_completed, completed.append)
@@ -243,7 +244,7 @@ def test_backward_ntp_step_preserves_power_monitor_recording_and_logs_warning(hi
         t_start = datetime(2026, 12, 5, 12, 0, 10, 500000, tzinfo=UTC)
         t_stepped_back = t_start - timedelta(milliseconds=50)
 
-        with patch("ui.control_panel.datetime") as mock_dt:
+        with patch("ui.ct400_monitor_recording.datetime") as mock_dt:
             mock_dt.now.return_value = t_start
             panel._start_recording()
 
@@ -252,7 +253,7 @@ def test_backward_ntp_step_preserves_power_monitor_recording_and_logs_warning(hi
 
         with (
             caplog.at_level(logging.WARNING, logger="LabApp.control_panel"),
-            patch("ui.control_panel.datetime") as mock_dt,
+            patch("ui.ct400_monitor_recording.datetime") as mock_dt,
         ):
             mock_dt.now.return_value = t_stepped_back
             panel._finalize_recording_safely(PowerMonitorRecordingStopReason.USER_STOPPED)

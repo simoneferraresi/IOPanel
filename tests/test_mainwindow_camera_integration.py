@@ -13,10 +13,11 @@ from hardware import camera_init_worker
 from hardware.camera_capabilities import ROI
 from hardware.dummy_ct400 import DummyCT400
 from hardware.simulated_camera import SimulatedCamera
+from logic.ct400_state_machine import CT400OperationState
 from logic.matlab_engine_manager import MatlabEngineState
 from tests.qt_helpers import FastSimulatedCamera, build_test_mainwindow, make_sim_camera_config, runner_stopped
 from ui import camera_widgets as camera_widgets_module
-from ui import main_window as main_window_module
+from ui.shell import camera_controller
 
 
 def _start_main_window(
@@ -31,13 +32,15 @@ def _start_main_window(
 ):
     config = make_sim_camera_config(camera_count)
     vimba_starts: list[bool] = []
-    monkeypatch.setattr(main_window_module.MainWindow, "_start_vimbasystem", lambda _w: vimba_starts.append(True))
-    observed_errors: list[QSignalSpy] = []
-    connect = main_window_module.MainWindow._connect_camera_signals
     monkeypatch.setattr(
-        main_window_module.MainWindow,
-        "_connect_camera_signals",
-        lambda w, cam, p: (observed_errors.append(QSignalSpy(cam.error)), connect(w, cam, p)),
+        camera_controller.CameraLifecycleController, "start_vimbasystem", lambda _c: vimba_starts.append(True)
+    )
+    observed_errors: list[QSignalSpy] = []
+    connect = camera_controller.CameraLifecycleController.connect_camera_signals
+    monkeypatch.setattr(
+        camera_controller.CameraLifecycleController,
+        "connect_camera_signals",
+        lambda c, cam, p: (observed_errors.append(QSignalSpy(cam.error)), connect(c, cam, p)),
     )
     cam_cls = (
         FastSimulatedCamera
@@ -110,7 +113,7 @@ def test_mainwindow_loads_simulation_frames_and_tracks_global_status_lifecycle(q
     # Global status lifecycle without triggering MATLAB startup or hardware commands.
     manager = window.plot_widget.matlab_engine_manager
     monkeypatch.setattr(manager, "request_engine", lambda: (_ for _ in ()).throw(AssertionError("no MATLAB startup")))
-    window._refresh_global_status()
+    window.chrome_controller.refresh_global_status()
     assert window.ct400_status_label.text() == "CT400: SIMULATED"
     assert window.cameras_status_label.text() == "Cameras: Simulated"
     assert window.activity_status_label.text() == "Activity: Idle"
@@ -120,16 +123,15 @@ def test_mainwindow_loads_simulation_frames_and_tracks_global_status_lifecycle(q
     ):
         manager._set_state(state)
         assert window.matlab_status_label.text() == label
-    op_state = main_window_module.CT400OperationState
     for op, expected in (
-        (op_state.SCANNING, "Activity: Scanning"),
-        (op_state.MONITORING, "Activity: Monitoring"),
-        (op_state.ALIGNMENT, "Activity: Aligning"),
-        (op_state.IDLE, "Activity: Idle"),
+        (CT400OperationState.SCANNING, "Activity: Scanning"),
+        (CT400OperationState.MONITORING, "Activity: Monitoring"),
+        (CT400OperationState.ALIGNMENT, "Activity: Aligning"),
+        (CT400OperationState.IDLE, "Activity: Idle"),
     ):
         if window.ct400_connection_snapshot().operation_state_name != "IDLE":
-            window._set_ct400_operation_state(op_state.IDLE)
-        window._set_ct400_operation_state(op)
+            window.ct400_controller.set_operation_state(CT400OperationState.IDLE)
+        window.ct400_controller.set_operation_state(op)
         assert window.activity_status_label.text() == expected
 
     panel.recovery_started()
@@ -194,7 +196,7 @@ def test_camera_cleanup_attempts_peer_after_one_close_failure(qtbot, monkeypatch
     monkeypatch.setattr(first, "close", failing_close)
     monkeypatch.setattr(second, "close", lambda: (attempts.append(second.identifier), orig_second())[1])
     panels = list(window.camera_panels.values())
-    window._cleanup_cameras()
+    window.camera_controller.cleanup_cameras()
     qtbot.waitUntil(lambda: window.shutdown_coordinator.camera_cleanup_complete)
     assert attempts == [first.identifier, second.identifier] and all(not c._frame_thread for c in (first, second))
     assert all(
@@ -248,7 +250,9 @@ def test_simulated_acquisition_failure_recovers_once_through_watchdog(qtbot, mon
     qtbot.waitUntil(recovered.is_set, timeout=3000)
     resumed_frames = QSignalSpy(camera_instance.new_frame)
     qtbot.waitUntil(lambda: resumed_frames.count() >= 1, timeout=3000)
-    qtbot.waitUntil(lambda: camera_instance.identifier not in window._camera_recovery_tasks, timeout=2000)
+    qtbot.waitUntil(
+        lambda: camera_instance.identifier not in window.camera_controller.camera_recovery_tasks, timeout=2000
+    )
     assert not panel.recovery_state.recovery_active and recovery_requests.count() == 1
     qtbot.waitUntil(lambda: not panel.recovery_state.camera_error_active, timeout=1000)
     assert (
@@ -256,7 +260,7 @@ def test_simulated_acquisition_failure_recovers_once_through_watchdog(qtbot, mon
         and not panel.recovery_state.recovery_active
         and not panel.recovery_state.automatic_recovery_used
     )
-    assert camera_instance.identifier not in window._camera_recovery_tasks
+    assert camera_instance.identifier not in window.camera_controller.camera_recovery_tasks
     _close_window_and_check_cleanup(window, qtbot)
 
 

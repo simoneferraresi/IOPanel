@@ -34,13 +34,6 @@ from hardware.pm5020_types import (
 
 logger = logging.getLogger("LabApp.PM5020")
 
-# Compatibility aliases for callers/diagnostics inspecting the verified PM5020 SDK loader.
-_VERIFIED_PM5020_DLL_X64_SHA256 = pm5020_sdk_loader.VERIFIED_PM5020_DLL_X64_SHA256
-_KNOWN_BROKEN_PM5020_DLL_X64_SHA256 = pm5020_sdk_loader.KNOWN_BROKEN_PM5020_DLL_X64_SHA256
-_file_sha256 = pm5020_sdk_loader.file_sha256
-_load_thorlabs_factory = pm5020_sdk_loader.load_thorlabs_factory
-_replace_staged_file = pm5020_sdk_loader.replace_staged_file
-
 # IVI/VISA visatype.h defines ViBoolean as 16-bit unsigned integer (VI_TRUE=1, VI_FALSE=0).
 ViBoolean = c_uint16
 

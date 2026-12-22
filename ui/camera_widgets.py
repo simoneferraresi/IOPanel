@@ -35,12 +35,10 @@ from ui.primitives.lifecycle import DeferredCloseGuard, is_widget_shutting_down
 logger = logging.getLogger("LabApp.camera_widgets")
 
 CAMERA_WATCHDOG_INTERVAL_MS = ui_constants.CAMERA_WATCHDOG_INTERVAL_MS
-AspectLockedLabel = CameraViewportWidget
 
 __all__ = [
     "CAMERA_WATCHDOG_INTERVAL_MS",
     "VIEW_MODES",
-    "AspectLockedLabel",
     "AutoOpWorker",
     "CameraControlSnapshot",
     "CameraControlsDrawer",
@@ -236,8 +234,6 @@ class CameraPanel(CameraPanelCompatMixin, QFrame):
         if self.recovery_state.can_arm_watchdog(has_camera=self.camera is not None, is_visible=self.isVisible()):
             self.watchdog_timer.start()
 
-    _arm_watchdog = arm_watchdog
-
     def _show_recovery_warning(self, message: str, *, clear_frame: bool = True) -> None:
         self.watchdog_timer.stop()
         self.viewport.show_status("warning", message, clear_frame=clear_frame)
@@ -257,7 +253,7 @@ class CameraPanel(CameraPanelCompatMixin, QFrame):
     def recovery_started(self) -> None:
         self._cancel_pending_parameter_updates()
         self.recovery_state.begin_recovery()
-        self._latest_pixmap = None
+        self.display_bridge.set_compat_pixmap(None)
         self._show_recovery_warning("Recovering camera…")
 
     def recovery_succeeded(self) -> None:
@@ -326,7 +322,8 @@ class CameraPanel(CameraPanelCompatMixin, QFrame):
             return
         if result is not None:
             self.recovery_state.camera_error_active = False
-            self._latest_pixmap = self._last_pixmap_size = None
+            self.display_bridge.set_compat_pixmap(None)
+            self.display_bridge.last_frame_size = None
             self.conversion_pipeline.sync_source(self.camera)
             self.view_mode_state.apply_success_result(
                 result,
@@ -368,8 +365,6 @@ class CameraPanel(CameraPanelCompatMixin, QFrame):
         self.recovery_state.camera_error_active = True
         self.viewport.show_status("warning", message)
         self.status_changed.emit()
-
-    _handle_camera_error_message = handle_camera_error_message
 
     def set_controls_visibility(self, visible: bool) -> None:
         self.controls_visible = bool(visible)
@@ -487,7 +482,7 @@ class CameraPanel(CameraPanelCompatMixin, QFrame):
             self._delayed_display_update()
 
     def set_frame_pixmap(self, pixmap: QPixmap | None) -> None:
-        self._latest_pixmap = pixmap
+        self.display_bridge.set_compat_pixmap(pixmap)
         self._delayed_display_update()
 
     def has_rendered_frame(self) -> bool:
@@ -566,8 +561,6 @@ class CameraPanel(CameraPanelCompatMixin, QFrame):
         """Disconnect and stop the conversion consumer once, even after thread exit."""
         if self.conversion_pipeline.teardown(self.camera):
             self._finish_conversion_shutdown()
-
-    _teardown_conversion_pipeline = teardown_conversion_pipeline
 
     def _finish_conversion_shutdown(self) -> None:
         if self.conversion_pipeline.finish_shutdown():

@@ -6,10 +6,12 @@ import threading
 from pathlib import Path
 
 import numpy as np
+import pyqtgraph as pg
 import pytest
+import shiboken6
 from PySide6.QtCore import QCoreApplication, QPointF, Qt, QTimer
 from PySide6.QtGui import QPainterPath
-from PySide6.QtWidgets import QDialog, QMessageBox, QPushButton, QRadioButton, QTableWidget
+from PySide6.QtWidgets import QDialog, QFileDialog, QMessageBox, QPushButton, QRadioButton, QTableWidget
 
 from hardware.ct400_types import Detector
 from logic.scan_import import load_scan
@@ -26,6 +28,7 @@ from tests.qt_helpers import (
 from ui import plot_widgets
 from ui.control_panel import ScanSettings
 from ui.plot_widgets import PlotWidget
+from ui.plots import scan_export
 from ui.plots.scan_overlays_and_cursor import OVERLAY_CUSTOM_DASH_PATTERNS, OVERLAY_LINE_STYLES
 
 _EQ = np.testing.assert_array_equal
@@ -83,7 +86,7 @@ def _stub_save_dialog(
 
     stub_dialog_exec(
         monkeypatch,
-        plot_widgets,
+        scan_export,
         "ScanExportDialog",
         accepted=accepted,
         request_factory=lambda *args: ScanExportRequest(
@@ -219,9 +222,9 @@ def test_large_overlays_preserve_peak_extrema_and_pan_zoom_never_resubmits_data(
             assert finite.min() == pytest.approx(orig[row, np.isfinite(orig[row])].min())
             assert finite.max() == pytest.approx(orig[row, np.isfinite(orig[row])].max())
 
-    calls, orig_set = [], plot_widgets.pg.PlotDataItem.setData
+    calls, orig_set = [], pg.PlotDataItem.setData
     monkeypatch.setattr(
-        plot_widgets.pg.PlotDataItem,
+        pg.PlotDataItem,
         "setData",
         lambda item, *a, **kw: (calls.append(item), orig_set(item, *a, **kw))[1],
     )
@@ -310,7 +313,7 @@ def test_export_plot_image_atomic_simulated_tag_and_shutdown_guards(shared_plot,
             Path(file_name).write_bytes(b"\x89PNG\r\n\x1a\nfakepng")
 
     monkeypatch.setattr(
-        plot_widgets.QFileDialog,
+        QFileDialog,
         "getSaveFileName",
         lambda _p, _c, init, _f: (default_paths.append(init), (str(dest), "PNG Image (*.png)"))[1],
     )
@@ -352,7 +355,7 @@ def test_export_plot_image_atomic_simulated_tag_and_shutdown_guards(shared_plot,
         dialog_calls += 1
         return str(dest), "PNG Image (*.png)"
 
-    monkeypatch.setattr(plot_widgets.QFileDialog, "getSaveFileName", tracked_dialog)
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", tracked_dialog)
     w._closing_for_export = True
     w.export_plot_image()
     assert dialog_calls == 0 and exporter_calls == 0
@@ -366,7 +369,7 @@ def test_export_plot_image_atomic_simulated_tag_and_shutdown_guards(shared_plot,
         w._closing_for_export = True
         return str(tmp_path / "post_dialog.png"), "PNG Image (*.png)"
 
-    monkeypatch.setattr(plot_widgets.QFileDialog, "getSaveFileName", dialog_triggers_shutdown)
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", dialog_triggers_shutdown)
     w.export_plot_image()
     assert (
         dialog_calls == 1
@@ -388,10 +391,10 @@ def test_export_plot_image_atomic_simulated_tag_and_shutdown_guards(shared_plot,
             raise OSError("late failure during shutdown")
 
     monkeypatch.setattr(pg_exporters, "ImageExporter", _ShutdownOnExport)
-    monkeypatch.setattr(plot_widgets.QFileDialog, "getSaveFileName", lambda *_a: (str(dest), "PNG Image (*.png)"))
-    orig_is_valid = plot_widgets.shiboken6.isValid
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_a: (str(dest), "PNG Image (*.png)"))
+    orig_is_valid = shiboken6.isValid
     monkeypatch.setattr(
-        plot_widgets.shiboken6,
+        shiboken6,
         "isValid",
         lambda obj: False if obj is w.plot_widget and w._closing_for_export else orig_is_valid(obj),
     )
@@ -417,8 +420,8 @@ def test_mat_only_scan_export_builds_payload_off_gui_thread_and_skips_csv_stacki
     monkeypatch.setattr(
         scan_export_module.np, "column_stack", lambda *_a, **_kw: pytest.fail("MAT-only export must not stack CSV")
     )
-    monkeypatch.setattr(plot_widgets, "build_scan_export_v2", tracked_builder)
-    monkeypatch.setattr(plot_widgets, "_ORIGINAL_BUILD_SCAN_EXPORT_V2", tracked_builder)
+    monkeypatch.setattr(scan_export, "build_scan_export_v2", tracked_builder)
+    monkeypatch.setattr(scan_export, "ORIGINAL_BUILD_SCAN_EXPORT_V2", tracked_builder)
 
     w.save_scan_data()
     qtbot.waitUntil(lambda: not w.scan_export_busy, timeout=5000)

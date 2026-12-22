@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import sys
 from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
@@ -65,14 +64,6 @@ POWER_MONITOR_AXIS_LABEL_STYLE: dict[str, str] = {
     "font-family": "Geist",
     "font-weight": "normal",
 }
-
-
-def resolve_plot_compat[T](name: str, default: T) -> T:
-    """Resolve a test-patched compatibility attribute from ``ui.plot_widgets`` only when already loaded."""
-    facade = sys.modules.get("ui.plot_widgets")
-    if facade is None:
-        return default
-    return cast(T, getattr(facade, name, default))
 
 
 class SafeTextItem(pg.TextItem):

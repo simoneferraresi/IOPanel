@@ -198,7 +198,7 @@ def build_test_mainwindow(
     )
     if monkeypatch is not None:
         if disable_lazy_init:
-            monkeypatch.setattr(main_window_module.MainWindow, "_begin_lazy_init", lambda _self: None)
+            monkeypatch.setattr(main_window_module.MainWindow, "begin_lazy_init", lambda _self: None)
         if stub_vimba:
             monkeypatch.setattr(ct400_init_worker.CT400InitWorker, "_find_dll", lambda _self: None)
 
@@ -216,7 +216,7 @@ def build_test_mainwindow(
     window = main_window_module.MainWindow(cfg, **kwargs)
 
     if disable_lazy_init and monkeypatch is None:
-        window._begin_lazy_init = lambda: None  # type: ignore[method-assign]
+        window.begin_lazy_init = lambda: None  # type: ignore[method-assign]
     if register_qtbot and hasattr(qtbot_or_qapp, "addWidget"):
         qtbot_or_qapp.addWidget(window)
     if show:
@@ -439,19 +439,7 @@ def reset_mainwindow_for_reuse(window: MainWindow) -> None:
         align.input_port_combo.setCurrentIndex(0)
 
     if pm is not None and shiboken6.isValid(pm):
-        pm.stop_ui_timers()
-        for attr in (
-            "_shutdown_requested",
-            "_shutdown_dispatched",
-            "_shutdown_complete",
-            "_pending_widget_close",
-            "_trace_recording_active",
-            "_monitor_session",
-            "_paused",
-            "_sync_active",
-        ):
-            setattr(pm, attr, False)
-        pm.clear_trace_recording(confirm=False)
+        pm.reset_for_test_reuse()
 
     window.reset_shell_controllers_for_reuse()
     window.statusBar().clearMessage()

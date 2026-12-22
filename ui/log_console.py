@@ -35,14 +35,11 @@ __all__ = [
     "LogConsole",
     "LogEntry",
     "LogFilterBuffer",
-    "LogHighlighter",
     "install_log_handler",
     "trim_cli_diagnostics_report",
     "validate_openable_log_path",
 ]
 
-_validate_openable_log_path = validate_openable_log_path
-_gui_diagnostics_report = trim_cli_diagnostics_report
 _LOG_EDITOR_STYLE = (
     "QPlainTextEdit { background: #ffffff; color: #1f2937; border: 1px solid #e2e8f0; "
     "selection-background-color: #dbeafe; selection-color: #0f172a; }"
@@ -86,40 +83,12 @@ def _configure_log_editor(editor: QtWidgets.QPlainTextEdit, font: QtGui.QFont, *
     editor.setFont(font)
 
 
-class LogHighlighter(QtGui.QSyntaxHighlighter):
-    """Apply restrained metadata and severity colors to plain log text."""
-
-    def __init__(self, document) -> None:
-        super().__init__(document)
-        self.timestamp_format = self.make_format("#64748b")
-        self.message_format = self.make_format("#1f2937")
-        self.traceback_format = self.make_format("#64748b")
-        self.severity_formats = {name: self.make_format(color, bold=True) for name, color in LEVEL_COLORS.items()}
-
-    @staticmethod
-    def make_format(color: str, *, bold: bool = False) -> QtGui.QTextCharFormat:
-        fmt = QtGui.QTextCharFormat()
-        fmt.setForeground(QtGui.QColor(color))
-        if bold:
-            fmt.setFontWeight(QtGui.QFont.Weight.DemiBold)
-        return fmt
-
-    @override
-    def highlightBlock(self, text: str) -> None:
-        if text.startswith("\t\t\t"):
-            fmt = self.traceback_format if _is_traceback_continuation(text) else self.message_format
-            self.setFormat(0, len(text), fmt)
-            return
-        first = text.find("\t")
-        second = text.find("\t", first + 1) if first >= 0 else -1
-        third = text.find("\t", second + 1) if second >= 0 else -1
-        if first < 0 or second < 0 or third < 0:
-            self.setFormat(0, len(text), self.message_format)
-            return
-        self.setFormat(0, first, self.timestamp_format)
-        sev_fmt = self.severity_formats.get(text[second + 1 : third].strip(), self.message_format)
-        self.setFormat(second + 1, third - second - 1, sev_fmt)
-        self.setFormat(third + 1, len(text) - third - 1, self.message_format)
+def _make_char_format(color: str, *, bold: bool = False) -> QtGui.QTextCharFormat:
+    fmt = QtGui.QTextCharFormat()
+    fmt.setForeground(QtGui.QColor(color))
+    if bold:
+        fmt.setFontWeight(QtGui.QFont.Weight.DemiBold)
+    return fmt
 
 
 class _ViewportLogPlainTextEdit(QtWidgets.QPlainTextEdit):
@@ -127,9 +96,9 @@ class _ViewportLogPlainTextEdit(QtWidgets.QPlainTextEdit):
 
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
-        self._ts_fmt = LogHighlighter.make_format("#64748b")
-        self._tb_fmt = LogHighlighter.make_format("#64748b")
-        self._sev_fmts = {n: LogHighlighter.make_format(c, bold=True) for n, c in LEVEL_COLORS.items()}
+        self._ts_fmt = _make_char_format("#64748b")
+        self._tb_fmt = _make_char_format("#64748b")
+        self._sev_fmts = {n: _make_char_format(c, bold=True) for n, c in LEVEL_COLORS.items()}
         self._in_bulk_update = False
         self._last_highlight_key: tuple[int, int, int] | None = None
 
@@ -215,9 +184,9 @@ class DiagnosticsHighlighter(QtGui.QSyntaxHighlighter):
 
     def __init__(self, document) -> None:
         super().__init__(document)
-        self.formats = {status: LogHighlighter.make_format(color, bold=True) for status, color in self.COLORS.items()}
-        self.heading_format = LogHighlighter.make_format("#334155", bold=True)
-        self.rule_format = LogHighlighter.make_format("#cbd5e1")
+        self.formats = {status: _make_char_format(color, bold=True) for status, color in self.COLORS.items()}
+        self.heading_format = _make_char_format("#334155", bold=True)
+        self.rule_format = _make_char_format("#cbd5e1")
 
     @override
     def highlightBlock(self, text: str) -> None:
@@ -464,7 +433,7 @@ class LogConsole(QtWidgets.QWidget):
 
     def open_log_file(self) -> None:
         try:
-            path = _validate_openable_log_path(getattr(self, "log_file", Path("lab_app.log")))
+            path = validate_openable_log_path(getattr(self, "log_file", Path("lab_app.log")))
             if not path.is_file():
                 QtWidgets.QMessageBox.information(self, "Log File", f"Log file does not exist yet:\n{path}")
                 return
@@ -481,7 +450,7 @@ class LogConsole(QtWidgets.QWidget):
             from logic.environment_diagnostics import collect_diagnostics, render_report
 
             report_data = collect_diagnostics(self.config_path)
-            report = _gui_diagnostics_report(render_report(report_data))
+            report = trim_cli_diagnostics_report(render_report(report_data))
         except Exception as error:
             report = f"Environment diagnostics failed: {type(error).__name__}: {error}"
             self.logger.exception("Environment diagnostics failed.")

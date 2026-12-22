@@ -125,7 +125,7 @@ def _install_fake_pool(monkeypatch) -> list[Thread]:
 
 
 def _close_window(qtbot, window: MainWindow) -> None:
-    window._ct400_error_reset_timer.stop()
+    window.ct400_controller.error_reset_timer.stop()
     window.close()
     qtbot.waitUntil(window.is_shutdown_complete, timeout=5000)
 
@@ -138,18 +138,21 @@ def _close_histogram_panel(qtbot, panel: HistogramControlPanel) -> None:
 def _wire_connected_physical(window: MainWindow, device) -> None:
     window.piezo_left = FakeAlignmentPiezo("LEFT")
     window.piezo_right = FakeAlignmentPiezo("RIGHT")
-    window._on_ct400_initialized(device)
+    window.ct400_controller.init_coordinator.on_ct400_initialized(device)
     for panel in (window.control_panel, window.histogram_control):
         panel.input_port.setCurrentIndex(panel.input_port.findData(LaserInput.LI_1))
     window.alignment_tab.input_port_combo.setCurrentIndex(window.alignment_tab.input_port_combo.findData(1))
-    window._handle_ct400_connection_success("Connected", LaserInput.LI_1)
+    window.ct400_controller.handle_connection_success("Connected", LaserInput.LI_1)
 
 
 def _assert_quarantined_and_recover(qtbot, monkeypatch, window: MainWindow, device, expected_owner: str) -> None:
     snap = _ct400_lease_snapshot(window)
     conn = window.ct400_connection_snapshot()
     assert snap.state is LeaseState.UNCERTAIN and snap.owner == expected_owner
-    assert conn.scan_state_uncertain is True and window._ct400_visual_state is CT400Status.SCAN_STATE_UNCERTAIN
+    assert (
+        conn.scan_state_uncertain is True
+        and window.ct400_controller.fsm.visual_state is CT400Status.SCAN_STATE_UNCERTAIN
+    )
     assert conn.operation_state_name == "IDLE" and conn.connected_laser_input is None
     assert conn.cleanup_laser_input is LaserInput.LI_1 and not window.is_ct400_available_for_new_operation()
     assert not window.control_panel.scan_btn.isEnabled() and not window.histogram_control.monitor_btn.isEnabled()
@@ -186,7 +189,7 @@ def _assert_quarantined_and_recover(qtbot, monkeypatch, window: MainWindow, devi
             t.join(timeout=3)
         assert (
             _ct400_lease_snapshot(window).state is LeaseState.UNCERTAIN
-            and window._ct400_visual_state is CT400Status.RECOVERY_CONFIRMATION_REQUIRED
+            and window.ct400_controller.fsm.visual_state is CT400Status.RECOVERY_CONFIRMATION_REQUIRED
         )
 
         stub_message_boxes(monkeypatch, question_result=QMessageBox.StandardButton.Yes)
@@ -195,17 +198,17 @@ def _assert_quarantined_and_recover(qtbot, monkeypatch, window: MainWindow, devi
         assert (
             not conn.scan_state_uncertain
             and not conn.recovery_disconnect_completed
-            and window._ct400_operation_lease is None
+            and window.ct400_controller.fsm.operation_lease is None
         )
         clean_snap = _ct400_lease_snapshot(window)
         assert (
             clean_snap.owner is None
             and clean_snap.state is None
-            and window._ct400_visual_state is CT400Status.DISCONNECTED
+            and window.ct400_controller.fsm.visual_state is CT400Status.DISCONNECTED
         )
         assert window.is_ct400_available_for_new_operation()
 
-        window._handle_ct400_connection_success("Reconnected", LaserInput.LI_1)
+        window.ct400_controller.handle_connection_success("Reconnected", LaserInput.LI_1)
         assert (
             window.control_panel.scan_btn.isEnabled()
             and window.histogram_control.monitor_btn.isEnabled()
@@ -401,7 +404,7 @@ def test_scan_worker_safety_issue_uses_non_simulated_capability_not_ct400_subcla
     cp.final_wl.setText("1551")
     cp.resolution.setText("10")
     cp.laser_power.setText("1")
-    cp.scan_data_ready.disconnect(parity_window._handle_scan_data)
+    cp.scan_data_ready.disconnect(parity_window.scan_io_controller.handle_scan_data)
     try:
         cp._start_scan()
         qtbot.waitUntil(
@@ -411,7 +414,7 @@ def test_scan_worker_safety_issue_uses_non_simulated_capability_not_ct400_subcla
         win_dev.fail_disable_on_call = None
         _assert_quarantined_and_recover(qtbot, monkeypatch, parity_window, win_dev, expected_owner="ct400-scanning")
     finally:
-        cp.scan_data_ready.connect(parity_window._handle_scan_data)
+        cp.scan_data_ready.connect(parity_window.scan_io_controller.handle_scan_data)
 
 
 # =============================================================================
@@ -643,8 +646,8 @@ def test_mainwindow_shutdown_disables_and_closes_non_subclass_abstract_ct400(qtb
     window = _make_window(qtbot, monkeypatch, tmp_path)
     device = NonSubclassProtocolCT400(fail_disable=False)
     assert not isinstance(device, CT400) and not hasattr(device, "handle")
-    window._on_ct400_initialized(device)
-    window._handle_ct400_connection_success("Connected", LaserInput.LI_2)
+    window.ct400_controller.init_coordinator.on_ct400_initialized(device)
+    window.ct400_controller.handle_connection_success("Connected", LaserInput.LI_2)
     _close_window(qtbot, window)
     assert any(
         c[0] is LaserInput.LI_2 and c[1] is Enable.DISABLE and c[2] == pytest.approx(1540.0)
@@ -754,7 +757,7 @@ def test_mainwindow_close_retains_device_until_blocked_read_retires(qtbot, monke
         show=True,
     )
     dev = DummyCT400(scan_duration=0)
-    w._on_ct400_initialized(dev)
+    w.ct400_controller.init_coordinator.on_ct400_initialized(dev)
     w.is_ct400_connected_state = True
     p = w.histogram_control
     p.wavelength_input.setText("1550")

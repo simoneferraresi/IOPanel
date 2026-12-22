@@ -35,7 +35,7 @@ from ui.pm5020_controls_view import (
     save_pm5020_preferences,
     synchronized_channel_configs,
 )
-from ui.pm5020_trace_controller import PM5020CompatAttributesMixin, PM5020TraceController, TraceExportContext
+from ui.pm5020_trace_controller import PM5020TraceController, TraceExportContext
 from ui.power_monitor_export_dialog import PowerMonitorExportDialog
 from ui.primitives.lifecycle import DeferredCloseGuard, ServiceTaskController, is_widget_shutting_down
 
@@ -57,7 +57,7 @@ __all__ = [
 ]
 
 
-class PM5020Panel(QWidget, PM5020CompatAttributesMixin):
+class PM5020Panel(QWidget):
     """PM5020 configuration, measurement, and plotting UI owned by one worker."""
 
     connection_status_changed = Signal(object, str)
@@ -103,7 +103,7 @@ class PM5020Panel(QWidget, PM5020CompatAttributesMixin):
         self._pause_button_shows_resume: bool | None = None
         self._previous_interval_unit = "s"
         self._close_guard = DeferredCloseGuard(self)
-        self.configuration_timer = self._configuration_timer = QTimer(self)
+        self.configuration_timer = QTimer(self)
         self.configuration_timer.setSingleShot(True)
         self.configuration_timer.setInterval(120)
         self.configuration_timer.timeout.connect(self._request_automatic_configuration)
@@ -187,7 +187,7 @@ class PM5020Panel(QWidget, PM5020CompatAttributesMixin):
 
     @property
     def shutdown_finished(self) -> bool:
-        return (self._shutdown_complete or not self._thread_started) and not self._trace_export_runner.busy
+        return (self._shutdown_complete or not self.service_controller.started) and not self._trace_export_runner.busy
 
     @property
     def is_quarantined(self) -> bool:
@@ -223,9 +223,6 @@ class PM5020Panel(QWidget, PM5020CompatAttributesMixin):
 
     def shutdown_active(self) -> bool:
         return is_widget_shutting_down(self, self._shutdown_requested, self._shutdown_complete)
-
-    def _is_shutting_down(self) -> bool:
-        return self.shutdown_active()
 
     def build_panel_env(self, *, include_controls: bool = False) -> PM5020PanelEnv:
         quarantined, reason, can_confirm = pm5020_lease_flags(self.worker.pm5020_lease_snapshot())
@@ -264,9 +261,6 @@ class PM5020Panel(QWidget, PM5020CompatAttributesMixin):
             self.interval.text(), self.interval_unit.currentText(), acceptable_input=self.interval.hasAcceptableInput()
         )
 
-    def _interval_ms(self) -> int:
-        return self.interval_ms()
-
     def _is_interval_valid(self) -> bool:
         try:
             self.interval_ms()
@@ -289,6 +283,20 @@ class PM5020Panel(QWidget, PM5020CompatAttributesMixin):
         self.traces.redraw_timer.stop()
         self.service_controller.shutdown_timer.stop()
         self.configuration_timer.stop()
+
+    def reset_for_test_reuse(self) -> None:
+        """Reset transient shutdown, session, and trace state for module-scoped test reuse."""
+        self.stop_ui_timers()
+        self._shutdown_requested = False
+        self._shutdown_dispatched = False
+        self._shutdown_complete = False
+        self._pm_owner_retired = False
+        self._close_guard.clear_close_pending()
+        self.traces.recording_active = False
+        self.session.monitor_session = False
+        self.session.paused = False
+        self.session.sync_active = False
+        self.clear_trace_recording(confirm=False)
 
     def prepare_shutdown(self) -> None:
         if self._shutdown_requested:
@@ -327,16 +335,8 @@ class PM5020Panel(QWidget, PM5020CompatAttributesMixin):
     def _on_recovery_completed(self, _generation: int, success: bool, message: str) -> None:
         self.action_coordinator.on_recovery_completed(success, message)
 
-    @Slot()
-    def _connect(self) -> None:
-        self.request_connect()
-
     def request_connect(self) -> None:
         self.action_coordinator.request_connect()
-
-    @Slot()
-    def _disconnect(self) -> None:
-        self.request_disconnect()
 
     def request_disconnect(self) -> None:
         self.action_coordinator.request_disconnect()
@@ -389,12 +389,6 @@ class PM5020Panel(QWidget, PM5020CompatAttributesMixin):
     def _on_monitoring_started(self, generation: int, session_id: int) -> None:
         self.action_coordinator.on_monitoring_started(generation, session_id)
 
-    def _trace_dropped_count(self) -> int:
-        return self.traces.dropped_count()
-
-    def _clear_trace_samples_buffer(self) -> None:
-        self.traces.clear_samples()
-
     def has_unsaved_acquisition(self) -> bool:
         return self.traces.has_unsaved()
 
@@ -415,10 +409,6 @@ class PM5020Panel(QWidget, PM5020CompatAttributesMixin):
     def clear_history(self, *, confirm: bool = False) -> bool:
         return self.action_coordinator.clear_history(confirm=confirm)
 
-    @Slot()
-    def _clear_history(self, *, confirm: bool = False) -> bool:
-        return self.action_coordinator.clear_history(confirm=confirm)
-
     @Slot(object, float)
     def _on_reading(self, reading: PowerReading, elapsed_s: float) -> None:
         if self.traces.handle_reading(self, self._widgets, reading, elapsed_s, shutting_down=self.shutdown_active()):
@@ -436,7 +426,7 @@ class PM5020Panel(QWidget, PM5020CompatAttributesMixin):
     def _redraw(self, *_args: object) -> None:
         self.request_redraw()
 
-    def _redraw_now(self) -> None:
+    def redraw_now(self) -> None:
         self.traces.redraw_now(self._widgets, self.session.last_elapsed)
 
     @override
@@ -502,7 +492,7 @@ class PM5020Panel(QWidget, PM5020CompatAttributesMixin):
     def _on_thread_finished(self) -> None:
         if self._shutdown_complete:
             return
-        self._shutdown_timer.stop()
+        self.service_controller.shutdown_timer.stop()
         self._pm_owner_retired = True
         self._complete_shutdown_if_ready()
 

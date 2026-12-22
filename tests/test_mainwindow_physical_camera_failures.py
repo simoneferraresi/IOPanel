@@ -14,7 +14,8 @@ from tests.qt_helpers import (
     make_in_memory_config,
     runner_stopped,
 )
-from ui import main_window as main_window_module
+from ui import ct400_init_coordinator
+from ui.shell import camera_controller
 
 
 def _build_cam_window(qtbot, monkeypatch, config, *, disable_lazy_init=True, show=False):
@@ -35,9 +36,9 @@ def _start_with_config(qtbot, monkeypatch, cameras, *, show=False):
     monkeypatch.setattr(camera_init_worker, "SimulatedCamera", FastSimulatedCamera)
     vimba_start_attempts = []
     monkeypatch.setattr(
-        main_window_module.MainWindow,
-        "_start_vimbasystem",
-        lambda w: (vimba_start_attempts.append(True), w._init_cameras_lazy())[1],
+        camera_controller.CameraLifecycleController,
+        "start_vimbasystem",
+        lambda c: (vimba_start_attempts.append(True), c.init_cameras_lazy())[1],
     )
     return _build_cam_window(qtbot, monkeypatch, config, disable_lazy_init=False, show=show), vimba_start_attempts
 
@@ -127,7 +128,7 @@ def test_close_cancels_camera_init_while_discovery_is_waiting(qtbot, monkeypatch
     initialized = []
     worker.camera_initialized.connect(lambda *args: initialized.append(args))
     task = TaskRunner(worker)
-    window._track_init_task(task)
+    window.shutdown_orchestrator.track_init_task(task)
     task.start()
 
     qtbot.waitUntil(poll_started.is_set, timeout=1500)
@@ -148,11 +149,11 @@ def test_mainwindow_starts_offline_with_all_cameras_disabled(qtbot, monkeypatch)
         cameras={"disabled-camera": {"enabled": False, "name": "Disabled camera", "backend": "vimba"}},
         app_name="Disabled cameras startup test",
     )
-    monkeypatch.setattr(main_window_module.MainWindow, "_init_ct400_lazy", lambda _w: None)
+    monkeypatch.setattr(ct400_init_coordinator.CT400InitCoordinator, "init_ct400_lazy", lambda _c: None)
     monkeypatch.setattr(
-        main_window_module.MainWindow,
-        "_start_vimbasystem",
-        lambda _w: (_ for _ in ()).throw(AssertionError("Vimba must not start")),
+        camera_controller.CameraLifecycleController,
+        "start_vimbasystem",
+        lambda _c: (_ for _ in ()).throw(AssertionError("Vimba must not start")),
     )
     from hardware import camera_init_worker as camera_init_worker_module
 

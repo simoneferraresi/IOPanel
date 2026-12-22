@@ -157,10 +157,10 @@ class AlignmentEngine:
         self.running_event = h.running_event if h.running_event is not None else threading.Event()
         self._sleep_ms = h.sleep_ms or _default_sleep_ms
         self._monotonic = h.monotonic or time.monotonic
-        self._prepare_laser_fn = h.prepare_laser or self.prepare_laser
-        self._read_power_fn = h.read_power or self.read_power
-        self._shutdown_laser_fn = h.shutdown_laser or self.shutdown_laser
-        self._finish_operation_fn = h.finish_operation or self.finish_operation
+        self._prepare_laser_fn = h.prepare_laser or (lambda settings: self.prepare_laser(settings))
+        self._read_power_fn = h.read_power or (lambda num_samples: self.read_power(num_samples))
+        self._shutdown_laser_fn = h.shutdown_laser or (lambda settings: self.shutdown_laser(settings))
+        self._finish_operation_fn = h.finish_operation or (lambda settings: self.finish_operation(settings))
         self.recovery_required = False
         self._last_safety_issue: CT400SafetyIssue | None = None
         self.last_mapping_result: am.MappingResult | None = None

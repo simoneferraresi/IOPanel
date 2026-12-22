@@ -26,9 +26,9 @@ from tests.qt_helpers import (
     stub_message_boxes,
 )
 from ui import main_window as main_window_module
-from ui import plot_widgets
 from ui.control_panel import ScanSettings
 from ui.plot_widgets import PlotWidget
+from ui.plots import matlab_fig_export, scan_export
 from ui.scan_export_dialog import ScanExportDialog, ScanExportRequest
 from ui.unsaved_prompts import suppress_unsaved_prompts
 
@@ -58,14 +58,14 @@ def _make_mw(owner, settings_path, monkeypatch=None, *, register_qtbot=True):
 
 def _reset_window(window: main_window_module.MainWindow) -> main_window_module.MainWindow:
     if window.ct400_connection_snapshot().operation_state_name != "IDLE":
-        window._handle_ct400_scan_finished()
-    window._scan_import_generation = 0
-    window._scan_import_context = None
+        window.ct400_controller.handle_scan_finished()
+    window.scan_io_controller.import_generation = 0
+    window.scan_io_controller.import_context = None
     pw = window.plot_widget
     reset_plot_widget(pw)
     pw.last_scan_save_dir = Path.cwd()
-    pw.matlab_engine_manager._set_state(plot_widgets.MatlabEngineState.UNAVAILABLE)
-    window._update_scan_import_actions()
+    pw.matlab_engine_manager._set_state(matlab_fig_export.MatlabEngineState.UNAVAILABLE)
+    window.scan_io_controller.update_scan_import_actions()
     window.statusBar().clearMessage()
     window.tab_widget.setCurrentIndex(0)
     window.settings._settings.clear()
@@ -96,7 +96,7 @@ def _stub_save_dialog(
         stub_message_boxes(monkeypatch)
     stub_dialog_exec(
         monkeypatch,
-        plot_widgets,
+        scan_export,
         "ScanExportDialog",
         accepted=accepted,
         request_factory=lambda *a: ScanExportRequest(
@@ -260,18 +260,18 @@ def test_scan_save_dialog_checks_fig_by_engine_readiness_not_saved_preference(mo
             dialogs.append(self)
             return self.DialogCode.Rejected
 
-    monkeypatch.setattr(plot_widgets, "ScanExportDialog", CancelledDialog)
+    monkeypatch.setattr(scan_export, "ScanExportDialog", CancelledDialog)
     for state_name, avail, saved_fig in (
         ("UNAVAILABLE", False, True),
         ("STARTING", True, True),
         ("READY", True, False),
     ):
         dialogs.clear()
-        st = getattr(plot_widgets.MatlabEngineState, state_name)
-        monkeypatch.setattr(plot_widgets, "MATLAB_ENGINE_AVAILABLE", avail)
+        st = getattr(matlab_fig_export.MatlabEngineState, state_name)
+        monkeypatch.setattr(matlab_fig_export, "MATLAB_ENGINE_AVAILABLE", avail)
         widget.settings.set_scan_export_formats(csv=True, mat=True, fig=saved_fig)
         widget.matlab_engine_manager._set_state(st)
-        expected = st is plot_widgets.MatlabEngineState.READY
+        expected = st is matlab_fig_export.MatlabEngineState.READY
         for _ in range(2):
             widget.save_scan_data()
             dlg = dialogs[-1]
@@ -292,10 +292,10 @@ def test_scan_export_only_builds_schema_payload_when_csv_or_mat_is_selected(
     m = widget.current_measurement
     assert widget.has_unsaved_acquisition()
     _stub_save_dialog(monkeypatch, tmp_path, formats=formats, comment="phase-b", silence=True)
-    monkeypatch.setattr(plot_widgets, "MATLAB_ENGINE_AVAILABLE", True)
-    orig, build_calls, queued_figs = plot_widgets.build_scan_export_v2, [], []
+    monkeypatch.setattr(matlab_fig_export, "MATLAB_ENGINE_AVAILABLE", True)
+    orig, build_calls, queued_figs = scan_export.build_scan_export_v2, [], []
     monkeypatch.setattr(
-        plot_widgets,
+        scan_export,
         "build_scan_export_v2",
         lambda s, *, comment="": (build_calls.append((s, comment)), orig(s, comment=comment))[1],
     )
@@ -307,7 +307,7 @@ def test_scan_export_only_builds_schema_payload_when_csv_or_mat_is_selected(
     if build_calls:
         assert build_calls == [(m, "phase-b")] and not widget.has_unsaved_acquisition()
     if queued_figs:
-        assert isinstance(queued_figs[0][0], plot_widgets.PreparedMatlabFigPayload)
+        assert isinstance(queued_figs[0][0], matlab_fig_export.PreparedMatlabFigPayload)
         assert queued_figs[0][0].wavelengths_nm is m.wavelengths_nm and queued_figs[0][1] == str(tmp_path / "scan.fig")
 
 
@@ -323,7 +323,7 @@ def test_fig_completion_never_marks_schema_v2_data_saved(
     widget = _prepare_export_widget(shared_scan_io_window)
     _stub_save_dialog(monkeypatch, tmp_path, formats=("C" in spec, "M" in spec, "F" in spec))
     boxes = stub_message_boxes(monkeypatch)
-    monkeypatch.setattr(plot_widgets, "MATLAB_ENGINE_AVAILABLE", True)
+    monkeypatch.setattr(matlab_fig_export, "MATLAB_ENGINE_AVAILABLE", True)
     if fail_csv:
         monkeypatch.setattr(
             export_file_io, "write_csv_chunks", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("CSV failed"))
@@ -350,7 +350,7 @@ def test_late_fig_completion_fig_startup_wait_overwrite_abort_and_settings(
     widget.freeze_current_trace()
     frozen = widget.reference_measurement
     _stub_save_dialog(monkeypatch, tmp_path, formats=(False, False, True), silence=True)
-    monkeypatch.setattr(plot_widgets, "MATLAB_ENGINE_AVAILABLE", True)
+    monkeypatch.setattr(matlab_fig_export, "MATLAB_ENGINE_AVAILABLE", True)
     monkeypatch.setattr(widget, "_queue_matlab_fig", lambda _r: setattr(widget, "pending_saves", 1))
     _run_save(qtbot, widget)
     assert widget._export_measurement is original
@@ -368,13 +368,15 @@ def test_late_fig_completion_fig_startup_wait_overwrite_abort_and_settings(
 
     monkeypatch.undo()
     widget = _prepare_export_widget(shared_scan_io_window)
-    monkeypatch.setattr(plot_widgets, "MATLAB_ENGINE_AVAILABLE", True)
+    monkeypatch.setattr(matlab_fig_export, "MATLAB_ENGINE_AVAILABLE", True)
     monkeypatch.setattr(
-        plot_widgets, "build_scan_export_v2", lambda *_a, **_kw: pytest.fail("FIG must not build CSV/MAT")
+        scan_export, "build_scan_export_v2", lambda *_a, **_kw: pytest.fail("FIG must not build CSV/MAT")
     )
     _stub_save_dialog(monkeypatch, tmp_path, formats=(False, False, True))
     monkeypatch.setattr(widget.matlab_engine_manager, "_available", True)
-    monkeypatch.setattr(widget.matlab_engine_manager, "request_engine", lambda: plot_widgets.MatlabEngineState.STARTING)
+    monkeypatch.setattr(
+        widget.matlab_engine_manager, "request_engine", lambda: matlab_fig_export.MatlabEngineState.STARTING
+    )
     boxes = stub_message_boxes(monkeypatch)
     _run_save(qtbot, widget)
     assert widget.pending_saves == 1 and widget._pending_matlab_fig is not None
@@ -394,7 +396,7 @@ def test_late_fig_completion_fig_startup_wait_overwrite_abort_and_settings(
         _run_save(qtbot, widget)
         assert widget.save_btn.isEnabled() and widget.has_unsaved_acquisition()
 
-    monkeypatch.setattr(plot_widgets, "build_scan_export_v2", lambda *_a, **_k: pytest.fail("must not build"))
+    monkeypatch.setattr(scan_export, "build_scan_export_v2", lambda *_a, **_k: pytest.fail("must not build"))
     _aborted(accepted=False)
     assert not list(abort_dir.glob("*.csv")) and widget.settings._settings.value("Paths/scan_export") is None
 
@@ -407,7 +409,7 @@ def test_late_fig_completion_fig_startup_wait_overwrite_abort_and_settings(
 
     boxes2.warnings.clear()
     monkeypatch.setattr(
-        plot_widgets, "build_scan_export_v2", lambda *_a, **_k: (_ for _ in ()).throw(ValueError("bad payload"))
+        scan_export, "build_scan_export_v2", lambda *_a, **_k: (_ for _ in ()).throw(ValueError("bad payload"))
     )
     _aborted(formats=(True, False, False))
     assert boxes2.warnings and "bad payload" in boxes2.warnings[0][2]
@@ -417,7 +419,7 @@ def test_late_fig_completion_fig_startup_wait_overwrite_abort_and_settings(
     output = tmp_path / "out"
     output.mkdir()
     widget.settings.set_scan_export_formats(csv=True, mat=True, fig=True)
-    monkeypatch.setattr(plot_widgets, "MATLAB_ENGINE_AVAILABLE", False)
+    monkeypatch.setattr(matlab_fig_export, "MATLAB_ENGINE_AVAILABLE", False)
     _stub_save_dialog(
         monkeypatch, output, "multi.v2", formats=(True, True, True), comment="first\r\nsecond", silence=True
     )
@@ -468,8 +470,8 @@ def _wait_import_done(qtbot, window, *, owned: bool = False) -> None:
     qtbot.waitUntil(
         lambda: (
             not window.scan_import_busy
-            and window._scan_import_task is None
-            and (not owned or not window._owned_scan_import_tasks)
+            and window.scan_io_controller.active_import_task is None
+            and (not owned or not window.scan_io_controller.owned_import_tasks)
         ),
         timeout=5000,
     )
@@ -480,9 +482,9 @@ def test_async_import_real_schema_roundtrip_offline(qtbot, monkeypatch, tmp_path
     window = _reset_window(shared_scan_io_window)
     path, original = _scan_file(tmp_path, kind)
     _select_open(monkeypatch, path)
-    (window._add_scan_to_plot if overlay else window._open_scan_file)()
+    (window.scan_io_controller.add_scan_to_plot if overlay else window.scan_io_controller.open_scan_file)()
     assert (
-        window._scan_import_task is not None
+        window.scan_io_controller.active_import_task is not None
         and not window.open_scan_action.isEnabled()
         and not window.add_scan_action.isEnabled()
     )
@@ -507,13 +509,16 @@ def test_async_import_nonblocking_duplicate_rejection_and_repeated_teardown(
     calls: list[str] = []
     started, release = _gate_load_scan(monkeypatch, calls)
     try:
-        window._open_scan_file()
+        window.scan_io_controller.open_scan_file()
         qtbot.waitUntil(started.is_set, timeout=3000)
-        assert window._scan_import_task is not None and window._scan_import_task.worker_thread.parent() is window
+        assert (
+            window.scan_io_controller.active_import_task is not None
+            and window.scan_io_controller.active_import_task.worker_thread.parent() is window
+        )
         events = []
         main_window_module.QTimer.singleShot(0, lambda: events.append("responsive"))
         qtbot.waitUntil(lambda: bool(events), timeout=500)
-        window._add_scan_to_plot()
+        window.scan_io_controller.add_scan_to_plot()
         assert len(calls) == 1 and window.plot_widget.current_imported_scan is None
     finally:
         release.set()
@@ -523,12 +528,15 @@ def test_async_import_nonblocking_duplicate_rejection_and_repeated_teardown(
 
     monkeypatch.undo()
     _select_open(monkeypatch, mat_path)
-    window._open_scan_file()
-    assert window._scan_import_task is not None and window._scan_import_task.worker_thread.parent() is window
+    window.scan_io_controller.open_scan_file()
+    assert (
+        window.scan_io_controller.active_import_task is not None
+        and window.scan_io_controller.active_import_task.worker_thread.parent() is window
+    )
     _wait_import_done(qtbot, window, owned=True)
     assert (
         window.plot_widget.current_imported_scan.source_path == mat_path.resolve()
-        and not window._owned_scan_import_tasks
+        and not window.scan_io_controller.owned_import_tasks
     )
 
 
@@ -540,15 +548,15 @@ def test_scan_started_during_parsing_discarded_and_import_error_preserves_plot(
     _select_open(monkeypatch, path)
     started, release = _gate_load_scan(monkeypatch)
     try:
-        window._open_scan_file()
+        window.scan_io_controller.open_scan_file()
         qtbot.waitUntil(started.is_set, timeout=3000)
-        window._handle_ct400_scan_started()
+        window.ct400_controller.handle_scan_started()
         assert (
             not window.open_scan_action.isEnabled()
             and not window.add_scan_action.isEnabled()
             and not window.plot_widget.load_btn.isEnabled()
         )
-        window._handle_ct400_scan_finished()
+        window.ct400_controller.handle_scan_finished()
     finally:
         release.set()
     _wait_import_done(qtbot, window)
@@ -558,17 +566,17 @@ def test_scan_started_during_parsing_discarded_and_import_error_preserves_plot(
     monkeypatch.setattr(
         QFileDialog,
         "getOpenFileName",
-        lambda *_a, **_kw: (window._handle_ct400_scan_started(), (str(path), "CSV"))[1],
+        lambda *_a, **_kw: (window.ct400_controller.handle_scan_started(), (str(path), "CSV"))[1],
     )
     monkeypatch.setattr(scan_import_module, "load_scan", lambda _p: (_ for _ in ()).throw(AssertionError("must stop")))
-    window._open_scan_file()
+    window.scan_io_controller.open_scan_file()
     assert window.plot_widget.current_imported_scan is None
-    window._handle_ct400_scan_finished()
+    window.ct400_controller.handle_scan_finished()
 
     _select_open(monkeypatch, path)
     modals = stub_message_boxes(monkeypatch)
     monkeypatch.setattr(scan_import_module, "load_scan", lambda _p: (_ for _ in ()).throw(ScanImportError("bad data")))
-    window._open_scan_file()
+    window.scan_io_controller.open_scan_file()
     _wait_import_done(qtbot, window)
     assert len(modals.warnings) == 1 and "bad data" in modals.warnings[0][2]
     assert window.plot_widget.current_imported_scan is None and window.open_scan_action.isEnabled()
@@ -580,7 +588,7 @@ def test_scan_import_close_waits_without_blocking_and_ignores_late_result(qtbot,
     _select_open(monkeypatch, path)
     started, release = _gate_load_scan(monkeypatch)
     try:
-        window._open_scan_file()
+        window.scan_io_controller.open_scan_file()
         qtbot.waitUntil(started.is_set, timeout=3000)
         window.close()
         assert (
@@ -591,7 +599,7 @@ def test_scan_import_close_waits_without_blocking_and_ignores_late_result(qtbot,
     finally:
         release.set()
     qtbot.waitUntil(lambda: not window.isVisible(), timeout=5000)
-    assert window._scan_import_task is None and window.plot_widget.current_imported_scan is None
+    assert window.scan_io_controller.active_import_task is None and window.plot_widget.current_imported_scan is None
 
 
 def test_import_confirms_unsaved_acquisition_and_preserves_reference(
@@ -624,14 +632,14 @@ def test_import_confirms_unsaved_acquisition_and_preserves_reference(
         _wait_import_done(qtbot, window)
 
     with suppress_unsaved_prompts(False):
-        _run_action(window._add_scan_to_plot)
+        _run_action(window.scan_io_controller.add_scan_to_plot)
         assert pw.current_measurement is acquired and pw.reference_measurement is frozen and len(pw.scan_overlays) == 1
         assert modals.questions == [] and settings.directory("Paths/scan_import") == scan_dir.resolve()
 
-        _run_action(window._open_scan_file)
+        _run_action(window.scan_io_controller.open_scan_file)
         assert pw.current_measurement is acquired and pw.reference_measurement is frozen
 
-        _run_action(window._open_scan_file)
+        _run_action(window.scan_io_controller.open_scan_file)
         imported = pw.current_imported_scan
         assert (
             imported is not None and imported.source_path == scan_path.resolve() and pw.reference_measurement is frozen
@@ -641,5 +649,5 @@ def test_import_confirms_unsaved_acquisition_and_preserves_reference(
         _run_action(pw.load_btn.click)
         assert len(modals.questions) == 2
         imported, selected[0] = pw.current_imported_scan, str(corrupt_path)
-        _run_action(window._open_scan_file)
+        _run_action(window.scan_io_controller.open_scan_file)
         assert pw.current_imported_scan is imported and pw.reference_measurement is frozen and modals.warnings

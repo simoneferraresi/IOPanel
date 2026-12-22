@@ -14,7 +14,7 @@ from hardware.ct400_types import Enable, LaserInput
 from hardware.interfaces import AbstractCT400, is_non_simulated_ct400
 from logic.device_lease_registry import DeviceLeaseRegistry
 from logic.laser_power import resolve_safe_disable_parameters
-from logic.shutdown_coordinator import PendingCloseFlag, ShutdownCoordinator
+from logic.shutdown_coordinator import ShutdownCoordinator
 from logic.synchronized_owner_leases import SynchronizedOwnerLeases
 
 if TYPE_CHECKING:
@@ -31,7 +31,6 @@ __all__ = [
     "ForwardMethod",
     "InitTaskRegistry",
     "LazyTabAttr",
-    "PendingFlagAttr",
     "UiWidgetFactories",
 ]
 
@@ -54,11 +53,6 @@ class InitTaskRegistry:
 
     def __init__(self) -> None:
         self._tasks: set[TaskRunner] = set()
-
-    @property
-    def backing_set(self) -> set[TaskRunner]:
-        """Return the underlying task set for compatibility shims during staged extraction."""
-        return self._tasks
 
     @property
     def has_active(self) -> bool:
@@ -318,25 +312,6 @@ class Ct400FsmAttr[T]:
 
     def __set__(self, obj: Any, value: T) -> None:
         getattr(obj, self._target).set_fsm_field(self._field_name, value)
-
-
-class PendingFlagAttr:
-    """Typed descriptor forwarding one ``PendingCloseFlag`` onto ``ShutdownCoordinator``."""
-
-    def __init__(self, flag: PendingCloseFlag) -> None:
-        self._flag = flag
-
-    @overload
-    def __get__(self, obj: None, owner: type) -> PendingFlagAttr: ...
-
-    @overload
-    def __get__(self, obj: Any, owner: type) -> bool: ...
-
-    def __get__(self, obj: Any, owner: type | None = None) -> Any:
-        return self if obj is None else obj.shutdown_coordinator.is_pending(self._flag)
-
-    def __set__(self, obj: Any, value: bool) -> None:
-        obj.shutdown_coordinator.set_pending(self._flag, bool(value))
 
 
 class LazyTabAttr[T]:

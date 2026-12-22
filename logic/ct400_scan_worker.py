@@ -34,8 +34,6 @@ from logic.scan_measurement import ScanAcquisitionSettings, ScanMeasurement
 logger = logging.getLogger("LabApp.control_panel")
 _ScanResult = TypeVar("_ScanResult")
 
-ScanSafetyIssue = CT400SafetyIssue
-
 
 class ScanWorker(QObject):
     """Worker-thread CT400 scan executor preserving selected-input laser safe-state guarantees."""
@@ -176,7 +174,7 @@ class ScanWorker(QObject):
             "worker_duration_seconds": worker_duration_seconds,
         }
 
-    def safety_issue(self) -> ScanSafetyIssue | None:
+    def safety_issue(self) -> CT400SafetyIssue | None:
         if not self.recovery_required or not is_non_simulated_ct400(self.ct400):
             return None
         if self._timing_cleanup_failed:
@@ -187,7 +185,7 @@ class ScanWorker(QObject):
             reason = f"{self._failure_type or 'Unexpected failure'} at {self._failure_stage}."
         else:
             reason = f"The scan ended with unverified native result {self.final_kind!s}."
-        return ScanSafetyIssue(
+        return CT400SafetyIssue(
             device=self.ct400,
             laser_input=self.input_port,
             reason=reason,

@@ -14,6 +14,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QMessageBox
 
 from hardware.ct400_types import CT400ScanResultKind, Detector, LaserInput
+from logic.ct400_state_machine import CT400OperationState
 from logic.device_lease_registry import DeviceLeaseRegistry
 from logic.laser_power import DEFAULT_MIN_LASER_POWER_MW, validate_laser_power_mw
 from logic.synchronized_owner_leases import SynchronizedOwnerLeases
@@ -27,7 +28,6 @@ from tests.qt_helpers import (
 )
 from ui.ct400_calibration_campaign import CT400SupervisedCampaignDialog
 from ui.ct400_calibration_dialog import CT400CalibrationDialog
-from ui.main_window import CT400OperationState
 
 
 def test_dialog_previews_exact_matrix_and_marks_range_mismatch(qtbot):
@@ -60,40 +60,37 @@ def _campaign_config():
 
 
 def _reset_campaign_window(w) -> None:
-    w._ct400_error_reset_timer.stop()
+    w.ct400_controller.error_reset_timer.stop()
     w._lazy_init_timer.stop()
     w.shutdown_coordinator.shutdown_requested = False
     w.config = _campaign_config()
     w.device_lease_registry = DeviceLeaseRegistry()
     w.synchronized_owner_leases = SynchronizedOwnerLeases(w.device_lease_registry)
-    for a in (
-        "_ct400_campaign_dialog",
-        "_ct400_operation_lease",
-        "_ct400_connected_laser_input",
-        "_ct400_cleanup_laser_input",
-        "_ct400_pending_connect_speed",
-        "_ct400_connected_speed_nm_s",
-        "ct400_device",
+    w.ct400_controller.init_coordinator.campaign_dialog = None
+    w.ct400_device = None
+    for field, val in (
+        ("operation_lease", None),
+        ("connected_laser_input", None),
+        ("cleanup_laser_input", None),
+        ("pending_connect_speed", None),
+        ("connected_speed_nm_s", None),
+        ("operation_state", CT400OperationState.IDLE),
+        ("scan_state_uncertain", False),
+        ("recovery_disconnect_completed", False),
+        ("recovery_input_matches", True),
+        ("connection_configured", False),
     ):
-        setattr(w, a, None)
-    for a, v in (
-        ("_ct400_operation_state", CT400OperationState.IDLE),
-        ("_ct400_scan_state_uncertain", False),
-        ("_ct400_recovery_disconnect_completed", False),
-        ("_ct400_recovery_input_matches", True),
-        ("_ct400_connection_configured", False),
-        ("is_ct400_connected_state", False),
-    ):
-        setattr(w, a, v)
-    w._on_ct400_initialized(fake_physical_ct400())
+        w.ct400_controller.set_fsm_field(field, val)
+    w.is_ct400_connected_state = False
+    w.ct400_controller.init_coordinator.on_ct400_initialized(fake_physical_ct400())
     for p in (w.control_panel, w.histogram_control):
         p.config, p._calibration_blocked = w.config, False
     w.control_panel._calibration_owner = None
     w.control_panel._calibration_dispatch_armed = False
     w.control_panel.load_defaults_from_config(w.config)
     w.control_panel.input_port.setCurrentIndex(w.control_panel.input_port.findData(LaserInput.LI_1))
-    w._handle_ct400_connection_success("Connected", LaserInput.LI_1)
-    w._ct400_connected_speed_nm_s = 10
+    w.ct400_controller.handle_connection_success("Connected", LaserInput.LI_1)
+    w.ct400_controller.set_fsm_field("connected_speed_nm_s", 10)
     w.set_ct400_next_connect_speed_override(None)
     w.statusBar().clearMessage()
 
@@ -128,7 +125,7 @@ def _fresh_campaign_window(qtbot, monkeypatch, tmp_path):
 
 def _prepare_dialog(qtbot, monkeypatch, w, tmp_path, *, subdir: str = "calibration"):
     d = CT400SupervisedCampaignDialog(w)
-    w._ct400_campaign_dialog = d
+    w.ct400_controller.init_coordinator.campaign_dialog = d
     qtbot.addWidget(d)
     d.export_directory.setText(str(tmp_path / subdir))
     d.confirm_safe.setChecked(True)
@@ -173,19 +170,20 @@ def _install_worker_backed_fake(monkeypatch, w, *, start_entered=None, release_s
     )
     monkeypatch.setattr(dev, "get_all_powers", lambda: SimpleNamespace(pout=1.0))
     monkeypatch.setattr(dev, "close", lambda: (closed.append(True), setattr(dev, "handle", None))[1])
-    w.control_panel.scan_data_ready.disconnect(w._handle_scan_data)
+    w.control_panel.scan_data_ready.disconnect(w.scan_io_controller.handle_scan_data)
     return stopped, closed
 
 
 def test_connect_speed_preflight_guards_power_cap_and_restore_fields(qtbot, monkeypatch, tmp_path, campaign_window):
     w, dev = campaign_window, campaign_window.ct400_device
     # Connect speed capture & clear.
-    w._ct400_connection_operation_token, w._ct400_pending_connect_speed = 41, (41, 10)
-    w._handle_ct400_connection_success("Connected at 10", LaserInput.LI_1, 41, dev)
+    w.ct400_controller.set_fsm_field("operation_token", 41)
+    w.ct400_controller.set_fsm_field("pending_connect_speed", (41, 10))
+    w.ct400_controller.handle_connection_success("Connected at 10", LaserInput.LI_1, 41, dev)
     assert (w.ct400_connection_snapshot().connected_speed_nm_s, w.control_panel.connected_speed_nm_s) == (10, 10)
     w.config.scan_defaults.speed_nm_s = 5
     assert w.control_panel.connected_speed_nm_s == 10
-    w._handle_ct400_disconnection_success("Disconnected", 41, dev)
+    w.ct400_controller.handle_disconnection_success("Disconnected", 41, dev)
     assert w.control_panel.connected_speed_nm_s is None
 
     # Restore connected state for preflight & guard checks.
@@ -200,12 +198,12 @@ def test_connect_speed_preflight_guards_power_cap_and_restore_fields(qtbot, monk
 
     d.confirm_safe.setChecked(True)
     d.export_directory.setText(str(tmp_path / "preflight"))
-    w._ct400_connected_speed_nm_s = None
+    w.ct400_controller.set_fsm_field("connected_speed_nm_s", None)
     d._start()
     assert d.state == "ready" and not called and not w.control_panel._calibration_blocked
 
     # Power cap enforcement (PR-02) & non-mutating dBm/speed restore (W2-02).
-    w._ct400_connected_speed_nm_s = 10
+    w.ct400_controller.set_fsm_field("connected_speed_nm_s", 10)
     w.control_panel.set_laser_power_input("50", "dBm")
     with pytest.raises(ValueError):
         d._validate_preflight()
@@ -254,7 +252,7 @@ def test_connect_speed_preflight_guards_power_cap_and_restore_fields(qtbot, monk
     w.config.scan_defaults.speed_nm_s = 5
     d2._prepare_initial_connect_speed()
     assert w.config.scan_defaults.speed_nm_s == 5 and w.effective_ct400_next_connect_speed_nm_s() == 5
-    w._handle_ct400_disconnection_success("Disconnected")
+    w.ct400_controller.handle_disconnection_success("Disconnected")
     d2._prepare_initial_connect_speed()
     assert (
         w.config.scan_defaults.speed_nm_s == 5
@@ -287,12 +285,12 @@ def test_full_18_fake_callbacks_require_manual_connect_speed_checkpoint(qtbot, m
     assert d.next_index == 15 and len(calls) == 15 and all(s == 10 for _, s, _ in calls)
     d._prepare_next_connect_speed()
     assert w.config.scan_defaults.speed_nm_s == 10 and w.effective_ct400_next_connect_speed_nm_s() == 10
-    w._handle_ct400_disconnection_success("Disconnected")
-    w._set_ct400_operation_state(CT400OperationState.IDLE)
+    w.ct400_controller.handle_disconnection_success("Disconnected")
+    w.ct400_controller.set_operation_state(CT400OperationState.IDLE)
     d._prepare_next_connect_speed()
     assert w.config.scan_defaults.speed_nm_s == 10 and w.effective_ct400_next_connect_speed_nm_s() == 5
-    w._handle_ct400_connection_success("Reconnected", LaserInput.LI_1)
-    w._ct400_connected_speed_nm_s = 5
+    w.ct400_controller.handle_connection_success("Reconnected", LaserInput.LI_1)
+    w.ct400_controller.set_fsm_field("connected_speed_nm_s", 5)
     d.confirm_safe.setChecked(True)
     d._acknowledge_speed_checkpoint()
     qtbot.waitUntil(lambda: d.state == "completed", timeout=5000)
@@ -385,8 +383,8 @@ def test_stale_timing_approval_withdrawal_and_pre_worker_dispatch_failure(
         lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("pre-worker dispatch failure")),
     )
     stub_message_boxes(monkeypatch, question_result=QMessageBox.StandardButton.Yes)
-    w._show_ct400_supervised_campaign()
-    d3 = w._ct400_campaign_dialog
+    w.ct400_controller.init_coordinator.show_supervised_campaign_dialog()
+    d3 = w.ct400_controller.init_coordinator.campaign_dialog
     assert isinstance(d3, CT400SupervisedCampaignDialog)
     d3.export_directory.setText(str(out_dir))
     d3.confirm_safe.setChecked(True)
@@ -399,7 +397,7 @@ def test_stale_timing_approval_withdrawal_and_pre_worker_dispatch_failure(
     assert d3.campaign is not None and d3.campaign.records == []
     assert all(p.read_text(encoding="utf-8").strip() == "" for p in out_dir.glob("*.jsonl"))
     d3.close()
-    qtbot.waitUntil(lambda: w._ct400_campaign_dialog is None, timeout=3000)
+    qtbot.waitUntil(lambda: w.ct400_controller.init_coordinator.campaign_dialog is None, timeout=3000)
 
 
 def test_worker_backed_scan_esc_abort_single_instance_and_speed_override(qtbot, monkeypatch, tmp_path, campaign_window):
@@ -408,15 +406,15 @@ def test_worker_backed_scan_esc_abort_single_instance_and_speed_override(qtbot, 
     stub_message_boxes(monkeypatch, question_result=QMessageBox.StandardButton.Yes)
 
     # 1. Idle single-instance & Esc deleteLater.
-    w._show_ct400_supervised_campaign()
-    idle_d = w._ct400_campaign_dialog
+    w.ct400_controller.init_coordinator.show_supervised_campaign_dialog()
+    idle_d = w.ct400_controller.init_coordinator.campaign_dialog
     assert isinstance(idle_d, CT400SupervisedCampaignDialog)
-    w._show_ct400_supervised_campaign()
-    assert w._ct400_campaign_dialog is idle_d
+    w.ct400_controller.init_coordinator.show_supervised_campaign_dialog()
+    assert w.ct400_controller.init_coordinator.campaign_dialog is idle_d
     idle_d.raise_()
     idle_d.activateWindow()
     QTest.keyClick(idle_d, Qt.Key.Key_Escape)
-    qtbot.waitUntil(lambda: w._ct400_campaign_dialog is None, timeout=3000)
+    qtbot.waitUntil(lambda: w.ct400_controller.init_coordinator.campaign_dialog is None, timeout=3000)
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     assert not shiboken6.isValid(idle_d)
 
@@ -429,8 +427,8 @@ def test_worker_backed_scan_esc_abort_single_instance_and_speed_override(qtbot, 
     w.control_panel.motor_speed.setText("10")
     w.control_panel.set_laser_power_input("2.5", "mW")
     try:
-        w._show_ct400_supervised_campaign()
-        d = w._ct400_campaign_dialog
+        w.ct400_controller.init_coordinator.show_supervised_campaign_dialog()
+        d = w.ct400_controller.init_coordinator.campaign_dialog
         assert isinstance(d, CT400SupervisedCampaignDialog)
         out_dir = tmp_path / "cal_esc_1"
         d.export_directory.setText(str(out_dir))
@@ -444,9 +442,9 @@ def test_worker_backed_scan_esc_abort_single_instance_and_speed_override(qtbot, 
 
         QTest.keyClick(d, Qt.Key.Key_Escape)
         qtbot.waitUntil(lambda: d.state == "stopping", timeout=3000)
-        assert shiboken6.isValid(d) and w._ct400_campaign_dialog is d and d._owns_panel
+        assert shiboken6.isValid(d) and w.ct400_controller.init_coordinator.campaign_dialog is d and d._owns_panel
         release.set()
-        qtbot.waitUntil(lambda: w._ct400_campaign_dialog is None, timeout=5000)
+        qtbot.waitUntil(lambda: w.ct400_controller.init_coordinator.campaign_dialog is None, timeout=5000)
         qtbot.waitUntil(lambda: not w.control_panel.scanning and w.control_panel.scan_thread is None)
         QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         assert stopped == [True] and not shiboken6.isValid(d)
@@ -465,8 +463,8 @@ def test_worker_backed_scan_esc_abort_single_instance_and_speed_override(qtbot, 
 
         # 3. Second campaign succeeds & journals native result; then speed-override checkpoint works without mutating AppConfig.
         stopped.clear()
-        w._show_ct400_supervised_campaign()
-        d2 = w._ct400_campaign_dialog
+        w.ct400_controller.init_coordinator.show_supervised_campaign_dialog()
+        d2 = w.ct400_controller.init_coordinator.campaign_dialog
         assert isinstance(d2, CT400SupervisedCampaignDialog)
         d2.export_directory.setText(str(tmp_path / "cal_esc_2"))
         d2.confirm_safe.setChecked(True)
@@ -487,11 +485,11 @@ def test_worker_backed_scan_esc_abort_single_instance_and_speed_override(qtbot, 
         set_laser_speeds: list[int] = []
         monkeypatch.setattr(w.ct400_device, "set_laser", lambda **kw: set_laser_speeds.append(kw["speed"]))
         d2.state, d2.next_index = "checkpoint", 15
-        w._handle_ct400_disconnection_success("Disconnected")
-        w._set_ct400_operation_state(CT400OperationState.IDLE)
+        w.ct400_controller.handle_disconnection_success("Disconnected")
+        w.ct400_controller.set_operation_state(CT400OperationState.IDLE)
         d2._prepare_next_connect_speed()
         assert w.config.scan_defaults.speed_nm_s == 10 and w.effective_ct400_next_connect_speed_nm_s() == 5
-        w._handle_ct400_connect_action_triggered(True)
+        w.ct400_controller.handle_connect_action_triggered(True)
         qtbot.waitUntil(
             lambda: (
                 w.ct400_connection_snapshot().connection_configured
@@ -518,10 +516,10 @@ def test_worker_backed_scan_esc_abort_single_instance_and_speed_override(qtbot, 
             and w.control_panel.motor_speed.text() == "5"
         )
         d2.done(0)
-        qtbot.waitUntil(lambda: w._ct400_campaign_dialog is None, timeout=5000)
+        qtbot.waitUntil(lambda: w.ct400_controller.init_coordinator.campaign_dialog is None, timeout=5000)
     finally:
         release.set()
-        w.control_panel.scan_data_ready.connect(w._handle_scan_data)
+        w.control_panel.scan_data_ready.connect(w.scan_io_controller.handle_scan_data)
 
 
 def test_post_modal_shutdown_closed_handle_and_checkpoint_blocks_dispatch(
@@ -535,8 +533,8 @@ def test_post_modal_shutdown_closed_handle_and_checkpoint_blocks_dispatch(
     )
 
     try:
-        w._show_ct400_supervised_campaign()
-        d1 = w._ct400_campaign_dialog
+        w.ct400_controller.init_coordinator.show_supervised_campaign_dialog()
+        d1 = w.ct400_controller.init_coordinator.campaign_dialog
         assert isinstance(d1, CT400SupervisedCampaignDialog)
         d1.export_directory.setText(str(tmp_path / "post_modal_1"))
         d1.confirm_safe.setChecked(True)
@@ -558,11 +556,11 @@ def test_post_modal_shutdown_closed_handle_and_checkpoint_blocks_dispatch(
             and dispatched == []
         )
         d1.close()
-        qtbot.waitUntil(lambda: w._ct400_campaign_dialog is None, timeout=3000)
+        qtbot.waitUntil(lambda: w.ct400_controller.init_coordinator.campaign_dialog is None, timeout=3000)
 
         # Post-modal window shutdown + closed handle during start.
-        w._show_ct400_supervised_campaign()
-        d2 = w._ct400_campaign_dialog
+        w.ct400_controller.init_coordinator.show_supervised_campaign_dialog()
+        d2 = w.ct400_controller.init_coordinator.campaign_dialog
         assert isinstance(d2, CT400SupervisedCampaignDialog)
         d2.export_directory.setText(str(tmp_path / "post_modal_2"))
         d2.confirm_safe.setChecked(True)
@@ -576,18 +574,19 @@ def test_post_modal_shutdown_closed_handle_and_checkpoint_blocks_dispatch(
         d2._start()
         assert d2.state == "ready" and not d2._owns_panel and dispatched == [] and not d2._physical_ready(10.0)
         d2.close()
-        qtbot.waitUntil(lambda: w._ct400_campaign_dialog is None, timeout=3000)
+        qtbot.waitUntil(lambda: w.ct400_controller.init_coordinator.campaign_dialog is None, timeout=3000)
 
         # Post-modal shutdown during speed checkpoint & destroyed dialog cancels singleshot cleanly.
         w.shutdown_coordinator.shutdown_requested = False
         w.ct400_device.handle = saved_handle
-        w._show_ct400_supervised_campaign()
-        d3 = w._ct400_campaign_dialog
+        w.ct400_controller.init_coordinator.show_supervised_campaign_dialog()
+        d3 = w.ct400_controller.init_coordinator.campaign_dialog
         assert isinstance(d3, CT400SupervisedCampaignDialog)
         d3.export_directory.setText(str(tmp_path / "post_modal_chk"))
         d3.confirm_safe.setChecked(True)
         d3.state, d3.next_index = "checkpoint", 15
-        w._ct400_connected_speed_nm_s = w.config.scan_defaults.speed_nm_s = 5
+        w.config.scan_defaults.speed_nm_s = 5
+        w.ct400_controller.set_fsm_field("connected_speed_nm_s", 5)
         stub_message_boxes(
             monkeypatch,
             question_result=lambda *_a: (d3.request_shutdown(), QMessageBox.StandardButton.Yes)[1],
@@ -598,7 +597,7 @@ def test_post_modal_shutdown_closed_handle_and_checkpoint_blocks_dispatch(
         d3._scan_operation_finished()
         d3.active_run = None
         d3.close()
-        qtbot.waitUntil(lambda: w._ct400_campaign_dialog is None, timeout=3000)
+        qtbot.waitUntil(lambda: w.ct400_controller.init_coordinator.campaign_dialog is None, timeout=3000)
         QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         assert not shiboken6.isValid(d3)
         QCoreApplication.processEvents()
@@ -615,8 +614,8 @@ def test_mainwindow_close_closes_and_deletes_campaign_dialog(qtbot, monkeypatch,
     stopped, closed = _install_worker_backed_fake(monkeypatch, w, start_entered=entered, release_start=release)
     out_dir = tmp_path / f"close_campaign_{mode}"
     try:
-        w._show_ct400_supervised_campaign()
-        dialog = w._ct400_campaign_dialog
+        w.ct400_controller.init_coordinator.show_supervised_campaign_dialog()
+        dialog = w.ct400_controller.init_coordinator.campaign_dialog
         assert isinstance(dialog, CT400SupervisedCampaignDialog)
         finished_signals: list[int] = []
         dialog.finished.connect(finished_signals.append)
@@ -639,7 +638,11 @@ def test_mainwindow_close_closes_and_deletes_campaign_dialog(qtbot, monkeypatch,
             release.set()
 
         qtbot.waitUntil(w.is_shutdown_complete, timeout=5000)
-        assert w._ct400_campaign_dialog is None and len(finished_signals) == 1 and closed == [True]
+        assert (
+            w.ct400_controller.init_coordinator.campaign_dialog is None
+            and len(finished_signals) == 1
+            and closed == [True]
+        )
         if shiboken6.isValid(dialog):
             assert not dialog.isVisible()
         QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
@@ -651,7 +654,7 @@ def test_mainwindow_close_closes_and_deletes_campaign_dialog(qtbot, monkeypatch,
                 assert stopped == [True] and recs[0]["raw_result_code"] == 1
     finally:
         release.set()
-        w._ct400_error_reset_timer.stop()
+        w.ct400_controller.error_reset_timer.stop()
         if not w.is_shutdown_complete():
             w.close()
             qtbot.waitUntil(w.is_shutdown_complete, timeout=5000)

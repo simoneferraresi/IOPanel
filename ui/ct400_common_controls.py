@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import sys
 from collections.abc import Callable
 from typing import Literal
 
@@ -42,14 +41,6 @@ logger = logging.getLogger("LabApp.control_panel")
 
 MAIN_ACTION_BUTTON_MIN_HEIGHT = 35
 MAIN_ACTION_BUTTON_MIN_WIDTH = 130
-
-
-def resolve_control_panel_attr[T](attr_name: str, default: T) -> T:
-    """Resolve test-patched attributes from ``ui.control_panel`` only when that facade is already loaded."""
-    facade = sys.modules.get("ui.control_panel")
-    if facade is None:
-        return default
-    return getattr(facade, attr_name, default)
 
 
 def is_panel_shutting_down(panel: QWidget, *local_flags: bool) -> bool:
@@ -149,7 +140,7 @@ def confirm_unsaved_overwrite_guarded(
         title=title,
         message=message,
         context=context,
-        message_box_cls=resolve_control_panel_attr("QMessageBox", QMessageBox),
+        message_box_cls=QMessageBox,
     ):
         return False
     if not shiboken6.isValid(panel):

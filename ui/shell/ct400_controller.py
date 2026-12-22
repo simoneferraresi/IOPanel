@@ -17,11 +17,11 @@ from logic import ct400_controller_presenter as _pres
 from logic import ct400_state_machine as _sm
 from logic.ct400_workers import CT400ConnectionWorker
 from logic.device_lease_registry import DeviceLeaseRegistry, DeviceResource, ResourceSnapshot
+from logic.global_status import StatusText, format_ct400_status
 from logic.shutdown_coordinator import PendingCloseFlag
 from logic.task_runner import TaskRunner
 from ui.assets import ui_icon
 from ui.constants import PROP_STATUS
-from ui.global_status import StatusText, format_ct400_status
 from ui.primitives.modals import show_shutdown_safety_alert
 from ui.shell.app_services import AppServices
 

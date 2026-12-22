@@ -133,10 +133,10 @@ def characterize(*, camera_count: int, duration: float, width: int, height: int,
             panel.show()
         app.processEvents()
         deadline = time.monotonic() + 5
-        while time.monotonic() < deadline and any(panel._latest_pixmap is None for panel in panels):
+        while time.monotonic() < deadline and any(not panel.has_rendered_frame() for panel in panels):
             app.processEvents()
             time.sleep(0.002)
-        if any(panel._latest_pixmap is None or panel.conversion_worker is None for panel in panels):
+        if any(not panel.has_rendered_frame() or panel.conversion_worker is None for panel in panels):
             raise RuntimeError("Simulated display did not produce a converted frame during warmup")
 
         paints = [PaintCounter() for _ in panels]

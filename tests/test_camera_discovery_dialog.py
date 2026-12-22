@@ -137,11 +137,11 @@ def test_mainwindow_discovery_dialog_delete_later_idle_close_and_post_close_refr
     monkeypatch.setattr(discovery_mod, "VIMBA_AVAILABLE", True)
     monkeypatch.setattr(discovery_mod.VimbaCam, "list_cameras", staticmethod(_quick_list))
 
-    # 1. Repeated _show_camera_discovery_dialog() calls deleteLater closed dialogs without leaking children.
+    # 1. Repeated show_camera_discovery_dialog() calls deleteLater closed dialogs without leaking children.
     with monkeypatch.context() as mp:
         mp.setattr(discovery_mod.CameraDiscoveryDialog, "exec", lambda self: (self.reject(), 0)[1])
         for _ in range(2):
-            window._show_camera_discovery_dialog()
+            window.camera_controller.show_camera_discovery_dialog()
     qtbot.waitUntil(
         lambda: (
             qapp.processEvents(),

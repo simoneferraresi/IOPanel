@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -26,10 +25,10 @@ from tests.qt_helpers import (
     stub_dialog_exec,
     stub_message_boxes,
 )
-from ui import plot_widgets
-from ui.main_window import MainWindow
 from ui.plot_widgets import PowerMonitorTraceWidget
+from ui.plots import power_monitor_trace
 from ui.power_monitor_export_dialog import PowerMonitorExportRequest
+from ui.shell.scan_io_controller import finalize_power_monitor_trace_recording
 from ui.typography import install_application_fonts
 
 _EQ = np.testing.assert_array_equal
@@ -156,9 +155,11 @@ def test_trace_legend_hides_presentation_only_resets_and_connects_once(shared_tr
     t.start_recording(settings)
     t.append_sample(_sample(0.25, (-10.0, -20.0), settings.detectors, 1.0))
     calls: list[object] = []
-    orig_toggle = plot_widgets._update_plot_legend_hidden_state
+    orig_toggle = power_monitor_trace.update_plot_legend_hidden_state
     monkeypatch.setattr(
-        plot_widgets, "_update_plot_legend_hidden_state", lambda lg, it: (calls.append(it), orig_toggle(lg, it))[1]
+        power_monitor_trace,
+        "update_plot_legend_hidden_state",
+        lambda lg, it: (calls.append(it), orig_toggle(lg, it))[1],
     )
     assert t.legend is not None
     t.legend.items[0][0].mouseClickEvent(click)
@@ -228,9 +229,7 @@ def test_mainwindow_completion_respects_manual_trace_visibility(shared_trace, ma
     shared_trace.show()
     if manually_hidden:
         shared_trace.close_trace_button.click()
-    MainWindow._handle_power_monitor_recording_completed(
-        SimpleNamespace(power_monitor_trace_widget=shared_trace), _recording(_settings(), [0.25], [[1.0], [3.0]])
-    )
+    finalize_power_monitor_trace_recording(shared_trace, _recording(_settings(), [0.25], [[1.0], [3.0]]))
     assert shared_trace.isHidden() is manually_hidden and shared_trace.current_recording is not None
 
 
@@ -316,7 +315,7 @@ def _setup_export(t, tmp_path, monkeypatch, rec=None, *, csv=True, mat=True):
     t.app_settings = settings
     t.set_completed_recording(rec or _recording(_settings(), [0.25], [[1.0], [3.0]]))
     req = PowerMonitorExportRequest(tmp_path, "saved", csv, mat, "note")
-    stub_dialog_exec(monkeypatch, plot_widgets, "PowerMonitorExportDialog", request_factory=lambda *_a: req)
+    stub_dialog_exec(monkeypatch, power_monitor_trace, "PowerMonitorExportDialog", request_factory=lambda *_a: req)
     return settings
 
 
@@ -324,7 +323,9 @@ def test_zero_sample_save_cancel_and_overwrite_decline_preflight(shared_trace, t
     # 1. Zero-sample recording reports warning without opening dialog.
     shared_trace.set_completed_recording(_recording(_settings(), [], [[], []]))
     boxes = stub_message_boxes(monkeypatch)
-    monkeypatch.setattr(plot_widgets, "PowerMonitorExportDialog", lambda *_a: pytest.fail("dialog must not open"))
+    monkeypatch.setattr(
+        power_monitor_trace, "PowerMonitorExportDialog", lambda *_a: pytest.fail("dialog must not open")
+    )
     shared_trace.save_recording()
     assert [(t, m) for _p, t, m in boxes.warnings] == [
         ("No Samples", "This recording contains no captured samples and cannot be exported.")
@@ -346,7 +347,7 @@ def test_zero_sample_save_cancel_and_overwrite_decline_preflight(shared_trace, t
         def exec(self):
             return self.DialogCode.Rejected
 
-    monkeypatch.setattr(plot_widgets, "PowerMonitorExportDialog", _Cancel)
+    monkeypatch.setattr(power_monitor_trace, "PowerMonitorExportDialog", _Cancel)
     shared_trace.save_recording()
     assert settings.power_monitor_export_formats() == orig_fmt and settings.power_monitor_export_directory() == orig_dir
     assert list(tmp_path.glob("saved.*")) == []
@@ -356,7 +357,9 @@ def test_zero_sample_save_cancel_and_overwrite_decline_preflight(shared_trace, t
     (tmp_path / "saved.csv").write_text("old", encoding="utf-8")
     settings = _setup_export(shared_trace, tmp_path, monkeypatch)
     q_boxes = stub_message_boxes(monkeypatch, question_result=QMessageBox.StandardButton.No)
-    monkeypatch.setattr(plot_widgets, "build_power_monitor_export_v1", lambda *_a, **_kw: pytest.fail("must preflight"))
+    monkeypatch.setattr(
+        power_monitor_trace, "build_power_monitor_export_v1", lambda *_a, **_kw: pytest.fail("must preflight")
+    )
     shared_trace.save_recording()
     assert len(q_boxes.questions) == 1 and "saved.csv" in q_boxes.questions[0][2]
     assert "saved.mat" not in q_boxes.questions[0][2]
@@ -416,7 +419,7 @@ def _prepare_async_widget(widget, monkeypatch, directory: Path, *, mat: bool = T
     widget.set_completed_recording(_async_recording())
     stub_dialog_exec(
         monkeypatch,
-        plot_widgets,
+        power_monitor_trace,
         "PowerMonitorExportDialog",
         request_factory=lambda *_a: PowerMonitorExportRequest(directory, "saved", True, mat, "line one\nline two"),
     )
@@ -478,8 +481,8 @@ def test_power_monitor_export_is_nonblocking_and_widget_close_defers(qtbot, monk
 def test_power_monitor_mainwindow_close_defers_until_native_thread_destroyed(qtbot, monkeypatch, tmp_path):
     window = build_test_mainwindow(qtbot, monkeypatch, settings_path=tmp_path / "main.ini", show=True)
     rec = _async_recording()
-    window._handle_power_monitor_recording_started(rec.settings)
-    window._handle_power_monitor_recording_completed(rec)
+    window.scan_io_controller.handle_power_monitor_recording_started(rec.settings)
+    window.scan_io_controller.handle_power_monitor_recording_completed(rec)
     w = window.power_monitor_trace_widget
     assert w is not None
     _prepare_async_widget(w, monkeypatch, tmp_path, mat=False)

@@ -58,9 +58,6 @@ def safe_call(obj: Any, method: str, default: Any = None) -> Any:
         return default
 
 
-_safe_call = safe_call
-
-
 def report_value(value: Any) -> Any:
     """Convert a vendor value for reports without copying native SDK objects."""
     if value is None or isinstance(value, (bool, int, float, str)):

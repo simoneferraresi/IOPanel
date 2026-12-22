@@ -18,8 +18,8 @@ from hardware.pm5020_types import BurstAcquisitionConfig, PM5020State
 from logic.device_lease_registry import DeviceLeaseRegistry, DeviceResource, LeaseState
 from logic.pm5020_monitor import PM5020MonitorWorker
 from tests.qt_helpers import build_test_mainwindow
-from ui import plot_widgets as plot_widgets_module
 from ui.main_window import MainWindow
+from ui.plots import matlab_fig_export
 
 
 def _make_window(
@@ -28,7 +28,7 @@ def _make_window(
     tmp_path: Path,
     extra_instruments: dict | None = None,
 ) -> MainWindow:
-    monkeypatch.setattr(plot_widgets_module, "MATLAB_ENGINE_AVAILABLE", False)
+    monkeypatch.setattr(matlab_fig_export, "MATLAB_ENGINE_AVAILABLE", False)
     instruments: dict[str, object] = {"ct400_backend": "simulation"}
     if extra_instruments:
         instruments.update(extra_instruments)
@@ -129,7 +129,7 @@ def test_shg_organic_pm_cleanup_failure_and_timeout_operator_recovery_restores_p
     window = _make_window(
         qtbot, monkeypatch, tmp_path, extra_instruments={"pm5020_backend": "simulation", "edfa_backend": "simulation"}
     )
-    window._on_ct400_initialized(DummyCT400(scan_duration=0))
+    window.ct400_controller.init_coordinator.on_ct400_initialized(DummyCT400(scan_duration=0))
     shg, pm, action = window.shg_tab, window.pm5020_panel, window.pm5020_connect_action
     discard_calls: list[bool] = []
 
@@ -236,7 +236,7 @@ def test_shg_pre_quiesce_timeout_rejected_connect_and_delayed_quiesce_close_fail
     window = _make_window(
         qtbot, monkeypatch, tmp_path, extra_instruments={"pm5020_backend": "simulation", "edfa_backend": "simulation"}
     )
-    window._on_ct400_initialized(DummyCT400(scan_duration=0))
+    window.ct400_controller.init_coordinator.on_ct400_initialized(DummyCT400(scan_duration=0))
     shg, pm = window.shg_tab, window.pm5020_panel
     close_entered, release_close = threading.Event(), threading.Event()
     mode = {"fail_close": False, "armed": True}

@@ -19,6 +19,7 @@ from hardware import camera_init_worker
 from hardware.camera_init_worker import CameraInitWorker
 from hardware.camera_recovery_worker import CameraRecoveryWorker
 from hardware.simulated_camera import SimulatedCamera
+from logic.shutdown_coordinator import PendingCloseFlag
 from logic.task_runner import BaseWorker, TaskRunner
 from tests.pure_helpers import make_gate
 from tests.qt_helpers import (
@@ -32,9 +33,9 @@ from tests.qt_helpers import (
     qt_thread_stopped,
     runner_stopped,
 )
-from ui import main_window as main_window_module
 from ui.camera_widgets import AutoOpWorker, CameraPanel
-from ui.main_window import MainWindow
+from ui.ct400_init_coordinator import CT400InitCoordinator
+from ui.shell.camera_controller import CameraLifecycleController
 
 
 def _build_camera_window(
@@ -56,7 +57,7 @@ def _vimba_window(qtbot, monkeypatch, system):
     monkeypatch.setattr(
         camera_module, "VmbSystem", type("FakeVmbSystem", (), {"get_instance": staticmethod(lambda: system)})
     )
-    monkeypatch.setattr(main_window_module.MainWindow, "_init_ct400_lazy", lambda _s: None)
+    monkeypatch.setattr(CT400InitCoordinator, "init_ct400_lazy", lambda _s: None)
     cfg = make_in_memory_config(
         cameras={
             "camera-1": CameraConfig(identifier="camera-1", enabled=True, name="Physical fixture", backend="vimba")
@@ -93,19 +94,21 @@ def test_vimba_native_startup_does_not_block_gui_and_gates_camera_workers(qtbot,
         qtbot, monkeypatch, _blocking_vimba_system(entered, release, enter_threads=enter_threads, exits=exit_calls)
     )
     gui_tid = threading.get_ident()
-    monkeypatch.setattr(window, "_init_cameras_lazy", lambda: cameras_started.append(True))
+    monkeypatch.setattr(window.camera_controller, "init_cameras_lazy", lambda: cameras_started.append(True))
     try:
-        window._begin_lazy_init()
+        window.begin_lazy_init()
         qtbot.waitUntil(entered.is_set, timeout=2000)
         assert len(enter_threads) == 1 and enter_threads[0] != gui_tid
-        assert window._vimba_init_task is not None and window.vmb_instance is None and not cameras_started
+        assert (
+            window.camera_controller.vimba_init_task is not None and window.vmb_instance is None and not cameras_started
+        )
         callbacks: list[str] = []
         QTimer.singleShot(0, lambda: callbacks.append("gui responsive"))
         qtbot.waitUntil(lambda: bool(callbacks), timeout=1000)
         assert not cameras_started
         release.set()
         qtbot.waitUntil(lambda: bool(cameras_started), timeout=3000)
-        assert window.vmb_instance is not None and window._vimba_init_task is None
+        assert window.vmb_instance is not None and window.camera_controller.vimba_init_task is None
         assert not window.services.init_tasks.has_active
         assert cameras_started == [True] and not exit_calls
     finally:
@@ -119,16 +122,20 @@ def test_close_during_vimba_startup_defers_native_teardown_and_never_starts_came
     entered, release = make_gate()
     exits, cameras_started = [], []
     window = _vimba_window(qtbot, monkeypatch, _blocking_vimba_system(entered, release, exits=exits))
-    monkeypatch.setattr(window, "_init_cameras_lazy", lambda: cameras_started.append(True))
+    monkeypatch.setattr(window.camera_controller, "init_cameras_lazy", lambda: cameras_started.append(True))
     try:
-        window._begin_lazy_init()
+        window.begin_lazy_init()
         qtbot.waitUntil(entered.is_set, timeout=2000)
-        assert window.close() is False and window._pending_init_close and not window.is_shutdown_complete()
+        assert (
+            window.close() is False
+            and window.shutdown_coordinator.is_pending(PendingCloseFlag.INIT)
+            and not window.is_shutdown_complete()
+        )
         assert exits == [] and not cameras_started
     finally:
         release.set()
     qtbot.waitUntil(lambda: window.is_shutdown_complete(), timeout=5000)
-    assert exits == [True] and cameras_started == [] and window._vimba_init_task is None
+    assert exits == [True] and cameras_started == [] and window.camera_controller.vimba_init_task is None
     assert not window.services.init_tasks.has_active
 
 
@@ -143,10 +150,10 @@ def test_vimba_startup_failure_is_nonmodal_and_still_initializes_failure_placeho
             raise AssertionError("failed context was never entered")
 
     window = _vimba_window(qtbot, monkeypatch, FailingSystem())
-    monkeypatch.setattr(window, "_init_cameras_lazy", lambda: cameras_started.append(True))
-    window._begin_lazy_init()
+    monkeypatch.setattr(window.camera_controller, "init_cameras_lazy", lambda: cameras_started.append(True))
+    window.begin_lazy_init()
     qtbot.waitUntil(lambda: bool(cameras_started), timeout=3000)
-    assert window.vmb_instance is None and window._vimba_init_task is None
+    assert window.vmb_instance is None and window.camera_controller.vimba_init_task is None
     assert not window.services.init_tasks.has_active
     assert cameras_started == [True] and "Vimba X startup failed" in window.statusBar().currentMessage()
     window.close()
@@ -197,7 +204,7 @@ def test_mainwindow_retains_panel_and_camera_system_during_conversion(qtbot, mon
     window = _build_camera_window(qtbot, monkeypatch)
     config = CameraConfig(identifier="blocked", name="Blocked", backend="simulation")
     camera = SimulatedCamera("blocked", width=8, height=8)
-    panel = window._create_camera_panel(None, config)
+    panel = window.camera_controller.create_camera_panel(None, config)
     window.camera_layout.addWidget(panel)
     panel.set_camera(camera)
     window.camera_panels[config.identifier] = panel
@@ -208,7 +215,7 @@ def test_mainwindow_retains_panel_and_camera_system_during_conversion(qtbot, mon
     events, orig_close = [], camera.close
     entered, release = _block_frame_conversion(monkeypatch, worker, events=events)
     monkeypatch.setattr(camera, "close", lambda: (events.append("producer-stopped"), orig_close())[1])
-    monkeypatch.setattr(window, "_cleanup_vimbasystem", lambda: events.append("system-closed"))
+    monkeypatch.setattr(window.camera_controller, "cleanup_vimbasystem", lambda: events.append("system-closed"))
     worker.submit_frame(np.zeros((8, 8, 3), dtype=np.uint8))
     qtbot.waitUntil(entered.is_set)
     window.show()
@@ -216,7 +223,11 @@ def test_mainwindow_retains_panel_and_camera_system_during_conversion(qtbot, mon
         assert not window.close()
         qtbot.waitUntil(lambda: panel.conversion_pipeline.shutdown_requested)
         assert events == ["producer-stopped"] and panel.conversion_worker is worker and thread.isRunning()
-        assert window.cameras == [camera] and not window._camera_cleanup_complete and not window.close()
+        assert (
+            window.cameras == [camera]
+            and not window.shutdown_coordinator.camera_cleanup_complete
+            and not window.close()
+        )
     finally:
         release.set()
         qtbot.waitUntil(lambda: window.is_shutdown_complete())
@@ -419,7 +430,7 @@ def test_mainwindow_owns_one_recovery_per_camera_and_defers_close(qtbot, monkeyp
     cameras = []
     for identifier in ("first", "second"):
         cam = SimulatedCamera(identifier=identifier, width=8, height=8)
-        panel = window._create_camera_panel(
+        panel = window.camera_controller.create_camera_panel(
             None, CameraConfig(identifier=identifier, enabled=True, name=identifier, backend="simulation")
         )
         panel.set_camera(cam)
@@ -430,29 +441,31 @@ def test_mainwindow_owns_one_recovery_per_camera_and_defers_close(qtbot, monkeyp
     from ui.shell import camera_controller as camera_ctrl_module
 
     monkeypatch.setattr(camera_ctrl_module, "TaskRunner", FakeTaskRunner)
-    window._request_camera_recovery("first")
-    original = window._camera_recovery_tasks["first"]
-    window._request_camera_recovery("first")
-    window._request_camera_recovery("second")
-    assert len(started) == 2 and len(window._camera_recovery_tasks) == 2
-    window._on_camera_recovery_result("first", True, "", original)
-    assert window._camera_recovery_tasks["first"] is original
+    window.camera_controller.request_camera_recovery("first")
+    original = window.camera_controller.camera_recovery_tasks["first"]
+    window.camera_controller.request_camera_recovery("first")
+    window.camera_controller.request_camera_recovery("second")
+    assert len(started) == 2 and len(window.camera_controller.camera_recovery_tasks) == 2
+    window.camera_controller.on_camera_recovery_result("first", True, "", original)
+    assert window.camera_controller.camera_recovery_tasks["first"] is original
 
     replacement = FakeTaskRunner(CameraRecoveryWorker(cameras[0], "first"))
-    window._camera_recovery_tasks["first"] = replacement
-    window._on_camera_recovery_thread_finished("first", original)
-    assert window._camera_recovery_tasks["first"] is replacement
+    window.camera_controller.camera_recovery_tasks["first"] = replacement
+    window.camera_controller.on_camera_recovery_thread_finished("first", original)
+    assert window.camera_controller.camera_recovery_tasks["first"] is replacement
 
     scheduled: list[object] = []
-    monkeypatch.setattr(main_window_module.QTimer, "singleShot", lambda _d, *a: scheduled.append(a[-1]))
+    monkeypatch.setattr(QTimer, "singleShot", lambda _d, *a: scheduled.append(a[-1]))
     event = QCloseEvent()
     window.closeEvent(event)
-    assert not event.isAccepted() and window._pending_camera_lifecycle_close
+    assert not event.isAccepted() and window.shutdown_coordinator.is_pending(PendingCloseFlag.CAMERA_LIFECYCLE)
 
-    window._on_camera_recovery_thread_finished("first", replacement)
-    assert "first" not in window._camera_recovery_tasks and not scheduled
-    window._on_camera_recovery_thread_finished("second", window._camera_recovery_tasks["second"])
-    assert not window._camera_recovery_tasks and len(scheduled) == 1
+    window.camera_controller.on_camera_recovery_thread_finished("first", replacement)
+    assert "first" not in window.camera_controller.camera_recovery_tasks and not scheduled
+    window.camera_controller.on_camera_recovery_thread_finished(
+        "second", window.camera_controller.camera_recovery_tasks["second"]
+    )
+    assert not window.camera_controller.camera_recovery_tasks and len(scheduled) == 1
 
 
 def _assert_deferred_close_waits_for_cleanup(qtbot, monkeypatch, request, identifier, camera=None):
@@ -461,16 +474,18 @@ def _assert_deferred_close_waits_for_cleanup(qtbot, monkeypatch, request, identi
     histogram_thread = window.histogram_control.power_fetch_thread
     request.addfinalizer(lambda: ensure_histogram_worker_stopped(window))
     cfg = CameraConfig(identifier=identifier, enabled=True, name=identifier.title(), backend="simulation")
-    panel = window._create_camera_panel(None, cfg)
+    panel = window.camera_controller.create_camera_panel(None, cfg)
     cam = camera or SimulatedCamera(identifier=identifier, width=8, height=8)
     panel.set_camera(cam)
     window.camera_panels[cfg.identifier] = panel
     window.cameras.append(cam)
-    window._connect_camera_signals(cam, panel)
-    cleanup_events, scheduled, orig_cleanup = [], [], window._cleanup_cameras
-    monkeypatch.setattr(window, "_cleanup_cameras", lambda: (cleanup_events.append("camera"), orig_cleanup())[1])
-    monkeypatch.setattr(window, "_cleanup_vimbasystem", lambda: cleanup_events.append("vimba"))
-    monkeypatch.setattr(main_window_module.QTimer, "singleShot", lambda _d, *a: scheduled.append(a[-1]))
+    window.camera_controller.connect_camera_signals(cam, panel)
+    cleanup_events, scheduled, orig_cleanup = [], [], window.camera_controller.cleanup_cameras
+    monkeypatch.setattr(
+        window.camera_controller, "cleanup_cameras", lambda: (cleanup_events.append("camera"), orig_cleanup())[1]
+    )
+    monkeypatch.setattr(window.camera_controller, "cleanup_vimbasystem", lambda: cleanup_events.append("vimba"))
+    monkeypatch.setattr(QTimer, "singleShot", lambda _d, *a: scheduled.append(a[-1]))
     return window, panel, histogram_thread, cleanup_events, scheduled
 
 
@@ -489,7 +504,7 @@ def test_mainwindow_defers_shutdown_for_active_auto_operation(qtbot, monkeypatch
     panel.recovery_state.auto_op_active = True
     event = QCloseEvent()
     window.closeEvent(event)
-    assert not event.isAccepted() and window._pending_camera_lifecycle_close
+    assert not event.isAccepted() and window.shutdown_coordinator.is_pending(PendingCloseFlag.CAMERA_LIFECYCLE)
     panel.handle_auto_finished("auto_exposure")
     _finish_deferred_close_assertions(qtbot, window, histogram_thread, cleanup_events, scheduled)
 
@@ -513,7 +528,7 @@ def test_shutdown_cancels_and_waits_for_recovery_thread_before_camera_and_vimba_
         qtbot, monkeypatch, request, "gated-recovery", camera=cam
     )
     assert panel.recovery_state.recovery_active is False
-    window._request_camera_recovery("gated-recovery")
+    window.camera_controller.request_camera_recovery("gated-recovery")
     assert panel.recovery_state.recovery_active is True and not cam._discovery_cancel_event.is_set()
     qtbot.waitUntil(entered.is_set, timeout=5000)
 
@@ -523,7 +538,7 @@ def test_shutdown_cancels_and_waits_for_recovery_thread_before_camera_and_vimba_
     qtbot.waitUntil(cancelled_in_worker.is_set, timeout=2000)
     assert cleanup_events == []
     release.set()
-    qtbot.waitUntil(lambda: "gated-recovery" not in window._camera_recovery_tasks, timeout=5000)
+    qtbot.waitUntil(lambda: "gated-recovery" not in window.camera_controller.camera_recovery_tasks, timeout=5000)
     _finish_deferred_close_assertions(qtbot, window, histogram_thread, cleanup_events, scheduled)
 
 
@@ -644,19 +659,19 @@ def test_task_runner_native_ownership_gui_destruction_queued_command_and_retired
 
 def test_close_before_startup_timer_and_placeholder_creation_before_workers(qtbot, monkeypatch):
     starts: list[str] = []
-    monkeypatch.setattr(MainWindow, "_init_ct400_lazy", lambda _s: starts.append("ct400"))
-    monkeypatch.setattr(MainWindow, "_init_cameras_lazy", lambda _s: starts.append("camera"))
+    monkeypatch.setattr(CT400InitCoordinator, "init_ct400_lazy", lambda _s: starts.append("ct400"))
+    monkeypatch.setattr(CameraLifecycleController, "init_cameras_lazy", lambda _s: starts.append("camera"))
     w1 = _build_camera_window(qtbot, monkeypatch, make_sim_camera_config(2), disable_lazy_init=False)
     w1.close()
     qtbot.waitUntil(lambda: w1.is_shutdown_complete())
-    w1._begin_lazy_init()
+    w1.begin_lazy_init()
     assert starts == []
 
     monkeypatch.undo()
     w2 = _build_camera_window(qtbot, monkeypatch, make_sim_camera_config(2))
     panels_at_start: list[set[str]] = []
     monkeypatch.setattr(TaskRunner, "start", lambda _t: panels_at_start.append(set(w2.camera_panels)))
-    w2._init_cameras_lazy()
+    w2.camera_controller.init_cameras_lazy()
     assert panels_at_start == [{"simulated-top", "simulated-bottom"}, {"simulated-top", "simulated-bottom"}]
     w2.services.init_tasks.clear()
     w2.close()
