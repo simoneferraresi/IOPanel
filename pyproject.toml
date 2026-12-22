@@ -97,7 +97,7 @@ required-version = ">=0.13.4,<0.14"
 # Security floors for transitive developer-tool dependencies.
 # Keep these constraints until the dependency graph no longer includes them.
 constraint-dependencies = [
-    "filelock>=4.2.4",
+    "filelock>=4.3.0",
     "virtualenv>=21.14.13",
     "setuptools>=84.1.0",
 ]
