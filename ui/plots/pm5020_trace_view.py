@@ -106,10 +106,6 @@ class PM5020ChannelTraceWidget(QWidget):
         """Whether buffered samples or unit state require a redraw."""
         return self._dirty
 
-    def mark_dirty(self) -> None:
-        """Mark this trace as needing redraw on the next coalesce tick."""
-        self._dirty = True
-
     def add_action_widget(self, widget: QWidget, *, index: int | None = None) -> None:
         """Add or insert an auxiliary overlay control (such as the input filter button)."""
         self.plot_host.add_overlay_control(widget, index=index)

@@ -26,6 +26,17 @@ def set_unsaved_prompts_suppressed(suppressed: bool) -> bool:
     return previous
 
 
+def _widget_or_window_suppresses_unsaved_prompts(widget: QWidget) -> bool:
+    if getattr(widget, "unsaved_prompts_suppressed", False) is True:
+        return True
+    top_window = widget.window()
+    return (
+        top_window is not None
+        and top_window is not widget
+        and getattr(top_window, "unsaved_prompts_suppressed", False) is True
+    )
+
+
 def unsaved_prompts_suppressed(widget: QWidget | None = None) -> bool:
     """Return True when unsaved-acquisition confirmation dialogs must be suppressed.
 
@@ -43,16 +54,8 @@ def unsaved_prompts_suppressed(widget: QWidget | None = None) -> bool:
     if widget is not None:
         if is_widget_shutting_down(widget):
             return True
-        if getattr(widget, "_suppress_unsaved_prompts", False):
+        if _widget_or_window_suppresses_unsaved_prompts(widget):
             return True
-        if getattr(widget, "_shutdown_requested", False):
-            return True
-        top_window = widget.window()
-        if top_window is not None and top_window is not widget:
-            if getattr(top_window, "_suppress_unsaved_prompts", False):
-                return True
-            if getattr(top_window, "_shutdown_requested", False):
-                return True
     return False
 
 

@@ -141,20 +141,10 @@ def _channel_calibration_record(
     }
 
 
-def archive_simulated_synchronized_capture(
+def _validate_and_extract_ct400_processed(
     capture: SimulatedSynchronizedCapture,
-    destination_root: str | Path,
-    *,
-    milestone: str = "M4-E1",
-    include_mat: bool = False,
-) -> Path:
-    """Write an immutable, checksum-linked run directory; never overwrite.
-
-    A temporary sibling is populated first, then renamed into the selected
-    root. Interrupted/failed preparation is removed without leaving a
-    plausible completed run. Save the processed CT400 data independently of
-    the original PM5020 native-rate samples.
-    """
+    milestone: str,
+) -> tuple[list[int], np.ndarray, np.ndarray]:
     if milestone not in {"M4-E1", "M4-E2B"}:
         raise ValueError("Unknown simulator-only M4 milestone")
     if not capture.simulated or capture.timing_qualified or capture.aligned.timing_qualified:
@@ -172,6 +162,116 @@ def archive_simulated_synchronized_capture(
         raise ValueError("CT400 processed data lengths are inconsistent")
     if not bool(np.all(np.isfinite(wavelengths))) or not bool(np.all(np.isfinite(detector_data))):
         raise ValueError("CT400 processed data contains non-finite values")
+    return detector_ids, wavelengths, detector_data
+
+
+def _build_archive_metadata(
+    capture: SimulatedSynchronizedCapture,
+    *,
+    milestone: str,
+    run_id: str,
+    detector_ids: list[int],
+    processed_points: int,
+    file_records: dict[str, dict[str, str]],
+) -> dict[str, object]:
+    settings = capture.settings
+    burst_cfg = capture.burst_config or BurstAcquisitionConfig()
+    channel_map = dict(capture.pm5020_channel_configs)
+    completed_at_utc = format_utc_iso(capture.completed_at_utc, use_z_suffix=True)
+    return {
+        "schema_version": 1,
+        "milestone": milestone,
+        "run_id": run_id,
+        "simulated": True,
+        "timing_qualified": False,
+        "pm5020_backend": "DummyPM5020",
+        "ct400_backend": "DummyCT400",
+        "pm5020_timestamp_unit": "native_uint32_ticks_unqualified",
+        "pm5020_power_unit": "W",
+        "ct400_processed_detector_unit": "vendor_native_unqualified",
+        "index_base": capture.index_base,
+        "index_base_status": "manufacturer_supported_provisional_cross_instrument",
+        "completed_at_utc": completed_at_utc,
+        "ct400_scan_result_code": capture.status.raw_code,
+        "ct400_scan_result_kind": capture.status.kind.name,
+        "ct400_scan_message": capture.status.error_message,
+        "ct400_settings": {
+            "start_nm": settings.start_nm,
+            "stop_nm": settings.stop_nm,
+            "speed_nm_s": settings.speed_nm_s,
+            "laser_power_mw": settings.laser_power_mw,
+            "resolution_pm": settings.resolution_pm,
+            "detectors": detector_ids,
+            "laser_input": int(settings.laser_input.value),
+            "laser_input_name": settings.laser_input.name,
+            "gpib_address": settings.gpib_address,
+            "laser_type": settings.laser_type.name,
+            "laser_min_wavelength_nm": settings.effective_laser_min_wavelength_nm,
+            "laser_max_wavelength_nm": settings.effective_laser_max_wavelength_nm,
+            "safe_disable_wavelength_nm": settings.effective_disable_wavelength_nm,
+            "safe_disable_power_mw": settings.effective_disable_power_mw,
+        },
+        "pm5020_burst_config": {
+            "channels": [channel.value for channel in burst_cfg.channels],
+            "trigger_source": burst_cfg.trigger_source,
+            "initial_delay_counts": burst_cfg.initial_delay_counts,
+            "samples_per_trigger": burst_cfg.samples_per_trigger,
+            "averaging_count": burst_cfg.averaging_count,
+            "max_samples": burst_cfg.max_samples,
+            "chunk_size": burst_cfg.chunk_size,
+        },
+        "pm5020_channel_calibration": {
+            "ch1": _channel_calibration_record(
+                role="fundamental",
+                config=channel_map.get(PowerChannel.CH1),
+                expected_relation="lambda_fundamental",
+                expected_range_nm=[settings.start_nm, settings.stop_nm],
+            ),
+            "ch2": _channel_calibration_record(
+                role="shg_second_harmonic",
+                config=channel_map.get(PowerChannel.CH2),
+                expected_relation="lambda_fundamental / 2",
+                expected_range_nm=[settings.start_nm / 2.0, settings.stop_nm / 2.0],
+            ),
+        },
+        "trigger_sync_provenance": {
+            "ct400_external_synchronization_enabled": True,
+            "trigger_edge_polarity": "unqualified_pending_m4_bench_gate",
+            "pm5020_trigger_source": burst_cfg.trigger_source,
+            "pm5020_samples_per_trigger": burst_cfg.samples_per_trigger,
+            "pm5020_initial_delay_counts": burst_cfg.initial_delay_counts,
+            "aligned_sample_count": capture.aligned.sample_count,
+            "skipped_buffer_samples": capture.aligned.skipped_buffer_samples,
+            "first_tick_step": capture.aligned.first_tick_step,
+            "min_tick_step": capture.aligned.min_tick_step,
+            "max_tick_step": capture.aligned.max_tick_step,
+            "median_tick_step": capture.aligned.median_tick_step,
+            "max_tick_step_relative_deviation": capture.aligned.max_tick_step_relative_deviation,
+            "tick_step_relative_tolerance": capture.tick_step_relative_tolerance,
+            "timing_qualified": False,
+        },
+        "pm5020_reported_burst_samples": capture.pm_burst.sample_count,
+        "ct400_synchronization_pulses": len(capture.pulses),
+        "ct400_processed_points": processed_points,
+        "files": file_records,
+    }
+
+
+def archive_simulated_synchronized_capture(
+    capture: SimulatedSynchronizedCapture,
+    destination_root: str | Path,
+    *,
+    milestone: str = "M4-E1",
+    include_mat: bool = False,
+) -> Path:
+    """Write an immutable, checksum-linked run directory; never overwrite.
+
+    A temporary sibling is populated first, then renamed into the selected
+    root. Interrupted/failed preparation is removed without leaving a
+    plausible completed run. Save the processed CT400 data independently of
+    the original PM5020 native-rate samples.
+    """
+    detector_ids, wavelengths, detector_data = _validate_and_extract_ct400_processed(capture, milestone)
 
     root = Path(destination_root)
     root.mkdir(parents=True, exist_ok=True)
@@ -200,87 +300,14 @@ def archive_simulated_synchronized_capture(
             mat_sha = _write_optional_mat(mat_path, capture, wavelengths, detector_data, detector_ids)
             file_records["shg_synchronized_mat"] = {"file": mat_path.name, "sha256": mat_sha}
 
-        settings = capture.settings
-        burst_cfg = capture.burst_config or BurstAcquisitionConfig()
-        channel_map = dict(capture.pm5020_channel_configs)
-        completed_at_utc = format_utc_iso(capture.completed_at_utc, use_z_suffix=True)
-        metadata = {
-            "schema_version": 1,
-            "milestone": milestone,
-            "run_id": run_id,
-            "simulated": True,
-            "timing_qualified": False,
-            "pm5020_backend": "DummyPM5020",
-            "ct400_backend": "DummyCT400",
-            "pm5020_timestamp_unit": "native_uint32_ticks_unqualified",
-            "pm5020_power_unit": "W",
-            "ct400_processed_detector_unit": "vendor_native_unqualified",
-            "index_base": capture.index_base,
-            "index_base_status": "manufacturer_supported_provisional_cross_instrument",
-            "completed_at_utc": completed_at_utc,
-            "ct400_scan_result_code": capture.status.raw_code,
-            "ct400_scan_result_kind": capture.status.kind.name,
-            "ct400_scan_message": capture.status.error_message,
-            "ct400_settings": {
-                "start_nm": settings.start_nm,
-                "stop_nm": settings.stop_nm,
-                "speed_nm_s": settings.speed_nm_s,
-                "laser_power_mw": settings.laser_power_mw,
-                "resolution_pm": settings.resolution_pm,
-                "detectors": detector_ids,
-                "laser_input": int(settings.laser_input.value),
-                "laser_input_name": settings.laser_input.name,
-                "gpib_address": settings.gpib_address,
-                "laser_type": settings.laser_type.name,
-                "laser_min_wavelength_nm": settings.effective_laser_min_wavelength_nm,
-                "laser_max_wavelength_nm": settings.effective_laser_max_wavelength_nm,
-                "safe_disable_wavelength_nm": settings.effective_disable_wavelength_nm,
-                "safe_disable_power_mw": settings.effective_disable_power_mw,
-            },
-            "pm5020_burst_config": {
-                "channels": [channel.value for channel in burst_cfg.channels],
-                "trigger_source": burst_cfg.trigger_source,
-                "initial_delay_counts": burst_cfg.initial_delay_counts,
-                "samples_per_trigger": burst_cfg.samples_per_trigger,
-                "averaging_count": burst_cfg.averaging_count,
-                "max_samples": burst_cfg.max_samples,
-                "chunk_size": burst_cfg.chunk_size,
-            },
-            "pm5020_channel_calibration": {
-                "ch1": _channel_calibration_record(
-                    role="fundamental",
-                    config=channel_map.get(PowerChannel.CH1),
-                    expected_relation="lambda_fundamental",
-                    expected_range_nm=[settings.start_nm, settings.stop_nm],
-                ),
-                "ch2": _channel_calibration_record(
-                    role="shg_second_harmonic",
-                    config=channel_map.get(PowerChannel.CH2),
-                    expected_relation="lambda_fundamental / 2",
-                    expected_range_nm=[settings.start_nm / 2.0, settings.stop_nm / 2.0],
-                ),
-            },
-            "trigger_sync_provenance": {
-                "ct400_external_synchronization_enabled": True,
-                "trigger_edge_polarity": "unqualified_pending_m4_bench_gate",
-                "pm5020_trigger_source": burst_cfg.trigger_source,
-                "pm5020_samples_per_trigger": burst_cfg.samples_per_trigger,
-                "pm5020_initial_delay_counts": burst_cfg.initial_delay_counts,
-                "aligned_sample_count": capture.aligned.sample_count,
-                "skipped_buffer_samples": capture.aligned.skipped_buffer_samples,
-                "first_tick_step": capture.aligned.first_tick_step,
-                "min_tick_step": capture.aligned.min_tick_step,
-                "max_tick_step": capture.aligned.max_tick_step,
-                "median_tick_step": capture.aligned.median_tick_step,
-                "max_tick_step_relative_deviation": capture.aligned.max_tick_step_relative_deviation,
-                "tick_step_relative_tolerance": capture.tick_step_relative_tolerance,
-                "timing_qualified": False,
-            },
-            "pm5020_reported_burst_samples": capture.pm_burst.sample_count,
-            "ct400_synchronization_pulses": len(capture.pulses),
-            "ct400_processed_points": int(wavelengths.size),
-            "files": file_records,
-        }
+        metadata = _build_archive_metadata(
+            capture,
+            milestone=milestone,
+            run_id=run_id,
+            detector_ids=detector_ids,
+            processed_points=int(wavelengths.size),
+            file_records=file_records,
+        )
         metadata_path = stage / "acquisition_metadata.json"
         metadata_json = dumps_strict_json(metadata, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
         with metadata_path.open("wb", buffering=FILE_BUFFER_BYTES) as handle:

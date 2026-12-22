@@ -199,7 +199,7 @@ and native GUI measurements as interchangeable.
   captured in the report environment, and their **actual import availability**
   is recorded as case context. Importing bindings can load SDK libraries, but
   no device enumeration, native CT400/piezo DLL instantiation, Vimba system
-  entry, MATLAB session startup or `schedule_matlab_prewarm` is authorized.
+  entry, MATLAB session startup or `MatlabEngineManager.schedule_prewarm` is authorized.
 
 ### Measurement scope
 

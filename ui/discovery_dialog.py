@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
 from hardware.camera import VIMBA_AVAILABLE, VimbaCam
 from logic.task_runner import BaseWorker, TaskRunner
 from ui.assets import ui_icon
+from ui.primitives.lifecycle import is_widget_shutting_down
 
 logger = logging.getLogger("LabApp.DiscoveryDialog")
 
@@ -115,8 +116,7 @@ class CameraDiscoveryDialog(QDialog):
         Starts camera discovery on a managed TaskRunner thread so GigE settling
         does not block the GUI thread and worker QObjects retire on the GUI thread.
         """
-        parent = self.parentWidget()
-        if getattr(parent, "_shutdown_requested", False) or getattr(parent, "_hardware_cleanup_complete", False):
+        if is_widget_shutting_down(self.parentWidget()):
             self._closing = True
             self.refresh_button.setEnabled(False)
             return

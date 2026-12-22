@@ -386,10 +386,6 @@ class MatlabFigExportController(QObject):
     def shutdown_requested(self, value: bool) -> None:
         self._owner.plot_state.matlab_shutdown_requested = bool(value)
 
-    def schedule_prewarm(self) -> None:
-        if not self.shutdown_requested:
-            self.engine_manager.schedule_prewarm()
-
     @Slot(object)
     def on_engine_state_changed(self, state: MatlabEngineState) -> None:
         if not self.shutdown_requested and state is MatlabEngineState.STARTING and self.pending_fig is None:

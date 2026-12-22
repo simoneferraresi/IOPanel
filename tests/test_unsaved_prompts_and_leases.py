@@ -36,7 +36,11 @@ from tests.qt_helpers import (
 )
 from ui import plot_widgets as plot_widgets_module
 from ui.main_window import MainWindow
-from ui.unsaved_prompts import ENV_SUPPRESS_UNSAVED_PROMPTS, suppress_unsaved_prompts
+from ui.unsaved_prompts import (
+    ENV_SUPPRESS_UNSAVED_PROMPTS,
+    suppress_unsaved_prompts,
+    unsaved_prompts_suppressed,
+)
 
 
 def _unsaved_config():
@@ -574,8 +578,12 @@ def test_apply_imported_scan_routes_through_confirm_discard_unsaved_acquisition(
     boxes.questions.clear()
     window.set_unsaved_prompts_suppressed(True)
     try:
+        assert window.unsaved_prompts_suppressed is True
         with suppress_unsaved_prompts(False):
+            assert unsaved_prompts_suppressed(window) is True
+            assert unsaved_prompts_suppressed(window.plot_widget) is True
             window._apply_imported_scan(imported, add_overlay=False)
         assert boxes.questions == [] and window.plot_widget.current_imported_scan is imported
     finally:
         window.set_unsaved_prompts_suppressed(False)
+    assert window.unsaved_prompts_suppressed is False
