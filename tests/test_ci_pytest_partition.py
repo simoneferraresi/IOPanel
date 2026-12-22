@@ -802,8 +802,23 @@ def test_ci_supply_chain_uv_policy_ruff_dependabot_and_docs_sync() -> None:
     assert 'dependency-name: "shiboken6"' in dependabot
     assert 'dependency-name: "pyside6"' not in dependabot
     assert '"pytest-cov"' not in dependabot
+    assert '"prek"' in dependabot and '"pre-commit"' not in dependabot
     icons_block = dependabot.split('directory: "/tools/icons"', 1)[1]
     assert 'day: "monday"' in icons_block
+
+    assert "prek" in locked_versions and "pre-commit" not in locked_versions
+    assert "filelock" not in locked_versions and "virtualenv" not in locked_versions
+    constraints = pyproject["tool"]["uv"].get("constraint-dependencies", [])
+    assert not any(c.lower().startswith(("filelock", "virtualenv")) for c in constraints)
+    assert any(c.lower().startswith("setuptools") for c in constraints)
+
+    pre_commit_cfg = (repo / ".pre-commit-config.yaml").read_text(encoding="utf-8")
+    assert "repo: builtin" in pre_commit_cfg
+    assert "repo: local" in pre_commit_cfg
+    assert "entry: uv run --no-default-groups --no-sync ruff check --force-exclude --fix" in pre_commit_cfg
+    assert "entry: uv run --no-default-groups --no-sync ruff format --force-exclude" in pre_commit_cfg
+    assert "pre-commit/pre-commit-hooks" not in pre_commit_cfg
+    assert "astral-sh/ruff-pre-commit" not in pre_commit_cfg
 
     link_re = re.compile(r"\[[^\]]+\]\(([^)#]+)(?:#[^)]*)?\)")
     for doc_rel in (

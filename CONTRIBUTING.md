@@ -28,6 +28,10 @@ uv run --no-default-groups --no-sync pyright
 
 For ad-hoc coverage runs without adding `pytest-cov` to `uv.lock`, run
 `uv run --no-default-groups --group test --with pytest-cov pytest --cov=...`.
+To run the repository git hooks locally via `prek`, include `--group dev` when
+syncing (which also pulls in the locked `lint` group's `ruff`) and run
+`uv run --no-default-groups --no-sync prek run --all-files`
+(or `uv run --no-default-groups --no-sync prek install`).
 
 Run appropriate focused tests during implementation, and run
 `git diff --check` before proposing a PR. The GitHub Actions workflow tests
