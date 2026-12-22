@@ -140,8 +140,6 @@ def _is_32bit_opengl_dll(dest_name: str) -> bool:
 def _keep_binary(dest_name: str) -> bool:
     normalized = dest_name.replace("\\", "/").lower()
     basename = Path(normalized).name
-    if basename.startswith("opencv_videoio_ffmpeg"):
-        return False
     if basename in PRUNED_QT_BINARIES or basename in PRUNED_QT_PLUGINS:
         return False
     if normalized.startswith("scipy.libs/") or "/scipy.libs/" in normalized:
@@ -225,6 +223,7 @@ hiddenimports = [
 ]
 
 excludes = [
+    "cv2",
     "matlab",
     "matlabengine",
     "vmbpy",
@@ -266,12 +265,13 @@ a = Analysis(
     excludes=excludes,
     noarchive=False,
 )
-# IOPanel obtains frames from camera backends and uses OpenCV for array transforms only
-# (no video file I/O). Also prune unused Qt6 modules/imageformats/plugins, non-English Qt .qm
-# translations, 32-bit OpenGL DLLs, duplicate SciPy OpenBLAS/unused SciPy .pyd extensions,
-# and pyqtgraph peegee icons while preserving QtSvg, QtOpenGLWidgets, opengl32sw.dll,
-# qjpeg/qsvg/qico imageformats, the 7 required SciPy MATLAB/sparse extensions, and the
-# --onedir dynamic Qt6 .dll layout (LGPL-3.0).
+# IOPanel uses a zero-OpenCV camera pipeline (VmbPy as_numpy_ndarray() + NumPy/Qt
+# conversion and viewport transforms; cv2 is excluded above). Prune unused Qt6
+# modules/imageformats/plugins, non-English Qt .qm translations, 32-bit OpenGL DLLs,
+# duplicate SciPy OpenBLAS/unused SciPy .pyd extensions, and pyqtgraph peegee icons
+# while preserving QtSvg, QtOpenGLWidgets, opengl32sw.dll, qjpeg/qsvg/qico imageformats,
+# the 7 required SciPy MATLAB/sparse extensions, and the --onedir dynamic Qt6 .dll
+# layout (LGPL-3.0).
 a.binaries = TOC(entry for entry in a.binaries if _keep_binary(entry[0]))
 a.datas = TOC(entry for entry in a.datas if _keep_data(entry[0]))
 

@@ -1,6 +1,6 @@
 # Camera performance and image quality
 
-IOPanel prefers an OpenCV-compatible 8-bit mono format when available. It
+IOPanel prefers a supported 8-bit mono format (`Mono8`) when available. It
 starts cameras in continuous, untriggered acquisition and does not change ROI
 or request an acquisition frame rate at startup. Optional performance features
 are inspected separately because GenICam feature names and availability vary
@@ -192,23 +192,22 @@ python -m tools camera sim-display --cameras 2 --duration 10 `
   --width 640 --height 480 --output simulated-display-dual.json
 ```
 
-The allocation/lifetime path is: the physical Vimba callback obtains an
-OpenCV view over the SDK frame, optionally creates a flipped image, then copies
-the pixels before returning the SDK frame to its queue. `new_frame` and the
-frame buffer refer to this owned array. `ImageConversionWorker` holds the latest
-array reference in a one-slot mailbox, creates a QImage view during conversion,
-then emits `q_img.copy()` so Qt owns pixels after the NumPy source is released.
-CameraPanel retains the latest QImage in another one-slot mailbox. On the GUI
-thread it creates a QPixmap from that image and keeps the original-resolution
-pixmap; delayed resize presentation creates an aspect-preserving scaled pixmap
-and paints the FPS overlay onto the scaled copy. Screenshot capture uses the
-original-resolution pixmap. The SDK buffer copy and detached QImage copy protect
-against reuse of their source buffers. A simulated run measures this software
-path only; it cannot establish physical acquisition rate or vendor ownership
-behavior.
+The allocation/lifetime path is: the physical Vimba callback obtains a NumPy
+view over the SDK frame via `frame.as_numpy_ndarray()`, extracts a detached
+C-contiguous copy before returning the SDK frame to its queue, and emits that
+owned array on `new_frame`. `ImageConversionWorker` holds the latest array
+reference in a one-slot mailbox and wraps it into a zero-copy `PinnedFrame`
+backed by the owned NumPy buffer, with horizontal flip applied in the viewport /
+display transform. `CameraPanel` retains the latest converted frame in another
+one-slot mailbox, presents it on the GUI thread, and performs delayed preview
+scaling with the FPS overlay onto the scaled copy. Screenshot capture saves the
+original-resolution frame (applying any horizontal flip once). The SDK buffer
+copy and pinned array lifetime protect against reuse of their source buffers. A
+simulated run measures this software path only; it cannot establish physical
+acquisition rate or vendor ownership behavior.
 
-`tracemalloc` reports Python allocations only. It does not include OpenCV,
-NumPy, QImage/QPixmap, or Qt plugin native buffers. Process RSS includes those
+`tracemalloc` reports Python allocations only. It does not include NumPy,
+QImage/QPixmap, or Qt plugin native buffers. Process RSS includes those
 allocations and framework imports, but a process high-water mark is cumulative
 and should not be presented as an individual frame allocation.
 

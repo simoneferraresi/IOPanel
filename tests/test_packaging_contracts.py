@@ -21,7 +21,18 @@ def test_lab_dependency_group_and_locked_pyside6_essentials() -> None:
     core_deps = [dep.lower() for dep in project["project"]["dependencies"]]
     assert "pyside6-essentials==6.12.0" in core_deps
     assert not any(
-        dep.startswith(("vmbpy", "matlabengine", "pyside6==", "pyside6-addons", "pyside6-pdf", "pyside6-webengine"))
+        dep.startswith(
+            (
+                "vmbpy",
+                "matlabengine",
+                "pyside6==",
+                "pyside6-addons",
+                "pyside6-pdf",
+                "pyside6-webengine",
+                "opencv-python-headless",
+                "opencv-python",
+            )
+        )
         for dep in core_deps
     )
     lock_packages = {
@@ -30,7 +41,17 @@ def test_lab_dependency_group_and_locked_pyside6_essentials() -> None:
     }
     assert lock_packages.get("pyside6-essentials") == "6.12.0"
     assert lock_packages.get("shiboken6") == "6.12.0"
-    assert not ({"pyside6", "pyside6-addons", "pyside6-pdf", "pyside6-webengine"} & set(lock_packages))
+    assert not (
+        {
+            "pyside6",
+            "pyside6-addons",
+            "pyside6-pdf",
+            "pyside6-webengine",
+            "opencv-python-headless",
+            "opencv-python",
+        }
+        & set(lock_packages)
+    )
     extras = project["project"]["optional-dependencies"]
     assert "camera" not in extras and "matlab" not in extras
     lab = project["dependency-groups"]["lab"]
@@ -78,7 +99,7 @@ def _build_compliant_test_bundle(root: Path, *, payload_bytes: bytes = b"") -> P
     dist = root / "dist" / "IOPanel"
     license_payloads = {
         "LICENSE": "MIT License\nCopyright 2026 IOPanel Contributors\n",
-        "THIRD_PARTY_NOTICES.md": "PySide6 LGPL-3.0 OpenCV SciPy Geist\n",
+        "THIRD_PARTY_NOTICES.md": "PySide6 LGPL-3.0 SciPy Geist\n",
         "licenses/OFL.txt": "SIL OPEN FONT LICENSE Version 1.1\n",
         "licenses/LGPL-3.0.txt": "GNU LESSER GENERAL PUBLIC LICENSE Version 3\n",
         "licenses/GPL-3.0.txt": "GNU GENERAL PUBLIC LICENSE Version 3\n",
@@ -304,8 +325,71 @@ def test_inventory_check_budget_sizes_zip_forbidden_and_compliance(
 
     # 6. Budget flags without --check-budget fail argument parsing (exit 2).
     with pytest.raises(SystemExit) as exc:
-        inventory.main([str(clean_dist), "--max-extracted-mib", "240"])
+        inventory.main([str(clean_dist), "--max-extracted-mib", "155"])
     assert exc.value.code == 2
+
+
+def test_inventory_check_budget_allows_numpy_openblas_and_rejects_scipy_openblas_and_cv2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tools.packaging import inventory
+
+    monkeypatch.setattr(inventory, "git_revision", lambda _root: None)
+    forbid_prefixes = ("_internal/cv2/", "_internal/scipy.libs/")
+    forbid_globs = ("_internal/scipy.libs/*libscipy_openblas*.dll",)
+
+    dist = _build_compliant_test_bundle(tmp_path / "openblas_scope")
+    numpy_blas = dist / "_internal" / "numpy.libs" / "libscipy_openblas64_abc.dll"
+    numpy_blas.parent.mkdir(parents=True, exist_ok=True)
+    numpy_blas.write_bytes(b"NUMPY-OPENBLAS")
+
+    # 1. NumPy's required OpenBLAS DLL under _internal/numpy.libs/ is allowed.
+    allowed_violations = inventory.check_budget(
+        dist,
+        inventory.build_inventory(dist),
+        forbid_prefixes=forbid_prefixes,
+        forbid_globs=forbid_globs,
+    )
+    assert allowed_violations == []
+
+    # 2. Duplicate SciPy OpenBLAS DLL under _internal/scipy.libs/ is rejected by both prefix and glob.
+    scipy_blas = dist / "_internal" / "scipy.libs" / "libscipy_openblas64_xyz.dll"
+    scipy_blas.parent.mkdir(parents=True, exist_ok=True)
+    scipy_blas.write_bytes(b"SCIPY-OPENBLAS")
+    try:
+        scipy_violations = inventory.check_budget(
+            dist,
+            inventory.build_inventory(dist),
+            forbid_prefixes=forbid_prefixes,
+            forbid_globs=forbid_globs,
+        )
+        assert any(
+            "Forbidden prefix '_internal/scipy.libs/'" in v and "libscipy_openblas64_xyz.dll" in v
+            for v in scipy_violations
+        )
+        assert any(
+            "Forbidden glob '_internal/scipy.libs/*libscipy_openblas*.dll'" in v and "libscipy_openblas64_xyz.dll" in v
+            for v in scipy_violations
+        )
+        assert not any("numpy.libs" in v for v in scipy_violations)
+    finally:
+        scipy_blas.unlink()
+
+    # 3. Bundled OpenCV extension under _internal/cv2/ is rejected.
+    cv2_pyd = dist / "_internal" / "cv2" / "cv2.pyd"
+    cv2_pyd.parent.mkdir(parents=True, exist_ok=True)
+    cv2_pyd.write_bytes(b"CV2")
+    try:
+        cv2_violations = inventory.check_budget(
+            dist,
+            inventory.build_inventory(dist),
+            forbid_prefixes=forbid_prefixes,
+            forbid_globs=forbid_globs,
+        )
+        assert any("Forbidden prefix '_internal/cv2/'" in v and "_internal/cv2/cv2.pyd" in v for v in cv2_violations)
+        assert not any("numpy.libs" in v for v in cv2_violations)
+    finally:
+        cv2_pyd.unlink()
 
 
 def test_legacy_cli_forwarding_shims_match_canonical_modules() -> None:
@@ -395,8 +479,6 @@ def test_license_and_third_party_notices_compliance_files() -> None:
     for token in (
         "PySide6",
         "LGPL-3.0",
-        "OpenCV",
-        "Apache",
         "SciPy",
         "OpenBLAS",
         "PyQtGraph",
@@ -407,6 +489,7 @@ def test_license_and_third_party_notices_compliance_files() -> None:
         "SIL Open Font License 1.1",
     ):
         assert token in notices_text, token
+    assert "OpenCV" not in notices_text and "opencv-python" not in notices_text.lower()
 
     ofl_text = (ROOT / "packaging" / "licenses" / "OFL.txt").read_text(encoding="utf-8")
     lgpl_text = (ROOT / "packaging" / "licenses" / "LGPL-3.0.txt").read_text(encoding="utf-8")
@@ -560,6 +643,7 @@ def test_pyinstaller_spec_contract_tomllib_deps_and_pruning_budget(
     assert len(expected_scipy_excludes) == 18
     assert namespace["SCIPY_SAFE_EXCLUDES"] == expected_scipy_excludes
     spec_excludes = set(analysis_kwargs["excludes"])
+    assert "cv2" in spec_excludes
     assert set(expected_scipy_excludes) <= spec_excludes
     for eager_scipy_io_mod in (
         "scipy.io",
@@ -710,8 +794,10 @@ def test_smoke_frozen_license_guard_and_opengl_require_rendered_flag(
 
     pkg_workflow = (ROOT / ".github" / "workflows" / "windows-package.yml").read_text(encoding="utf-8")
     assert (
-        "python -m tools frozen inventory dist/IOPanel --check-budget --max-extracted-mib 240 --max-zip-mib 95"
-        in pkg_workflow
+        "uv run --no-sync python -m tools frozen inventory dist/IOPanel --check-budget "
+        "--max-extracted-mib 155 --max-zip-mib 62 "
+        "--forbid-prefix _internal/cv2/ --forbid-prefix _internal/scipy.libs/ "
+        '--forbid-glob "_internal/scipy.libs/*libscipy_openblas*.dll"' in pkg_workflow
     )
 
     broken_dist = tmp_path / "broken-dist"

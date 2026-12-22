@@ -44,7 +44,6 @@ CORE_DEPENDENCY_SPECS: tuple[tuple[str, str, str], ...] = (
     ("numpy", ">=", "1.23.0"),
     ("pyqtgraph", ">=", "0.13.0"),
     ("scipy", ">=", "1.9.0"),
-    ("opencv-python-headless", ">=", "4.7.0"),
     ("pydantic", ">=", "2.0.0"),
     ("pyserial", ">=", "3.5"),
     ("PyOpenGL", ">=", "3.1.6"),

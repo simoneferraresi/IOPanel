@@ -67,7 +67,7 @@ physical hardware or MATLAB Engine was started.
 
 The historical `397e4eb` candidate above excluded only `opencv_videoio_ffmpeg*.dll`
 (`321.62 MiB` extracted). Subsequent Wave-4 pruning in `packaging/IOPanel.spec`
-(verified against the `397e4eb` candidate manifest by `tests/test_windows_packaging.py`)
+(verified against the `397e4eb` candidate manifest by `tests/test_packaging_contracts.py`)
 removes an additional **`28.61 MiB`** (reducing the effective extracted size to
 **`293.02 MiB`**) by pruning:
 
@@ -80,3 +80,25 @@ removes an additional **`28.61 MiB`** (reducing the effective extracted size to
 `QtSvg`, `QtOpenGLWidgets`, `opengl32sw.dll`, `qwindows.dll`, `qoffscreen.dll`,
 the `--onedir` dynamic Qt6 `.dll` layout (for LGPL-3.0 relinkability), and all
 five compliance/license files remain retained.
+
+## Wave R5 / Wave R6 (`R-22` + `R-25`) zero-OpenCV & `PERF-A8` addendum
+
+- **Wave R5 (`R-22` — SciPy/OpenBLAS & Qt asset pruning):** Excludes 18 unused
+  `scipy.*` subpackages (`SCIPY_SAFE_EXCLUDES`), retains only the 7 compiled
+  extensions required by `scipy.io.matlab` (`ALLOWED_SCIPY_PYD_PREFIXES`),
+  prunes duplicate `scipy.libs/` OpenBLAS DLLs and `pyqtgraph/icons/peegee/`
+  assets, and verifies MAT-v4/v5/`miUTF32` round-trip I/O in frozen smoke via
+  `SMOKE_SCIPY_IO_OK`. Measured post-`R-22` bundle: **`227.80 MiB`** extracted /
+  **`87.38 MiB`** `ZIP_DEFLATED`.
+- **Wave R6 (`R-24` + `R-25` — Zero-OpenCV pipeline & final `PERF-A8` lock):**
+  Following `R-24`'s migration of `VimbaCam` onto `frame.as_numpy_ndarray().copy()`
+  and viewport horizontal flipping, `R-25` removes `opencv-python-headless` from
+  `pyproject.toml` and `uv.lock`, adds `"cv2"` defensively to `packaging/IOPanel.spec`
+  `excludes`, updates notices/diagnostics, and tightens `.github/workflows/windows-package.yml`
+  to `uv run --no-sync python -m tools frozen inventory dist/IOPanel --check-budget --max-extracted-mib 155 --max-zip-mib 62 --forbid-prefix _internal/cv2/ --forbid-prefix _internal/scipy.libs/ --forbid-glob "_internal/scipy.libs/*libscipy_openblas*.dll"`
+  (scoping the OpenBLAS guard to SciPy's duplicate `_internal/scipy.libs/` so
+  NumPy's required `_internal/numpy.libs/libscipy_openblas64_*.dll` remains
+  allowed). Measured post-`R-25` zero-`cv2` bundle: **`148.16 MiB`** extracted /
+  **`60.53 MiB`** `ZIP_DEFLATED` (down `79.64 MiB` extracted / `26.85 MiB`
+  `ZIP_DEFLATED` from post-`R-22`, well under the `155 MiB` / `62 MiB`
+  `PERF-A8` ceilings).

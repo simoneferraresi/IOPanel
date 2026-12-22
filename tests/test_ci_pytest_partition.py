@@ -771,10 +771,12 @@ def test_ci_supply_chain_uv_policy_ruff_dependabot_and_docs_sync() -> None:
         if stripped and not stripped.startswith("#") and "==" in stripped:
             name, version = stripped.split("==", 1)
             icon_reqs[name.strip().lower()] = version.strip()
-    for shared_pkg in ("numpy", "scipy", "opencv-python-headless"):
+    for shared_pkg in ("numpy", "scipy"):
         assert icon_reqs[shared_pkg] == locked_versions[shared_pkg], (
             f"tools/icons/requirements-icon-tools.txt {shared_pkg} drifted from uv.lock"
         )
+    assert "opencv-python-headless" not in locked_versions
+    assert "opencv-python-headless" not in icon_reqs
 
     dependabot = (repo / ".github" / "dependabot.yml").read_text(encoding="utf-8")
     icons_block = dependabot.split('directory: "/tools/icons"', 1)[1]
@@ -985,7 +987,7 @@ def test_dependency_manifest_and_pm5020_dll_sha256_single_source_parity() -> Non
         match = dep_re.fullmatch(raw_dep.strip())
         assert match is not None, f"Unparseable dependency spec in pyproject.toml: {raw_dep!r}"
         pyproject_specs.append((match.group(1), match.group(2), match.group(3)))
-    assert len(pyproject_specs) == 9
+    assert len(pyproject_specs) == 8
 
     spec_path = repo / "packaging" / "IOPanel.spec"
     spec_tree = ast.parse(spec_path.read_text(encoding="utf-8"), filename=str(spec_path))

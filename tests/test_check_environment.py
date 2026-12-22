@@ -29,7 +29,6 @@ _VALID_CORE_VERSIONS: dict[str, str] = {
     "numpy": "2.5.3",
     "pyqtgraph": "0.14.0",
     "scipy": "1.18.1",
-    "opencv-python-headless": "5.0.0.93",
     "pydantic": "2.13.5",
     "pyserial": "3.5",
     "PyOpenGL": "3.1.10",
@@ -255,13 +254,13 @@ def test_core_dependency_specs_cover_all_pyproject_dependencies_and_frozen_defau
         assert match is not None, raw
         declared.append((match.group(1), match.group(2), match.group(3)))
 
-    assert len(declared) == 9
+    assert len(declared) == 8
     assert list(diagnostics.CORE_DEPENDENCY_SPECS) == declared
     assert cli_diagnostics.CORE_DEPENDENCY_SPECS == diagnostics.CORE_DEPENDENCY_SPECS
 
     monkeypatch.setattr(diagnostics, "package_version", lambda pkg: _VALID_CORE_VERSIONS.get(pkg))
     all_ok = diagnostics.dependency_checks()
-    assert len(all_ok) == 9 and all(c.status == diagnostics.Status.OK for c in all_ok)
+    assert len(all_ok) == 8 and all(c.status == diagnostics.Status.OK for c in all_ok)
 
     # Frozen mode changes remediation advice away from `uv sync --locked` and resolves config beside EXE.
     monkeypatch.setattr(diagnostics.sys, "frozen", True, raising=False)

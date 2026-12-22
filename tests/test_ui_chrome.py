@@ -157,7 +157,7 @@ def test_view_menu_dialog_applies_only_after_accept_and_persists(qapp, qtbot, mo
                 tabs.tabText(i): tabs.widget(i).toPlainText()  # type: ignore[union-attr]
                 for i in range(tabs.count())
             }
-            assert "PySide6" in texts["Notices"] and "LGPL-3.0" in texts["Notices"] and "OpenCV" in texts["Notices"]
+            assert "PySide6" in texts["Notices"] and "LGPL-3.0" in texts["Notices"] and "OpenCV" not in texts["Notices"]
             assert "SIL OPEN FONT LICENSE Version 1.1" in texts["Geist Font (OFL 1.1)"]
             assert "GNU LESSER GENERAL PUBLIC LICENSE" in texts["Qt / PySide6 (LGPL-3.0)"]
             assert "MIT License" in texts["IOPanel (MIT)"] and "[2025]" not in texts["IOPanel (MIT)"]

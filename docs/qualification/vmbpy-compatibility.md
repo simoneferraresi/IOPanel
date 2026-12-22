@@ -24,15 +24,15 @@ The 1.0.5 column was checked against the read-only system-Python installation on
 
 | IOPanel API surface | VmbPy 1.0.5 | VmbPy 1.2.2 | Assessment |
 |---|---|---|---|
-| Imported names: `COLOR_PIXEL_FORMATS`, `MONO_PIXEL_FORMATS`, `OPENCV_PIXEL_FORMATS`, `Camera`, `Frame`, `FrameStatus`, `PixelFormat`, `Stream`, `VmbCameraError`, `VmbSystem`, `VmbSystemError`, `intersect_pixel_formats` | Exported from `vmbpy` | Exported from `vmbpy` | Confirmed compatible at import/API surface. |
+| Imported names: `FrameStatus`, `VmbCameraError`, `VmbSystem`, `VmbSystemError` | Exported from `vmbpy` | Exported from `vmbpy` | Confirmed compatible at import/API surface. |
 | `VmbSystem.get_instance()` and `VmbSystem` context manager | Present; context enters and starts the VmbC API | Present; same context-managed lifecycle | Confirmed compatible at API surface. Runtime pairing remains version-specific. |
 | `get_all_cameras()` and `get_camera_by_id(id)` | Present on active system context | Present on active system context | Confirmed compatible at API surface. |
 | Camera context management | `Camera.__enter__` opens; `__exit__` closes | Same public lifecycle | Confirmed compatible at API surface. |
 | `get_feature_by_name(name)` | Inherited from `FeatureContainer` | Inherited from `FeatureContainer` | Confirmed compatible at API surface. |
 | Feature `get()`, `set(value)`, `get_range()`, `is_readable()`, `is_writeable()` | Present on applicable feature types/base feature | Same methods on applicable feature types/base feature | Confirmed compatible at API surface. Device-specific feature availability and behavior are not established across profiles. |
 | `get_pixel_formats()` / `set_pixel_format(format)` | Present; returns supported `PixelFormat` values and accepts one | Present with the same public purpose | Confirmed compatible at API surface. |
-| Pixel-format constants and `intersect_pixel_formats()` | `MONO_PIXEL_FORMATS`, `COLOR_PIXEL_FORMATS`, `OPENCV_PIXEL_FORMATS`, helper exported | Same names and helper exported | Confirmed compatible at API surface. |
-| `FrameStatus.Complete`, `Frame.as_opencv_image()` | Present | Present | Confirmed compatible at API surface; actual format conversion depends on installed optional numeric/image dependencies and runtime. |
+| Pixel-format selection (`get_pixel_formats()` canonical names) | Enum names returned by `get_pixel_formats()` (`Mono8`, `Mono16`, color formats) | Same enum names returned by `get_pixel_formats()` | Confirmed compatible at API surface; IOPanel matches canonical format names directly in `hardware/camera_frame_utils.py` without OpenCV format lists. |
+| `FrameStatus.Complete`, `Frame.as_numpy_ndarray()` | Present | Present | Confirmed compatible at API surface; IOPanel extracts a detached NumPy copy via `as_numpy_ndarray()` without OpenCV (`cv2`). |
 | Callback streaming: `start_streaming(handler, buffer_count=...)`, `queue_frame(frame)`, `stop_streaming()` | Present; frame handler receives camera, stream, frame | Same public handler shape and operations | Confirmed compatible at API surface. The tested open/stream/display/shutdown path passed; no separately timed endurance gate was run. |
 | Camera identity getters `get_id()`, `get_serial()`, `get_model()`, `get_name()` | Present | Present | Confirmed compatible at API surface. |
 | Direct `Camera` construction | Constructor takes the older internal camera-info form | Constructor now also receives its interface | Confirmed internal API difference; IOPanel obtains cameras through `VmbSystem` and does not construct `Camera` directly. |
