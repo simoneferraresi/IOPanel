@@ -7,6 +7,57 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum, IntEnum, auto
 from numbers import Integral, Real
+from typing import Literal, overload
+
+
+class PM5020Error(RuntimeError):
+    """Base error raised by the PM5020 backends."""
+
+
+class PM5020DependencyError(PM5020Error):
+    """The Thorlabs Python wrapper or native driver is unavailable."""
+
+
+class PM5020StateError(PM5020Error):
+    """The requested operation is not valid in the instrument's current state."""
+
+
+class PM5020CommunicationError(PM5020Error):
+    """A call to the Thorlabs wrapper failed."""
+
+
+class PM5020AcquisitionError(PM5020Error):
+    """Burst data were empty, incomplete, or exceeded the configured capacity."""
+
+
+class PM5020Cancelled(PM5020Error):
+    """Cancellation was observed between blocking vendor calls."""
+
+
+@overload
+def validate_visa_resource_name(resource_name: str | None, *, allow_none: Literal[False] = False) -> str: ...
+
+
+@overload
+def validate_visa_resource_name(resource_name: str | None, *, allow_none: Literal[True]) -> str | None: ...
+
+
+def validate_visa_resource_name(resource_name: str | None, *, allow_none: bool = False) -> str | None:
+    """Validate and normalize an ASCII USB/VISA resource name before any driver I/O."""
+    if resource_name is None:
+        if allow_none:
+            return None
+        raise ValueError("A non-empty USB/VISA resource name is required")
+    if not isinstance(resource_name, str) or not resource_name.strip():
+        raise ValueError("A non-empty USB/VISA resource name is required")
+    normalized = resource_name.strip()
+    if "\0" in normalized:
+        raise ValueError("resource_name cannot contain a NUL character")
+    try:
+        normalized.encode("ascii")
+    except UnicodeEncodeError as exc:
+        raise ValueError("VISA resource names must contain only ASCII characters") from exc
+    return normalized
 
 
 def _reject_bool_int(value: object, *, message: str) -> int:

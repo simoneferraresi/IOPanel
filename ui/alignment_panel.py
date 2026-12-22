@@ -248,7 +248,7 @@ class AlignmentPanel(QWidget):
     def _is_operation_active(self) -> bool:
         worker = self.alignment_worker
         owned = self._active_mode is not None or self._ct400_operation_state == "ALIGNMENT"
-        return bool(owned or (worker is not None and worker._is_running))
+        return bool(owned or (worker is not None and worker.is_running))
 
     def _has_live_worker_threads(self) -> bool:
         self._retiring_threads = {t for t in self._retiring_threads if shiboken6.isValid(t)}

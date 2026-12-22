@@ -176,6 +176,18 @@ def test_non_finite_bool_and_invalid_axis_rejected_with_zero_dll_calls(monkeypat
                 method(bad_axis)  # type: ignore[arg-type]
     assert dll.calls == [] and dll.writes == []
 
+    # Invalid connect() arguments fail before acquiring locks or calling DLL List/Open.
+    for bad_port in ("", "   ", "COM1\0bad", 123, None):
+        with pytest.raises(ValueError, match="port"):
+            ctrl.connect(bad_port)  # type: ignore[arg-type]
+    for bad_baud in (0, -1, True, False, 115200.5):
+        with pytest.raises(ValueError, match="baud_rate"):
+            ctrl.connect("COM3", baud_rate=bad_baud)  # type: ignore[arg-type]
+    for bad_timeout in (0, -3, True, False, 1.5):
+        with pytest.raises(ValueError, match="timeout"):
+            ctrl.connect("COM3", timeout=bad_timeout)  # type: ignore[arg-type]
+    assert dll.calls == [] and dll.writes == []
+
     # Finite out-of-range clamping and case/whitespace axis normalization.
     with caplog.at_level(logging.WARNING, logger="LabApp.Piezo"):
         ctrl.set_voltage("x", 99.0)

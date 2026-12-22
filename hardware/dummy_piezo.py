@@ -6,7 +6,8 @@ import logging
 import math
 import threading
 from collections.abc import Iterable, Mapping
-from typing import ClassVar, override
+from dataclasses import dataclass
+from typing import ClassVar, TypedDict, Unpack, override
 
 from hardware.interfaces import AbstractPiezo
 from hardware.piezo import (
@@ -14,6 +15,7 @@ from hardware.piezo import (
     PiezoError,
     validate_finite_piezo_real,
     validate_piezo_axis,
+    validate_piezo_connect_args,
 )
 
 logger = logging.getLogger("LabApp.DummyPiezo")
@@ -81,6 +83,42 @@ def _coerce_initial_voltages(
     return init_map
 
 
+@dataclass(frozen=True, slots=True)
+class DummyPiezoOptions:
+    """Configuration options for ``DummyPiezo``."""
+
+    min_voltage: float | Mapping[str, float] = 0.0
+    max_voltage: float | Mapping[str, float] = 75.0
+    initial_voltage: float | Mapping[str, float] = 37.5
+    volts_per_nm: float | None = None
+    device_id: str = "THORLABS MDT693B SIMULATED"
+    fail_operations: Iterable[str] | None = None
+    connected: bool = False
+    port: str | None = None
+
+
+class DummyPiezoKwargs(TypedDict, total=False):
+    """Keyword arguments accepted by ``DummyPiezo.__init__``."""
+
+    min_voltage: float | Mapping[str, float]
+    max_voltage: float | Mapping[str, float]
+    initial_voltage: float | Mapping[str, float]
+    volts_per_nm: float | None
+    device_id: str
+    fail_operations: Iterable[str] | None
+    connected: bool
+    port: str | None
+
+
+def _resolve_dummy_piezo_options(
+    options: DummyPiezoOptions | None,
+    kwargs: DummyPiezoKwargs,
+) -> DummyPiezoOptions:
+    if options is not None and kwargs:
+        raise TypeError("Pass either options or keyword arguments, not both")
+    return options if options is not None else DummyPiezoOptions(**kwargs)
+
+
 class DummyPiezo(AbstractPiezo):
     """Repeatable, thread-safe 3-axis piezo simulator for offline use and tests.
 
@@ -96,34 +134,33 @@ class DummyPiezo(AbstractPiezo):
     def __init__(
         self,
         *,
-        min_voltage: float | Mapping[str, float] = 0.0,
-        max_voltage: float | Mapping[str, float] = 75.0,
-        initial_voltage: float | Mapping[str, float] = 37.5,
-        volts_per_nm: float | None = None,
-        device_id: str = "THORLABS MDT693B SIMULATED",
-        fail_operations: Iterable[str] | None = None,
-        connected: bool = False,
-        port: str | None = None,
+        options: DummyPiezoOptions | None = None,
+        **kwargs: Unpack[DummyPiezoKwargs],
     ) -> None:
-        if volts_per_nm is None:
+        opts = _resolve_dummy_piezo_options(options, kwargs)
+        if opts.volts_per_nm is None:
             self.volts_per_nm: float = float(self.VOLTS_PER_NM)
         else:
-            validated_scale = validate_finite_piezo_real(volts_per_nm, name="volts_per_nm")
+            validated_scale = validate_finite_piezo_real(opts.volts_per_nm, name="volts_per_nm")
             if validated_scale <= 0.0:
-                raise ValueError(f"volts_per_nm must be strictly positive, got {volts_per_nm!r}.")
+                raise ValueError(f"volts_per_nm must be strictly positive, got {opts.volts_per_nm!r}.")
             self.volts_per_nm = validated_scale
 
-        if not isinstance(device_id, str) or not device_id.strip() or not any(ch.isalnum() for ch in device_id):
-            raise ValueError(f"device_id must be a non-empty alphanumeric string, got {device_id!r}.")
-        self._configured_device_id: str = device_id.strip()
+        if (
+            not isinstance(opts.device_id, str)
+            or not opts.device_id.strip()
+            or not any(ch.isalnum() for ch in opts.device_id)
+        ):
+            raise ValueError(f"device_id must be a non-empty alphanumeric string, got {opts.device_id!r}.")
+        self._configured_device_id: str = opts.device_id.strip()
 
-        min_map, max_map = _coerce_voltage_bounds(min_voltage, max_voltage)
-        init_map = _coerce_initial_voltages(initial_voltage, min_map, max_map)
+        min_map, max_map = _coerce_voltage_bounds(opts.min_voltage, opts.max_voltage)
+        init_map = _coerce_initial_voltages(opts.initial_voltage, min_map, max_map)
 
         self._min_voltages: dict[str, float] = min_map
         self._max_voltages: dict[str, float] = max_map
         self._voltages: dict[str, float] = init_map
-        self._fail_operations: set[str] = set(fail_operations or ())
+        self._fail_operations: set[str] = set(opts.fail_operations or ())
         self._lock = threading.RLock()
         self._next_handle: int = 0
 
@@ -133,8 +170,8 @@ class DummyPiezo(AbstractPiezo):
         self.discovered_port: str | None = None
         self.voltage_history: list[tuple[str, float, float]] = []
 
-        if connected:
-            self.connect(port if port is not None else "SIM_PIEZO")
+        if opts.connected:
+            self.connect(opts.port if opts.port is not None else "SIM_PIEZO")
 
     @property
     @override
@@ -157,13 +194,7 @@ class DummyPiezo(AbstractPiezo):
 
     @override
     def connect(self, port: str, baud_rate: int = 115200, timeout: int = 3) -> None:
-        if not isinstance(port, str) or not port.strip() or "\0" in port:
-            raise ValueError(f"port must be a non-empty string without NUL characters, got {port!r}.")
-        if isinstance(baud_rate, bool) or not isinstance(baud_rate, int) or baud_rate <= 0:
-            raise ValueError(f"baud_rate must be a positive integer, got {baud_rate!r}.")
-        timeout_f = validate_finite_piezo_real(timeout, name="timeout")
-        if timeout_f <= 0.0:
-            raise ValueError(f"timeout must be strictly positive, got {timeout!r}.")
+        port, _, _ = validate_piezo_connect_args(port, baud_rate, timeout)
 
         with self._lock:
             if self.is_connected():

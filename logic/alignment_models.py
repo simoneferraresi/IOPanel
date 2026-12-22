@@ -10,18 +10,255 @@ from typing import Any, Literal
 import numpy as np
 
 __all__ = [
+    "DEFAULT_BUTT_Z_MAX_DELTA_UM",
+    "DEFAULT_MAX_CLIMB_STEPS",
+    "MAX_MAPPING_POINTS",
+    "MAX_SPIRAL_POINTS",
     "AlignmentAvailabilityState",
+    "AlignmentCancelledError",
     "AlignmentPanelState",
+    "AlignmentSettings",
     "AlignmentSummaryView",
+    "MappingResult",
+    "MappingSettings",
     "MappingSummaryView",
+    "SpiralSearchSettings",
     "compute_alignment_availability",
+    "estimate_mapping_point_count",
+    "estimate_spiral_point_count",
     "format_map_points_summary",
     "format_mapping_completion_message",
     "format_power_reading",
+    "require_coupling_type",
+    "require_finite_positive",
+    "require_finite_real",
+    "require_non_negative_int",
+    "require_positive_int",
     "should_log_progress_info",
     "summarize_alignment_result",
     "summarize_mapping_result",
+    "validate_mapping_settings",
 ]
+
+DEFAULT_BUTT_Z_MAX_DELTA_UM: float = 5.0
+DEFAULT_MAX_CLIMB_STEPS: int = 200
+MAX_MAPPING_POINTS: int = 10_000
+MAX_SPIRAL_POINTS: int = 10_000
+_VALID_COUPLING_TYPES: tuple[str, str] = ("butt", "top")
+
+
+class AlignmentCancelledError(Exception):
+    """Raised when an operator cancels an active alignment, spiral, or mapping task."""
+
+
+def require_coupling_type(value: str) -> str:
+    """Validate that *value* is ``'butt'`` or ``'top'``."""
+    if value not in _VALID_COUPLING_TYPES:
+        raise ValueError(f"coupling_type must be 'butt' or 'top', got {value!r}.")
+    return value
+
+
+def require_finite_positive(value: float, *, name: str) -> float:
+    """Validate a finite strictly positive real number, rejecting booleans."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0.0:
+        raise ValueError(f"{name} must be a finite positive number, got {value!r}.")
+    return float(value)
+
+
+def require_finite_real(value: float, *, name: str) -> float:
+    """Validate a finite real number, rejecting booleans."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{name} must be a finite number, got {value!r}.")
+    return float(value)
+
+
+def require_positive_int(value: int, *, name: str) -> int:
+    """Validate a strictly positive Python integer, rejecting booleans."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}.")
+    return value
+
+
+def require_non_negative_int(value: int, *, name: str) -> int:
+    """Validate a non-negative Python integer, rejecting booleans."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be a non-negative integer, got {value!r}.")
+    return value
+
+
+def estimate_spiral_point_count(radius_um: float, step_um: float) -> int:
+    """Estimate point count for an Archimedean spiral without allocating arrays."""
+    radius = require_finite_positive(radius_um, name="Spiral radius_um")
+    step = require_finite_positive(step_um, name="Spiral step_um")
+    ratio = radius / step
+    if not math.isfinite(ratio):
+        raise ValueError(f"Spiral radius_um/step_um ratio overflowed ({radius_um!r} / {step_um!r}).")
+    try:
+        area_points = math.pi * ratio * ratio
+    except OverflowError as exc:
+        raise ValueError(f"Spiral point count overflowed for radius_um={radius_um!r}, step_um={step_um!r}.") from exc
+    if not math.isfinite(area_points):
+        raise ValueError(f"Spiral point count overflowed for radius_um={radius_um!r}, step_um={step_um!r}.")
+    return max(1, math.ceil(area_points) + 1)
+
+
+def estimate_mapping_point_count(
+    x_min_nm: float,
+    x_max_nm: float,
+    x_step_nm: float,
+    y_min_nm: float,
+    y_max_nm: float,
+    y_step_nm: float,
+) -> int:
+    """Validate mapping bounds/steps and return exact grid point count without allocating."""
+    x_min = require_finite_real(x_min_nm, name="x_min_nm")
+    x_max = require_finite_real(x_max_nm, name="x_max_nm")
+    x_step = require_finite_positive(x_step_nm, name="x_step_nm")
+    y_min = require_finite_real(y_min_nm, name="y_min_nm")
+    y_max = require_finite_real(y_max_nm, name="y_max_nm")
+    y_step = require_finite_positive(y_step_nm, name="y_step_nm")
+
+    if x_min > x_max:
+        raise ValueError(f"Mapping X minimum ({x_min:g} nm) must be <= X maximum ({x_max:g} nm).")
+    if y_min > y_max:
+        raise ValueError(f"Mapping Y/Z minimum ({y_min:g} nm) must be <= maximum ({y_max:g} nm).")
+
+    x_span = x_max - x_min
+    y_span = y_max - y_min
+    if not math.isfinite(x_span):
+        raise ValueError(f"Mapping X span overflowed ({x_min:g}..{x_max:g} nm).")
+    if not math.isfinite(y_span):
+        raise ValueError(f"Mapping Y/Z span overflowed ({y_min:g}..{y_max:g} nm).")
+
+    x_ratio = x_span / x_step
+    y_ratio = y_span / y_step
+    if not math.isfinite(x_ratio):
+        raise ValueError(f"Mapping X point count overflowed ({x_span:g} / {x_step:g}).")
+    if not math.isfinite(y_ratio):
+        raise ValueError(f"Mapping Y/Z point count overflowed ({y_span:g} / {y_step:g}).")
+
+    nx = math.floor(x_ratio) + 1
+    ny = math.floor(y_ratio) + 1
+    return nx * ny
+
+
+@dataclass
+class SpiralSearchSettings:
+    """Holds parameters for the coarse spiral search."""
+
+    radius_um: float = 5.0  # Search radius in micrometers
+    step_um: float = 0.5  # The distance between points on the spiral path in micrometers
+    max_points: int = MAX_SPIRAL_POINTS
+
+    def __post_init__(self) -> None:
+        self.radius_um = require_finite_positive(self.radius_um, name="Spiral radius_um")
+        self.step_um = require_finite_positive(self.step_um, name="Spiral step_um")
+        self.max_points = require_positive_int(self.max_points, name="Spiral max_points")
+        estimated = estimate_spiral_point_count(self.radius_um, self.step_um)
+        if estimated > self.max_points:
+            raise ValueError(
+                f"Spiral search with radius={self.radius_um:g} µm and step={self.step_um:g} µm "
+                f"requires ~{estimated:,} points, exceeding the safety limit of {self.max_points:,} points."
+            )
+
+
+@dataclass
+class AlignmentSettings:
+    """Holds all parameters for an alignment task."""
+
+    # Laser settings
+    laser_wavelength_nm: float
+    laser_power: float
+    power_unit: str  # "mW" or "dBm"
+    input_port: int
+
+    # Algorithm settings
+    iterations: int
+    step_nm: float
+    samples_per_point: int
+    coupling_type: str  # "butt" or "top"
+    settling_time_ms: int = 100
+    butt_z_max_delta_um: float = DEFAULT_BUTT_Z_MAX_DELTA_UM
+    butt_z_max_delta_v: float | None = None
+    max_climb_steps: int = DEFAULT_MAX_CLIMB_STEPS
+
+    def __post_init__(self) -> None:
+        self.iterations = require_positive_int(self.iterations, name="Alignment iterations")
+        self.step_nm = require_finite_positive(self.step_nm, name="Alignment step_nm")
+        self.samples_per_point = require_positive_int(self.samples_per_point, name="samples_per_point")
+        self.coupling_type = require_coupling_type(self.coupling_type)
+        self.settling_time_ms = require_non_negative_int(self.settling_time_ms, name="settling_time_ms")
+        self.butt_z_max_delta_um = require_finite_positive(self.butt_z_max_delta_um, name="butt_z_max_delta_um")
+        if self.butt_z_max_delta_v is not None:
+            self.butt_z_max_delta_v = require_finite_positive(self.butt_z_max_delta_v, name="butt_z_max_delta_v")
+        self.max_climb_steps = require_positive_int(self.max_climb_steps, name="max_climb_steps")
+
+
+@dataclass
+class MappingSettings:
+    """Holds all parameters for a 2D power mapping task."""
+
+    # Laser settings (needed to turn on the laser)
+    laser_wavelength_nm: float
+    laser_power: float
+    power_unit: str  # "mW" or "dBm"
+    input_port: int
+
+    # Mapping geometry
+    x_min_nm: float
+    x_max_nm: float
+    x_step_nm: float
+    y_min_nm: float
+    y_max_nm: float
+    y_step_nm: float
+
+    # Algorithm settings
+    samples_per_point: int
+    stage_to_map: str  # "left" or "right"
+    settling_time_ms: int = 100
+    coupling_type: str = "top"  # "butt" or "top"
+    max_points: int = MAX_MAPPING_POINTS
+
+    def __post_init__(self) -> None:
+        validate_mapping_settings(self)
+
+
+def validate_mapping_settings(settings: MappingSettings) -> int:
+    """Validate mapping bounds, steps, stage, and bounded grid point count."""
+    if settings.stage_to_map not in {"left", "right"}:
+        raise ValueError(f"stage_to_map must be 'left' or 'right', got {settings.stage_to_map!r}.")
+    require_coupling_type(settings.coupling_type)
+    require_positive_int(settings.samples_per_point, name="samples_per_point")
+    require_non_negative_int(settings.settling_time_ms, name="settling_time_ms")
+    max_points = require_positive_int(settings.max_points, name="Mapping max_points")
+    total_points = estimate_mapping_point_count(
+        settings.x_min_nm,
+        settings.x_max_nm,
+        settings.x_step_nm,
+        settings.y_min_nm,
+        settings.y_max_nm,
+        settings.y_step_nm,
+    )
+    if total_points > max_points:
+        raise ValueError(
+            f"Mapping grid requires {total_points:,} points, exceeding the safety limit of {max_points:,} points."
+        )
+    return total_points
+
+
+@dataclass(frozen=True)
+class MappingResult:
+    """Structured 2D power mapping output with actual clamped voltages and clamp mask."""
+
+    axes: tuple[str, str]
+    x_coords_um: np.ndarray
+    y_coords_um: np.ndarray
+    nominal_x_coords_um: np.ndarray
+    nominal_y_coords_um: np.ndarray
+    actual_axis1_voltages: np.ndarray
+    actual_axis2_voltages: np.ndarray
+    clamped_mask: np.ndarray
+    power_grid_mw: np.ndarray
 
 
 @dataclass(frozen=True, slots=True)

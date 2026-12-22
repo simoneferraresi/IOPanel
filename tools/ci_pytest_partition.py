@@ -160,7 +160,7 @@ _MODULE_RUNTIME_WEIGHTS: dict[str, float] = {
     "test_shg_owner_integration_qt.py": 0.35,
     "test_edfa_panel.py": 0.33,
     "test_plot_scan_output_power.py": 0.32,
-    "test_alignment_worker.py": 0.29,
+    "test_alignment_worker.py": 0.22,
     "test_camera_driver.py": 0.27,
     "test_ct400_calibration.py": 0.27,
     "test_ct400_driver.py": 0.27,
@@ -172,6 +172,7 @@ _MODULE_RUNTIME_WEIGHTS: dict[str, float] = {
     "test_simulated_synchronized_acquisition.py": 0.17,
     "test_camera_discovery_dialog.py": 0.16,
     "test_app_settings.py": 0.14,
+    "test_alignment_engine.py": 0.12,
 }
 
 

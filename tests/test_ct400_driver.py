@@ -11,7 +11,16 @@ import numpy as np
 import pytest
 
 from hardware.ct400 import CT400, CT400CommunicationError, CT400InitializationError
-from hardware.ct400_types import CT400ScanResultKind, Detector, Enable, LaserInput, LaserSource, Unit
+from hardware.ct400_abi import CT400_FUNCTION_SIGNATURES
+from hardware.ct400_types import (
+    CT400LaserConfig,
+    CT400ScanResultKind,
+    Detector,
+    Enable,
+    LaserInput,
+    LaserSource,
+    Unit,
+)
 from hardware.dummy_ct400 import DummyCT400
 from hardware.interfaces import AbstractCT400
 from logic.scan_export import CSV_COLUMNS, CSV_COLUMNS_WITH_OUTPUT_POWER, build_scan_export_v2
@@ -368,6 +377,9 @@ def test_sync_file_path_reserves_nul_terminator_byte_in_512_byte_buffer(tmp_path
 
 
 def test_external_sync_signature_export_validation_and_nonzero_checks():
+    assert len(CT400_FUNCTION_SIGNATURES) == 23
+    assert CT400_FUNCTION_SIGNATURES[-1][0] == "CT400_SetExternalSynchronization"
+
     missing_dev, missing_dll = _driver(has_sync=False)
     with pytest.raises(CT400InitializationError, match="required entry point CT400_SetExternalSynchronization"):
         missing_dev._configure_function_signatures()
@@ -402,8 +414,19 @@ def test_external_sync_signature_export_validation_and_nonzero_checks():
 
 def test_dummy_ct400_contract_scan_determinism_sync_and_close():
     device = DummyCT400(scan_duration=0)
+    cfg = CT400LaserConfig(
+        laser_input=LaserInput.LI_1,
+        enable=Enable.ENABLE,
+        gpib_address=1,
+        laser_type=LaserSource.LS_TunicsT100s_HP,
+        min_wavelength=1500.0,
+        max_wavelength=1600.0,
+        speed=1,
+    )
+    device.set_laser(config=cfg)
+    device.set_laser(cfg)
     device.set_laser(LaserInput.LI_1, Enable.ENABLE, 1, LaserSource.LS_TunicsT100s_HP, 1500.0, 1600.0, 1)
-    assert device.is_connected()
+    assert device.is_connected() and len(device.set_laser_calls) == 3
     device.cmd_laser(LaserInput.LI_1, Enable.ENABLE, 1550.0, 1.0)
     assert device.laser_enabled
     device.cmd_laser(laser_input=LaserInput.LI_1, enable=Enable.DISABLE, wavelength=1550.0, power=1.0)

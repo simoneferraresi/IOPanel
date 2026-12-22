@@ -2,14 +2,12 @@ import logging
 import threading
 import time
 from collections.abc import Callable
-from types import TracebackType
-from typing import Self, override
+from typing import Any, Unpack, override
 
 import numpy as np
 
 from hardware._validation import (
     C_INT32_MAX,
-    require_c_int32,
     require_c_uint32,
     require_enum_choice,
     require_finite_positive,
@@ -17,6 +15,8 @@ from hardware._validation import (
     require_non_negative_int,
 )
 from hardware.ct400_types import (
+    CT400LaserConfig,
+    CT400LaserConfigKwargs,
     CT400ScanResultKind,
     Detector,
     Enable,
@@ -25,6 +25,7 @@ from hardware.ct400_types import (
     PowerData,
     ScanWaitResult,
     predicted_sample_count,
+    resolve_ct400_laser_config,
 )
 from hardware.interfaces import AbstractCT400
 
@@ -139,50 +140,36 @@ class DummyCT400(AbstractCT400):
     @override
     def set_laser(
         self,
-        laser_input: LaserInput,
-        enable: Enable,
-        gpib_address: int,
-        laser_type: LaserSource,
-        min_wavelength: float,
-        max_wavelength: float,
-        speed: int,
+        *args: Any,
+        config: CT400LaserConfig | None = None,
+        **kwargs: Unpack[CT400LaserConfigKwargs],
     ) -> None:
-        validated_input = require_enum_choice(laser_input, LaserInput, "laser_input")
-        validated_enable = require_enum_choice(enable, Enable, "enable")
-        validated_type = require_enum_choice(laser_type, LaserSource, "laser_type")
-        validated_gpib = require_c_int32(gpib_address, "gpib_address", min_value=0)
-        validated_speed = require_c_int32(speed, "speed", min_value=1)
-        validated_min_wl = require_finite_positive(min_wavelength, "min_wavelength")
-        validated_max_wl = require_finite_positive(max_wavelength, "max_wavelength")
-        if validated_min_wl >= validated_max_wl:
-            raise ValueError(
-                f"min_wavelength ({validated_min_wl}) must be less than max_wavelength ({validated_max_wl})."
-            )
+        cfg = resolve_ct400_laser_config(args, config, kwargs)
         logger.info(
             "Dummy set_laser called for input %s with enable=%s, address=%s, type=%s, wavelength range=%s-%s, speed=%s",
-            validated_input,
-            validated_enable,
-            validated_gpib,
-            validated_type,
-            validated_min_wl,
-            validated_max_wl,
-            validated_speed,
+            cfg.laser_input,
+            cfg.enable,
+            cfg.gpib_address,
+            cfg.laser_type,
+            cfg.min_wavelength,
+            cfg.max_wavelength,
+            cfg.speed,
         )
-        self._configured_laser_input = validated_input
-        self._configured_gpib_address = validated_gpib
-        self._configured_laser_type = validated_type
-        self._configured_min_wavelength = validated_min_wl
-        self._configured_max_wavelength = validated_max_wl
-        self._scan_speed_nm_s = validated_speed
+        self._configured_laser_input = cfg.laser_input
+        self._configured_gpib_address = cfg.gpib_address
+        self._configured_laser_type = cfg.laser_type
+        self._configured_min_wavelength = cfg.min_wavelength
+        self._configured_max_wavelength = cfg.max_wavelength
+        self._scan_speed_nm_s = cfg.speed
         self.set_laser_calls.append(
             {
-                "laser_input": validated_input,
-                "enable": validated_enable,
-                "gpib_address": validated_gpib,
-                "laser_type": validated_type,
-                "min_wavelength": validated_min_wl,
-                "max_wavelength": validated_max_wl,
-                "speed": validated_speed,
+                "laser_input": cfg.laser_input,
+                "enable": cfg.enable,
+                "gpib_address": cfg.gpib_address,
+                "laser_type": cfg.laser_type,
+                "min_wavelength": cfg.min_wavelength,
+                "max_wavelength": cfg.max_wavelength,
+                "speed": cfg.speed,
             }
         )
         # In a dummy, we can consider 'set_laser' as connecting.
@@ -372,15 +359,3 @@ class DummyCT400(AbstractCT400):
         logger.info("Dummy CT400 close called.")
         self._is_scanning = False
         self._is_connected = False
-
-    def __enter__(self) -> Self:
-        return self
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        tb: TracebackType | None,
-    ) -> None:
-        """Release simulated connection; context exit does not control laser state."""
-        self.close()

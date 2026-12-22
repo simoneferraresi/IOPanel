@@ -43,6 +43,17 @@ def validate_finite_piezo_real(value: float, *, name: str) -> float:
     return float(value)
 
 
+def validate_piezo_connect_args(port: str, baud_rate: int = 115200, timeout: int = 3) -> tuple[str, int, int]:
+    """Validate Piezo connect() arguments before acquiring locks or invoking DLL Open()."""
+    if not isinstance(port, str) or not port.strip() or "\0" in port:
+        raise ValueError(f"port must be a non-empty string without NUL characters, got {port!r}.")
+    if isinstance(baud_rate, bool) or not isinstance(baud_rate, int) or baud_rate <= 0:
+        raise ValueError(f"baud_rate must be a positive integer, got {baud_rate!r}.")
+    if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
+        raise ValueError(f"timeout must be a positive integer, got {timeout!r}.")
+    return port, baud_rate, timeout
+
+
 _validate_axis = validate_piezo_axis
 _validate_finite_real = validate_finite_piezo_real
 
@@ -68,18 +79,7 @@ class PiezoController(AbstractPiezo):
                 raise ValueError(f"volts_per_nm must be strictly positive, got {volts_per_nm!r}.")
             self.volts_per_nm = validated_scale
 
-        resolved_path = Path(dll_path).resolve()
-        with PiezoController._dll_io_lock:
-            dll = PiezoController._dll_cache.get(resolved_path)
-            if dll is None:
-                if not resolved_path.is_file():
-                    raise FileNotFoundError(f"Piezo DLL not found at: {dll_path}")
-                try:
-                    dll = WinDLL(str(resolved_path))
-                    self._configure_func_signatures(dll)
-                except OSError as e:
-                    raise PiezoError(f"Failed to load Piezo DLL from {dll_path}: {e}") from e
-                PiezoController._dll_cache[resolved_path] = dll
+        resolved_path, dll = self._load_or_get_dll(dll_path)
 
         self._dll: Any = dll
         self._dll_path: Path | None = resolved_path
@@ -88,6 +88,22 @@ class PiezoController(AbstractPiezo):
         self.device_id: str | None = None
         # Passive identity resolution selects this port without opening it.
         self.discovered_port: str | None = None
+
+    @classmethod
+    def _load_or_get_dll(cls, dll_path: Path) -> tuple[Path, Any]:
+        resolved_path = Path(dll_path).resolve()
+        with cls._dll_io_lock:
+            dll = cls._dll_cache.get(resolved_path)
+            if dll is None:
+                if not resolved_path.is_file():
+                    raise FileNotFoundError(f"Piezo DLL not found at: {dll_path}")
+                try:
+                    dll = WinDLL(str(resolved_path))
+                    cls._configure_func_signatures(dll)
+                except OSError as e:
+                    raise PiezoError(f"Failed to load Piezo DLL from {dll_path}: {e}") from e
+                cls._dll_cache[resolved_path] = dll
+        return resolved_path, dll
 
     @staticmethod
     def _configure_func_signatures(dll: Any) -> None:
@@ -128,37 +144,29 @@ class PiezoController(AbstractPiezo):
             dll.SetZAxisVoltage.restype = c_int
             dll.signatures_configured = True
 
-    @override
-    def get_max_voltage(self, axis: str) -> float:
-        """Gets the maximum voltage for a specific axis ('x', 'y', or 'z')."""
+    def _read_axis_voltage(self, axis: str, *, dll_suffix: str, label: str) -> float:
         norm_axis = _validate_axis(axis)
         with PiezoController._dll_io_lock:
             if not self.is_connected():
                 raise PiezoConnectionError("Not connected")
             voltage = c_double(0.0)
-            func = getattr(self._dll, f"Get{norm_axis.upper()}AxisMaxVoltage")
+            func = getattr(self._dll, f"Get{norm_axis.upper()}Axis{dll_suffix}")
             rc = func(self.hdl, byref(voltage))
             if rc < 0:
-                raise PiezoError(f"GetMaxVoltage failed for axis {norm_axis} with code {rc}")
+                raise PiezoError(f"{label} failed for axis {norm_axis} with code {rc}")
             if not math.isfinite(voltage.value):
-                raise PiezoError(f"GetMaxVoltage returned non-finite value {voltage.value!r} for axis {norm_axis}")
+                raise PiezoError(f"{label} returned non-finite value {voltage.value!r} for axis {norm_axis}")
             return float(voltage.value)
+
+    @override
+    def get_max_voltage(self, axis: str) -> float:
+        """Gets the maximum voltage for a specific axis ('x', 'y', or 'z')."""
+        return self._read_axis_voltage(axis, dll_suffix="MaxVoltage", label="GetMaxVoltage")
 
     @override
     def get_min_voltage(self, axis: str) -> float:
         """Gets the minimum voltage for a specific axis ('x', 'y', or 'z')."""
-        norm_axis = _validate_axis(axis)
-        with PiezoController._dll_io_lock:
-            if not self.is_connected():
-                raise PiezoConnectionError("Not connected")
-            voltage = c_double(0.0)
-            func = getattr(self._dll, f"Get{norm_axis.upper()}AxisMinVoltage")
-            rc = func(self.hdl, byref(voltage))
-            if rc < 0:
-                raise PiezoError(f"GetMinVoltage failed for axis {norm_axis} with code {rc}")
-            if not math.isfinite(voltage.value):
-                raise PiezoError(f"GetMinVoltage returned non-finite value {voltage.value!r} for axis {norm_axis}")
-            return float(voltage.value)
+        return self._read_axis_voltage(axis, dll_suffix="MinVoltage", label="GetMinVoltage")
 
     @staticmethod
     def find_devices(dll_path: Path) -> list[str]:
@@ -175,8 +183,7 @@ class PiezoController(AbstractPiezo):
             logger.error("Cannot find devices; DLL not found at %s", dll_path)
             return []
 
-        controller = PiezoController(dll_path)
-        dll = controller._dll
+        _, dll = PiezoController._load_or_get_dll(dll_path)
 
         with PiezoController._dll_io_lock:
             logger.info("Calling DLL's List function to prime the driver...")
@@ -236,6 +243,8 @@ class PiezoController(AbstractPiezo):
 
     @override
     def connect(self, port: str, baud_rate: int = 115200, timeout: int = 3) -> None:
+        # Validate arguments before acquiring the shared DLL lock or calling Open().
+        port, baud_rate, timeout = validate_piezo_connect_args(port, baud_rate, timeout)
         # Physical qualification on COM3: the vendor DLL's first Open returned
         # -1 without List, but List -> Open returned handle 0 (success). Keep
         # startup discovery passive and prime *only* on explicit Connect.
@@ -323,18 +332,7 @@ class PiezoController(AbstractPiezo):
 
     @override
     def get_voltage(self, axis: str) -> float:
-        norm_axis = _validate_axis(axis)
-        with PiezoController._dll_io_lock:
-            if not self.is_connected():
-                raise PiezoConnectionError("Not connected")
-            voltage = c_double(0.0)
-            func = getattr(self._dll, f"Get{norm_axis.upper()}AxisVoltage")
-            rc = func(self.hdl, byref(voltage))
-            if rc < 0:
-                raise PiezoError(f"GetVoltage failed for axis {norm_axis} with code {rc}")
-            if not math.isfinite(voltage.value):
-                raise PiezoError(f"GetVoltage returned non-finite value {voltage.value!r} for axis {norm_axis}")
-            return float(voltage.value)
+        return self._read_axis_voltage(axis, dll_suffix="Voltage", label="GetVoltage")
 
     @override
     def set_voltage(self, axis: str, voltage: float) -> None:

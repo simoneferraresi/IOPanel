@@ -2,7 +2,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from threading import Event
 from types import TracebackType
-from typing import Any, ClassVar, Protocol, Self, runtime_checkable
+from typing import Any, ClassVar, Protocol, Self, Unpack, runtime_checkable
 
 import numpy as np
 
@@ -10,19 +10,21 @@ from .camera_capabilities import ROI, FeatureCapability
 
 # Import the new, clean types file, including structured errors.
 from .ct400_types import (
+    CT400LaserConfig,
+    CT400LaserConfigKwargs,
     Detector,
     Enable,
     LaserInput,
-    LaserSource,
     PowerData,
     ScanWaitResult,
 )
-from .edfa_types import EDFAConfiguration, EDFAState, EDFATelemetry
+from .edfa_types import EDFAConfiguration, EDFAState, EDFAStateError, EDFATelemetry
 from .pm5020_types import (
     BurstAcquisitionConfig,
     BurstPowerData,
     ChannelConfig,
     PM5020State,
+    PM5020StateError,
     PowerChannel,
     PowerReading,
 )
@@ -45,13 +47,9 @@ class AbstractCT400(ABC):
     @abstractmethod
     def set_laser(
         self,
-        laser_input: LaserInput,
-        enable: Enable,
-        gpib_address: int,
-        laser_type: LaserSource,
-        min_wavelength: float,
-        max_wavelength: float,
-        speed: int,
+        *args: Any,
+        config: CT400LaserConfig | None = None,
+        **kwargs: Unpack[CT400LaserConfigKwargs],
     ) -> None: ...
 
     @abstractmethod
@@ -111,6 +109,17 @@ class AbstractCT400(ABC):
 
     @abstractmethod
     def close(self) -> None: ...
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.close()
 
 
 @dataclass(frozen=True)
@@ -183,6 +192,24 @@ class AbstractPM5020(ABC):
     @abstractmethod
     def close(self) -> None: ...
 
+    def discard_after_operator_recovery(self, *, operator_confirmed: bool = False) -> None:
+        """Release an uncloseable handle only after explicit operator recovery confirmation."""
+        if operator_confirmed is not True:
+            raise PM5020StateError("Explicit operator recovery confirmation is required to discard an unclosed handle")
+
+    def __enter__(self) -> Self:
+        if not self.is_connected():
+            raise PM5020StateError("Connect PM5020 before entering its context manager")
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.close()
+
 
 @runtime_checkable
 class SupportsPM5020OperatorRecovery(Protocol):
@@ -220,6 +247,19 @@ class AbstractEDFA(ABC):
 
     @abstractmethod
     def close(self) -> None: ...
+
+    def __enter__(self) -> Self:
+        if self.state is not EDFAState.IDLE:
+            raise EDFAStateError(f"EDFA is not ready for queries ({self.state.name.lower()})")
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.close()
 
 
 class AbstractPiezo(ABC):
