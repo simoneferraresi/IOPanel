@@ -55,20 +55,22 @@ def _fresh_window(qtbot, monkeypatch, tmp_path, request=None, *, config=None, st
 
 def _task(w):
     t = TaskRunner(BaseWorker())
-    w._track_init_task(t)
+    w.shutdown_orchestrator.track_init_task(t)
     return t
 
 
 def _reset_init_window(w) -> None:
-    w._ct400_error_reset_timer.stop()
+    w.ct400_controller.error_reset_timer.stop()
     w._lazy_init_timer.stop()
     w.services.init_tasks.clear()
-    for a in ("ct400_device", "piezo_left", "piezo_right", "ct400_task", "piezo_task", "_active_ct400_init_attempt_id"):
+    for a in ("ct400_device", "piezo_left", "piezo_right", "ct400_task", "piezo_task"):
         setattr(w, a, None)
-    w._ct400_latest_finished_attempt_id = 0
+    w.ct400_controller.init_tracker.active_init_attempt_id = None
+    w.ct400_controller.init_tracker.latest_finished_attempt_id = 0
     w.shutdown_coordinator.set_pending(PendingCloseFlag.INIT, False)
     w.shutdown_coordinator.shutdown_requested = False
-    w._piezo_discovery_pending = w._lazy_init_started = False
+    w.piezo_alignment_controller.piezo_discovery_pending = False
+    w._lazy_init_started = False
     w.histogram_control.ct400 = None
     w.statusBar().clearMessage()
 
@@ -259,7 +261,7 @@ def test_piezo_right_constructor_failure_cleans_up_left_controller(monkeypatch, 
 
 
 def test_mainwindow_deferred_hardware_startup_and_offline_piezo_skip(monkeypatch, init_window):
-    orig_begin = main_window_module.MainWindow._begin_lazy_init
+    orig_begin = main_window_module.MainWindow.begin_lazy_init
     w = init_window
     for serial, exp in ((None, ["ct400", "camera"]), ("COM3", ["piezo", "ct400", "camera"])):
         calls: list[str] = []
@@ -271,27 +273,30 @@ def test_mainwindow_deferred_hardware_startup_and_offline_piezo_skip(monkeypatch
                 "config",
                 make_in_memory_config(instruments_overrides={"piezo_left_serial": serial} if serial else None),
             )
-            for m, name in (
-                ("_init_piezos_lazy", "piezo"),
-                ("_init_ct400_lazy", "ct400"),
-                ("_init_cameras_lazy", "camera"),
-                ("_start_vimbasystem", "vimba"),
-            ):
-                mp.setattr(w, m, lambda calls=calls, name=name: calls.append(name))
+            mp.setattr(w.piezo_alignment_controller, "init_piezos_lazy", lambda calls=calls: calls.append("piezo"))
+            mp.setattr(
+                w.ct400_controller.init_coordinator, "init_ct400_lazy", lambda calls=calls: calls.append("ct400")
+            )
+            mp.setattr(w.camera_controller, "init_cameras_lazy", lambda calls=calls: calls.append("camera"))
+            mp.setattr(w.camera_controller, "start_vimbasystem", lambda calls=calls: calls.append("vimba"))
             orig_begin(w)
             orig_begin(w)
         assert calls == exp and (serial is not None or w.piezo_task is None)
 
 
 @pytest.mark.parametrize(
-    ("attr", "init_method"), [("ct400_task", "_init_ct400_lazy"), ("piezo_task", "_init_piezos_lazy")]
+    ("attr", "init_fn"),
+    [
+        ("ct400_task", lambda w: w.ct400_controller.init_coordinator.init_ct400_lazy()),
+        ("piezo_task", lambda w: w.piezo_alignment_controller.init_piezos_lazy()),
+    ],
 )
-def test_mainwindow_clears_finished_init_task_and_refresh_restarts(qtbot, monkeypatch, init_window, attr, init_method):
+def test_mainwindow_clears_finished_init_task_and_refresh_restarts(qtbot, monkeypatch, init_window, attr, init_fn):
     w = init_window
     monkeypatch.setattr(ct400_init_worker.CT400InitWorker, "_find_dll", lambda _self: None)
     stub_message_boxes(monkeypatch)
     try:
-        getattr(w, init_method)()
+        init_fn(w)
         first = getattr(w, attr)
         assert w.services.init_tasks.contains(first)
         destroyed = QSignalSpy(first.worker_thread.destroyed)
@@ -310,13 +315,16 @@ def test_old_init_task_completion_cannot_clear_newer_task(init_window):
     w, old_task, cur = init_window, object(), TaskRunner(BaseWorker())
     w.ct400_task = w.piezo_task = cur
     w.services.init_tasks.add(cur)
-    handlers = (w._on_ct400_init_task_finished, w._on_piezo_init_task_finished, w._on_init_task_thread_finished)
+    attempt_id = w.ct400_controller.init_tracker.begin_attempt()
     try:
-        for fn in handlers:
-            fn(old_task)
+        w.ct400_controller.init_coordinator.on_init_task_finished(attempt_id - 1, old_task)
+        w.piezo_alignment_controller.on_piezo_init_task_finished(old_task)
+        w.shutdown_orchestrator.on_init_task_thread_finished(old_task)
         assert w.ct400_task is cur and w.piezo_task is cur and w.services.init_tasks.contains(cur)
-        for fn in handlers:
-            fn(cur)
+        w.ct400_controller.init_coordinator.on_init_task_finished(attempt_id, cur)
+        w.piezo_alignment_controller.on_piezo_init_task_finished(cur)
+        w.shutdown_orchestrator.on_init_task_thread_finished(cur)
+        assert w.ct400_task is None and w.piezo_task is None and not w.services.init_tasks.contains(cur)
     finally:
         cur.deleteLater()
 
@@ -330,9 +338,9 @@ def test_hardware_initialization_tasks_are_registered_before_start(monkeypatch, 
         "start",
         lambda t: started.append(t) if w.services.init_tasks.contains(t) else pytest.fail("unreg"),
     )
-    w._init_ct400_lazy()
-    w._init_piezos_lazy()
-    w._init_cameras_lazy()
+    w.ct400_controller.init_coordinator.init_ct400_lazy()
+    w.piezo_alignment_controller.init_piezos_lazy()
+    w.camera_controller.init_cameras_lazy()
     assert len(started) == 4 and w.ct400_task in started and w.piezo_task in started
     assert all(task in started for task in w.services.init_tasks.snapshot())
     cam_tasks = [t for t in started if t not in {w.ct400_task, w.piezo_task}]
@@ -362,11 +370,13 @@ def test_close_defers_for_ct400_or_piezo_task_without_stopping_thread(qtbot, mon
 
 
 def _hook_close_cleanups(w, monkeypatch, *, cam_label="camera", vimba_val="vimba"):
-    cams, vimba, sched, orig = [], [], [], w._cleanup_cameras
+    cams, vimba, sched, orig = [], [], [], w.camera_controller.cleanup_cameras
     monkeypatch.setattr(
-        w, "_cleanup_cameras", lambda: (cams.append(cam_label() if callable(cam_label) else cam_label), orig())[1]
+        w.camera_controller,
+        "cleanup_cameras",
+        lambda: (cams.append(cam_label() if callable(cam_label) else cam_label), orig())[1],
     )
-    monkeypatch.setattr(w, "_cleanup_vimbasystem", lambda: vimba.append(vimba_val))
+    monkeypatch.setattr(w.camera_controller, "cleanup_vimbasystem", lambda: vimba.append(vimba_val))
     monkeypatch.setattr(main_window_module.QTimer, "singleShot", lambda delay, *a: sched.append((delay, a[-1])))
     return cams, vimba, sched
 
@@ -384,7 +394,7 @@ def test_camera_init_defers_cleanup_until_last_thread_finished(qtbot, monkeypatc
         tasks[idx].worker_thread.finished.emit()
         assert w.services.init_tasks.count == remaining and (not remaining or scheduled == [])
     assert len(scheduled) == 1 and scheduled[0][0] == 0
-    w._on_init_task_thread_finished(tasks[2])
+    w.shutdown_orchestrator.on_init_task_thread_finished(tasks[2])
     assert len(scheduled) == 1
     scheduled[0][1]()
     qtbot.waitUntil(lambda: w.histogram_control.shutdown_finished)
@@ -402,13 +412,13 @@ def test_simulated_camera_result_during_pending_close_is_cleaned(qtbot, monkeypa
     w = _fresh_window(qtbot, monkeypatch, tmp_path, request, config=cfg, stub_monitor_thread=False)
     task = _task(w)
     camera = SimulatedCamera(identifier="late-camera", camera_name="Late camera", width=8, height=8)
-    panel = w._create_camera_panel(None, cam_cfg)
+    panel = w.camera_controller.create_camera_panel(None, cam_cfg)
     w.camera_panels["late-camera"] = panel
     w.camera_container.layout().addWidget(panel)
     cams, vimba, sched = _hook_close_cleanups(w, monkeypatch, cam_label=lambda: len(w.cameras), vimba_val=True)
     w.show()
     assert not w.close() and w.shutdown_coordinator.is_pending(PendingCloseFlag.INIT) and camera.open()
-    w._on_camera_initialized("late-camera", camera, cam_cfg)
+    w.camera_controller.on_camera_initialized("late-camera", camera, cam_cfg)
     assert w.cameras == [] and not camera.is_streaming and cams == [] and vimba == []
     task.worker_thread.finished.emit()
     assert not w.services.init_tasks.contains(task) and len(sched) == 1 and sched[0][1]() is False
@@ -423,8 +433,8 @@ def test_refresh_and_direct_init_are_blocked_while_init_close_pending(monkeypatc
     window.shutdown_coordinator.set_pending(PendingCloseFlag.INIT, True)
     monkeypatch.setattr(TaskRunner, "start", lambda _task: starts.append("started"))
     window._on_refresh_instruments_triggered()
-    window._init_ct400_lazy()
-    window._init_piezos_lazy()
+    window.ct400_controller.init_coordinator.init_ct400_lazy()
+    window.piezo_alignment_controller.init_piezos_lazy()
     assert starts == []
 
 
@@ -456,7 +466,7 @@ def test_close_defers_active_ct400_retry_until_terminal_thread_boundary(qtbot, m
     w = _fresh_window(qtbot, monkeypatch, tmp_path, request, config=_config("physical"), stub_monitor_thread=False)
     task_starts, orig_start = [], TaskRunner.start
     monkeypatch.setattr(TaskRunner, "start", lambda t: (task_starts.append(t), orig_start(t))[1])
-    w._retry_ct400_initialization()
+    w.ct400_controller.init_coordinator.retry_initialization()
     task = w.ct400_task
     assert task is not None and entered.wait(2)
     assert (
@@ -465,7 +475,7 @@ def test_close_defers_active_ct400_retry_until_terminal_thread_boundary(qtbot, m
         and task.worker_thread.isRunning()
     )
     msg = w.statusBar().currentMessage()
-    w._retry_ct400_initialization()
+    w.ct400_controller.init_coordinator.retry_initialization()
     assert (
         w.statusBar().currentMessage() == msg
         and task_starts == [task]
@@ -476,7 +486,7 @@ def test_close_defers_active_ct400_retry_until_terminal_thread_boundary(qtbot, m
     qtbot.waitUntil(lambda: qt_thread_stopped(task.worker_thread), timeout=3000)
     qtbot.waitUntil(lambda: w.shutdown_coordinator.camera_cleanup_complete, timeout=3000)
     c0 = candidates[0]
-    assert w._active_ct400_init_attempt_id is None and w.ct400_device is None
+    assert w.ct400_controller.init_tracker.active_init_attempt_id is None and w.ct400_device is None
     assert c0.close_calls == 1 and c0.laser_calls == 0 and worker_runs == ["finished"]
     assert stop_requests == ["stop"] and qt_thread_stopped(w.histogram_control.power_fetch_thread)
 
@@ -495,25 +505,22 @@ def test_stress_child_error_path_bounded_drain_and_real_mainwindow_cleanup(qapp,
     monkeypatch.setenv("IOPANEL_QT_STRESS_CONFIG", str(config_path))
     monkeypatch.setenv("IOPANEL_QT_STRESS_CYCLES", "1")
     monkeypatch.setattr(stress_child.ct400_init_worker.CT400InitWorker, "_find_dll", lambda _worker: None)
-    monkeypatch.setattr(stress_child.main_window_module.MainWindow, "_start_vimbasystem", lambda _window: None)
-    monkeypatch.setattr(stress_child.plot_widgets, "MATLAB_ENGINE_AVAILABLE", False)
+    monkeypatch.setattr(stress_child.camera_controller.CameraLifecycleController, "start_vimbasystem", lambda _c: None)
+    monkeypatch.setattr(stress_child.matlab_fig_export, "MATLAB_ENGINE_AVAILABLE", False)
 
     # 1) Synthetic _FakeMainWindow error path with multi-pump close drain.
     created: list[SimpleNamespace] = []
     pumps_after_close = 0
 
     class _FakeMainWindow:
-        _start_vimbasystem = staticmethod(lambda _window: None)
-
         def __init__(self, _config, *, settings=None) -> None:
-            self._init_tasks = [
+            self.tasks = [
                 SimpleNamespace(
-                    worker_thread=SimpleNamespace(
-                        running=True, isRunning=lambda: self._init_tasks[0].worker_thread.running
-                    )
+                    worker_thread=SimpleNamespace(running=True, isRunning=lambda: self.tasks[0].worker_thread.running)
                 )
             ]
-            self._shutdown_complete = self.close_called = self.delete_later_called = False
+            self.services = SimpleNamespace(init_tasks=SimpleNamespace(snapshot=lambda: tuple(self.tasks)))
+            self.shutdown_done = self.close_called = self.delete_later_called = False
             created.append(self)  # type: ignore[arg-type]
 
         def show(self) -> None:
@@ -522,6 +529,9 @@ def test_stress_child_error_path_bounded_drain_and_real_mainwindow_cleanup(qapp,
         def close(self) -> bool:
             self.close_called = True
             return False
+
+        def is_shutdown_complete(self) -> bool:
+            return self.shutdown_done
 
         def deleteLater(self) -> None:
             self.delete_later_called = True
@@ -533,8 +543,8 @@ def test_stress_child_error_path_bounded_drain_and_real_mainwindow_cleanup(qapp,
             if created and created[-1].close_called:
                 pumps_after_close += 1
                 if pumps_after_close >= 3:
-                    created[-1]._init_tasks[0].worker_thread.running = False
-                    created[-1]._shutdown_complete = True
+                    created[-1].tasks[0].worker_thread.running = False
+                    created[-1].shutdown_done = True
 
     with monkeypatch.context() as mp:
         mp.setattr(stress_child.QApplication, "instance", staticmethod(lambda: _AppProxy()))
@@ -543,7 +553,7 @@ def test_stress_child_error_path_bounded_drain_and_real_mainwindow_cleanup(qapp,
 
     assert rc == 1 and len(created) == 1
     win = created[0]
-    assert win.close_called and win._shutdown_complete and not win._init_tasks[0].worker_thread.isRunning()
+    assert win.close_called and win.shutdown_done and not win.tasks[0].worker_thread.isRunning()
     assert pumps_after_close >= 3 and win.delete_later_called
     events = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
     assert any(ev.get("event") == "cycle_failed" and "injected cycle failure" in ev.get("error", "") for ev in events)
@@ -568,10 +578,14 @@ def test_stress_child_error_path_bounded_drain_and_real_mainwindow_cleanup(qapp,
     pumps, close_calls = [0], [0]
 
     class _StuckWindow:
-        _init_tasks: ClassVar[list[SimpleNamespace]] = [
-            SimpleNamespace(worker_thread=SimpleNamespace(isRunning=lambda: True))
-        ]
-        _shutdown_complete = False
+        services: ClassVar[SimpleNamespace] = SimpleNamespace(
+            init_tasks=SimpleNamespace(
+                snapshot=lambda: (SimpleNamespace(worker_thread=SimpleNamespace(isRunning=lambda: True)),)
+            )
+        )
+
+        def is_shutdown_complete(self) -> bool:
+            return False
 
         def close(self) -> bool:
             close_calls[0] += 1
@@ -589,8 +603,10 @@ def test_stress_child_error_path_bounded_drain_and_real_mainwindow_cleanup(qapp,
     assert not shiboken6.isValid(dead_thread)
     retired_calls = [0]
     retired = SimpleNamespace(
-        _init_tasks=[SimpleNamespace(worker_thread=dead_thread)],
-        _shutdown_complete=True,
+        services=SimpleNamespace(
+            init_tasks=SimpleNamespace(snapshot=lambda: (SimpleNamespace(worker_thread=dead_thread),))
+        ),
+        is_shutdown_complete=lambda: True,
         close=lambda: (retired_calls.__setitem__(0, retired_calls[0] + 1), True)[1],
     )
     assert stress_child._has_active_init_tasks(retired) is False

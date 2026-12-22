@@ -23,13 +23,12 @@ from logic.scan_export_worker import ScanExportOutcome, ScanExportWorker
 from logic.scan_import import ImportedScan
 from logic.scan_measurement import ScanMeasurement
 from logic.task_runner import TaskRunner
+from ui.plots import matlab_fig_export
 from ui.plots.canvas import (
     DEFAULT_MEASUREMENT_DETECTOR_UNIT,
     export_plot_scene_image,
-    resolve_plot_compat,
 )
 from ui.plots.matlab_fig_export import (
-    MATLAB_ENGINE_AVAILABLE,
     PreparedMatlabFigPayload,
     build_prepared_matlab_fig_payload,
 )
@@ -125,7 +124,7 @@ class ScanExportCoordinator:
                 "Clear the plot and discard the unsaved scan?"
             ),
             context="PlotWidget.clear_plot",
-            message_box_cls=resolve_plot_compat("QMessageBox", QMessageBox),
+            message_box_cls=QMessageBox,
         ):
             return False
         return shiboken6.isValid(self._owner) and not self._owner.plot_state.cleaned_up
@@ -175,16 +174,14 @@ class ScanExportCoordinator:
         default_stem = "[SIMULATED]_plot_capture.png" if is_simulated else "plot_capture.png"
         default_name = self._owner.last_plot_image_dir / default_stem
 
-        file_dialog_cls = resolve_plot_compat("QFileDialog", QFileDialog)
-        shiboken_mod = resolve_plot_compat("shiboken6", shiboken6)
-        file_path, _ = file_dialog_cls.getSaveFileName(
+        file_path, _ = QFileDialog.getSaveFileName(
             self._owner, "Save Plot Image", str(default_name), "PNG Image (*.png);;JPG Image (*.jpg)"
         )
-        if not shiboken_mod.isValid(self._owner) or self.is_shutting_down() or not file_path:
+        if not shiboken6.isValid(self._owner) or self.is_shutting_down() or not file_path:
             return
 
         canvas = self._owner.plot_widget
-        if not shiboken_mod.isValid(canvas):
+        if not shiboken6.isValid(canvas):
             return
         dest = Path(file_path)
         try:
@@ -192,10 +189,8 @@ class ScanExportCoordinator:
                 canvas,
                 dest,
                 is_simulated=is_simulated,
-                set_title=lambda title: (
-                    self._owner.set_plot_title(title) if shiboken_mod.isValid(self._owner) else None
-                ),
-                shiboken_module=shiboken_mod,
+                set_title=lambda title: self._owner.set_plot_title(title) if shiboken6.isValid(self._owner) else None,
+                shiboken_module=shiboken6,
             )
             self._owner.last_plot_image_dir = dest.parent
             if self._owner.settings is not None:
@@ -203,9 +198,8 @@ class ScanExportCoordinator:
             logger.info("Plot image saved to: %s", file_path)
         except Exception as exc:  # noqa: BLE001  # Preserve image export UI fallback.
             logger.error("Failed to export image: %s", exc)
-            if shiboken_mod.isValid(self._owner) and not self.is_shutting_down():
-                message_box_cls = resolve_plot_compat("QMessageBox", QMessageBox)
-                message_box_cls.warning(self._owner, "Export Error", f"Could not save image:\n{exc}")
+            if shiboken6.isValid(self._owner) and not self.is_shutting_down():
+                QMessageBox.warning(self._owner, "Export Error", f"Could not save image:\n{exc}")
 
     def _validate_measurement(self, message_box_cls: Any) -> ScanMeasurement | None:
         measurement = self._owner.current_measurement
@@ -248,9 +242,10 @@ class ScanExportCoordinator:
             saved_formats[1],
             self._owner.matlab_engine_manager.state is MatlabEngineState.READY,
         )
-        dialog_cls = resolve_plot_compat("ScanExportDialog", ScanExportDialog)
-        matlab_available = resolve_plot_compat("MATLAB_ENGINE_AVAILABLE", MATLAB_ENGINE_AVAILABLE)
-        dialog = dialog_cls(self._owner.last_scan_save_dir, default_filename, formats, matlab_available, self._owner)
+        matlab_available = bool(matlab_fig_export.MATLAB_ENGINE_AVAILABLE)
+        dialog = ScanExportDialog(
+            self._owner.last_scan_save_dir, default_filename, formats, matlab_available, self._owner
+        )
         if dialog.exec() != dialog.DialogCode.Accepted:
             logger.info("Save Scan dialog cancelled by user.")
             return None
@@ -304,8 +299,8 @@ class ScanExportCoordinator:
         data_targets = {name: path for name, path in plan.targets.items() if name in ("CSV", "MAT")}
         include_csv = "CSV" in data_targets
         include_mat = "MAT" in data_targets
-        builder = resolve_plot_compat("build_scan_export_v2", build_scan_export_v2)
-        original_builder = resolve_plot_compat("_ORIGINAL_BUILD_SCAN_EXPORT_V2", ORIGINAL_BUILD_SCAN_EXPORT_V2)
+        builder = build_scan_export_v2
+        original_builder = ORIGINAL_BUILD_SCAN_EXPORT_V2
         export_comment = plan.request.comment
 
         def _build_export_payload() -> ScanExportPayload:
@@ -350,14 +345,13 @@ class ScanExportCoordinator:
     def save_scan_data(self) -> None:
         if self._owner.pending_saves or self.busy or self.is_shutting_down():
             return
-        message_box_cls = resolve_plot_compat("QMessageBox", QMessageBox)
-        measurement = self._validate_measurement(message_box_cls)
+        measurement = self._validate_measurement(QMessageBox)
         if measurement is None:
             return
 
         self._owner.save_btn.setEnabled(False)
         self._hooks.set_matlab_status("")
-        plan = self._collect_export_plan(measurement, message_box_cls)
+        plan = self._collect_export_plan(measurement, QMessageBox)
         if plan is None:
             self.update_save_button_state()
             return
@@ -411,17 +405,16 @@ class ScanExportCoordinator:
             self._owner.error_list = []
             return
 
-        message_box_cls = resolve_plot_compat("QMessageBox", QMessageBox)
         saved_files_str_list = [str(path) for path in self._owner.saved_files_list]
         errors = self._owner.error_list
         if not errors and saved_files_str_list:
-            message_box_cls.information(
+            QMessageBox.information(
                 self._owner,
                 "Save Successful",
                 "Scan data saved successfully to:\n" + "\n".join(saved_files_str_list),
             )
         elif errors:
-            message_box_cls.warning(
+            QMessageBox.warning(
                 self._owner,
                 "Save Issues",
                 "Some files may have saved:\n"

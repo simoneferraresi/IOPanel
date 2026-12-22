@@ -32,40 +32,11 @@ if TYPE_CHECKING:
 logger = logging.getLogger("LabApp.shell.scan_io_controller")
 
 __all__ = [
-    "LEGACY_SHUTDOWN_FLAG_NAMES",
     "ScanIOController",
     "ScanIOHooks",
     "ScanIOWidgets",
     "finalize_power_monitor_trace_recording",
-    "is_scan_import_shutdown_in_progress",
 ]
-
-LEGACY_SHUTDOWN_FLAG_NAMES: tuple[str, ...] = (
-    "_shutdown_requested",
-    "_shutdown_complete",
-    "_hardware_cleanup_complete",
-    "_pending_scan_close",
-    "_pending_scan_import_close",
-    "_pending_scan_export_close",
-    "_pending_power_monitor_export_close",
-    "_pending_init_close",
-    "_pending_camera_lifecycle_close",
-    "_pending_camera_discovery_close",
-    "_pending_ct400_operation_close",
-    "_pending_piezo_operation_close",
-    "_pending_pm5020_close",
-    "_pending_edfa_close",
-    "_camera_cleanup_requested",
-    "_camera_cleanup_complete",
-)
-
-
-def is_scan_import_shutdown_in_progress(owner: Any) -> bool:
-    """Return True when ``owner``'s coordinator or any legacy close flag indicates shutdown."""
-    coordinator = getattr(owner, "shutdown_coordinator", None)
-    if coordinator is not None:
-        return bool(coordinator.is_shutdown_in_progress)
-    return any(bool(getattr(owner, name, False)) for name in LEGACY_SHUTDOWN_FLAG_NAMES)
 
 
 def finalize_power_monitor_trace_recording(

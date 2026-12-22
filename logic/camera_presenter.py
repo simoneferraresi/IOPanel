@@ -553,33 +553,10 @@ def read_auto_revert_value(camera: Any, op_type: str, *, auto_exposure_key: str 
 
 
 class CameraPanelCompatMixin:
-    """Pure descriptor mixin forwarding legacy ``CameraPanel`` attributes to public collaborators."""
+    """Pure descriptor mixin forwarding public ``CameraPanel`` attributes to composed collaborators."""
 
-    _camera_error_active = RecoveryFlagDescriptor("camera_error_active")
-    _automatic_recovery_used = RecoveryFlagDescriptor("automatic_recovery_used")
-    _recovery_active = RecoveryFlagDescriptor("recovery_active")
-    _recovery_failed = RecoveryFlagDescriptor("recovery_failed")
-    _auto_op_active = RecoveryFlagDescriptor("auto_op_active")
     mode_change_active = RecoveryFlagDescriptor("mode_change_active")
-    _camera_mode_change_active = RecoveryFlagDescriptor("mode_change_active")
-    _panel_closing = RecoveryFlagDescriptor("panel_closing")
-
     conversion_thread = AttrForwardDescriptor("conversion_pipeline", "worker_thread")
     conversion_worker = AttrForwardDescriptor("conversion_pipeline", "worker")
-    _conversion_thread_started = AttrForwardDescriptor("conversion_pipeline", "thread_started")
-    _conversion_thread_finished = AttrForwardDescriptor("conversion_pipeline", "thread_finished")
-    _conversion_shutdown_complete = AttrForwardDescriptor("conversion_pipeline", "shutdown_complete")
-    _conversion_shutdown_requested = AttrForwardDescriptor("conversion_pipeline", "shutdown_requested")
-
-    _latest_qimage = AttrForwardDescriptor("display_bridge", "latest_qimage")
-    _display_notification_pending = AttrForwardDescriptor("display_bridge", "notification_pending")
     coalesced_images = AttrForwardDescriptor("display_bridge", "coalesced_images")
     max_pending_images = AttrForwardDescriptor("display_bridge", "max_pending_images")
-    _last_pixmap_size = AttrForwardDescriptor("display_bridge", "last_frame_size")
-    _latest_pixmap = AttrForwardDescriptor("display_bridge", "compat_pixmap")
-    _current_fps = AttrForwardDescriptor("viewport", "current_fps")
-
-    _current_roi = AttrForwardDescriptor("view_mode_state", "current_roi")
-    _current_view_mode_height = AttrForwardDescriptor("view_mode_state", "current_height")
-    _view_mode_baseline = AttrForwardDescriptor("view_mode_state", "baseline")
-    _view_mode_changed = AttrForwardDescriptor("view_mode_state", "changed")

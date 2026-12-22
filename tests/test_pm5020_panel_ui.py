@@ -27,6 +27,7 @@ from logic.device_lease_registry import (
     DeviceResource,
     LeaseState,
 )
+from logic.shutdown_coordinator import PendingCloseFlag
 from tests.pure_helpers import FakeTLPMX, make_in_memory_config
 from tests.qt_helpers import (
     build_test_mainwindow,
@@ -140,7 +141,7 @@ def _reset_pm5020_panel(panel: PM5020Panel) -> None:
     t.last_save_tooltip_dropped = None
     panel.error_label.clear()
     panel.error_label.hide()
-    panel._redraw_now()
+    panel.redraw_now()
     t.redraw_pending = True
     panel.update_controls()
 
@@ -604,7 +605,7 @@ def test_connection_generation_stays_synced_across_failed_connect_sync_reject_an
         ),
         settings_path=tmp_path / "shg-pm-r206.ini",
     )
-    window._on_ct400_initialized(DummyCT400(scan_duration=0.0))
+    window.ct400_controller.init_coordinator.on_ct400_initialized(DummyCT400(scan_duration=0.0))
     shg, pm_panel = window.shg_tab, window.pm5020_panel
     finished_spy = QSignalSpy(shg.finished)
 
@@ -906,7 +907,7 @@ def test_mainwindow_defers_close_for_active_pm5020_async_export(qtbot, monkeypat
     panel.ch1.save_traces_button.click()
     _until(qtbot, entered.is_set, 5000)
     assert not panel.shutdown_finished and window.close() is False
-    assert window._pending_pm5020_close and not window.is_shutdown_complete()
+    assert window.shutdown_coordinator.is_pending(PendingCloseFlag.PM5020) and not window.is_shutdown_complete()
     release.set()
     _until(qtbot, lambda: window.is_shutdown_complete(), 10000)
     assert panel.shutdown_finished and (tmp_path / "mw_deferred.csv").is_file()

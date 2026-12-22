@@ -5,7 +5,6 @@ from __future__ import annotations
 import importlib
 import json
 import logging
-import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,7 +20,7 @@ from logic.matlab_deferred_start import start_matlab_with_deferred_import
 from logic.matlab_engine_manager import MATLAB_ENGINE_AVAILABLE, MatlabEngineManager, MatlabEngineState
 from logic.qt_worker_lifecycle import retire_worker_on_thread_finish
 from logic.scan_measurement import ScanMeasurement
-from ui.plots.canvas import DETECTOR_COLOR_BY_ID, resolve_plot_compat
+from ui.plots.canvas import DETECTOR_COLOR_BY_ID
 
 __all__ = [
     "MATLAB_ENGINE_AVAILABLE",
@@ -49,26 +48,19 @@ _MATLAB_STATUS_TIMEOUT_MS = 2000
 
 def start_matlab_for_plot(**kwargs: Any) -> Any:
     """Never import MATLAB on the Qt thread when running with the real SDK."""
-    matlab_pkg = resolve_plot_compat("matlab", matlab)
-    if matlab_pkg is not None:
-        return matlab_pkg.engine.start_matlab(**kwargs)
+    if matlab is not None:
+        return matlab.engine.start_matlab(**kwargs)
     return start_matlab_with_deferred_import(**kwargs)
 
 
 def resolve_matlab_startup() -> tuple[bool, Callable[..., Any] | None]:
-    """Read runtime MATLAB capability from ``ui.plot_widgets`` only if already loaded."""
-    facade = sys.modules.get("ui.plot_widgets")
-    if facade is not None:
-        available = bool(getattr(facade, "MATLAB_ENGINE_AVAILABLE", MATLAB_ENGINE_AVAILABLE))
-        starter = resolve_plot_compat("_start_matlab_for_plot", start_matlab_for_plot)
-    else:
-        available = MATLAB_ENGINE_AVAILABLE
-        starter = start_matlab_for_plot
-    return available, (starter if available else None)
+    """Return runtime MATLAB availability and startup callable from this module."""
+    available = bool(MATLAB_ENGINE_AVAILABLE)
+    return available, (start_matlab_for_plot if available else None)
 
 
 def create_matlab_engine_manager(parent: QObject | None = None) -> MatlabEngineManager:
-    """Build a ``MatlabEngineManager`` honoring runtime ``ui.plot_widgets`` overrides if loaded."""
+    """Build a ``MatlabEngineManager`` using current MATLAB availability and startup hook."""
     available, start_engine = resolve_matlab_startup()
     return MatlabEngineManager(available=available, start_engine=start_engine, parent=parent)
 
@@ -271,7 +263,7 @@ class MatlabSaveWorker(QObject):
     def save_matlab_fig(
         self, payload_json_str: str, fig_filename: str, title_str: str, xlabel_str: str, ylabel_str: str
     ) -> None:
-        if not resolve_plot_compat("MATLAB_ENGINE_AVAILABLE", MATLAB_ENGINE_AVAILABLE):
+        if not MATLAB_ENGINE_AVAILABLE:
             logger.warning("MatlabSaveWorker: MATLAB Engine not available. Cannot save .fig.")
             self.finished_saving.emit("fig", False, "MATLAB Engine not available.")
             return
@@ -289,7 +281,7 @@ class MatlabSaveWorker(QObject):
     @Slot(str, str, str, str)
     def save_prepared_matlab_fig(self, fig_filename: str, title_str: str, xlabel_str: str, ylabel_str: str) -> None:
         """Render a detached scan snapshot, converting to MATLAB lists on this worker thread."""
-        if not resolve_plot_compat("MATLAB_ENGINE_AVAILABLE", MATLAB_ENGINE_AVAILABLE):
+        if not MATLAB_ENGINE_AVAILABLE:
             self.finished_saving.emit("fig", False, "MATLAB Engine not available.")
             return
         payload = self._prepared_payload
@@ -322,8 +314,7 @@ class MatlabSaveWorker(QObject):
                 self.engine_unhealthy.emit(str(error))
                 return
 
-            matlab_mod = resolve_plot_compat("matlab", matlab)
-            matlab_package = matlab_mod if matlab_mod is not None else importlib.import_module("matlab")
+            matlab_package = matlab if matlab is not None else importlib.import_module("matlab")
             with staged_external_file(
                 Path(request.fig_filename), prefix=".iopanel-fig-", suffix=".fig", overwrite_confirmed=True
             ) as stage:
@@ -424,13 +415,9 @@ class MatlabFigExportController(QObject):
 
         payload, fig_path, title, xlabel, ylabel = request
         self._hooks.set_status(f"Saving {Path(fig_path).name}…", False)
-        thread_cls = resolve_plot_compat("QThread", QThread)
-        worker_cls = resolve_plot_compat("MatlabSaveWorker", MatlabSaveWorker)
-        retire_fn = resolve_plot_compat("retire_worker_on_thread_finish", retire_worker_on_thread_finish)
-        meta_obj = resolve_plot_compat("QMetaObject", QMetaObject)
 
-        thread = thread_cls(self._owner)
-        worker = worker_cls(
+        thread = QThread(self._owner)
+        worker = MatlabSaveWorker(
             shared_engine=engine,
             prepared_payload=payload if isinstance(payload, PreparedMatlabFigPayload) else None,
         )
@@ -440,7 +427,7 @@ class MatlabFigExportController(QObject):
         worker.moveToThread(thread)
         worker.finished_saving.connect(self.handle_save_finished)
         worker.engine_unhealthy.connect(self.handle_engine_unhealthy)
-        retire_fn(thread, worker)
+        retire_worker_on_thread_finish(thread, worker)
         worker.finished_saving.connect(thread.quit)
         worker.engine_unhealthy.connect(thread.quit)
         thread.started.connect(lambda: logger.info("MATLAB save worker thread started for FIG."))
@@ -451,7 +438,7 @@ class MatlabFigExportController(QObject):
 
         slot_name = "save_prepared_matlab_fig" if isinstance(payload, PreparedMatlabFigPayload) else "save_matlab_fig"
         str_args = (fig_path, title, xlabel, ylabel) if isinstance(payload, PreparedMatlabFigPayload) else request
-        meta_obj.invokeMethod(
+        QMetaObject.invokeMethod(
             worker, slot_name, Qt.ConnectionType.QueuedConnection, *(Q_ARG(str, str(arg)) for arg in str_args)
         )
 

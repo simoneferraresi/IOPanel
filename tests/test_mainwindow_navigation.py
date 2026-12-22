@@ -16,6 +16,7 @@ from hardware.dummy_ct400 import DummyCT400
 from hardware.dummy_pm5020 import DummyPM5020
 from hardware.edfa_types import EDFAState
 from hardware.pm5020_types import PM5020State
+from logic.matlab_engine_manager import MatlabEngineState
 from logic.shutdown_coordinator import PendingCloseFlag
 from tests.qt_helpers import build_test_mainwindow, make_in_memory_config, make_settings, stub_message_boxes
 from ui import main_window as main_window_module
@@ -176,9 +177,9 @@ def test_saved_legacy_tab_never_overrides_startup_and_late_scan_replays_state(qt
         and w.initialized_panel("control_panel") is None
     )
     mgr = w.matlab_engine_manager
-    mgr._set_state(main_window_module.MatlabEngineState.READY)
+    mgr._set_state(MatlabEngineState.READY)
     dummy = DummyCT400(scan_duration=0)
-    w._on_ct400_initialized(dummy)
+    w.ct400_controller.init_coordinator.on_ct400_initialized(dummy)
 
     w.tab_widget.setCurrentIndex(1)
     assert w.plot_widget.matlab_engine_manager is mgr and w.plot_widget.matlab_status_label.text() == "MATLAB Ready"
@@ -240,19 +241,19 @@ def test_deferred_panel_import_failure_can_retry(qtbot, monkeypatch, tmp_path):
         with monkeypatch.context() as mp:
             mp.setattr(builtins, "__import__", fake_import)
             with pytest.raises(ImportError, match="injected deferred import failure"):
-                w._ensure_lazy_tab(index)
+                w.lazy_tabs.ensure_tab(index)
         assert (
             w.tab_widget.widget(index) is placeholder
             and w.initialized_panel(key) is None
-            and not w._constructing_lazy_tab
+            and not w.lazy_tabs.is_constructing
         )
-        w._ensure_lazy_tab(index)
+        w.lazy_tabs.ensure_tab(index)
         panel = w.initialized_panel(key)
         assert panel is not None and panel is w.tab_widget.widget(index)
         pm = w.initialized_pm5020_panel()
         if pm is not None:
             pm.configuration_timer.setInterval(0)
-        w._ensure_lazy_tab(index)
+        w.lazy_tabs.ensure_tab(index)
         assert w.initialized_panel(key) is panel
     w.close()
 
@@ -278,7 +279,7 @@ def test_shutdown_does_not_import_or_construct_unvisited_tabs(qtbot, monkeypatch
 
     monkeypatch.setattr(builtins, "__import__", forbid_import)
     for index in range(1, 6):
-        w._ensure_lazy_tab(index)
+        w.lazy_tabs.ensure_tab(index)
     assert all(
         w.initialized_panel(k) is None
         for k in ("first_tab", "plot_widget", "control_panel", "alignment", "pm5020", "edfa", "shg")
@@ -293,7 +294,7 @@ def test_failed_scan_construction_retires_partial_widget_graph(qtbot, monkeypatc
     real_ctrl, real_plot, real_sync = (
         scan_panel_module.CT400ControlPanel,
         scan_plot_module.PlotWidget,
-        w._synchronize_new_scan_panel,
+        w.ct400_controller.synchronize_new_scan_panel,
     )
     created_controls, created_plots = [], []
     manager, placeholder = w.matlab_engine_manager, w.tab_widget.widget(1)
@@ -317,15 +318,15 @@ def test_failed_scan_construction_retires_partial_widget_graph(qtbot, monkeypatc
                 mp.setattr(scan_plot_module, "PlotWidget", fail_plot_widget)
                 if failure_stage == "state_replay":
                     mp.setattr(
-                        w,
-                        "_synchronize_new_scan_panel",
+                        w.ct400_controller,
+                        "synchronize_new_scan_panel",
                         lambda: (
                             real_sync(),
                             (_ for _ in ()).throw(RuntimeError("injected deferred Scan construction failure")),
                         ),
                     )
                 with pytest.raises(RuntimeError, match="injected deferred Scan construction failure"):
-                    w._ensure_lazy_tab(1)
+                    w.lazy_tabs.ensure_tab(1)
             partial_control, partial_plot = created_controls[-1], created_plots[-1]
             partial_container = partial_control.parent()
             assert partial_container is not None and partial_plot.parent() is partial_container
@@ -340,11 +341,11 @@ def test_failed_scan_construction_retires_partial_widget_graph(qtbot, monkeypatc
                 is w.initialized_panel("first_tab")
                 is None
             )
-            assert 1 in w._lazy_tab_placeholders and w.tab_widget.widget(1) is placeholder
+            assert 1 in w.lazy_tabs.placeholders and w.tab_widget.widget(1) is placeholder
             assert w.findChildren(main_window_module.MatlabEngineManager) == [manager]
             assert not manager.shutdown_finished and all(i.owner is None for i in w.device_lease_registry.snapshot())
 
-        w._ensure_lazy_tab(1)
+        w.lazy_tabs.ensure_tab(1)
         plot = w.initialized_panel("plot_widget")
         assert w.initialized_panel("control_panel") is created_controls[-1] and plot is not None
         assert w.initialized_panel("first_tab") is w.tab_widget.widget(1) and plot.matlab_engine_manager is manager
@@ -386,7 +387,7 @@ def test_pm5020_and_edfa_menu_lifecycles_failure_recovery_and_deferred_close(qtb
     action.trigger()
     qtbot.waitUntil(entered.is_set, timeout=2000)
     assert action.text() == "Connecting PM5020…" and not action.isEnabled()
-    w._handle_pm5020_connect_action_triggered()
+    w.chrome_controller.handle_pm5020_connect_action_triggered()
     assert len(instances) == 1
     release.set()
     qtbot.waitUntil(

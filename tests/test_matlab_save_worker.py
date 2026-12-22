@@ -10,8 +10,8 @@ import numpy as np
 from PySide6.QtCore import Q_ARG, QMetaObject, Qt
 from PySide6.QtTest import QSignalSpy
 
-from ui import plot_widgets
-from ui.plot_widgets import MatlabSaveWorker
+from ui.plots import matlab_fig_export
+from ui.plots.matlab_fig_export import MatlabSaveWorker
 
 _OPTIONAL_METHODS = frozenset({"subtitle", "set", "yyaxis"})
 _RECORDED_METHODS = frozenset({"eval", "plot", "hold", "xlabel", "ylabel", "title", "grid", "legend", "close", "quit"})
@@ -56,9 +56,9 @@ def _matlab_values(value):
 
 
 def _setup_worker(monkeypatch, engine, *, prepared_payload=None) -> MatlabSaveWorker:
-    monkeypatch.setattr(plot_widgets, "MATLAB_ENGINE_AVAILABLE", True)
+    monkeypatch.setattr(matlab_fig_export, "MATLAB_ENGINE_AVAILABLE", True)
     matlab_stub = SimpleNamespace(double=_MatlabArraySentinel, engine=SimpleNamespace())
-    monkeypatch.setattr(plot_widgets, "matlab", matlab_stub, raising=False)
+    monkeypatch.setattr(matlab_fig_export, "matlab", matlab_stub, raising=False)
     return MatlabSaveWorker(shared_engine=engine, prepared_payload=prepared_payload)
 
 
@@ -126,7 +126,8 @@ def test_worker_renders_traces_with_dropouts_via_queued_slot_and_closes_only_own
 def test_worker_refuses_second_engine_rejects_invalid_payloads_and_cleans_up_on_failure(qapp, monkeypatch, tmp_path):
     worker_no_eng = _setup_worker(monkeypatch, None)
     starts = []
-    plot_widgets.matlab.engine.start_matlab = lambda **kw: starts.append(kw)
+    assert matlab_fig_export.matlab is not None
+    matlab_fig_export.matlab.engine.start_matlab = lambda **kw: starts.append(kw)
     no_eng_res = _call(worker_no_eng, _payload([_trace(1, [1.0, 2.0])]), tmp_path / "unused.fig")
     assert no_eng_res[1] is False and "refusing to start a second Engine" in no_eng_res[2] and starts == []
 
@@ -160,11 +161,11 @@ def test_prepared_fig_worker_readonly_queued_slot_simulated_tag_comment_and_pout
     det3, det1 = np.array([float("nan"), float("inf")]), np.array([-10.0, -11.0])
     for arr in (wavelengths, det3, det1):
         arr.setflags(write=False)
-    payload = plot_widgets.PreparedMatlabFigPayload(
+    payload = matlab_fig_export.PreparedMatlabFigPayload(
         wavelengths,
         (
-            plot_widgets.PreparedMatlabFigTrace("Det 3", det3, (0.3, 0.5, 0.7)),
-            plot_widgets.PreparedMatlabFigTrace("Det 1", det1, (0.2, 0.4, 0.6)),
+            matlab_fig_export.PreparedMatlabFigTrace("Det 3", det3, (0.3, 0.5, 0.7)),
+            matlab_fig_export.PreparedMatlabFigTrace("Det 1", det1, (0.2, 0.4, 0.6)),
         ),
     )
     worker = _setup_worker(monkeypatch, engine, prepared_payload=payload)
@@ -181,9 +182,9 @@ def test_prepared_fig_worker_readonly_queued_slot_simulated_tag_comment_and_pout
     # Simulated tag, subtitle/UserData comment, and yyaxis output-power overlay.
     opt_engine = _FakeMatlabEngine(support_optional=True)
     sim_dest = tmp_path / "sim.fig"
-    sim_payload = plot_widgets.PreparedMatlabFigPayload(
+    sim_payload = matlab_fig_export.PreparedMatlabFigPayload(
         wavelengths,
-        (plot_widgets.PreparedMatlabFigTrace("Det 1", det1, (0.2, 0.4, 0.6)),),
+        (matlab_fig_export.PreparedMatlabFigTrace("Det 1", det1, (0.2, 0.4, 0.6)),),
         comment="TE polarized baseline",
         simulated=True,
         laser_output_power_dbm=np.array([0.2, 0.3]),

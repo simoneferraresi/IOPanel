@@ -117,69 +117,67 @@ LEGACY_PROD_PRIVATE_IMPORT_ALLOWLIST: frozenset[tuple[str, str, str]] = frozense
 LEGACY_TEST_PRIVATE_POKE_ALLOWLIST: dict[str, int] = {
     "tests/conftest.py": 3,
     "tests/pure_helpers.py": 3,
-    "tests/qt_helpers.py": 15,
+    "tests/qt_helpers.py": 13,
     "tests/test_alignment_worker.py": 17,
-    "tests/test_app_exception_handling.py": 22,
+    "tests/test_app_exception_handling.py": 9,
     "tests/test_app_settings.py": 14,
-    "tests/test_camera_discovery_dialog.py": 7,
+    "tests/test_camera_discovery_dialog.py": 6,
     "tests/test_camera_display_diag_qt.py": 1,
     "tests/test_camera_driver.py": 21,
     "tests/test_camera_panel_ui.py": 57,
-    "tests/test_camera_qt_lifecycle.py": 63,
+    "tests/test_camera_qt_lifecycle.py": 19,
     "tests/test_camera_tools_cli.py": 4,
-    "tests/test_check_environment.py": 2,
     "tests/test_ci_pytest_partition.py": 28,
     "tests/test_control_panel_scan.py": 42,
-    "tests/test_ct400_connection_state.py": 144,
+    "tests/test_ct400_connection_state.py": 10,
     "tests/test_ct400_driver.py": 3,
-    "tests/test_ct400_safe_state_parity.py": 49,
-    "tests/test_ct400_supervised_campaign.py": 112,
+    "tests/test_ct400_safe_state_parity.py": 36,
+    "tests/test_ct400_supervised_campaign.py": 62,
     "tests/test_edfa_panel.py": 24,
     "tests/test_edfa_readonly.py": 3,
     "tests/test_export_dialog_shared.py": 11,
     "tests/test_histogram_control_panel.py": 46,
-    "tests/test_laser_power_safety.py": 25,
+    "tests/test_laser_power_safety.py": 20,
     "tests/test_lazy_alignment_viewer.py": 33,
     "tests/test_log_console.py": 34,
-    "tests/test_mainwindow_camera_integration.py": 20,
-    "tests/test_mainwindow_concurrent_simulated_acquisition.py": 17,
-    "tests/test_mainwindow_ct400_shg_lifecycle.py": 56,
-    "tests/test_mainwindow_init_lifecycle.py": 44,
-    "tests/test_mainwindow_navigation.py": 41,
-    "tests/test_mainwindow_persistence.py": 12,
-    "tests/test_mainwindow_physical_camera_failures.py": 7,
-    "tests/test_mainwindow_shutdown_lifecycle.py": 58,
-    "tests/test_matlab_engine_manager.py": 81,
+    "tests/test_mainwindow_camera_integration.py": 11,
+    "tests/test_mainwindow_concurrent_simulated_acquisition.py": 15,
+    "tests/test_mainwindow_ct400_shg_lifecycle.py": 38,
+    "tests/test_mainwindow_init_lifecycle.py": 17,
+    "tests/test_mainwindow_navigation.py": 30,
+    "tests/test_mainwindow_persistence.py": 2,
+    "tests/test_mainwindow_physical_camera_failures.py": 2,
+    "tests/test_mainwindow_shutdown_lifecycle.py": 11,
+    "tests/test_matlab_engine_manager.py": 77,
     "tests/test_piezo.py": 12,
-    "tests/test_piezo_replacement_ownership.py": 88,
+    "tests/test_piezo_replacement_ownership.py": 28,
     "tests/test_plot_3d_widget.py": 5,
     "tests/test_plot_histogram_widget.py": 28,
-    "tests/test_plot_overlays.py": 8,
+    "tests/test_plot_overlays.py": 7,
     "tests/test_plot_scan_output_power.py": 1,
     "tests/test_plot_scan_traces.py": 21,
     "tests/test_pm5020.py": 3,
-    "tests/test_pm5020_panel_ui.py": 42,
+    "tests/test_pm5020_panel_ui.py": 39,
     "tests/test_pm5020_worker_lifecycle.py": 21,
     "tests/test_power_monitor_core.py": 5,
-    "tests/test_power_monitor_trace_widget.py": 10,
+    "tests/test_power_monitor_trace_widget.py": 5,
     "tests/test_scan_export.py": 1,
-    "tests/test_scan_export_async.py": 51,
+    "tests/test_scan_export_async.py": 21,
     "tests/test_scan_import.py": 1,
     "tests/test_scan_worker.py": 14,
-    "tests/test_shg_owner_integration_qt.py": 24,
-    "tests/test_shg_shutdown_lifecycle.py": 38,
+    "tests/test_shg_owner_integration_qt.py": 21,
+    "tests/test_shg_shutdown_lifecycle.py": 36,
     "tests/test_simulated_synchronized_acquisition.py": 3,
     "tests/test_task_runner_threading.py": 2,
     "tests/test_ui_chrome.py": 5,
-    "tests/test_unsaved_prompts_and_leases.py": 50,
-    "tests/test_windows_packaging.py": 10,
+    "tests/test_unsaved_prompts_and_leases.py": 22,
+    "tests/test_windows_packaging.py": 8,
 }
 
-# Monotonic <= ratchet: default production file LOC <= 600; 1 legacy monolith allowlisted (0 in hardware/, 0 in logic/).
+# Monotonic <= ratchet: default production file LOC <= 600; MainWindow composition shell <= 900; 0 legacy exceptions.
 DEFAULT_MAX_PROD_FILE_LOC = 600
-LEGACY_LARGE_FILE_ALLOWLIST: dict[str, int] = {
-    "ui/main_window.py": 1137,
-}
+MAIN_WINDOW_MAX_LOC = 900
+LEGACY_LARGE_FILE_ALLOWLIST: dict[str, int] = {}
 
 # Monotonic <= ratchet: default prod function limits (McCabe CC, Sonar Cognitive, Block Nesting, Effective Params); 0 legacy exceptions.
 DEFAULT_COMPLEXITY_LIMITS: tuple[int, int, int, int] = (15, 25, 4, 6)
@@ -1109,13 +1107,14 @@ def test_test_suite_private_pokes_ratchet_and_zero_for_new_files() -> None:
 
 
 def test_production_file_size_and_function_complexity_ratchets() -> None:
-    """Monotonically ratchet production file LOC (<=600 default) and function complexity (CC<=15, Cog<=25, Nest<=4, Params<=6)."""
+    """Monotonically ratchet production file LOC (<=600 default, MainWindow <=900) and function complexity."""
     modules = _repo_production_modules()
 
     loc_violations: list[str] = []
     for mod in modules:
         loc = len(mod.lines)
-        ceiling = LEGACY_LARGE_FILE_ALLOWLIST.get(mod.rel_path, DEFAULT_MAX_PROD_FILE_LOC)
+        default_limit = MAIN_WINDOW_MAX_LOC if mod.rel_path == "ui/main_window.py" else DEFAULT_MAX_PROD_FILE_LOC
+        ceiling = LEGACY_LARGE_FILE_ALLOWLIST.get(mod.rel_path, default_limit)
         if loc > ceiling:
             loc_violations.append(f"{mod.rel_path}: {loc} LOC > ceiling {ceiling}")
     assert not loc_violations, "Production file LOC ratchet exceeded:\n  - " + "\n  - ".join(loc_violations)

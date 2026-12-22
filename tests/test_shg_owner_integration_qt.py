@@ -20,7 +20,7 @@ from logic.device_lease_registry import DeviceBusyError, DeviceLeaseRegistry, De
 from logic.pm5020_monitor import PM5020MonitorWorker
 from tests.qt_helpers import build_test_mainwindow, make_in_memory_config
 from ui import main_window as main_window_module
-from ui import plot_widgets
+from ui.plots import matlab_fig_export
 from ui.pm5020_panel import PM5020Panel
 
 
@@ -96,7 +96,7 @@ def test_existing_pm_lease_denies_connect_without_constructing_backend(qtbot):
 
 
 def test_close_during_pending_pm_handoff_keeps_scan_and_alignment_unopened(qtbot, monkeypatch, tmp_path):
-    monkeypatch.setattr(plot_widgets, "MATLAB_ENGINE_AVAILABLE", False)
+    monkeypatch.setattr(matlab_fig_export, "MATLAB_ENGINE_AVAILABLE", False)
     cfg = make_in_memory_config(instruments_overrides={"pm5020_backend": "simulation", "edfa_backend": "simulation"})
     w = build_test_mainwindow(
         qtbot,
@@ -105,7 +105,7 @@ def test_close_during_pending_pm_handoff_keeps_scan_and_alignment_unopened(qtbot
         settings_path=tmp_path / "shg-close-no-lazy-views.ini",
         show=True,
     )
-    w._on_ct400_initialized(DummyCT400(scan_duration=0))
+    w.ct400_controller.init_coordinator.on_ct400_initialized(DummyCT400(scan_duration=0))
     shg, pm = w.shg_tab, w.initialized_pm5020_panel()
     assert pm is not None and pm.backend_mode == "simulation"
     pm.configuration_timer.setInterval(0)
@@ -130,7 +130,7 @@ def test_close_during_pending_pm_handoff_keeps_scan_and_alignment_unopened(qtbot
         assert not w.close()
         assert w.is_shutdown_requested() and shg._cancelled and not w.is_shutdown_complete()
         for idx in (1, 2):
-            w._on_lazy_tab_selected(idx)
+            w.lazy_tabs.on_tab_selected(idx)
             w.tab_widget.setCurrentIndex(idx)
         assert_views_unopened()
         _until(qtbot, lambda: quiesced.count() == 1, 5000)
@@ -172,7 +172,7 @@ def test_close_during_pending_pm_handoff_keeps_scan_and_alignment_unopened(qtbot
 
 def test_shg_start_capture_lazy_edfa_and_connected_block(qtbot, monkeypatch, tmp_path) -> None:
     """Lazy EDFA panel stays uninstantiated during SHG capture and blocks capture only while connected."""
-    monkeypatch.setattr(plot_widgets, "MATLAB_ENGINE_AVAILABLE", False)
+    monkeypatch.setattr(matlab_fig_export, "MATLAB_ENGINE_AVAILABLE", False)
     cfg = make_in_memory_config(instruments_overrides={"pm5020_backend": "simulation", "edfa_backend": "simulation"})
     window = build_test_mainwindow(
         qtbot,
@@ -180,7 +180,7 @@ def test_shg_start_capture_lazy_edfa_and_connected_block(qtbot, monkeypatch, tmp
         config=cfg,
         settings_path=tmp_path / "shg-lazy-edfa.ini",
     )
-    window._on_ct400_initialized(DummyCT400(scan_duration=0))
+    window.ct400_controller.init_coordinator.on_ct400_initialized(DummyCT400(scan_duration=0))
     shg = window.shg_tab
     try:
         assert window.initialized_panel("edfa") is None

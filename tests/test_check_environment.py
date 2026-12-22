@@ -17,7 +17,7 @@ import pytest
 
 import cameras_info
 import find_piezos
-from hardware import pm5020 as pm5020_driver
+from hardware import pm5020_sdk_loader
 from logic import dll_diagnostics
 from logic import environment_diagnostics as diagnostics
 from tools import check_environment as cli_diagnostics
@@ -284,13 +284,13 @@ def test_static_pm5020_piezo_and_edfa_config_preflight_without_hardware_imports(
         dll_diagnostics.VERIFIED_PM5020_DLL_X64_SHA256
         == diagnostics.VERIFIED_PM5020_DLL_X64_SHA256
         == cli_diagnostics.VERIFIED_PM5020_DLL_X64_SHA256
-        == pm5020_driver._VERIFIED_PM5020_DLL_X64_SHA256
+        == pm5020_sdk_loader.VERIFIED_PM5020_DLL_X64_SHA256
     )
     assert (
         dll_diagnostics.KNOWN_BROKEN_PM5020_DLL_X64_SHA256
         == diagnostics.KNOWN_BROKEN_PM5020_DLL_X64_SHA256
         == cli_diagnostics.KNOWN_BROKEN_PM5020_DLL_X64_SHA256
-        == pm5020_driver._KNOWN_BROKEN_PM5020_DLL_X64_SHA256
+        == pm5020_sdk_loader.KNOWN_BROKEN_PM5020_DLL_X64_SHA256
     )
 
     orig_import = builtins.__import__

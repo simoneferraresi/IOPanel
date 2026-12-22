@@ -147,8 +147,6 @@ def test_source_and_frozen_path_resolution_and_writable_output_isolation(
 
 
 def test_smoke_mode_guard_template_and_piezo_whitespace_lazy_init_alignment() -> None:
-    from ui.main_window import MainWindow
-
     template = AppConfig.from_ini_dict(app.load_raw_config_from_ini(ROOT / "packaging" / "config.simulation.ini"))
     assert app.is_simulation_smoke_config(template) and template.instruments.ct400_dll_path == ""
     root_template = AppConfig.from_ini_dict(app.load_raw_config_from_ini(ROOT / "config.ini"))
@@ -206,25 +204,13 @@ def test_smoke_mode_guard_template_and_piezo_whitespace_lazy_init_alignment() ->
     assert ws_cfg.instruments.piezo_dll_path == "" and ws_cfg.instruments.piezo_left_serial == ""
     assert app.is_simulation_smoke_config(ws_cfg) is True
 
-    calls: list[str] = []
+    from ui.shell import piezo_alignment_controller
 
-    class DummyWindow:
-        _shutdown_requested = False
-        _lazy_init_started = False
-        config = ws_cfg
-        _init_piezos_lazy = lambda _s: calls.append("_init_piezos_lazy")
-        _init_ct400_lazy = lambda _s: calls.append("_init_ct400_lazy")
-        _start_vimbasystem = lambda _s: calls.append("_start_vimbasystem")
-        _init_cameras_lazy = lambda _s: calls.append("_init_cameras_lazy")
-
-    MainWindow._begin_lazy_init(DummyWindow())  # type: ignore[arg-type]
-    assert "_init_piezos_lazy" not in calls
+    assert piezo_alignment_controller.has_configured_piezo_bindings(ws_cfg) is False
 
     ws_cfg.instruments.piezo_left_serial = "   "
     assert app.is_simulation_smoke_config(ws_cfg) is False
-    calls.clear()
-    MainWindow._begin_lazy_init(DummyWindow())  # type: ignore[arg-type]
-    assert "_init_piezos_lazy" not in calls
+    assert piezo_alignment_controller.has_configured_piezo_bindings(ws_cfg) is False
 
 
 def test_smoke_image_save_failure_shuts_down_real_window(tmp_path: Path) -> None:
@@ -264,7 +250,7 @@ with patch.object(QImage, 'save', return_value=False):
     result = app.main()
 sys.excepthook = sys.__excepthook__
 window = windows[0]
-closed_at_return = window._shutdown_complete
+closed_at_return = window.is_shutdown_complete()
 running_at_return = any(t.isRunning() for t in window.findChildren(QThread) if shiboken6.isValid(t))
 try:
     assert result == 5, result

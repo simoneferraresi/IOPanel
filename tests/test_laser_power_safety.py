@@ -264,9 +264,9 @@ def test_panels_negative_dbm_unit_toggle_and_hazardous_input_rejection(qtbot, mo
             MappingSettings(1550.0, 1.0, "W", 1, -100, 100, 50, -100, 100, 50, 1, "left"),
         ):
             with pytest.raises(ValueError):
-                worker._prepare_laser(bad_s)
+                worker.engine.prepare_laser(bad_s)
         assert spy.recorded_cmd_lasers == []
-        worker._shutdown_laser(AlignmentSettings(1565.0, 20.0, "mW", 2, 1, 100.0, 1, "butt"))
+        worker.engine.shutdown_laser(AlignmentSettings(1565.0, 20.0, "mW", 2, 1, 100.0, 1, "butt"))
         assert spy.recorded_cmd_lasers == [(LaserInput.LI_2, Enable.DISABLE, 1530.0, pytest.approx(0.1))]
         worker.deleteLater()
     finally:
@@ -402,8 +402,8 @@ def test_disable_paths_and_connection_worker_fail_closed(qtbot, monkeypatch, tmp
 
         shutdown_calls: list[dict] = []
         window.ct400_device = SimpleNamespace(cmd_laser=lambda **kw: shutdown_calls.append(kw))  # type: ignore[assignment]
-        window._ct400_cleanup_laser_input = LaserInput.LI_2
-        assert window._disable_configured_ct400_input_for_shutdown() is True
+        window.ct400_controller.set_fsm_field("cleanup_laser_input", LaserInput.LI_2)
+        assert window.ct400_controller.disable_configured_input_for_shutdown() is True
         assert shutdown_calls == [
             {
                 "laser_input": LaserInput.LI_2,
@@ -414,6 +414,6 @@ def test_disable_paths_and_connection_worker_fail_closed(qtbot, monkeypatch, tmp
         ]
     finally:
         window.ct400_device = None
-        window._ct400_cleanup_laser_input = None
+        window.ct400_controller.set_fsm_field("cleanup_laser_input", None)
         window.close()
         qtbot.waitUntil(window.is_shutdown_complete, timeout=3000)

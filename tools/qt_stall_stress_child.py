@@ -20,7 +20,8 @@ from config_model import AppConfig
 from hardware import ct400_init_worker
 from hardware.dummy_ct400 import DummyCT400
 from ui import main_window as main_window_module
-from ui import plot_widgets
+from ui.plots import matlab_fig_export
+from ui.shell import camera_controller
 
 
 def _config() -> AppConfig:
@@ -37,7 +38,10 @@ def _emit(event: str, **fields: object) -> None:
 
 def _has_active_init_tasks(window: Any) -> bool:
     """Return True if any still-valid init task worker QThread is running."""
-    for task in getattr(window, "_init_tasks", ()):
+    services = getattr(window, "services", None)
+    init_tasks = getattr(services, "init_tasks", None)
+    tasks = init_tasks.snapshot() if init_tasks is not None else ()
+    for task in tasks:
         thread = getattr(task, "worker_thread", None)
         if thread is not None and shiboken6.isValid(thread) and thread.isRunning():
             return True
@@ -54,13 +58,13 @@ def _drain_window_close(window: Any, app_instance: Any, *, timeout_s: float = CL
         app_instance.processEvents()
         if not shiboken6.isValid(window):
             return True
-        if not _has_active_init_tasks(window) and getattr(window, "_shutdown_complete", False):
+        if not _has_active_init_tasks(window) and window.is_shutdown_complete():
             return True
         time.sleep(0.01)
     app_instance.processEvents()
     if not shiboken6.isValid(window):
         return True
-    return not _has_active_init_tasks(window) and bool(getattr(window, "_shutdown_complete", False))
+    return not _has_active_init_tasks(window) and bool(window.is_shutdown_complete())
 
 
 def main() -> int:
@@ -71,8 +75,8 @@ def main() -> int:
     # The synthetic config is written by the supervisor. Never read the lab config.
     app_instance = QApplication.instance() or QApplication(sys.argv[:1])
     cast(Any, ct400_init_worker.CT400InitWorker)._find_dll = lambda _worker: None
-    cast(Any, main_window_module.MainWindow)._start_vimbasystem = lambda _window: None
-    plot_widgets.MATLAB_ENGINE_AVAILABLE = False
+    cast(Any, camera_controller.CameraLifecycleController).start_vimbasystem = lambda _ctrl: None
+    matlab_fig_export.MATLAB_ENGINE_AVAILABLE = False
 
     for cycle in range(1, cycles + 1):
         _emit("cycle_started", cycle=cycle, cycles=cycles)
@@ -85,14 +89,14 @@ def main() -> int:
             deadline = time.monotonic() + 8
             while time.monotonic() < deadline and (
                 len(window.cameras) != len(window.config.cameras)
-                or any(panel._latest_pixmap is None for panel in window.camera_panels.values())
+                or any(not panel.has_rendered_frame() for panel in window.camera_panels.values())
                 or not isinstance(window.ct400_device, DummyCT400)
             ):
                 app_instance.processEvents()
                 time.sleep(0.01)
             assert window.camera_panels, "simulated camera placeholder was not constructed"
             assert len(window.cameras) == len(window.config.cameras), "not every simulated camera initialized"
-            assert all(panel._latest_pixmap is not None for panel in window.camera_panels.values()), (
+            assert all(panel.has_rendered_frame() for panel in window.camera_panels.values()), (
                 "not every simulated camera displayed a converted frame"
             )
             assert isinstance(window.ct400_device, DummyCT400), "safe DummyCT400 initialization did not complete"
@@ -101,7 +105,7 @@ def main() -> int:
             _drain_window_close(window, app_instance, timeout_s=CLOSE_DRAIN_TIMEOUT_S)
             if _has_active_init_tasks(window):
                 raise AssertionError("initialization task remained active after close")
-            assert window._shutdown_complete, "window did not finish asynchronous shutdown"
+            assert window.is_shutdown_complete(), "window did not finish asynchronous shutdown"
             window.deleteLater()
             QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
             assert not shiboken6.isValid(window), "native window survived its lifecycle cycle"

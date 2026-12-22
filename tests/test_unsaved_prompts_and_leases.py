@@ -34,8 +34,8 @@ from tests.qt_helpers import (
     reset_mainwindow_for_reuse,
     stub_message_boxes,
 )
-from ui import plot_widgets as plot_widgets_module
 from ui.main_window import MainWindow
+from ui.plots import matlab_fig_export
 from ui.unsaved_prompts import (
     ENV_SUPPRESS_UNSAVED_PROMPTS,
     suppress_unsaved_prompts,
@@ -56,7 +56,7 @@ def _unsaved_config():
 
 
 def _make_window(qtbot, monkeypatch, tmp_path: Path, *, suppress_flag: bool = False) -> MainWindow:
-    monkeypatch.setattr(plot_widgets_module, "MATLAB_ENGINE_AVAILABLE", False)
+    monkeypatch.setattr(matlab_fig_export, "MATLAB_ENGINE_AVAILABLE", False)
     return build_test_mainwindow(
         qtbot,
         monkeypatch,
@@ -69,8 +69,8 @@ def _make_window(qtbot, monkeypatch, tmp_path: Path, *, suppress_flag: bool = Fa
 @pytest.fixture(scope="module")
 def _module_unsaved_window(qapp, tmp_path_factory):
     settings = make_settings(tmp_path_factory.mktemp("unsaved-mod") / "prefs.ini")
-    orig_matlab = plot_widgets_module.MATLAB_ENGINE_AVAILABLE
-    plot_widgets_module.MATLAB_ENGINE_AVAILABLE = False
+    orig_matlab = matlab_fig_export.MATLAB_ENGINE_AVAILABLE
+    matlab_fig_export.MATLAB_ENGINE_AVAILABLE = False
     try:
         with module_widget_scope(
             qapp,
@@ -84,12 +84,12 @@ def _module_unsaved_window(qapp, tmp_path_factory):
         ) as window:
             yield window
     finally:
-        plot_widgets_module.MATLAB_ENGINE_AVAILABLE = orig_matlab
+        matlab_fig_export.MATLAB_ENGINE_AVAILABLE = orig_matlab
 
 
 @pytest.fixture
 def shared_window(_module_unsaved_window: MainWindow, monkeypatch):
-    monkeypatch.setattr(plot_widgets_module, "MATLAB_ENGINE_AVAILABLE", False)
+    monkeypatch.setattr(matlab_fig_export, "MATLAB_ENGINE_AVAILABLE", False)
     reset_mainwindow_for_reuse(_module_unsaved_window)
     try:
         yield _module_unsaved_window
@@ -199,7 +199,7 @@ def test_plot_widget_clear_plot_confirms_unsaved_and_requires_exportable_measure
 
 def test_new_scan_start_confirms_unsaved_overwrite_and_checks_post_modal_toctou(qtbot, monkeypatch, shared_window):
     window = shared_window
-    window._on_ct400_initialized(DummyCT400(scan_duration=0))
+    window.ct400_controller.init_coordinator.on_ct400_initialized(DummyCT400(scan_duration=0))
     panel = window.control_panel
     for attr, val in (("initial_wl", "1550.0"), ("final_wl", "1550.01"), ("resolution", "5")):
         getattr(panel, attr).setText(val)
@@ -237,7 +237,7 @@ def test_new_power_monitor_recording_confirms_unsaved_overwrite_and_clears_last_
     monkeypatch, shared_window
 ):
     window = shared_window
-    window._on_ct400_initialized(DummyCT400(scan_duration=0))
+    window.ct400_controller.init_coordinator.on_ct400_initialized(DummyCT400(scan_duration=0))
     monitor = window.histogram_control
     monitor.monitoring, monitor._monitor_stop_pending = True, False
     monitor.wavelength_input.setText("1550")
@@ -246,8 +246,8 @@ def test_new_power_monitor_recording_confirms_unsaved_overwrite_and_clears_last_
 
     first = _sample_recording(sample_count=2)
     monitor.last_recording = first
-    window._handle_power_monitor_recording_started(first.settings)
-    window._handle_power_monitor_recording_completed(first)
+    window.scan_io_controller.handle_power_monitor_recording_started(first.settings)
+    window.scan_io_controller.handle_power_monitor_recording_completed(first)
     trace = window.power_monitor_trace_widget
     assert trace is not None and trace.has_unsaved_acquisition() and window.has_unsaved_acquisition()
 
@@ -268,13 +268,13 @@ def test_new_power_monitor_recording_confirms_unsaved_overwrite_and_clears_last_
 
     monitor.clear_recording_state()
     monitor.last_recording = first
-    window._handle_power_monitor_recording_completed(first)
-    window._handle_power_monitor_recording_discarded()
+    window.scan_io_controller.handle_power_monitor_recording_completed(first)
+    window.scan_io_controller.handle_power_monitor_recording_discarded()
     assert monitor.last_recording is None and trace.current_recording is None and not window.has_unsaved_acquisition()
 
     second = _sample_recording(sample_count=2)
     monitor.last_recording = second
-    window._handle_power_monitor_recording_completed(second)
+    window.scan_io_controller.handle_power_monitor_recording_completed(second)
     trace._mark_recording_saved(second)
     assert not trace.has_unsaved_acquisition()
     with suppress_unsaved_prompts(False):
@@ -290,11 +290,11 @@ def test_mainwindow_close_prompts_before_shutdown_latch_and_never_reprompts_duri
 ):
     """IOP-012 / ARCH-004 + PR-05: prompt strictly BEFORE shutdown_requested and Qt in_close deferral."""
     window = _make_window(qtbot, monkeypatch, tmp_path)
-    window._on_ct400_initialized(DummyCT400(scan_duration=0))
+    window.ct400_controller.init_coordinator.on_ct400_initialized(DummyCT400(scan_duration=0))
     window.plot_widget.set_measurement(_sample_scan())
     rec = _sample_recording(sample_count=2)
-    window._handle_power_monitor_recording_started(rec.settings)
-    window._handle_power_monitor_recording_completed(rec)
+    window.scan_io_controller.handle_power_monitor_recording_started(rec.settings)
+    window.scan_io_controller.handle_power_monitor_recording_completed(rec)
     assert window.power_monitor_trace_widget is not None
     # Hiding trace widget must NOT hide unsaved recording from close protection.
     window.power_monitor_trace_widget.close_trace_button.click()
@@ -338,14 +338,14 @@ def test_mainwindow_close_prompts_before_shutdown_latch_and_never_reprompts_duri
         )
         assert window.has_unsaved_acquisition()
 
-        window._piezo_operations_in_flight.add("left")
+        window.piezo_alignment_controller.piezo_operations_in_flight.add("left")
         assert window.close() is False
         assert len(observed) == 2 and not observed[1][2] and not observed[1][3]
         assert window.is_shutdown_requested() and window.shutdown_coordinator.is_pending(
             PendingCloseFlag.PIEZO_OPERATION
         )
 
-        window._complete_piezo_operation("left")
+        window.piezo_alignment_controller.complete_piezo_operation("left")
         qtbot.waitUntil(lambda: window.is_shutdown_complete(), timeout=5000)
         assert len(observed) == 2
 
@@ -367,7 +367,9 @@ def test_mainwindow_close_modal_suppression_guards_prevent_blocking_in_non_inter
     window = shared_window
     window.plot_widget.set_measurement(_sample_scan())
     handled: list[bool] = []
-    monkeypatch.setattr(window, "_handle_close_event", lambda ev: (handled.append(True), ev.ignore()))
+    monkeypatch.setattr(
+        window.shutdown_orchestrator, "handle_close_event", lambda ev: (handled.append(True), ev.ignore())
+    )
 
     monkeypatch.setenv(ENV_SUPPRESS_UNSAVED_PROMPTS, "1")
     with suppress_unsaved_prompts(False):
@@ -385,7 +387,7 @@ def test_mainwindow_ct400_lease_lookup_uses_explicit_resource_not_positional_ind
     """IOP-057 / ARCH-010: CT400 lease checks must filter by DeviceResource.CT400 regardless of snapshot order."""
     window = shared_window
     initial, replacement, third, fourth = (DummyCT400(scan_duration=0) for _ in range(4))
-    window._on_ct400_initialized(initial)
+    window.ct400_controller.init_coordinator.on_ct400_initialized(initial)
 
     # Case 1: PM5020 at index 0 OWNED; CT400 at index 1 FREE.
     monkeypatch.setattr(
@@ -397,9 +399,11 @@ def test_mainwindow_ct400_lease_lookup_uses_explicit_resource_not_positional_ind
         ),
     )
     assert window.is_ct400_available_for_new_operation() is True
-    window._pending_ct400_device_replacement = replacement
-    window._apply_pending_ct400_device_replacement()
-    assert window.ct400_device is replacement and window._pending_ct400_device_replacement is None
+    window.ct400_controller.init_tracker.pending_device_replacement = replacement
+    window.ct400_controller.init_coordinator.apply_pending_device_replacement()
+    assert (
+        window.ct400_device is replacement and window.ct400_controller.init_tracker.pending_device_replacement is None
+    )
 
     # Case 2: PM5020 at index 0 FREE; CT400 at index 1 OWNED.
     monkeypatch.setattr(
@@ -411,17 +415,21 @@ def test_mainwindow_ct400_lease_lookup_uses_explicit_resource_not_positional_ind
         ),
     )
     assert window.is_ct400_available_for_new_operation() is False
-    window._pending_ct400_device_replacement = third
-    window._apply_pending_ct400_device_replacement()
-    assert window.ct400_device is replacement and window._pending_ct400_device_replacement is third
+    window.ct400_controller.init_tracker.pending_device_replacement = third
+    window.ct400_controller.init_coordinator.apply_pending_device_replacement()
+    assert (
+        window.ct400_device is replacement and window.ct400_controller.init_tracker.pending_device_replacement is third
+    )
 
-    window._on_ct400_initialized(fourth)
-    assert window.ct400_device is replacement and window._pending_ct400_device_replacement is fourth
+    window.ct400_controller.init_coordinator.on_ct400_initialized(fourth)
+    assert (
+        window.ct400_device is replacement and window.ct400_controller.init_tracker.pending_device_replacement is fourth
+    )
 
 
 def test_active_recording_samples_count_as_unsaved_on_close_without_blocking_cancel(monkeypatch, shared_window):
     window = shared_window
-    window._on_ct400_initialized(DummyCT400(scan_duration=0))
+    window.ct400_controller.init_coordinator.on_ct400_initialized(DummyCT400(scan_duration=0))
     monitor = window.histogram_control
     monitor.monitoring, monitor._monitor_stop_pending = True, False
     monitor.wavelength_input.setText("1550")
@@ -448,7 +456,7 @@ def test_calibration_campaign_scan_dispatch_skips_unsaved_overwrite_prompt(qtbot
             release_scan.wait(timeout=3.0)
             return super().scan_wait_end()
 
-    window._on_ct400_initialized(GatedDummy(scan_duration=0))
+    window.ct400_controller.init_coordinator.on_ct400_initialized(GatedDummy(scan_duration=0))
     panel = window.control_panel
     for attr, val in (("initial_wl", "1550.0"), ("final_wl", "1550.01"), ("resolution", "5")):
         getattr(panel, attr).setText(val)
@@ -488,7 +496,7 @@ def test_start_scan_revalidates_parameters_and_input_authorization_after_unsaved
             scan_calls.append((float(power), float(min_wl), float(max_wl)))
             return super().set_scan(power, min_wl, max_wl)
 
-    window._on_ct400_initialized(RecordingDummy(scan_duration=0))
+    window.ct400_controller.init_coordinator.on_ct400_initialized(RecordingDummy(scan_duration=0))
     panel = window.control_panel
     for attr, val in (
         ("initial_wl", "1550.0"),
@@ -562,7 +570,7 @@ def test_apply_imported_scan_routes_through_confirm_discard_unsaved_acquisition(
     # 1) Process-wide suppression skips modal and replaces scan.
     window.plot_widget.set_measurement(_sample_scan())
     with suppress_unsaved_prompts(True):
-        window._apply_imported_scan(imported, add_overlay=False)
+        window.scan_io_controller.apply_imported_scan(imported, add_overlay=False)
     assert boxes.questions == [] and window.plot_widget.current_imported_scan is imported
 
     # 2) Interactive mode prompts and preserves unsaved scan when declined.
@@ -570,7 +578,7 @@ def test_apply_imported_scan_routes_through_confirm_discard_unsaved_acquisition(
     unsaved = _sample_scan()
     window.plot_widget.set_measurement(unsaved)
     with suppress_unsaved_prompts(False):
-        window._apply_imported_scan(imported, add_overlay=False)
+        window.scan_io_controller.apply_imported_scan(imported, add_overlay=False)
     assert [title for _p, title, _m in boxes.questions] == ["Replace Unsaved Scan?"]
     assert window.plot_widget.current_measurement is unsaved and window.plot_widget.current_imported_scan is None
 
@@ -582,7 +590,7 @@ def test_apply_imported_scan_routes_through_confirm_discard_unsaved_acquisition(
         with suppress_unsaved_prompts(False):
             assert unsaved_prompts_suppressed(window) is True
             assert unsaved_prompts_suppressed(window.plot_widget) is True
-            window._apply_imported_scan(imported, add_overlay=False)
+            window.scan_io_controller.apply_imported_scan(imported, add_overlay=False)
         assert boxes.questions == [] and window.plot_widget.current_imported_scan is imported
     finally:
         window.set_unsaved_prompts_suppressed(False)

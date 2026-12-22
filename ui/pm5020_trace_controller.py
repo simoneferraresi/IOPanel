@@ -1,4 +1,4 @@
-"""Trace-sample buffering, redraw coalescing, compat descriptors, and export controller for PM5020Panel."""
+"""Trace-sample buffering, redraw coalescing, and export controller for PM5020Panel."""
 
 from __future__ import annotations
 
@@ -46,69 +46,6 @@ from ui.unsaved_prompts import confirm_discard_unsaved_acquisition
 
 logger = logging.getLogger("LabApp.pm5020_panel")
 _REDRAW_COALESCE_INTERVAL_MS = 20
-
-
-class DelegateAttr[T]:
-    """Descriptor forwarding compatibility attributes to a composed public controller."""
-
-    def __init__(self, target_attr: str, field_name: str, *, readonly: bool = False) -> None:
-        self._target_attr = target_attr
-        self._field_name = field_name
-        self._readonly = readonly
-
-    def __get__(self, obj: object, _owner: type | None = None) -> Any:
-        return getattr(getattr(obj, self._target_attr), self._field_name)
-
-    def __set__(self, obj: object, value: Any) -> None:
-        if self._readonly:
-            raise AttributeError(f"Attribute '{self._field_name}' is read-only")
-        setattr(getattr(obj, self._target_attr), self._field_name, value)
-
-
-class PM5020CompatAttributesMixin:
-    """Backward-compatibility descriptor aliases forwarding legacy test-inspected attributes."""
-
-    _thread_started = DelegateAttr("service_controller", "started", readonly=True)
-    _shutdown_timer = DelegateAttr("service_controller", "shutdown_timer", readonly=True)
-    _trace_export_lifecycle = DelegateAttr("traces", "lifecycle", readonly=True)
-    _redraw_timer = DelegateAttr("traces", "redraw_timer")
-    _redraw_pending = DelegateAttr("traces", "redraw_pending")
-    _connection_request_pending = DelegateAttr("session", "connection_request_pending")
-    _connection_operation_started = DelegateAttr("session", "connection_operation_started")
-    _sync_active = DelegateAttr("session", "sync_active")
-    _backend_state = DelegateAttr("session", "backend_state")
-    _activity = DelegateAttr("session", "activity")
-    _configuration_applied = DelegateAttr("session", "configuration_applied")
-    _configuration_dirty = DelegateAttr("session", "configuration_dirty")
-    _settings_revision = DelegateAttr("session", "settings_revision")
-    _connection_generation = DelegateAttr("session", "connection_generation")
-    _next_connection_generation = DelegateAttr("session", "next_connection_generation")
-    _configuration_request_id = DelegateAttr("session", "configuration_request_id")
-    _pending_configuration = DelegateAttr("session", "pending_configuration")
-    _monitor_session_id = DelegateAttr("session", "monitor_session_id")
-    _interval_request_id = DelegateAttr("session", "interval_request_id")
-    _pending_interval_request = DelegateAttr("session", "pending_interval_request")
-    _in_flight_interval_requests = DelegateAttr("session", "in_flight_interval_requests")
-    _resuming_interval_ms = DelegateAttr("session", "resuming_interval_ms")
-    _requested_interval_ms = DelegateAttr("session", "requested_interval_ms")
-    _acknowledged_interval_ms = DelegateAttr("session", "acknowledged_interval_ms")
-    _starting_interval_ms = DelegateAttr("session", "starting_interval_ms")
-    _monitor_session = DelegateAttr("session", "monitor_session")
-    _paused = DelegateAttr("session", "paused")
-    _last_elapsed = DelegateAttr("session", "last_elapsed")
-    _pending_start_configs = DelegateAttr("session", "pending_start_configs")
-    _trace_samples = DelegateAttr("traces", "samples")
-    _trace_configs = DelegateAttr("traces", "configs")
-    _trace_started_at_utc = DelegateAttr("traces", "started_at_utc")
-    _trace_completed_at_utc = DelegateAttr("traces", "completed_at_utc")
-    _trace_recording_active = DelegateAttr("traces", "recording_active")
-    _trace_initial_poll_ms = DelegateAttr("traces", "initial_poll_ms")
-    _trace_final_poll_ms = DelegateAttr("traces", "final_poll_ms")
-    _trace_session_generation = DelegateAttr("traces", "session_generation")
-    _saved_trace_generation = DelegateAttr("traces", "saved_generation")
-    _export_trace_generation = DelegateAttr("traces", "export_generation")
-    _trace_overflow_warned = DelegateAttr("traces", "overflow_warned")
-    _last_save_tooltip_dropped = DelegateAttr("traces", "last_save_tooltip_dropped")
 
 
 def _write_pm5020_trace_format(

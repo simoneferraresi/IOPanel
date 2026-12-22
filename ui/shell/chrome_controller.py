@@ -17,10 +17,7 @@ from hardware.edfa_types import EDFAState
 from hardware.pm5020_types import PM5020State
 from logic.ct400_state_machine import CT400OperationState, CT400Status
 from logic.device_lease_registry import DeviceResource, LeaseState, ResourceSnapshot
-from logic.matlab_engine_manager import MatlabEngineState
-from ui.assets import ui_icon
-from ui.constants import PROP_STATUS
-from ui.global_status import (
+from logic.global_status import (
     CameraStatus,
     StatusText,
     format_activity_status,
@@ -29,6 +26,9 @@ from ui.global_status import (
     format_matlab_status,
     format_pm5020_status,
 )
+from logic.matlab_engine_manager import MatlabEngineState
+from ui.assets import ui_icon
+from ui.constants import PROP_STATUS
 from ui.shell.app_services import AppServices
 
 logger = logging.getLogger("LabApp.shell.chrome_controller")
@@ -41,6 +41,7 @@ __all__ = [
     "place_dock_on_primary_screen",
     "render_status_label",
     "restore_dock_preferences",
+    "restore_window_preferences",
     "save_window_preferences",
 ]
 
@@ -216,6 +217,16 @@ def _resolve_edfa_action_presentation(snapshot: Any | None) -> tuple[str, str, b
     return ("Disconnect EDFA", "disconnect.svg", True, checked)
 
 
+def restore_window_preferences(window: Any, settings: Any, *, main_splitter: Any) -> None:
+    """Apply stored window geometry and splitter sizes after core widgets exist."""
+    saved_geometry = settings.geometry()
+    if saved_geometry is not None:
+        window.restoreGeometry(saved_geometry)
+    saved_sizes = settings.splitter_sizes(main_splitter.count())
+    if saved_sizes is not None:
+        main_splitter.setSizes(saved_sizes)
+
+
 def save_window_preferences(window: Any, settings: Any, *, widgets: tuple[Any, ...], panels: tuple[Any, ...]) -> None:
     """Persist window layout, scan detector choices, and LogConsole preferences (Gate Q7-C)."""
     control_container, main_splitter, log_console, log_console_dock = widgets
@@ -373,14 +384,7 @@ class WindowChromeController(QObject):
 
     def restore_ui_preferences(self) -> None:
         """Apply stored window geometry and splitter sizes after core widgets exist."""
-        settings = self._services.settings
-        saved_geometry = settings.geometry()
-        if saved_geometry is not None:
-            self._window.restoreGeometry(saved_geometry)
-        splitter = self._widgets.main_splitter
-        saved_sizes = settings.splitter_sizes(splitter.count())
-        if saved_sizes is not None:
-            splitter.setSizes(saved_sizes)
+        restore_window_preferences(self._window, self._services.settings, main_splitter=self._widgets.main_splitter)
 
     def save_ui_preferences(self) -> None:
         """Persist window layout, scan detector choices, and LogConsole preferences (Gate Q7-C)."""

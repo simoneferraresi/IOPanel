@@ -775,11 +775,11 @@ def _main_single(argv: list[str] | None = None) -> int:
         camera.fps_updated.connect(lambda fps: fps_samples.append(float(fps)))
         deadline = time.monotonic() + 30.0
         while time.monotonic() < deadline and (
-            camera.frame_monitor.get_fps() <= 0 or panel._latest_pixmap is None or panel.conversion_worker is None
+            camera.frame_monitor.get_fps() <= 0 or not panel.has_rendered_frame() or panel.conversion_worker is None
         ):
             app.processEvents()
             time.sleep(0.005)
-        if camera.frame_monitor.get_fps() <= 0 or panel._latest_pixmap is None or panel.conversion_worker is None:
+        if camera.frame_monitor.get_fps() <= 0 or not panel.has_rendered_frame() or panel.conversion_worker is None:
             raise RuntimeError("Warmup did not observe acquisition, conversion worker, and a displayed pixmap")
         worker = panel.conversion_worker
         before = {
@@ -1001,12 +1001,7 @@ def _main_dual(args: argparse.Namespace) -> int:
         timer.start()
 
         def panel_has_valid_pixmap(target_panel: CameraPanel) -> bool:
-            pixmap = target_panel._latest_pixmap
-            return (
-                target_panel.isVisible()
-                and pixmap is not None
-                and (not hasattr(pixmap, "isNull") or not pixmap.isNull())
-            )
+            return target_panel.isVisible() and target_panel.has_rendered_frame()
 
         deadline = time.monotonic() + 30.0
         while time.monotonic() < deadline and any(

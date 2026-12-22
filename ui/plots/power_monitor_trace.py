@@ -39,7 +39,6 @@ from ui.plots.canvas import (
     configure_plot_axes,
     configure_plot_legend,
     create_plot_legend,
-    resolve_plot_compat,
     update_plot_legend_hidden_state,
 )
 from ui.power_monitor_export_dialog import PowerMonitorExportDialog, PowerMonitorExportRequest
@@ -262,8 +261,7 @@ class PowerMonitorTraceWidget(QWidget):
     @Slot(object)
     def _on_legend_sample_clicked(self, item: pg.PlotDataItem) -> None:
         if self.legend is not None:
-            updater = resolve_plot_compat("_update_plot_legend_hidden_state", update_plot_legend_hidden_state)
-            updater(self.legend, item)
+            update_plot_legend_hidden_state(self.legend, item)
 
     def _reset_trace(self, settings: PowerMonitorAcquisitionSettings) -> None:
         self.current_recording = None
@@ -422,8 +420,7 @@ class PowerMonitorTraceWidget(QWidget):
         directory = self.app_settings.power_monitor_export_directory()
         formats = self.app_settings.power_monitor_export_formats()
         default_name = default_power_monitor_export_name(recording)
-        dialog_cls = resolve_plot_compat("PowerMonitorExportDialog", PowerMonitorExportDialog)
-        dialog = dialog_cls(directory, default_name, formats, self)
+        dialog = PowerMonitorExportDialog(directory, default_name, formats, self)
         if dialog.exec() != dialog.DialogCode.Accepted:
             return None
         if self._is_power_monitor_export_shutting_down() or self.power_monitor_export_busy:
@@ -468,8 +465,7 @@ class PowerMonitorTraceWidget(QWidget):
     def save_recording(self) -> None:
         if self.power_monitor_export_busy or self._is_power_monitor_export_shutting_down():
             return
-        message_box_cls = resolve_plot_compat("QMessageBox", QMessageBox)
-        recording = self._validate_recording_for_export(message_box_cls)
+        recording = self._validate_recording_for_export(QMessageBox)
         if recording is None:
             return
         request = self._prompt_export_request(recording)
@@ -480,16 +476,15 @@ class PowerMonitorTraceWidget(QWidget):
             include_csv=request.csv,
             include_mat=request.mat,
         )
-        confirmed_overwrites = self._confirm_export_overwrites(targets, message_box_cls)
+        confirmed_overwrites = self._confirm_export_overwrites(targets, QMessageBox)
         if confirmed_overwrites is None:
             return
 
-        builder = resolve_plot_compat("build_power_monitor_export_v1", build_power_monitor_export_v1)
         try:
-            payload = builder(recording, comment=request.comment)
+            payload = build_power_monitor_export_v1(recording, comment=request.comment)
         except (TypeError, ValueError) as error:
             if not self._is_power_monitor_export_shutting_down():
-                message_box_cls.warning(self, "Power Monitor Export Not Supported", str(error))
+                QMessageBox.warning(self, "Power Monitor Export Not Supported", str(error))
             return
 
         worker = PowerMonitorExportWorker(payload, targets, confirmed_overwrites)
@@ -530,18 +525,17 @@ class PowerMonitorTraceWidget(QWidget):
             self._mark_recording_saved(exported_recording)
         if self._closing_for_power_monitor_export:
             return
-        message_box_cls = resolve_plot_compat("QMessageBox", QMessageBox)
         saved_paths = "\n".join(str(path) for path in outcome.saved)
         if outcome.errors:
             self._set_status("Power Monitor save encountered errors")
-            message_box_cls.warning(
+            QMessageBox.warning(
                 self,
                 "Save Issues",
                 "Some files may have saved:\n" + saved_paths + "\n\nErrors occurred:\n" + "\n".join(outcome.errors),
             )
         elif outcome.saved:
             self._set_status("Power Monitor recording saved")
-            message_box_cls.information(
+            QMessageBox.information(
                 self, "Save Successful", "Power Monitor data saved successfully to:\n" + saved_paths
             )
 

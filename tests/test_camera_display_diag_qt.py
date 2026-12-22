@@ -160,7 +160,10 @@ def test_display_diagnostic_validates_nan_and_latches_changed_rate_before_write(
             )
             self.conversion_thread = None
             self.coalesced_images = self.max_pending_images = 0
-            self.accepted_image_timestamps, self.presentation_timestamps, self._latest_pixmap = [], [], object()
+            self.accepted_image_timestamps, self.presentation_timestamps = [], []
+
+        def has_rendered_frame(self) -> bool:
+            return True
 
         def set_camera(self, c):
             self.camera = c

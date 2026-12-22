@@ -24,7 +24,6 @@ from logic.alignment_models import (
     estimate_spiral_point_count,
     validate_mapping_settings,
 )
-from logic.laser_power import laser_power_to_mw
 
 if TYPE_CHECKING:
     from config_model import AppConfig
@@ -114,12 +113,12 @@ class AlignmentWorker(QObject):
             hooks=AlignmentExecutionHooks(
                 sleep_ms=lambda ms: QThread.msleep(ms),
                 running_event=self._running_event,
-                prepare_laser=lambda settings: self._prepare_laser(settings),
-                read_power=lambda num_samples: self._read_power(num_samples),
-                shutdown_laser=lambda settings: self._shutdown_laser(settings),
-                finish_operation=lambda settings: self._finish_operation(settings),
             ),
         )
+
+    @property
+    def engine(self) -> AlignmentEngine:
+        return self._engine
 
     @property
     def ct400(self) -> AbstractCT400:
@@ -159,17 +158,6 @@ class AlignmentWorker(QObject):
         return self._running_event.is_set()
 
     @property
-    def _is_running(self) -> bool:
-        return self._running_event.is_set()
-
-    @_is_running.setter
-    def _is_running(self, value: bool) -> None:
-        if value:
-            self._running_event.set()
-        else:
-            self._running_event.clear()
-
-    @property
     def recovery_required(self) -> bool:
         return self._engine.recovery_required
 
@@ -201,21 +189,6 @@ class AlignmentWorker(QObject):
     def stop(self) -> None:
         """Request cooperative cancellation with zero post-cancel piezo motion."""
         self._engine.stop()
-
-    def _get_laser_power_mw(self, power: float, unit: str) -> float:
-        return laser_power_to_mw(power, unit)
-
-    def _prepare_laser(self, settings: AlignmentSettings | MappingSettings) -> None:
-        self._engine.prepare_laser(settings)
-
-    def _shutdown_laser(self, settings: AlignmentSettings | MappingSettings) -> None:
-        self._engine.shutdown_laser(settings)
-
-    def _read_power(self, num_samples: int) -> float:
-        return self._engine.read_power(num_samples)
-
-    def _finish_operation(self, settings: AlignmentSettings | MappingSettings) -> CT400SafetyIssue | None:
-        return self._engine.finish_operation(settings)
 
     @Slot(AlignmentSettings)
     def run_alignment(self, settings: AlignmentSettings) -> None:

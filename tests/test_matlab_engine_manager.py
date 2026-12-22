@@ -37,18 +37,18 @@ from tests.qt_helpers import (
     stub_message_boxes,
 )
 from tools.qt_stall_stress_supervisor import _terminate_process_tree
-from ui import plot_widgets
 from ui.control_panel import ScanSettings
 from ui.plot_widgets import PlotWidget
+from ui.plots import matlab_fig_export
 
 
 def _patch_plotwidget_matlab(monkeypatch, start_matlab, *, double=None):
     monkeypatch.setitem(MatlabEngineManager.__init__.__kwdefaults__, "poll_interval_ms", 5)
-    monkeypatch.setattr(plot_widgets, "MATLAB_ENGINE_AVAILABLE", True)
+    monkeypatch.setattr(matlab_fig_export, "MATLAB_ENGINE_AVAILABLE", True)
     ns = SimpleNamespace(engine=SimpleNamespace(start_matlab=start_matlab))
     if double is not None:
         ns.double = double
-    monkeypatch.setattr(plot_widgets, "matlab", ns, raising=False)
+    monkeypatch.setattr(matlab_fig_export, "matlab", ns, raising=False)
 
 
 def _mgr(start_engine=lambda **_kw: None, available: bool = True, **kw) -> MatlabEngineManager:
@@ -393,7 +393,11 @@ def _reset_matlab_plot_widget(widget: PlotWidget) -> PlotWidget:
     mgr._engine_users, mgr._future, mgr._engine = 0, None, None
     for a in ("_retire_engine_requested", "_restart_requested", "_shutdown", "_shutdown_complete"):
         setattr(mgr, a, False)
-    mgr._available, mgr._start_engine, mgr._state = True, plot_widgets._start_matlab_for_plot, MatlabEngineState.IDLE
+    mgr._available, mgr._start_engine, mgr._state = (
+        True,
+        matlab_fig_export.start_matlab_for_plot,
+        MatlabEngineState.IDLE,
+    )
     if mgr._poll_timer is not None:
         mgr._poll_timer.setInterval(5)
     mgr._disposal_timer.setInterval(5)
@@ -401,7 +405,7 @@ def _reset_matlab_plot_widget(widget: PlotWidget) -> PlotWidget:
 
 
 def _make_matlab_plot_widget() -> PlotWidget:
-    mgr = _mgr(plot_widgets._start_matlab_for_plot)
+    mgr = _mgr(matlab_fig_export.start_matlab_for_plot)
     widget = PlotWidget(ScanSettings(), matlab_engine_manager=mgr)
     mgr.setParent(widget)
     return widget
@@ -441,7 +445,7 @@ def test_plotwidget_fig_thread_retirement_deleted_ref_tolerance_and_active_close
     assert not shiboken6.isValid(worker)
 
     monkeypatch.setattr(
-        plot_widgets.QMetaObject,
+        matlab_fig_export.QMetaObject,
         "invokeMethod",
         lambda target, *_a: QTimer.singleShot(0, lambda: target.finished_saving.emit("fig", True, "scan.fig")) or True,
     )
@@ -620,9 +624,9 @@ def test_mainwindow_close_during_fig_export_waits_for_worker_and_overlapped_hard
     widget = owner.plot_widget
     widget.matlab_engine_manager._engine = Engine()
     widget.matlab_engine_manager._set_state(MatlabEngineState.READY)
-    payload = plot_widgets.PreparedMatlabFigPayload(
+    payload = matlab_fig_export.PreparedMatlabFigPayload(
         np.array([1550.0, 1551.0]),
-        (plot_widgets.PreparedMatlabFigTrace("Det 1", np.array([-1.0, -2.0]), (0.0, 0.0, 1.0)),),
+        (matlab_fig_export.PreparedMatlabFigTrace("Det 1", np.array([-1.0, -2.0]), (0.0, 0.0, 1.0)),),
     )
     widget._queue_matlab_fig((payload, "fake.fig", "Fake", "x", "y"))
     qtbot.waitUntil(entered.is_set)
@@ -633,7 +637,7 @@ def test_mainwindow_close_during_fig_export_waits_for_worker_and_overlapped_hard
     camera = None
     try:
         device = DummyCT400(scan_duration=0)
-        owner._on_ct400_initialized(device)
+        owner.ct400_controller.init_coordinator.on_ct400_initialized(device)
         owner.is_ct400_connected_state = True
         monitor = owner.histogram_control
         monitor.wavelength_input.setText("1550")
@@ -647,7 +651,7 @@ def test_mainwindow_close_during_fig_export_waits_for_worker_and_overlapped_hard
         qtbot.waitUntil(monitor_entered.is_set)
         cfg = CameraConfig(identifier="overlap", name="Overlap", backend="simulation")
         camera = FastSimulatedCamera("overlap", width=8, height=8)
-        panel = owner._create_camera_panel(None, cfg)
+        panel = owner.camera_controller.create_camera_panel(None, cfg)
         owner.camera_layout.addWidget(panel)
         panel.set_camera(camera)
         owner.camera_panels[cfg.identifier], owner.cameras[len(owner.cameras) :] = panel, [camera]

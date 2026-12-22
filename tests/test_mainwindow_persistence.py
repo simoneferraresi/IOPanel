@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from types import MethodType, SimpleNamespace
+from types import SimpleNamespace
 
 from PySide6.QtCore import QByteArray, Qt
 from PySide6.QtWidgets import QApplication, QDockWidget, QMainWindow
@@ -10,8 +10,15 @@ from PySide6.QtWidgets import QApplication, QDockWidget, QMainWindow
 from config_model import CameraConfig
 from hardware.ct400_types import Detector
 from tests.qt_helpers import build_test_mainwindow, make_settings
-from ui import main_window as main_window_module
 from ui.camera_widgets import CameraPanel
+from ui.shell.camera_controller import create_camera_panel
+from ui.shell.chrome_controller import (
+    keep_dock_on_available_screen,
+    place_dock_on_primary_screen,
+    restore_dock_preferences,
+    restore_window_preferences,
+    save_window_preferences,
+)
 
 
 def _make_tabs():
@@ -67,37 +74,39 @@ def test_mainwindow_restores_and_saves_preferences_without_hardware_operations(t
         setSizes=lambda sizes: setattr(splitter, "restored_sizes", sizes),
         sizes=lambda: splitter.restored_sizes,
     )
+    pm5020_panel = SimpleNamespace(save_preferences=lambda target: pm5020_save_calls.append(target))
+    control_panel = SimpleNamespace(
+        scan_detector_cbs=checkboxes,
+        selected_scan_detectors=lambda: [Detector.DE_1, Detector.DE_3, Detector.DE_4],
+    )
+    control_container = SimpleNamespace(isVisible=lambda: True)
+    camera_panels = {
+        "CAM-A": SimpleNamespace(get_controls_visible=lambda: True),
+        "CAM-B": SimpleNamespace(get_controls_visible=lambda: False),
+    }
+    log_console_dock = SimpleNamespace(
+        isVisible=lambda: True, isFloating=lambda: True, saveGeometry=lambda: QByteArray(b"floating-geometry")
+    )
+    log_console = SimpleNamespace(level_filter=SimpleNamespace(currentText=lambda: "WARNING+"))
     window = SimpleNamespace(
-        settings=settings,
-        _pm5020_panel=SimpleNamespace(save_preferences=lambda target: pm5020_save_calls.append(target)),
-        main_splitter=splitter,
-        tab_widget=tabs,
-        _control_panel=SimpleNamespace(
-            scan_detector_cbs=checkboxes,
-            selected_scan_detectors=lambda: [Detector.DE_1, Detector.DE_3, Detector.DE_4],
-        ),
-        control_container=SimpleNamespace(isVisible=lambda: True),
-        camera_panels={
-            "CAM-A": SimpleNamespace(get_controls_visible=lambda: True),
-            "CAM-B": SimpleNamespace(get_controls_visible=lambda: False),
-        },
         restored_geometry=None,
         restoreGeometry=lambda geometry: setattr(window, "restored_geometry", geometry),
         isFullScreen=lambda: False,
         saveGeometry=lambda: QByteArray(b"new-geometry"),
         saveState=lambda: QByteArray(b"dock-state"),
-        log_console_dock=SimpleNamespace(
-            isVisible=lambda: True, isFloating=lambda: True, saveGeometry=lambda: QByteArray(b"floating-geometry")
-        ),
-        log_console=SimpleNamespace(level_filter=SimpleNamespace(currentText=lambda: "WARNING+")),
     )
 
-    main_window_module.MainWindow._restore_ui_preferences(window)
+    restore_window_preferences(window, settings, main_splitter=splitter)
     assert window.restored_geometry == QByteArray(b"saved-geometry")
     assert splitter.restored_sizes == [600, 400] and tabs.currentIndex() == 0
     assert all(not hasattr(checkboxes[detector], "checked") for detector in scan_detectors)
 
-    main_window_module.MainWindow._save_ui_preferences(window)
+    save_window_preferences(
+        window,
+        settings,
+        widgets=(control_container, splitter, log_console, log_console_dock),
+        panels=(control_panel, pm5020_panel, camera_panels),
+    )
     assert pm5020_save_calls == [settings] and settings.geometry() == QByteArray(b"new-geometry")
     assert settings.active_tab(3) == 2 and settings.splitter_sizes(2) == [600, 400]
     assert settings.scan_detectors() == [1, 3, 4]
@@ -120,15 +129,11 @@ def test_mainwindow_restore_preferences_ignores_invalid_splitter_and_legacy_tab(
     checkboxes = {d: _make_checkbox(False) for d in (Detector.DE_1, Detector.DE_2, Detector.DE_3, Detector.DE_4)}
     tabs = _make_tabs()
     window = SimpleNamespace(
-        settings=settings,
-        main_splitter=splitter,
-        tab_widget=tabs,
-        _control_panel=SimpleNamespace(scan_detector_cbs=checkboxes),
         restored_geometry=None,
         restoreGeometry=lambda geometry: setattr(window, "restored_geometry", geometry) or False,
     )
 
-    main_window_module.MainWindow._restore_ui_preferences(window)
+    restore_window_preferences(window, settings, main_splitter=splitter)
     assert window.restored_geometry == QByteArray(b"saved-geometry")
     assert splitter.restored_sizes is None and tabs.currentIndex() == 0
     assert [cb.checked for cb in checkboxes.values()] == [False] * 4
@@ -167,11 +172,19 @@ def test_create_camera_panel_applies_saved_visibility_with_lightweight_double(tm
 
     monkeypatch.setattr(camera_widgets_module, "CameraPanel", FakeCameraPanel)
     owner = SimpleNamespace(camera_container=object(), settings=settings, toggle_cinema_mode=lambda: None)
-    cfg = main_window_module.MainWindow._create_camera_panel(
-        owner, None, CameraConfig(identifier="CAM-A", name="Camera A", backend="simulation")
+    cfg = create_camera_panel(
+        None,
+        CameraConfig(identifier="CAM-A", name="Camera A", backend="simulation"),
+        parent=owner.camera_container,
+        settings=owner.settings,
+        on_maximize=owner.toggle_cinema_mode,
     )
-    dflt = main_window_module.MainWindow._create_camera_panel(
-        owner, None, CameraConfig(identifier="CAM-B", name="Camera B", backend="simulation")
+    dflt = create_camera_panel(
+        None,
+        CameraConfig(identifier="CAM-B", name="Camera B", backend="simulation"),
+        parent=owner.camera_container,
+        settings=owner.settings,
+        on_maximize=owner.toggle_cinema_mode,
     )
     assert cfg.settings is settings and cfg.config.identifier == "CAM-A" and cfg.visibility is True
     assert dflt.config.identifier == "CAM-B" and dflt.visibility is False
@@ -183,15 +196,20 @@ def test_log_console_migrates_old_bottom_dock_state_to_floating_default(tmp_path
     settings.set_log_console_visible(False)
     placements, dock, console = [], _make_dock(), _make_console()
     window = SimpleNamespace(
-        settings=settings,
-        log_console_dock=dock,
-        log_console=console,
-        log_console_action=_make_action(),
         restoreState=lambda _s: (_ for _ in ()).throw(AssertionError("Legacy dock state must be migrated")),
-        _place_log_console_on_primary_screen=lambda: placements.append("placed"),
     )
-    main_window_module.MainWindow._restore_log_console_preferences(window)
-    assert dock.isFloating() and not dock.isVisible() and window.log_console_action.checked is False
+    action = _make_action()
+    visible = restore_dock_preferences(
+        window,
+        settings,
+        dock,
+        console,
+        place_on_primary=lambda: placements.append("placed"),
+        keep_on_screen=lambda: (_ for _ in ()).throw(AssertionError("unexpected")),
+    )
+    dock.setVisible(visible)
+    action.setChecked(visible)
+    assert dock.isFloating() and not dock.isVisible() and action.checked is False
     assert console.level == "All" and placements == ["placed"]
 
 
@@ -204,25 +222,29 @@ def test_log_console_restores_new_floating_geometry_and_layout(tmp_path):
     calls, console = [], _make_console()
     dock = _make_dock(floating=True, on_geometry=lambda geom: calls.append(("geometry", geom)))
     window = SimpleNamespace(
-        settings=settings,
-        log_console_dock=dock,
-        log_console=console,
-        log_console_action=_make_action(),
         restoreState=lambda state: calls.append(("state", state)),
-        _keep_log_console_on_available_screen=lambda: calls.append(("screen", None)),
-        _place_log_console_on_primary_screen=lambda: (_ for _ in ()).throw(AssertionError("unexpected")),
     )
-    main_window_module.MainWindow._restore_log_console_preferences(window)
+    action = _make_action()
+    visible = restore_dock_preferences(
+        window,
+        settings,
+        dock,
+        console,
+        place_on_primary=lambda: (_ for _ in ()).throw(AssertionError("unexpected")),
+        keep_on_screen=lambda: calls.append(("screen", None)),
+    )
+    dock.setVisible(visible)
+    action.setChecked(visible)
     assert calls == [
         ("state", QByteArray(b"floating-state")),
         ("geometry", QByteArray(b"floating-geometry")),
         ("screen", None),
     ]
-    assert dock.visible is True and window.log_console_action.checked is True
+    assert dock.visible is True and action.checked is True
 
 
 def test_floating_console_geometry_is_recovered_when_off_screen(qtbot):
-    owner, window = SimpleNamespace(), QMainWindow()
+    window = QMainWindow()
     dock = QDockWidget("Log Console", window)
     window.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, dock)
     dock.setFloating(True)
@@ -232,11 +254,7 @@ def test_floating_console_geometry_is_recovered_when_off_screen(qtbot):
     window.show()
     qtbot.addWidget(window)
     QApplication.processEvents()
-    owner.log_console_dock = dock
-    owner._place_log_console_on_primary_screen = MethodType(
-        main_window_module.MainWindow._place_log_console_on_primary_screen, owner
-    )
-    main_window_module.MainWindow._keep_log_console_on_available_screen(owner)
+    keep_dock_on_available_screen(dock, place_on_primary=lambda: place_dock_on_primary_screen(dock))
     assert any(screen.availableGeometry().intersects(dock.frameGeometry()) for screen in QApplication.screens())
 
 

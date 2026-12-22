@@ -11,7 +11,6 @@ on:
       - "tools/__main__.py"
       - "tools/_common/**"
       - "tools/benchmarks/**"
-      - "tools/performance_baseline.py"
       - "logic/scan_import.py"
       - "logic/scan_export_worker.py"
       - "logic/power_monitor_export_worker.py"

@@ -5,16 +5,16 @@ from __future__ import annotations
 import json
 import logging
 import threading
+import time
 
 import numpy as np
 import pytest
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QThread
 
 from hardware.ct400 import CT400Error
 from hardware.ct400_types import CT400ScanResultKind, Detector, Enable, LaserInput
 from hardware.dummy_ct400 import DummyCT400
 from tests.pure_helpers import VirtualClock, make_scan_acquisition_settings
-from ui import control_panel as control_panel_module
 from ui.control_panel import ScanRequest, ScanWorker
 
 
@@ -68,7 +68,7 @@ def timed_worker(monkeypatch):
         "get_all_powers": 0.08,
     }
     monkeypatch.setattr(ScanWorker, "_LASER_COMMAND_DELAY_MS", 150)
-    monkeypatch.setattr(control_panel_module.time, "perf_counter", clock.monotonic)
+    monkeypatch.setattr(time, "perf_counter", clock.monotonic)
     command_count = [0]
     original_command = device.cmd_laser
 
@@ -86,9 +86,7 @@ def timed_worker(monkeypatch):
             name,
             lambda *a, _n=name, _d=dur, _o=orig, **kw: (events.append(_n), clock.sleep(_d), _o(*a, **kw))[2],
         )
-    monkeypatch.setattr(
-        control_panel_module.QThread, "msleep", lambda ms: (events.append("stabilization_delay"), clock.sleep_ms(ms))
-    )
+    monkeypatch.setattr(QThread, "msleep", lambda ms: (events.append("stabilization_delay"), clock.sleep_ms(ms)))
     settings = make_scan_acquisition_settings(
         (Detector.DE_1, Detector.DE_3),
         start_wavelength_nm=1500.0,
@@ -392,7 +390,7 @@ def test_cancellation_gates_preserve_command_order_and_final_disable(monkeypatch
         )(*a, **kw),
     )
     monkeypatch.setattr(
-        control_panel_module.QThread,
+        QThread,
         "msleep",
         lambda _ms: (calls.append("stabilize"), w.stop() if cancel_at == "stabilize" else None),
     )
@@ -441,7 +439,7 @@ def test_stop_requested_inside_scan_start_waits_for_start_return(monkeypatch):
 )
 def test_failed_phase_still_attempts_final_disable_and_reports_stage_timing(monkeypatch, failed_method, failed_stage):
     clock = VirtualClock()
-    monkeypatch.setattr(control_panel_module.time, "perf_counter", clock.monotonic)
+    monkeypatch.setattr(time, "perf_counter", clock.monotonic)
     w, d, measurements, errors, finished, _ = _make_worker(monkeypatch)
     monkeypatch.setattr(
         d,

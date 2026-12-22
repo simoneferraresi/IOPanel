@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 import shiboken6
-from PySide6.QtCore import QThreadPool
+from PySide6.QtCore import QThreadPool, QTimer
 from PySide6.QtGui import QCloseEvent, QIcon
 from PySide6.QtTest import QSignalSpy
 from PySide6.QtWidgets import QWidget
@@ -20,9 +20,11 @@ from hardware.interfaces import AbstractPiezo
 from hardware.piezo import PiezoConnectionError, PiezoController
 from hardware.piezo_connection_worker import PiezoConnectionSignals, PiezoConnectionWorker
 from hardware.piezo_ports import PiezoPortInfo
+from logic.ct400_state_machine import CT400OperationState, CT400Status
 from logic.device_lease_registry import DeviceLeaseRegistry
 from logic.shutdown_coordinator import PendingCloseFlag
 from logic.synchronized_owner_leases import SynchronizedOwnerLeases
+from logic.task_runner import TaskRunner
 from tests.pure_helpers import FakeAlignmentPiezo
 from tests.qt_helpers import (
     build_test_mainwindow,
@@ -35,9 +37,7 @@ from tests.qt_helpers import (
     stub_message_boxes,
 )
 from ui import alignment_panel as alignment_panel_module
-from ui import main_window as main_window_module
 from ui.alignment_panel import AlignmentPanel
-from ui.main_window import CT400OperationState, CT400Status
 from ui.piezo_configuration_dialog import PiezoConfigurationDialog
 
 
@@ -142,35 +142,28 @@ def _fresh_window(qtbot, monkeypatch, request):
 
 
 def _reset_piezo_window(w) -> None:
-    w._ct400_error_reset_timer.stop()
+    w.ct400_controller.error_reset_timer.stop()
     w._lazy_init_timer.stop()
-    w._piezo_operations_in_flight.clear()
+    w.piezo_alignment_controller.piezo_operations_in_flight.clear()
     w.device_lease_registry = DeviceLeaseRegistry()
     w.synchronized_owner_leases = SynchronizedOwnerLeases(w.device_lease_registry)
-    nulls = (
-        "piezo_task",
-        "piezo_left",
-        "piezo_right",
-        "_ct400_operation_lease",
-        "ct400_device",
-        "_pending_ct400_device_replacement",
-        "_ct400_connected_laser_input",
-        "_ct400_cleanup_laser_input",
-    )
-    for a in nulls:
+    for a in ("piezo_task", "piezo_left", "piezo_right", "ct400_device"):
         setattr(w, a, None)
+    w.ct400_controller.init_tracker.pending_device_replacement = None
     w.shutdown_coordinator.shutdown_requested = False
     w.shutdown_coordinator.set_pending(PendingCloseFlag.PIEZO_OPERATION, False)
     w.shutdown_coordinator.set_pending(PendingCloseFlag.INIT, False)
-    defaults = (
-        ("_piezo_discovery_pending", False),
-        ("_ct400_operation_state", CT400OperationState.IDLE),
-        ("_ct400_connection_configured", False),
-        ("_ct400_scan_state_uncertain", False),
-        ("is_ct400_connected_state", False),
-    )
-    for a, v in defaults:
-        setattr(w, a, v)
+    w.piezo_alignment_controller.piezo_discovery_pending = False
+    for field, val in (
+        ("operation_lease", None),
+        ("connected_laser_input", None),
+        ("cleanup_laser_input", None),
+        ("operation_state", CT400OperationState.IDLE),
+        ("connection_configured", False),
+        ("scan_state_uncertain", False),
+    ):
+        w.ct400_controller.set_fsm_field(field, val)
+    w.is_ct400_connected_state = False
     align = w.initialized_panel("alignment")
     if align is not None:
         align._active_mode, align._ct400_operation_state = None, "IDLE"
@@ -181,10 +174,10 @@ def _reset_piezo_window(w) -> None:
     for p in [x for x in (ctrl, w.histogram_control) if x is not None]:
         p.set_instrument(None)
         p.set_ct400_operation_state("IDLE")
-    w._update_piezo_action("left")
-    w._update_piezo_action("right")
-    w._update_ct400_visuals(CT400Status.UNKNOWN, "Initializing...")
-    w._ct400_error_reset_timer.stop()
+    w.piezo_alignment_controller.update_piezo_action("left")
+    w.piezo_alignment_controller.update_piezo_action("right")
+    w.ct400_controller.update_visuals(CT400Status.UNKNOWN, "Initializing...")
+    w.ct400_controller.error_reset_timer.stop()
     w.statusBar().clearMessage()
 
 
@@ -228,22 +221,26 @@ def _set_ready_hardware(window) -> None:
 
 
 def _capture_final_cleanup(w, monkeypatch, calls):
-    ra, rh, rc = w.alignment_tab.cleanup, w.histogram_control.cleanup_worker_thread, w._cleanup_cameras
+    ra, rh, rc = (
+        w.alignment_tab.cleanup,
+        w.histogram_control.cleanup_worker_thread,
+        w.camera_controller.cleanup_cameras,
+    )
     monkeypatch.setattr(
         w.alignment_tab, "cleanup", lambda: (calls.append("alignment"), ra() if w.alignment_tab.worker_thread else None)
     )
     monkeypatch.setattr(w.histogram_control, "cleanup_worker_thread", lambda: (calls.append("histogram"), rh())[1])
-    monkeypatch.setattr(w, "_cleanup_cameras", lambda: (calls.append("cameras"), rc())[1])
-    monkeypatch.setattr(w, "_cleanup_vimbasystem", lambda: calls.append("vimba"))
+    monkeypatch.setattr(w.camera_controller, "cleanup_cameras", lambda: (calls.append("cameras"), rc())[1])
+    monkeypatch.setattr(w.camera_controller, "cleanup_vimbasystem", lambda: calls.append("vimba"))
 
 
 def _begin_close_with_piezo_operations(w, monkeypatch, sides, ct400_device=None):
     scheduled, calls = [], []
     _capture_final_cleanup(w, monkeypatch, calls)
     stub_message_boxes(monkeypatch)
-    monkeypatch.setattr(main_window_module.QTimer, "singleShot", lambda delay, *a: scheduled.append((delay, a[-1])))
+    monkeypatch.setattr(QTimer, "singleShot", lambda delay, *a: scheduled.append((delay, a[-1])))
     w.ct400_device, w.piezo_left, w.piezo_right = ct400_device, _fake_piezo(), _fake_piezo()
-    w._piezo_operations_in_flight = set(sides)
+    w.piezo_alignment_controller.piezo_operations_in_flight = set(sides)
     w.show()
     event = QCloseEvent()
     w.closeEvent(event)
@@ -262,18 +259,18 @@ def test_piezo_discovery_retains_connected_replaces_disconnected_and_gates_align
     assert w.piezo_connect_right_action.text() == "Right Piezo (Not Found)"
     assert not w.piezo_connect_left_action.isEnabled() and not w.piezo_connect_right_action.isEnabled()
     w.ct400_device = DummyCT400()
-    w._on_piezos_initialized(_fake_piezo(), _fake_piezo())
+    w.piezo_alignment_controller.on_piezos_initialized(_fake_piezo(), _fake_piezo())
     assert not w.alignment_tab._hardware_ready
     cand = _fake_piezo()
     w.piezo_left = _fake_piezo()
-    w._on_piezos_initialized(cand, None)
+    w.piezo_alignment_controller.on_piezos_initialized(cand, None)
     assert w.piezo_left is cand
-    w._on_piezos_initialized(None, None)
+    w.piezo_alignment_controller.on_piezos_initialized(None, None)
     assert w.piezo_left is None
     cl, cr = _fake_piezo(True), _fake_piezo(True)
     w.piezo_left, w.piezo_right = cl, cr
     for args in ((_fake_piezo(), _fake_piezo()), (None, None)):
-        w._on_piezos_initialized(*args)
+        w.piezo_alignment_controller.on_piezos_initialized(*args)
         assert w.piezo_left is cl and w.piezo_right is cr
         assert w.piezo_connect_left_action.text() == "Disconnect Left Piezo"
         assert w.piezo_connect_right_action.text() == "Disconnect Right Piezo"
@@ -287,33 +284,33 @@ def test_piezo_menu_icons_and_checkmarks_track_independent_real_connection_state
     assert c_icon != d_icon and left.isCheckable() and right.isCheckable()
     assert left.objectName() == "connectLeftPiezoAction" and right.objectName() == "connectRightPiezoAction"
     assert not left.isChecked() and not right.isChecked()
-    w._piezo_discovery_pending = True
-    w._update_piezo_action("left")
-    w._update_piezo_action("right")
+    w.piezo_alignment_controller.piezo_discovery_pending = True
+    w.piezo_alignment_controller.update_piezo_action("left")
+    w.piezo_alignment_controller.update_piezo_action("right")
     assert left.text() == "Finding Left Piezo..." and right.text() == "Finding Right Piezo..."
     assert left.icon().pixmap(18, 18).toImage() == s_icon and not left.isEnabled() and not right.isEnabled()
-    w._on_piezos_initialized(_fake_piezo(), _fake_piezo())
+    w.piezo_alignment_controller.on_piezos_initialized(_fake_piezo(), _fake_piezo())
     assert left.text() == "Connect Left Piezo" and right.text() == "Connect Right Piezo"
     assert left.icon().pixmap(18, 18).toImage() == c_icon and right.icon().pixmap(18, 18).toImage() == c_icon
     assert left.isEnabled() and right.isEnabled()
     w.piezo_left.connected = True
-    w._update_piezo_action("left")
+    w.piezo_alignment_controller.update_piezo_action("left")
     assert left.text() == "Disconnect Left Piezo" and left.isChecked() and not right.isChecked()
     assert left.icon().pixmap(18, 18).toImage() == d_icon
-    w._piezo_operations_in_flight.add("left")
-    w._update_piezo_action("left")
+    w.piezo_alignment_controller.piezo_operations_in_flight.add("left")
+    w.piezo_alignment_controller.update_piezo_action("left")
     assert left.text() == "Disconnecting Left..." and not left.isEnabled() and left.isChecked()
     assert left.icon().pixmap(18, 18).toImage() == s_icon
-    w._piezo_operations_in_flight.clear()
+    w.piezo_alignment_controller.piezo_operations_in_flight.clear()
     w.piezo_left.connected = False
-    w._update_piezo_action("left")
+    w.piezo_alignment_controller.update_piezo_action("left")
     assert left.text() == "Connect Left Piezo" and not left.isChecked()
 
 
 def test_both_connected_current_controllers_make_alignment_ready(piezo_window):
     w = piezo_window
     _set_ready_hardware(w)
-    w._sync_alignment_hardware()
+    w.piezo_alignment_controller.sync_alignment_hardware()
     aw = w.alignment_tab.alignment_worker
     assert w.alignment_tab._hardware_ready and aw.piezo_left is w.piezo_left and aw.piezo_right is w.piezo_right
 
@@ -356,35 +353,39 @@ def test_clear_hardware_detaches_worker_and_is_repeatable(shared_alignment_panel
 def test_disconnect_start_disables_alignment_before_worker_starts(monkeypatch, piezo_window):
     window = piezo_window
     _set_ready_hardware(window)
-    window._sync_alignment_hardware()
+    window.piezo_alignment_controller.sync_alignment_hardware()
     started = []
-    monkeypatch.setattr(main_window_module.QThreadPool.globalInstance(), "start", lambda w: started.append(w))
+    monkeypatch.setattr(QThreadPool.globalInstance(), "start", lambda w: started.append(w))
     window.connect_piezo("left")
-    assert not window.alignment_tab._hardware_ready and started and "left" in window._piezo_operations_in_flight
+    assert (
+        not window.alignment_tab._hardware_ready
+        and started
+        and "left" in window.piezo_alignment_controller.piezo_operations_in_flight
+    )
     assert not window.piezo_connect_left_action.isEnabled()
     assert window.piezo_connect_left_action.text() == "Disconnecting Left..."
     started[0].run()
-    assert not window._piezo_operations_in_flight
+    assert not window.piezo_alignment_controller.piezo_operations_in_flight
 
 
 def test_refresh_and_direct_discovery_block_during_piezo_operation(monkeypatch, piezo_window):
     window = piezo_window
-    window._piezo_operations_in_flight.add("right")
+    window.piezo_alignment_controller.piezo_operations_in_flight.add("right")
     calls = []
-    monkeypatch.setattr(window, "_init_ct400_lazy", lambda: calls.append("ct400"))
+    monkeypatch.setattr(window.ct400_controller.init_coordinator, "init_ct400_lazy", lambda: calls.append("ct400"))
     window._on_refresh_instruments_triggered()
     assert window.piezo_task is None
-    window._init_piezos_lazy()
+    window.piezo_alignment_controller.init_piezos_lazy()
     assert calls == ["ct400"] and window.piezo_task is None
 
 
 def test_successful_disconnect_clears_alignment_worker_ownership(piezo_window):
     window = piezo_window
     _set_ready_hardware(window)
-    window._sync_alignment_hardware()
+    window.piezo_alignment_controller.sync_alignment_hardware()
     old_worker = window.alignment_tab.alignment_worker
     window.piezo_left.connected = False
-    window._on_piezo_disconnection_success("left")
+    window.piezo_alignment_controller.on_piezo_disconnection_success("left")
     assert not window.alignment_tab._hardware_ready
     assert window.alignment_tab.alignment_worker is None and window.alignment_tab.worker_thread is None
     assert old_worker.piezo_left is not window.alignment_tab.piezo_left
@@ -393,11 +394,11 @@ def test_successful_disconnect_clears_alignment_worker_ownership(piezo_window):
 def test_failed_disconnect_restores_readiness_from_actual_state(monkeypatch, piezo_window):
     window = piezo_window
     _set_ready_hardware(window)
-    window._sync_alignment_hardware()
+    window.piezo_alignment_controller.sync_alignment_hardware()
     stub_message_boxes(monkeypatch)
-    window._piezo_operations_in_flight.add("left")
+    window.piezo_alignment_controller.piezo_operations_in_flight.add("left")
     window.alignment_tab.clear_hardware()
-    window._on_piezo_connection_failed("left", "fake disconnect failure")
+    window.piezo_alignment_controller.on_piezo_connection_failed("left", "fake disconnect failure")
     assert window.alignment_tab._hardware_ready and window.piezo_connect_left_action.isEnabled()
     assert window.piezo_connect_left_action.text() == "Disconnect Left Piezo"
 
@@ -423,28 +424,27 @@ def test_active_alignment_blocks_panel_replacement(shared_alignment_panel):
 def test_refresh_and_connection_are_blocked_during_active_alignment(monkeypatch, piezo_window):
     window = piezo_window
     _set_ready_hardware(window)
-    window._ct400_operation_state = CT400OperationState.ALIGNMENT
+    window.ct400_controller.set_fsm_field("operation_state", CT400OperationState.ALIGNMENT)
     calls = []
-    monkeypatch.setattr(window, "_init_ct400_lazy", lambda: calls.append("ct400"))
+    monkeypatch.setattr(window.ct400_controller.init_coordinator, "init_ct400_lazy", lambda: calls.append("ct400"))
     window._on_refresh_instruments_triggered()
-    window._init_piezos_lazy()
+    window.piezo_alignment_controller.init_piezos_lazy()
     window.connect_piezo("left")
-    assert calls == [] and window._piezo_operations_in_flight == set()
+    assert calls == [] and window.piezo_alignment_controller.piezo_operations_in_flight == set()
 
 
 def test_ct400_replacement_rebinds_alignment_worker(piezo_window):
     window = piezo_window
     _set_ready_hardware(window)
-    window._on_ct400_initialized(window.ct400_device)
+    window.ct400_controller.init_coordinator.on_ct400_initialized(window.ct400_device)
     old_worker, replacement = window.alignment_tab.alignment_worker, DummyCT400()
-    window._on_ct400_initialized(replacement)
+    window.ct400_controller.init_coordinator.on_ct400_initialized(replacement)
     assert window.alignment_tab.alignment_worker is not old_worker
     assert window.alignment_tab.alignment_worker.ct400 is replacement
 
 
 @pytest.mark.parametrize("fail_close", [False, True], ids=["clean-close", "close-failure-logged"])
-def test_rejected_ct400_initialization_keeps_current_ownership(monkeypatch, caplog, piezo_window, fail_close):
-    monkeypatch.setattr(main_window_module, "CT400", FakeNativeCT400)
+def test_rejected_ct400_initialization_keeps_current_ownership(caplog, piezo_window, fail_close):
     w = piezo_window
     old, rep = FakeNativeCT400(), FakeNativeCT400(fail_close=fail_close)
     _set_ready_hardware(w)
@@ -452,8 +452,8 @@ def test_rejected_ct400_initialization_keeps_current_ownership(monkeypatch, capl
     w.control_panel.set_instrument(old)
     w.histogram_control.set_instrument(old)
     w.alignment_tab.set_hardware(old, w.piezo_left, w.piezo_right)
-    w._ct400_operation_state = CT400OperationState.ALIGNMENT
-    w._on_ct400_initialized(rep)
+    w.ct400_controller.set_fsm_field("operation_state", CT400OperationState.ALIGNMENT)
+    w.ct400_controller.init_coordinator.on_ct400_initialized(rep)
     assert w.ct400_device is old and rep.close_calls == 1 and rep.laser_calls == []
     assert w.control_panel.ct400 is old and w.histogram_control.ct400 is old
     assert w.alignment_tab.ct400 is old and w.alignment_tab.alignment_worker.ct400 is old
@@ -472,11 +472,10 @@ def _finish_deferred_close(qtbot, w, scheduled, calls) -> None:
 
 def test_close_waits_for_single_piezo_operation_then_runs_normal_cleanup(qtbot, monkeypatch, request):
     w = _fresh_window(qtbot, monkeypatch, request)
-    monkeypatch.setattr(main_window_module, "CT400", FakeNativeCT400)
     physical_ct400 = FakeNativeCT400()
     scheduled, calls = _begin_close_with_piezo_operations(w, monkeypatch, {"left"}, physical_ct400)
     w.piezo_left.connected = True
-    w._on_piezo_connection_success("left")
+    w.piezo_alignment_controller.on_piezo_connection_success("left")
     assert (
         w.shutdown_coordinator.is_pending(PendingCloseFlag.PIEZO_OPERATION)
         and len(scheduled) == 1
@@ -492,18 +491,22 @@ def test_close_waits_for_all_piezo_operations_and_ignores_stale_completion(qtbot
     w = _fresh_window(qtbot, monkeypatch, request)
     scheduled, calls = _begin_close_with_piezo_operations(w, monkeypatch, {"left", "right"})
     w.piezo_left.connected = True
-    w._on_piezo_connection_success("left")
-    assert w.shutdown_coordinator.is_pending(PendingCloseFlag.PIEZO_OPERATION) and w._piezo_operations_in_flight == {
-        "right"
-    }
+    w.piezo_alignment_controller.on_piezo_connection_success("left")
+    assert w.shutdown_coordinator.is_pending(
+        PendingCloseFlag.PIEZO_OPERATION
+    ) and w.piezo_alignment_controller.piezo_operations_in_flight == {"right"}
     assert scheduled == [] and calls == [] and w.alignment_tab.alignment_worker is None
-    w._on_piezo_connection_success("left")
+    w.piezo_alignment_controller.on_piezo_connection_success("left")
     assert scheduled == []
     w.piezo_right.connected = False
-    w._on_piezo_disconnection_success("right")
-    assert w._piezo_operations_in_flight == set() and len(scheduled) == 1 and scheduled[0][0] == 0
+    w.piezo_alignment_controller.on_piezo_disconnection_success("right")
+    assert (
+        w.piezo_alignment_controller.piezo_operations_in_flight == set()
+        and len(scheduled) == 1
+        and scheduled[0][0] == 0
+    )
     assert w.alignment_tab.alignment_worker is None
-    w._on_piezo_disconnection_success("right")
+    w.piezo_alignment_controller.on_piezo_disconnection_success("right")
     assert len(scheduled) == 1
     _finish_deferred_close(qtbot, w, scheduled, calls)
 
@@ -511,32 +514,35 @@ def test_close_waits_for_all_piezo_operations_and_ignores_stale_completion(qtbot
 def test_pending_piezo_close_blocks_new_piezo_work(monkeypatch, piezo_window):
     w, starts = piezo_window, []
     w.shutdown_coordinator.set_pending(PendingCloseFlag.PIEZO_OPERATION, True)
-    monkeypatch.setattr(main_window_module.TaskRunner, "start", lambda _t: starts.append("init"))
-    monkeypatch.setattr(main_window_module.QThreadPool.globalInstance(), "start", lambda _w: starts.append("worker"))
+    monkeypatch.setattr(TaskRunner, "start", lambda _t: starts.append("init"))
+    monkeypatch.setattr(QThreadPool.globalInstance(), "start", lambda _w: starts.append("worker"))
     w.piezo_left = _fake_piezo()
     w.connect_piezo("left")
     w._on_refresh_instruments_triggered()
-    w._init_piezos_lazy()
-    assert starts == [] and w._piezo_operations_in_flight == set() and w.piezo_task is None
+    w.piezo_alignment_controller.init_piezos_lazy()
+    assert starts == [] and w.piezo_alignment_controller.piezo_operations_in_flight == set() and w.piezo_task is None
 
 
 @pytest.mark.parametrize("terminal", ["connect", "disconnect", "failure"])
 def test_piezo_terminal_during_pending_close_does_not_rebuild_alignment(monkeypatch, piezo_window, terminal):
     w, scheduled = piezo_window, []
     _set_ready_hardware(w)
-    w._sync_alignment_hardware()
+    w.piezo_alignment_controller.sync_alignment_hardware()
     assert w.alignment_tab.alignment_worker is not None and w.alignment_tab.worker_thread is not None
-    w._piezo_operations_in_flight.add("left")
+    w.piezo_alignment_controller.piezo_operations_in_flight.add("left")
     w.shutdown_coordinator.set_pending(PendingCloseFlag.PIEZO_OPERATION, True)
-    monkeypatch.setattr(main_window_module.QTimer, "singleShot", lambda delay, *a: scheduled.append((delay, a[-1])))
+    monkeypatch.setattr(QTimer, "singleShot", lambda delay, *a: scheduled.append((delay, a[-1])))
     stub_message_boxes(monkeypatch)
     w.alignment_tab.cleanup()
     assert w.alignment_tab.alignment_worker is None
     if terminal == "failure":
-        w._on_piezo_connection_failed("left", "fake operation failure")
+        w.piezo_alignment_controller.on_piezo_connection_failed("left", "fake operation failure")
     else:
         w.piezo_left.connected = terminal == "connect"
-        getattr(w, f"_on_piezo_{'connection' if terminal == 'connect' else 'disconnection'}_success")("left")
+        getattr(
+            w.piezo_alignment_controller,
+            f"on_piezo_{'connection' if terminal == 'connect' else 'disconnection'}_success",
+        )("left")
     assert w.alignment_tab.alignment_worker is None and w.alignment_tab.worker_thread is None
     assert not w.alignment_tab._hardware_ready and len(scheduled) == 1
 
@@ -546,7 +552,6 @@ def test_shutdown_disconnects_other_piezo_after_failure(
     qtbot, monkeypatch, request, caplog, failing_side, failure_stage
 ):
     w = _fresh_window(qtbot, monkeypatch, request)
-    monkeypatch.setattr(main_window_module, "CT400", FakeNativeCT400)
     native, left, right, cleanup = FakeNativeCT400(), _fake_piezo(True), _fake_piezo(True), []
     w.ct400_device, w.piezo_left, w.piezo_right = native, left, right
     failing = left if failing_side == "left" else right
@@ -571,7 +576,6 @@ def test_shutdown_disconnects_other_piezo_after_failure(
 
 def test_shutdown_phases_preserve_ui_workers_camera_piezos_ct400_vimba_order(qtbot, monkeypatch, request):
     window = _fresh_window(qtbot, monkeypatch, request)
-    monkeypatch.setattr(main_window_module, "CT400", FakeNativeCT400)
     events, native = [], FakeNativeCT400()
     orig_close = native.close
     monkeypatch.setattr(native, "close", lambda: (events.append("ct400"), orig_close())[1])
@@ -581,15 +585,15 @@ def test_shutdown_phases_preserve_ui_workers_camera_piezos_ct400_vimba_order(qtb
         return FakeAlignmentPiezo(side, connected=True, on_disconnect=lambda: events.append(side))
 
     window.piezo_left, window.piezo_right = make_ordered("left"), make_ordered("right")
-    monkeypatch.setattr(window, "_save_ui_preferences", lambda: events.append("preferences"))
-    for attr, label in (
-        ("_cleanup_shutdown_panel_workers", "workers"),
-        ("_cleanup_cameras", "cameras"),
-        ("_finish_shutdown_ui", "ui-finished"),
+    monkeypatch.setattr(window.chrome_controller, "save_ui_preferences", lambda: events.append("preferences"))
+    for target, attr, label in (
+        (window.shutdown_orchestrator, "cleanup_shutdown_panel_workers", "workers"),
+        (window.camera_controller, "cleanup_cameras", "cameras"),
+        (window.shutdown_orchestrator, "finish_shutdown_ui", "ui-finished"),
     ):
-        orig = getattr(window, attr)
-        monkeypatch.setattr(window, attr, lambda orig=orig, label=label: (events.append(label), orig())[1])
-    monkeypatch.setattr(window, "_cleanup_vimbasystem", lambda: events.append("vimba"))
+        orig = getattr(target, attr)
+        monkeypatch.setattr(target, attr, lambda orig=orig, label=label: (events.append(label), orig())[1])
+    monkeypatch.setattr(window.camera_controller, "cleanup_vimbasystem", lambda: events.append("vimba"))
     window.show()
     window.close()
     qtbot.waitUntil(window.is_shutdown_complete)
@@ -631,9 +635,9 @@ def test_mainwindow_close_waits_for_alignment_thread_retirement_before_piezo_dis
             )
             super().disconnect()
 
-    window._on_ct400_initialized(GatedCT400(scan_duration=0.0))
+    window.ct400_controller.init_coordinator.on_ct400_initialized(GatedCT400(scan_duration=0.0))
     window.piezo_left, window.piezo_right = InspectingPiezo("LEFT"), InspectingPiezo("RIGHT")
-    window._sync_alignment_hardware()
+    window.piezo_alignment_controller.sync_alignment_hardware()
     panel = window.alignment_tab
     align_thread = panel.worker_thread
     assert (
@@ -808,7 +812,7 @@ def test_dummy_piezo_integrates_with_mainwindow_alignment_and_connection_worker(
     right.connect("SIM_R")
     w.ct400_device = DummyCT400(scan_duration=0)
     w.piezo_left, w.piezo_right = left, right
-    w._sync_alignment_hardware()
+    w.piezo_alignment_controller.sync_alignment_hardware()
     assert w.alignment_tab._hardware_ready
     assert w.alignment_tab.alignment_worker is not None
     assert w.alignment_tab.alignment_worker.piezo_left is left
@@ -823,9 +827,9 @@ def test_dummy_piezo_integrates_with_mainwindow_alignment_and_connection_worker(
 
 
 def test_piezo_connection_worker_canonical_module_usb_checks_and_threadpool_lifetime(qtbot, monkeypatch) -> None:
-    """R-11: Canonical Layer 2B worker, re-export identity, error paths, USB rechecks, and QThreadPool lifetime."""
-    assert main_window_module.PiezoConnectionWorker is PiezoConnectionWorker
-    assert main_window_module.PiezoConnectionSignals is PiezoConnectionSignals
+    """R-11: Canonical Layer 2B worker, error paths, USB rechecks, and QThreadPool lifetime."""
+    assert PiezoConnectionWorker.__module__ == "hardware.piezo_connection_worker"
+    assert PiezoConnectionSignals.__module__ == "hardware.piezo_connection_worker"
 
     # 1. Connect and disconnect failure paths emit connection_failed without letting exceptions escape run().
     fail_conn = DummyPiezo(fail_operations={"connect"})

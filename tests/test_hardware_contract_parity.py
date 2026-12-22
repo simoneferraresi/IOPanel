@@ -11,7 +11,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-from hardware.camera_capabilities import ROI, FeatureCapability, _safe_call, inspect_feature, safe_call
+from hardware.camera_capabilities import ROI, FeatureCapability, inspect_feature, safe_call
 from hardware.ct400_types import Enable, LaserInput, LaserSource
 from hardware.dummy_ct400 import DummyCT400
 from hardware.dummy_edfa import DummyEDFA
@@ -573,8 +573,7 @@ class _StubDevice:
 
 
 def test_camera_capabilities_public_safe_call_and_inspect_feature_parity() -> None:
-    """safe_call is public (with _safe_call compat alias) and inspect_feature handles all GenICam variants."""
-    assert safe_call is _safe_call
+    """safe_call is public and inspect_feature handles all GenICam variants."""
 
     target = type(
         "Target",

@@ -392,25 +392,34 @@ def test_inventory_check_budget_allows_numpy_openblas_and_rejects_scipy_openblas
         cv2_pyd.unlink()
 
 
-def test_legacy_cli_forwarding_shims_match_canonical_modules() -> None:
-    from tools import (
-        inventory_frozen,
-        measure_frozen_startup,
-        performance_baseline,
-        smoke_frozen,
-        smoke_frozen_opengl,
-    )
-    from tools.benchmarks import baseline
-    from tools.packaging import inventory, measure_startup, smoke, smoke_opengl
+def test_canonical_cli_router_targets_resolve_and_legacy_shims_are_retired() -> None:
+    import importlib
 
-    assert smoke_frozen.run_smoke is smoke.run_smoke
-    assert smoke_frozen.verify_bundled_licenses is smoke.verify_bundled_licenses
-    assert smoke_frozen_opengl.run_smoke is smoke_opengl.run_smoke
-    assert inventory_frozen.build_inventory is inventory.build_inventory
-    assert inventory_frozen.check_budget is inventory.check_budget
-    assert measure_frozen_startup.measure is measure_startup.measure
-    assert performance_baseline.capture is baseline.capture
-    assert performance_baseline.compare_reports is baseline.compare_reports
+    from tools.__main__ import GROUP_TARGETS
+
+    expected_targets = {
+        ("perf", "baseline"): ("tools.benchmarks.baseline", ("capture", "compare_reports", "main")),
+        ("frozen", "smoke"): ("tools.packaging.smoke", ("run_smoke", "verify_bundled_licenses", "main")),
+        ("frozen", "smoke-opengl"): ("tools.packaging.smoke_opengl", ("run_smoke", "main")),
+        ("frozen", "inventory"): ("tools.packaging.inventory", ("build_inventory", "check_budget", "main")),
+        ("frozen", "startup"): ("tools.packaging.measure_startup", ("measure", "main")),
+    }
+    for (group, subcommand), (expected_mod, expected_attrs) in expected_targets.items():
+        _summary, subcommands = GROUP_TARGETS[group]
+        target = subcommands[subcommand]
+        assert target.module == expected_mod
+        module = importlib.import_module(target.module)
+        for attr in expected_attrs:
+            assert callable(getattr(module, attr)), f"{expected_mod}.{attr} must be callable"
+
+    for retired_shim in (
+        "tools/performance_baseline.py",
+        "tools/smoke_frozen.py",
+        "tools/smoke_frozen_opengl.py",
+        "tools/inventory_frozen.py",
+        "tools/measure_frozen_startup.py",
+    ):
+        assert not (ROOT / retired_shim).exists(), f"Legacy shim should remain retired: {retired_shim}"
 
 
 def test_measure_frozen_startup_guards_and_timeouts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
