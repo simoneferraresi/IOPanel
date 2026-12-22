@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Any, override
+from typing import TYPE_CHECKING, Any, override
 
 import numpy as np
 import pyqtgraph as pg
-import pyqtgraph.opengl as gl
 import shiboken6
 from PySide6.QtCore import Qt, Signal, Slot
 from PySide6.QtGui import QCloseEvent, QSurfaceFormat, QVector3D
@@ -14,6 +13,24 @@ from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
 
 from logic.plot_geometry import NormalizedSurfaceGeometry, normalize_surface_geometry
 from ui.typography import plot_title_font
+
+
+def _load_pyqtgraph_opengl() -> Any:
+    """Disable PyOpenGL 4+ GL_KHR_debug callbacks before the first OpenGL.GL import."""
+    import OpenGL
+
+    # Pure-Python ctypes retains deterministic per-call glGetError() across Qt context
+    # teardowns and retries without mutating QT_OPENGL backend policy.
+    OpenGL.ERROR_DEBUG_OUTPUT = False
+    import pyqtgraph.opengl as gl_module
+
+    return gl_module
+
+
+if TYPE_CHECKING:
+    import pyqtgraph.opengl as gl
+else:
+    gl = _load_pyqtgraph_opengl()
 
 _DEFAULT_COLORMAP_GET = pg.colormap.get
 _CACHED_VIRIDIS_CMAP: Any | None = None

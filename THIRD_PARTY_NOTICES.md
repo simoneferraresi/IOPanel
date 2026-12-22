@@ -70,12 +70,12 @@ above.
 
 ---
 
-## PyOpenGL (`PyOpenGL`, FreeGLUT, and GLE)
+## PyOpenGL (`PyOpenGL`)
 
-- **License:** BSD-3-Clause License (PyOpenGL); X-Consortium/MIT License (FreeGLUT); GLE License (GLE)
-- **Copyright:** Copyright (c) Mike C. Fletcher and contributors; FreeGLUT & GLE authors
+- **License:** BSD-3-Clause License
+- **Copyright:** Copyright (c) 2005-2026 Michael C. Fletcher and contributors
 - **Source & Project:** <https://mcfletch.github.io/pyopengl/>
-- **License Texts:** Bundled inside `_internal/pyopengl-*.dist-info/` and `_internal/OpenGL/DLLS/freeglut_COPYING.txt`, `_internal/OpenGL/DLLS/gle_COPYING`
+- **License Texts:** Bundled inside `_internal/pyopengl-*.dist-info/`
 
 ---
 

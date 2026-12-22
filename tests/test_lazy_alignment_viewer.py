@@ -213,6 +213,9 @@ def _offscreen_gl_capability_error():
             return "Qt could not create a valid OpenGL context"
         if not context.makeCurrent(surface):
             return "Qt could not make the OpenGL context current"
+        import OpenGL
+
+        OpenGL.ERROR_DEBUG_OUTPUT = False
         from OpenGL import GL
         from OpenGL.error import GLError
 
@@ -270,4 +273,18 @@ def test_real_viewer_restored_map_title_survives_failure_then_retry_with_usable_
     assert w3d.view.opts["distance"] == pytest.approx(2.5) and w3d.view.opts["center"].z() == pytest.approx(0.15)
     QCoreApplication.processEvents()
     assert w3d.view.isValid()
+
+    # Deterministic per-call glGetError() checking stays active on the viewer context
+    # even after _offscreen_gl_capability_error() tore down an earlier probe context.
+    from OpenGL import GL, dispatch
+    from OpenGL.error import GLError
+
+    assert dispatch.error_checking_mode() == "get-error"
+    w3d.view.makeCurrent()
+    try:
+        with pytest.raises(GLError):
+            GL.glEnable(0x9999)
+        assert GL.glGetError() == GL.GL_NO_ERROR
+    finally:
+        w3d.view.doneCurrent()
     window.close()

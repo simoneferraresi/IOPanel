@@ -45,11 +45,7 @@ __all__ = [
 def __getattr__(name: str) -> Any:
     """Load the optional 3D renderer only for callers that explicitly request it."""
     if name in {"Plot3DWidget", "gl"}:
-        import pyqtgraph.opengl as gl
+        from ui.plot_3d_widget import Plot3DWidget, gl
 
-        if name == "gl":
-            return gl
-        from ui.plot_3d_widget import Plot3DWidget
-
-        return Plot3DWidget
+        return gl if name == "gl" else Plot3DWidget
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

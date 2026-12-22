@@ -653,6 +653,7 @@ def test_pyinstaller_spec_contract_tomllib_deps_and_pruning_budget(
     assert namespace["SCIPY_SAFE_EXCLUDES"] == expected_scipy_excludes
     spec_excludes = set(analysis_kwargs["excludes"])
     assert "cv2" in spec_excludes
+    assert {"tkinter", "_tkinter", "OpenGL.Tk"} <= spec_excludes
     assert set(expected_scipy_excludes) <= spec_excludes
     for eager_scipy_io_mod in (
         "scipy.io",
