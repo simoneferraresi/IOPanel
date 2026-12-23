@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import sys
 import threading
@@ -496,10 +497,8 @@ class ConversionPipelineManager:
             return False
         self.shutdown_requested = True
         if camera is not None and self.worker is not None and shiboken6.isValid(self.worker):
-            try:
+            with contextlib.suppress(TypeError, RuntimeError):
                 camera.new_frame.disconnect(self.worker.submit_frame)
-            except (TypeError, RuntimeError):
-                pass
         if self.worker_thread is not None and shiboken6.isValid(self.worker_thread):
             if self.worker is not None and shiboken6.isValid(self.worker):
                 self.worker.stop()

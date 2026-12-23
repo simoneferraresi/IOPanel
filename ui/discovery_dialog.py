@@ -1,3 +1,4 @@
+import contextlib
 import logging
 import threading
 from collections.abc import Callable
@@ -202,10 +203,8 @@ class CameraDiscoveryDialog(QDialog):
         cancel_on_destroy = self._cancel_on_destroy
         self._cancel_on_destroy = None
         if cancel_on_destroy is not None and shiboken6.isValid(self):
-            try:
+            with contextlib.suppress(RuntimeError, TypeError):
                 self.destroyed.disconnect(cancel_on_destroy)
-            except (RuntimeError, TypeError):
-                pass
         self.unsetCursor()
         self._discovery_runner = None
         if not self._closing:

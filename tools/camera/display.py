@@ -28,6 +28,8 @@ if __package__ in {None, ""}:
     if _repo_root not in sys.path:
         sys.path.insert(0, _repo_root)
 
+import contextlib
+
 from hardware.camera import VimbaCam
 from hardware.camera_capabilities import (
     FEATURE_ALIASES,
@@ -820,10 +822,8 @@ def _main_single(argv: list[str] | None = None) -> int:
             dimensions,
         )
         timer.stop()
-        try:
+        with contextlib.suppress(TypeError, RuntimeError):
             camera.new_frame.disconnect(acquisition_counter.record)
-        except (TypeError, RuntimeError):
-            pass
     except Exception as exc:  # noqa: BLE001 - partial evidence is still serialized below
         result["measurement_error"] = str(exc)
     finally:

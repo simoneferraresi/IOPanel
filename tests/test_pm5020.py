@@ -455,7 +455,7 @@ def test_physical_burst_single_call_full_15000_capacity_and_truncation_rejection
 def test_non_finite_physical_reading_raises_acquisition_error_and_enters_error_state(bad_value):
     meter, _ = driver_for(FakeTLPMX(power_reading=bad_value))
     meter.connect("USB0::TEST::INSTR")
-    with pytest.raises(PM5020AcquisitionError, match="non-finite|finite") as excinfo:
+    with pytest.raises(PM5020AcquisitionError, match=r"non-finite|finite") as excinfo:
         meter.read_power(PowerChannel.CH1)
     assert isinstance(excinfo.value, PM5020Error) and meter.state is PM5020State.ERROR
     assert meter.is_connected() and not meter.is_ready

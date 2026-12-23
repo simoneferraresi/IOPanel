@@ -83,7 +83,7 @@ uv run --no-sync python app.py
 ~~~
 
 The default `lab` dependency group includes the compatible Python bindings
-for **Vimba X 2026-2 / VmbPy 1.2.2** and **MATLAB R2024b / MATLAB Engine
+for **Vimba X 2026-2 / VmbPy 1.2.3** (`1.2.2` lab-qualified) and **MATLAB R2024b / MATLAB Engine
 24.2.2**. The CT400 requires its vendor DLL, and other physical instruments
 require their own configured connections and SDKs. Check your local
 `config.ini` and complete supervised hardware validation before operating
@@ -137,10 +137,11 @@ vendor drivers:
 
 ~~~powershell
 uv sync --locked --no-default-groups --group test --group typecheck --group lint
-uv run --no-default-groups --no-sync pytest -q
-uv run --no-default-groups --no-sync ruff check .
-uv run --no-default-groups --no-sync ty check
+uv run --no-default-groups --no-sync python -m tools check --full
 ~~~
+
+Individual checks (`pytest -q`, `ruff check .`, `ruff format --check .`,
+`ty check`) can also be run directly via `uv run --no-default-groups --no-sync`.
 
 For scoped PRs, test expectations, and handling physical hardware safely,
 see [CONTRIBUTING.md](.github/CONTRIBUTING.md). For the detailed development

@@ -1,0 +1,74 @@
+name: Bug report
+description: Report a defect, crash, unexpected instrument state, or packaging issue in IOPanel
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting an issue. Please **do not** attach raw memory dumps,
+        instrument serial numbers, or machine-specific credentials/paths.
+
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Operating mode
+      description: How was IOPanel running when the issue occurred?
+      options:
+        - Driver-free simulation (source checkout)
+        - Physical laboratory hardware (source checkout)
+        - Packaged Windows one-folder build (IOPanel.exe)
+        - Automated tests / CI
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: area
+    attributes:
+      label: Affected subsystem(s)
+      options:
+        - label: Yenista CT400 / TUNICS (wavelength scan or power monitor)
+        - label: Thorlabs PM5020 power meter
+        - label: IPG EDFA (read-only GPIB)
+        - label: Allied Vision cameras (Vimba X / simulated)
+        - label: Thorlabs piezo / Auto Alignment / 3D viewer
+        - label: Plotting, overlays, or CSV / MAT / FIG export
+        - label: Packaging, startup, logging, or configuration
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug, plus expected vs. actual behavior.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Launch with `--config packaging/config.simulation.ini`
+        2. Open ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment and sanitized diagnostics
+      description: Commit SHA or release tag, OS, Python/Qt version, and sanitized output of `python -m tools env`.
+      placeholder: |
+        - IOPanel version / SHA:
+        - OS: Windows 11 x64
+        - Python / PySide6:
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant log excerpt (sanitized)
+      description: Copy relevant lines from View -> Log Console or `lab_app.log` (remove private paths/serials).
+      render: text

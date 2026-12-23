@@ -89,7 +89,7 @@ class CT400ConnectionWorker(QRunnable):
                     speed=speed,
                 )
                 success_msg = f"CT400 Connected (Input {laser_input.value})"
-                logger.info(f"ConnectionWorker: {success_msg}")
+                logger.info("ConnectionWorker: %s", success_msg)
                 self.signals.connection_succeeded.emit(success_msg, self.laser_input, self.operation_token, self.ct400)
             else:
                 logger.info("ConnectionWorker (Runnable): Starting disconnection.")
@@ -101,12 +101,12 @@ class CT400ConnectionWorker(QRunnable):
                     power=disable_params.power_mw,
                 )
                 success_msg = "CT400 Disconnected"
-                logger.info(f"ConnectionWorker: {success_msg}")
+                logger.info("ConnectionWorker: %s", success_msg)
                 self.signals.disconnection_succeeded.emit(success_msg, self.operation_token, self.ct400)
 
         except Exception as exc:
             error_msg = f"Operation Failed: {exc}"
-            logger.exception(f"ConnectionWorker: {error_msg}")
+            logger.exception("ConnectionWorker: %s", error_msg)
             if self.is_connect_operation:
                 self.signals.connection_failed.emit(error_msg, self.operation_token, self.ct400)
             else:

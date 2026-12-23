@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import time
 from collections.abc import Callable
@@ -227,10 +228,8 @@ class AlignmentPanel(QWidget):
         worker, thread = self.alignment_worker, self.worker_thread
         if worker is not None:
             for signal, slot in self._worker_signal_pairs(worker):
-                try:
+                with contextlib.suppress(RuntimeError, TypeError):
                     signal.disconnect(slot)
-                except (RuntimeError, TypeError):
-                    pass
             worker.stop()
         self.alignment_worker = self.worker_thread = None
         self._worker_quit_on_finish_connected = False

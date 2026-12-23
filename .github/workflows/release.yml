@@ -1,0 +1,153 @@
+name: Release Windows package
+
+permissions:
+  contents: read
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Dry-run tag label (e.g. v0.3.0); workflow_dispatch validates and builds without publishing a GitHub Release
+        type: string
+        required: false
+        default: ""
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-python-uv
+      - run: uv sync --locked --no-default-groups --group test --group typecheck --group lint
+      - name: Verify version metadata and tag parity
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "${{ inputs.tag }}" }
+          $json = uv run --no-default-groups --no-sync python -c "import json, tomllib, app; from pathlib import Path; v = tomllib.loads(Path('pyproject.toml').read_text(encoding='utf-8'))['project']['version']; assert app.APP_VERSION == v, f'APP_VERSION ({app.APP_VERSION}) != pyproject ({v})'; print(json.dumps({'version': v}))"
+          $meta = $json | ConvertFrom-Json
+          $version = $meta.version
+          if (-not $tag) { $tag = "v$version" }
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $expected = "v$version"
+            if ($tag -ne $expected) {
+              Write-Error "Release tag '$tag' does not match pyproject.toml/app.py version '$expected'."
+              exit 1
+            }
+          }
+          $isPrerelease = if ($tag -match '-(alpha|beta|rc)') { "true" } else { "false" }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "release_tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "is_prerelease=$isPrerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+      - name: Run full static, collection, and hardware-independent test verification
+        run: uv run --no-default-groups --no-sync python -m tools check --full
+
+  package-and-release:
+    needs: verify
+    runs-on: windows-latest
+    timeout-minutes: 25
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-python-uv
+      - run: uv sync --locked --no-default-groups --group packaging --group test
+      - run: uv run --no-sync pyinstaller --clean --noconfirm packaging/IOPanel.spec
+      - name: Add simulation-only sidecar configuration
+        shell: pwsh
+        run: Copy-Item packaging/config.simulation.ini dist/IOPanel/config.ini
+      - name: Build release ZIP archive and SHA-256 checksums
+        id: archive
+        shell: pwsh
+        run: |
+          $tag = "${{ needs.verify.outputs.release_tag }}"
+          New-Item -ItemType Directory -Force release-assets | Out-Null
+          $zipName = "IOPanel-$tag-windows-x64-simulation.zip"
+          $zipPath = "release-assets/$zipName"
+          uv run --no-sync python -c "import zipfile; from pathlib import Path; dist = Path('dist/IOPanel').resolve(); out = Path('$zipPath').resolve(); zf = zipfile.ZipFile(out, 'w', compression=zipfile.ZIP_DEFLATED); [zf.write(p, f'IOPanel/{p.relative_to(dist).as_posix()}') for p in sorted(dist.rglob('*')) if p.is_file()]; zf.close()"
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant()
+          "$hash  $zipName" | Set-Content -Path "release-assets/SHA256SUMS.txt" -Encoding ascii
+          "zip_name=$zipName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "zip_path=$zipPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "sha256=$hash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+      - name: Enforce packaged size and compliance budget
+        shell: pwsh
+        run: >-
+          uv run --no-sync python -m tools frozen inventory dist/IOPanel
+          --archive "${{ steps.archive.outputs.zip_path }}"
+          --output package-inventory.json
+          --check-budget --max-extracted-mib 155 --max-zip-mib 62
+          --forbid-prefix _internal/cv2/ --forbid-prefix _internal/scipy.libs/
+          --forbid-glob "_internal/scipy.libs/*libscipy_openblas*.dll"
+      - name: Launch packaged application and verify clean shutdown
+        run: uv run --no-sync python -m tools frozen smoke dist/IOPanel/IOPanel.exe --timeout 45
+      - name: Safely exercise packaged OpenGL first view
+        run: >-
+          uv run --no-sync python -m tools frozen smoke-opengl
+          dist/IOPanel/IOPanel.exe --platform windows --timeout 30
+          --evidence-dir opengl-smoke-evidence
+      - name: Write release verification summary
+        shell: pwsh
+        run: |
+          $inv = Get-Content package-inventory.json -Raw | ConvertFrom-Json
+          $gl = if (Test-Path opengl-smoke-evidence/opengl-smoke.json) { (Get-Content opengl-smoke-evidence/opengl-smoke.json -Raw | ConvertFrom-Json).result } else { "unknown" }
+          $extractedMib = [math]::Round($inv.extracted_bytes / 1MB, 2)
+          $zipMib = [math]::Round($inv.archive_bytes / 1MB, 2)
+          @(
+            "## IOPanel Release Build (``${{ needs.verify.outputs.release_tag }}``)"
+            ""
+            "| Metric | Value | Budget |"
+            "| --- | ---: | ---: |"
+            "| Archive | ``${{ steps.archive.outputs.zip_name }}`` | — |"
+            "| Extracted folder | $extractedMib MiB ($($inv.file_count) files) | <= 155 MiB |"
+            "| Deflated ZIP | $zipMib MiB | <= 62 MiB |"
+            "| Frozen smoke | PASS | required |"
+            "| OpenGL smoke | $gl | explicit capability |"
+            "| SHA-256 | ``${{ steps.archive.outputs.sha256 }}`` | — |"
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: IOPanel-${{ needs.verify.outputs.release_tag }}-windows-x64-simulation
+          path: release-assets/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $tag = "${{ needs.verify.outputs.release_tag }}"
+          $zipName = "${{ steps.archive.outputs.zip_name }}"
+          $sha = "${{ steps.archive.outputs.sha256 }}"
+          $notes = @"
+          ### Windows x64 One-Folder Distribution (Simulation / Driver-Free)
+
+          1. Download ``$zipName`` and extract the entire ``IOPanel/`` folder (do not move ``IOPanel.exe`` out of the folder; the one-folder layout preserves LGPL-3.0 dynamic Qt 6 / PySide6 relinkability).
+          2. Run ``IOPanel\IOPanel.exe`` (uses the bundled driver-free ``config.ini`` simulation profile by default).
+          3. Verify archive integrity (PowerShell):
+             ``````powershell
+             (Get-FileHash -Algorithm SHA256 .\$zipName).Hash.ToLowerInvariant()
+             # Expected: $sha
+             ``````
+
+          > **Scope:** This packaged Windows x64 build is a **driver-free, simulation-oriented distribution**. It excludes VmbPy, MATLAB Engine, and proprietary vendor SDKs/DLLs, and automated CI checks do not qualify physical laboratory instruments. See ``THIRD_PARTY_NOTICES.md`` and ``licenses/`` inside the archive for full open-source license notices.
+          "@
+          $notes | Set-Content -Path release-notes-header.md -Encoding utf8
+          $flags = @("release", "create", $tag, "${{ steps.archive.outputs.zip_path }}", "release-assets/SHA256SUMS.txt", "--title", "IOPanel $tag", "--notes-file", "release-notes-header.md", "--generate-notes")
+          if ("${{ needs.verify.outputs.is_prerelease }}" -eq "true") {
+            $flags += "--prerelease"
+          }
+          gh @flags

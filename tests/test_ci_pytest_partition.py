@@ -759,6 +759,7 @@ def test_ci_supply_chain_uv_policy_ruff_dependabot_and_docs_sync() -> None:
     assert "PROCDUMP_PATH=" in procdump_text
 
     tests_wf = (WORKFLOWS_DIR / "tests.yml").read_text(encoding="utf-8")
+    assert "concurrency:" in tests_wf and "cancel-in-progress:" in tests_wf
     assert "python-313-compat:" in tests_wf
     assert "uv-audit:" in tests_wf
     py313_block = tests_wf.split("python-313-compat:", 1)[1].split("uv-audit:", 1)[0]
@@ -773,6 +774,25 @@ def test_ci_supply_chain_uv_policy_ruff_dependabot_and_docs_sync() -> None:
     win_pkg_wf = (WORKFLOWS_DIR / "windows-package.yml").read_text(encoding="utf-8")
     assert "--no-default-groups --group packaging --group test" in win_pkg_wf
     assert "--group dev" not in win_pkg_wf
+    assert "concurrency:" in win_pkg_wf and "GITHUB_STEP_SUMMARY" in win_pkg_wf
+
+    perf_wf = (WORKFLOWS_DIR / "performance-baseline.yml").read_text(encoding="utf-8")
+    assert "concurrency:" in perf_wf and "GITHUB_STEP_SUMMARY" in perf_wf
+
+    release_wf = (WORKFLOWS_DIR / "release.yml").read_text(encoding="utf-8")
+    assert 'tags:\n      - "v*"' in release_wf
+    assert "python -m tools check --full" in release_wf
+    assert "SHA256SUMS.txt" in release_wf
+    assert "gh @flags" in release_wf and "GITHUB_STEP_SUMMARY" in release_wf
+
+    for community_file in (
+        ".github/ISSUE_TEMPLATE/bug_report.yml",
+        ".github/ISSUE_TEMPLATE/feature_request.yml",
+        ".github/ISSUE_TEMPLATE/config.yml",
+        ".github/SECURITY.md",
+        ".github/release.yml",
+    ):
+        assert (repo / community_file).is_file(), f"Missing community/release file: {community_file}"
 
     pyproject = tomllib.loads((repo / "pyproject.toml").read_text(encoding="utf-8"))
     assert pyproject["tool"]["uv"]["required-version"] == ">=0.14.0,<0.15"
@@ -780,7 +800,25 @@ def test_ci_supply_chain_uv_policy_ruff_dependabot_and_docs_sync() -> None:
     assert pyproject["project"]["license-files"] == ["LICENSE"]
     assert not any(c.startswith("License ::") for c in pyproject["project"]["classifiers"])
     extend_select = set(pyproject["tool"]["ruff"]["lint"]["extend-select"])
-    assert {"I", "B905", "RUF100", "S102", "S301", "S307", "S602", "S605", "PT", "TID251"}.issubset(extend_select)
+    assert {
+        "I",
+        "UP",
+        "B",
+        "C4",
+        "PIE",
+        "LOG",
+        "G",
+        "SIM105",
+        "RUF100",
+        "RUF043",
+        "S102",
+        "S301",
+        "S307",
+        "S602",
+        "S605",
+        "PT",
+        "TID251",
+    }.issubset(extend_select)
 
     uv_lock = tomllib.loads((repo / "uv.lock").read_text(encoding="utf-8"))
     locked_versions = {pkg["name"].lower(): pkg["version"] for pkg in uv_lock["package"]}
@@ -816,14 +854,33 @@ def test_ci_supply_chain_uv_policy_ruff_dependabot_and_docs_sync() -> None:
     assert any(c.lower().startswith("setuptools") for c in constraints)
 
     assert not (repo / ".pre-commit-config.yaml").exists()
-    prek_repos = pyproject["tool"]["prek"]["repos"]
+    prek_cfg = pyproject["tool"]["prek"]
+    assert prek_cfg["default_stages"] == ["pre-commit"]
+    prek_repos = prek_cfg["repos"]
     prek_by_repo = {entry["repo"]: entry["hooks"] for entry in prek_repos}
     assert {"builtin", "local"} <= set(prek_by_repo)
-    local_entries = {hook["id"]: hook["entry"] for hook in prek_by_repo["local"]}
-    assert local_entries["ruff-check"] == "uv run --no-default-groups --no-sync ruff check --force-exclude --fix"
-    assert local_entries["ruff-format"] == "uv run --no-default-groups --no-sync ruff format --force-exclude"
+    local_hooks = {hook["id"]: hook for hook in prek_by_repo["local"]}
+    assert local_hooks["ruff-check"]["entry"] == "uv run --no-default-groups --no-sync ruff check --force-exclude --fix"
+    assert local_hooks["ruff-format"]["entry"] == "uv run --no-default-groups --no-sync ruff format --force-exclude"
+    assert local_hooks["ty-check"]["stages"] == ["pre-push"]
+    assert local_hooks["pytest-partition-verify"]["stages"] == ["pre-push"]
     assert "pre-commit/pre-commit-hooks" not in prek_by_repo
     assert "astral-sh/ruff-pre-commit" not in prek_by_repo
+
+    from tools import __main__ as tools_cli
+    from tools import check_repo
+
+    assert tools_cli.LEAF_TARGETS["check"].module == "tools.check_repo"
+    default_steps = [step.label for step in check_repo.build_check_steps()]
+    assert default_steps == ["ruff check", "ruff format --check", "ty check", "pytest partition --verify"]
+    full_fix_steps = [step.label for step in check_repo.build_check_steps(fix=True, full=True)]
+    assert full_fix_steps == [
+        "ruff check --fix",
+        "ruff format",
+        "ty check",
+        "pytest partition --verify",
+        "pytest --run-parallel",
+    ]
 
     link_re = re.compile(r"\[[^\]]+\]\(([^)#]+)(?:#[^)]*)?\)")
     for doc_rel in (

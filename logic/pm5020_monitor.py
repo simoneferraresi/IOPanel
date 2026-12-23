@@ -230,7 +230,7 @@ class PM5020MonitorWorker(BaseWorker):
         self._backend.connect(resource_name.strip())
 
     def _handle_connect_failure(self, exc: Exception) -> None:
-        logger.exception("PM5020 connection failed")
+        logger.error("PM5020 connection failed", exc_info=exc)
         msg = f"PM5020 connection failed: {exc}"
         self._connection_lease = _h.reconcile_monitor_leases_after_close(
             self._lease_registry,

@@ -124,10 +124,10 @@ def _mat_string_or_number(value: Any, name: str, string_decoder: Callable[..., s
 def _mat_optional_number_text(value: Any, name: str, string_decoder: Callable[..., str]) -> str | None:
     try:
         text = string_decoder(value, name)
-    except ScanImportError:
+    except ScanImportError as exc:
         arr = np.asarray(value)
         if arr.size != 1:
-            raise ScanImportError(f"MAT field '{name}' must be scalar.")
+            raise ScanImportError(f"MAT field '{name}' must be scalar.") from exc
         text = str(arr.reshape(-1)[0])
     parsed = parse_optional_finite_float_text(text, name)
     return None if parsed is None else repr(parsed)

@@ -79,8 +79,27 @@ exclude = [
 
 [tool.ruff.lint]
 # Retain Ruff 0.17+ defaults alongside test-hygiene bans (PT, TID251) and
-# explicit import-sorting, zip-strict, unused-noqa, and security checks.
-extend-select = ["I", "B905", "RUF100", "S102", "S301", "S307", "S602", "S605", "PT", "TID251"]
+# explicit import-sorting, Python 3.12 upgrades, bugbear, comprehensions, pie,
+# logging hygiene, contextlib.suppress, regex safety, unused-noqa, and security checks.
+extend-select = [
+    "I",
+    "UP",
+    "B",
+    "C4",
+    "PIE",
+    "LOG",
+    "G",
+    "SIM105",
+    "RUF100",
+    "RUF043",
+    "S102",
+    "S301",
+    "S307",
+    "S602",
+    "S605",
+    "PT",
+    "TID251",
+]
 ignore = ["PT011", "PT018", "PT019"]
 
 [tool.ruff.lint.per-file-ignores]
@@ -130,7 +149,10 @@ testpaths = ["tests"]
 pythonpath = ["."]
 xfail_strict = true
 
-# Git hooks managed by prek (keep ruff invoked from the locked uv environment).
+# Git hooks managed by prek (keep ruff/ty/pytest invoked from the locked uv environment).
+[tool.prek]
+default_stages = ["pre-commit"]
+
 [[tool.prek.repos]]
 repo = "builtin"
 hooks = [
@@ -145,4 +167,6 @@ repo = "local"
 hooks = [
     { id = "ruff-check", name = "ruff check", entry = "uv run --no-default-groups --no-sync ruff check --force-exclude --fix", language = "system", types_or = ["python", "pyi"], require_serial = true },
     { id = "ruff-format", name = "ruff format", entry = "uv run --no-default-groups --no-sync ruff format --force-exclude", language = "system", types_or = ["python", "pyi"], require_serial = true },
+    { id = "ty-check", name = "ty check", entry = "uv run --no-default-groups --no-sync ty check", language = "system", pass_filenames = false, stages = ["pre-push"] },
+    { id = "pytest-partition-verify", name = "pytest partition --verify", entry = "uv run --no-default-groups --no-sync python -m tools.ci_pytest_partition --verify", language = "system", pass_filenames = false, stages = ["pre-push"] },
 ]

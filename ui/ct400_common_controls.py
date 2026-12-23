@@ -293,10 +293,10 @@ class CT400InstrumentPanelBase(QWidget):
 
     def set_instrument(self, ct400_device: AbstractCT400 | None, *, simulated: bool | None = None) -> None:
         """Assign the live CT400 device and update UI state."""
-        logger.info(f"'{self.objectName()}' received instrument object: {ct400_device is not None}")
+        logger.info("'%s' received instrument object: %s", self.objectName(), ct400_device is not None)
         will_be_simulated = is_simulated_ct400(ct400_device) if simulated is None else simulated
         if self.is_busy() and (ct400_device is not self.ct400 or not will_be_simulated):
-            logger.warning(f"Instrument changed during operation on '{self.objectName()}'. Forcing stop.")
+            logger.warning("Instrument changed during operation on '%s'. Forcing stop.", self.objectName())
             self._force_stop()
         self.ct400 = ct400_device
         self.is_simulated = will_be_simulated
@@ -366,9 +366,9 @@ class CT400InstrumentPanelBase(QWidget):
         return self.common_laser_group.laser_power_mw()
 
     def on_instrument_connected(self, is_connected: bool) -> None:
-        logger.info(f"'{self.objectName()}' notified: Instrument connected = {is_connected}")
+        logger.info("'%s' notified: Instrument connected = %s", self.objectName(), is_connected)
         if not is_connected and self.is_busy():
-            logger.warning(f"Instrument disconnected during operation on '{self.objectName()}'. Forcing stop.")
+            logger.warning("Instrument disconnected during operation on '%s'. Forcing stop.", self.objectName())
             self._force_stop()
         self.is_instrument_connected = is_connected
 

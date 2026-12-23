@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import gc
 import random
 import sys
@@ -167,10 +168,8 @@ def _qt_message_handler(mode: Any, context: Any, message: str) -> None:
     if previous is not None:
         previous(mode, context, message)
     elif message and sys.__stderr__ is not None:
-        try:
+        with contextlib.suppress(OSError, ValueError):
             sys.__stderr__.write(f"{message}\n")
-        except (OSError, ValueError):
-            pass
 
 
 def _install_double_qapp_guard() -> None:
@@ -359,10 +358,8 @@ def _clear_dirty_session_qsettings(settings_dir: Path | None) -> None:
         if store.allKeys():
             store.clear()
             store.sync()
-        try:
+        with contextlib.suppress(OSError):
             ini_file.unlink(missing_ok=True)
-        except OSError:
-            pass
     for child in sorted(settings_dir.rglob("*"), reverse=True):
         try:
             if child.is_file() or child.is_symlink():

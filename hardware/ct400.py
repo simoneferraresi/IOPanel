@@ -68,7 +68,7 @@ class CT400(AbstractCT400):
 
     def __init__(self, dll_path: Path):
         if not dll_path.exists():
-            logger.error(f"CT400 DLL not found at path: {dll_path}")
+            logger.error("CT400 DLL not found at path: %s", dll_path)
             raise FileNotFoundError(f"CT400 DLL not found at: {dll_path}")
         try:
             self.dll = WinDLL(str(dll_path))
@@ -91,7 +91,7 @@ class CT400(AbstractCT400):
             raise CT400InitializationError(
                 f"Failed to get a valid handle from CT400_Init (Error Code: {error_code}).\n\n{user_guidance}"
             )
-        logger.info(f"CT400 Initialized successfully. Handle: {self.handle}")
+        logger.info("CT400 Initialized successfully. Handle: %s", self.handle)
 
     def _configure_function_signatures(self) -> None:
         """Configure ctypes argument and return types for all 23 CT400_lib.dll entry points."""
@@ -106,7 +106,7 @@ class CT400(AbstractCT400):
     def _check_rc(self, return_code: int, error_message: str) -> None:
         """Reject any negative DLL return code defensively."""
         if return_code < 0:
-            logger.error(f"CT400 API Error: {error_message} (Return Code: {return_code})")
+            logger.error("CT400 API Error: %s (Return Code: %s)", error_message, return_code)
             raise CT400CommunicationError(f"{error_message} (return code: {return_code})")
 
     def _read_resampled_double_array(
@@ -200,8 +200,11 @@ class CT400(AbstractCT400):
         validated_wl = require_finite_positive(wavelength, "wavelength")
         validated_power = require_finite_real(power, "power", min_value=0.0)
         logger.debug(
-            f"Executing CmdLaser: Input={validated_input.name}, En={validated_enable.name}, "
-            f"WL={validated_wl}, P={validated_power}"
+            "Executing CmdLaser: Input=%s, En=%s, WL=%s, P=%s",
+            validated_input.name,
+            validated_enable.name,
+            validated_wl,
+            validated_power,
         )
         result = self.dll.CT400_CmdLaser(
             handle,
@@ -260,7 +263,7 @@ class CT400(AbstractCT400):
             raise ValueError(
                 f"min_wavelength ({validated_min_wl}) must be less than max_wavelength ({validated_max_wl})."
             )
-        logger.debug(f"Setting scan: P={validated_power}, MinWL={validated_min_wl}, MaxWL={validated_max_wl}")
+        logger.debug("Setting scan: P=%s, MinWL=%s, MaxWL=%s", validated_power, validated_min_wl, validated_max_wl)
         result = self.dll.CT400_SetScan(handle, validated_power, validated_min_wl, validated_max_wl)
         self._check_rc(result, "Failed to set scan configuration")
 
@@ -296,7 +299,7 @@ class CT400(AbstractCT400):
         try:
             error_msg = error_buf.value.decode("utf-8", errors="ignore").strip("\x00")
         except Exception as e:  # noqa: BLE001  # Preserve fallback for malformed native error buffers.
-            logger.error(f"Failed to decode error buffer from CT400_ScanWaitEnd: {e}")
+            logger.error("Failed to decode error buffer from CT400_ScanWaitEnd: %s", e)
             error_msg = "Could not decode error message from device."
         if result < 0:
             logger.error("CT400_ScanWaitEnd returned undocumented negative code %s: %s", result, error_msg)
@@ -313,7 +316,7 @@ class CT400(AbstractCT400):
             return np.empty(0, dtype=float), np.empty((len(dets_used), 0), dtype=float)
         if num_points > C_INT32_MAX:
             raise CT400CommunicationError(f"CT400 reported invalid resampled point count: {num_points}.")
-        logger.info(f"Retrieving {num_points} resampled data points.")
+        logger.info("Retrieving %s resampled data points.", num_points)
         wavelengths = self._read_resampled_double_array(
             num_points,
             lambda buf: self.dll.CT400_ScanGetWavelengthResampledArray(handle, buf, num_points),
@@ -380,12 +383,12 @@ class CT400(AbstractCT400):
                 f"Wavelength sync file path exceeds {self._SYNC_PATH_BUFFER_SIZE - 1}-byte buffer limit "
                 f"({len(encoded_path)} bytes)."
             )
-        logger.debug(f"Saving scan wavelength sync file to {resolved_path}")
+        logger.debug("Saving scan wavelength sync file to %s", resolved_path)
         path_buffer = ctypes.create_string_buffer(encoded_path, self._SYNC_PATH_BUFFER_SIZE)
         result = self.dll.CT400_ScanSaveWavelengthSyncFile(ctypes.c_uint64(handle), path_buffer)
         self._check_rc(result, "Failed to save scan wavelength sync file")
         saved_path = path_buffer.value.decode("utf-8")
-        logger.debug(f"Scan wavelength sync file saved at {saved_path}")
+        logger.debug("Scan wavelength sync file saved at %s", saved_path)
         return Path(saved_path)
 
     @override
@@ -404,7 +407,7 @@ class CT400(AbstractCT400):
     def close(self) -> None:
         """Close the native CT400 handle only; never commands laser state."""
         if self.handle is not None:
-            logger.info(f"Closing connection to CT400 (Handle: {self.handle})...")
+            logger.info("Closing connection to CT400 (Handle: %s)...", self.handle)
             try:
                 result = self.dll.CT400_Close(self.handle)
                 if result < 0:

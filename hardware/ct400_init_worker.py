@@ -68,7 +68,7 @@ class CT400InitWorker(BaseWorker):
                 continue
             path_obj = Path(p)
             if path_obj.exists():
-                logger.info(f"CT400InitWorker: Found CT400 DLL at: {path_obj}")
+                logger.info("CT400InitWorker: Found CT400 DLL at: %s", path_obj)
                 return path_obj
 
         logger.warning("CT400InitWorker: No CT400 DLL found in search paths.")

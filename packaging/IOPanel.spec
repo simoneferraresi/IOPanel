@@ -8,6 +8,15 @@ from pathlib import Path
 
 from PyInstaller.building.datastruct import TOC
 from PyInstaller.utils.hooks import collect_submodules, copy_metadata
+from PyInstaller.utils.win32.versioninfo import (
+    FixedFileInfo,
+    StringFileInfo,
+    StringStruct,
+    StringTable,
+    VarFileInfo,
+    VarStruct,
+    VSVersionInfo,
+)
 
 repo_root = Path(SPECPATH).parent
 icon_path = repo_root / "packaging" / "icons" / "windows" / "optical_burst.ico"
@@ -15,6 +24,7 @@ if not icon_path.is_file():
     raise FileNotFoundError(f"Required Windows application icon not found: {icon_path}")
 
 _DEP_NAME_RE = re.compile(r"^([A-Za-z0-9_.-]+)")
+_SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)")
 
 
 def _load_core_distributions(pyproject_path: Path) -> tuple[str, ...]:
@@ -32,7 +42,53 @@ def _load_core_distributions(pyproject_path: Path) -> tuple[str, ...]:
     return tuple(names)
 
 
+def _build_windows_version_info(pyproject_path: Path) -> VSVersionInfo:
+    if not pyproject_path.is_file():
+        raise FileNotFoundError(f"Required project manifest not found: {pyproject_path}")
+    project = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))["project"]
+    version = str(project["version"]).strip()
+    description = str(project.get("description", "IOPanel laboratory control application")).strip()
+    match = _SEMVER_RE.match(version)
+    if match is None:
+        raise ValueError(f"Expected semantic version X.Y.Z in {pyproject_path}, got {version!r}")
+    ver_tuple = (int(match.group(1)), int(match.group(2)), int(match.group(3)), 0)
+    dotted_quad = ".".join(str(part) for part in ver_tuple)
+    return VSVersionInfo(
+        ffi=FixedFileInfo(
+            filevers=ver_tuple,
+            prodvers=ver_tuple,
+            mask=0x3F,
+            flags=0x0,
+            OS=0x40004,
+            fileType=0x1,
+            subtype=0x0,
+            date=(0, 0),
+        ),
+        kids=[
+            StringFileInfo(
+                [
+                    StringTable(
+                        "040904B0",
+                        [
+                            StringStruct("CompanyName", "IOP Lab @ UniFe"),
+                            StringStruct("FileDescription", description),
+                            StringStruct("FileVersion", dotted_quad),
+                            StringStruct("InternalName", "IOPanel"),
+                            StringStruct("LegalCopyright", "Copyright (c) 2025-2026 Simone Ferraresi"),
+                            StringStruct("OriginalFilename", "IOPanel.exe"),
+                            StringStruct("ProductName", "IOPanel"),
+                            StringStruct("ProductVersion", version),
+                        ],
+                    )
+                ]
+            ),
+            VarFileInfo([VarStruct("Translation", [1033, 1200])]),
+        ],
+    )
+
+
 CORE_DISTRIBUTIONS = _load_core_distributions(repo_root / "pyproject.toml")
+WINDOWS_VERSION_INFO = _build_windows_version_info(repo_root / "pyproject.toml")
 
 COMPLIANCE_FILES = (
     (repo_root / "LICENSE", "."),
@@ -287,6 +343,7 @@ exe = EXE(
     exclude_binaries=True,
     name="IOPanel",
     icon=str(icon_path),
+    version=WINDOWS_VERSION_INFO,
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

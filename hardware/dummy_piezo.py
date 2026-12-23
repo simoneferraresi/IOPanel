@@ -42,7 +42,7 @@ def _coerce_axis_map(
                 result[axis] = default_value
         return result
     scalar = validate_finite_piezo_real(values, name=name)
-    return {axis: scalar for axis in _AXES}
+    return dict.fromkeys(_AXES, scalar)
 
 
 def _coerce_voltage_bounds(

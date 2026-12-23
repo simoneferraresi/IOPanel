@@ -368,7 +368,7 @@ def test_lab_validate_summary_and_vmbsystem_exit_truthfulness(tmp_path: Path, mo
         "wait_for_cameras_by_id",
         lambda *_a, **_k: (_ for _ in ()).throw(CameraNotFoundError(("MISSING_CAM",), 0.0, ())),
     )
-    with pytest.raises(RuntimeError, match="VmbSystem.__exit__"):
+    with pytest.raises(RuntimeError, match=r"VmbSystem\.__exit__"):
         run_baseline(
             [("MISSING_CAM", "Top")],
             out1,
@@ -418,7 +418,7 @@ def test_lab_validate_summary_and_vmbsystem_exit_truthfulness(tmp_path: Path, mo
             else real_write(p, d)
         ),
     )
-    with pytest.raises(OSError, match="simulated discovery.json write failure"):
+    with pytest.raises(OSError, match=r"simulated discovery\.json write failure"):
         run_baseline(
             [("MISSING_CAM", "Top")],
             out2,

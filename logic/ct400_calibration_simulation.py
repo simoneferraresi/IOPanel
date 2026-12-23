@@ -11,7 +11,7 @@ from __future__ import annotations
 import math
 from dataclasses import asdict
 from datetime import UTC, datetime
-from enum import Enum
+from enum import StrEnum
 from pathlib import Path
 from typing import Literal
 
@@ -27,7 +27,7 @@ SimulatedOutcome = Literal["success", "warning", "failed", "cancelled"]
 _VALID_OUTCOMES = ("success", "warning", "failed", "cancelled")
 
 
-class SimulationState(str, Enum):
+class SimulationState(StrEnum):
     READY = "ready"
     RUNNING = "running"
     IN_RUN = "in_run"
