@@ -53,7 +53,12 @@ jobs:
         shell: pwsh
         run: |
           if (Test-Path benchmark-results/scan-overlays-offscreen.json) {
-            uv run --no-sync python -c "import json, os; from pathlib import Path; d = json.loads(Path('benchmark-results/scan-overlays-offscreen.json').read_text(encoding='utf-8')); rows = d.get('scenarios', d.get('results', [])); lines = ['### Performance Baseline: scan-overlays (offscreen)', '', f'- Schema: `{d.get(\"schema_version\", \"?\")}` · Scenarios: **{len(rows)}**']; Path(os.environ['GITHUB_STEP_SUMMARY']).open('a', encoding='utf-8').write('\n'.join(lines) + '\n')"
+            $d = Get-Content benchmark-results/scan-overlays-offscreen.json -Raw | ConvertFrom-Json
+            @(
+              "### Performance Baseline: scan-overlays (offscreen)"
+              ""
+              "- Schema: v$($d.schema_version) · Repetitions: $($d.runs.Count) · Cases: $($d.statistics.Count)"
+            ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           }
       - name: Upload informational baseline JSON
         if: always()
@@ -86,7 +91,12 @@ jobs:
         shell: pwsh
         run: |
           if (Test-Path benchmark-results/scan-io-offscreen.json) {
-            uv run --no-sync python -c "import json, os; from pathlib import Path; d = json.loads(Path('benchmark-results/scan-io-offscreen.json').read_text(encoding='utf-8')); rows = d.get('scenarios', d.get('results', [])); lines = ['### Performance Baseline: scan-io (offscreen)', '', f'- Schema: `{d.get(\"schema_version\", \"?\")}` · Scenarios: **{len(rows)}**']; Path(os.environ['GITHUB_STEP_SUMMARY']).open('a', encoding='utf-8').write('\n'.join(lines) + '\n')"
+            $d = Get-Content benchmark-results/scan-io-offscreen.json -Raw | ConvertFrom-Json
+            @(
+              "### Performance Baseline: scan-io (offscreen)"
+              ""
+              "- Schema: v$($d.schema_version) · Repetitions: $($d.runs.Count) · Cases: $($d.statistics.Count)"
+            ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           }
       - name: Upload informational scan-I/O JSON
         if: always()
@@ -119,7 +129,12 @@ jobs:
         shell: pwsh
         run: |
           if (Test-Path benchmark-results/scan-gui-offscreen.json) {
-            uv run --no-sync python -c "import json, os; from pathlib import Path; d = json.loads(Path('benchmark-results/scan-gui-offscreen.json').read_text(encoding='utf-8')); rows = d.get('scenarios', d.get('results', [])); lines = ['### Performance Baseline: scan-gui (offscreen)', '', f'- Schema: `{d.get(\"schema_version\", \"?\")}` · Scenarios: **{len(rows)}**']; Path(os.environ['GITHUB_STEP_SUMMARY']).open('a', encoding='utf-8').write('\n'.join(lines) + '\n')"
+            $d = Get-Content benchmark-results/scan-gui-offscreen.json -Raw | ConvertFrom-Json
+            @(
+              "### Performance Baseline: scan-gui (offscreen)"
+              ""
+              "- Schema: v$($d.schema_version) · Repetitions: $($d.runs.Count) · Cases: $($d.statistics.Count)"
+            ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           }
       - name: Upload informational scan GUI handler JSON
         if: always()
@@ -150,7 +165,24 @@ jobs:
         shell: pwsh
         run: |
           if (Test-Path benchmark-results/startup-offscreen.json) {
-            uv run --no-sync python -c "import json, os; from pathlib import Path; d = json.loads(Path('benchmark-results/startup-offscreen.json').read_text(encoding='utf-8')); summary = d.get('summary', {}); metrics = [f'| `{k}` | {v.get(\"median_ms\", v.get(\"median\", \"—\"))} |' for k, v in sorted(summary.items()) if isinstance(v, dict)]; lines = ['### Performance Baseline: startup (offscreen)', '', '| Milestone | Median (ms) |', '| --- | ---: |', *metrics]; Path(os.environ['GITHUB_STEP_SUMMARY']).open('a', encoding='utf-8').write('\n'.join(lines) + '\n')"
+            $d = Get-Content benchmark-results/startup-offscreen.json -Raw | ConvertFrom-Json
+            $lines = @(
+              "### Performance Baseline: startup (offscreen)"
+              ""
+              "- Schema: v$($d.schema_version) · Repetitions: $($d.runs.Count)"
+              ""
+              "| Metric | Median |"
+              "| --- | ---: |"
+            )
+            if ($d.statistics -and $d.statistics.Count -gt 0 -and $d.statistics[0].metrics) {
+              foreach ($prop in $d.statistics[0].metrics.PSObject.Properties) {
+                $val = $prop.Value.median
+                if ($null -ne $val) {
+                  $lines += "| $($prop.Name) | $([math]::Round([double]$val, 2)) |"
+                }
+              }
+            }
+            $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           }
       - name: Upload informational startup baseline JSON
         if: always()

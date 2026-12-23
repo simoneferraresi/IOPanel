@@ -106,7 +106,7 @@ jobs:
           $extractedMib = [math]::Round($inv.extracted_bytes / 1MB, 2)
           $zipMib = [math]::Round($inv.archive_bytes / 1MB, 2)
           @(
-            "## IOPanel Release Build (`${{ needs.verify.outputs.release_tag }}`)"
+            "## IOPanel Release Build (``${{ needs.verify.outputs.release_tag }}``)"
             ""
             "| Metric | Value | Budget |"
             "| --- | ---: | ---: |"

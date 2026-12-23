@@ -45,7 +45,7 @@ jobs:
             $zipMib = [math]::Round(([double]$zipBytes) / 1MB, 2)
             $gl = if (Test-Path opengl-smoke-evidence/opengl-smoke.json) { (Get-Content opengl-smoke-evidence/opengl-smoke.json -Raw | ConvertFrom-Json).result } else { "not-run" }
             @(
-              "### Windows One-Folder Package (`IOPanel.exe`)"
+              "### Windows One-Folder Package (``IOPanel.exe``)"
               ""
               "| Metric | Value | Budget |"
               "| --- | ---: | ---: |"
