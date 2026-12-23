@@ -27,7 +27,7 @@ from ui.main_window import MainWindow
 from ui.typography import install_application_fonts
 
 APP_NAME = app_paths.APP_NAME
-APP_VERSION = "0.3.0"
+APP_VERSION = "1.0.0"
 DEFAULT_CONFIG_FILE = app_paths.DEFAULT_CONFIG_FILE
 
 

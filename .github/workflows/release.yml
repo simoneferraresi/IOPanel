@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Dry-run tag label (e.g. v0.3.0); workflow_dispatch validates and builds without publishing a GitHub Release
+        description: Dry-run tag label (e.g. v1.0.0); workflow_dispatch validates and builds without publishing a GitHub Release
         type: string
         required: false
         default: ""
@@ -145,9 +145,16 @@ jobs:
 
           > **Scope:** This packaged Windows x64 build is a **driver-free, simulation-oriented distribution**. It excludes VmbPy, MATLAB Engine, and proprietary vendor SDKs/DLLs, and automated CI checks do not qualify physical laboratory instruments. See ``THIRD_PARTY_NOTICES.md`` and ``licenses/`` inside the archive for full open-source license notices.
           "@
-          $notes | Set-Content -Path release-notes-header.md -Encoding utf8
-          $flags = @("release", "create", $tag, "${{ steps.archive.outputs.zip_path }}", "release-assets/SHA256SUMS.txt", "--title", "IOPanel $tag", "--notes-file", "release-notes-header.md", "--generate-notes")
+          $generatedNotes = (gh api --method POST "repos/$env:GITHUB_REPOSITORY/releases/generate-notes" -f tag_name="$tag" -f target_commitish="$env:GITHUB_SHA" --jq .body) -join "`n"
+          if ($LASTEXITCODE -ne 0) {
+            Write-Warning "GitHub generate-notes API returned exit code $LASTEXITCODE; publishing release without auto-generated changelog."
+            $generatedNotes = ""
+          }
+          $fullNotes = if ($generatedNotes.Trim()) { "$notes`n`n---`n`n$generatedNotes" } else { $notes }
+          $fullNotes | Set-Content -Path release-notes.md -Encoding utf8
+          $flags = @("release", "create", $tag, "${{ steps.archive.outputs.zip_path }}", "release-assets/SHA256SUMS.txt", "--title", "IOPanel $tag", "--notes-file", "release-notes.md", "--verify-tag")
           if ("${{ needs.verify.outputs.is_prerelease }}" -eq "true") {
             $flags += "--prerelease"
           }
           gh @flags
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
