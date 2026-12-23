@@ -204,6 +204,7 @@ class MainWindow(QMainWindow):
         self.piezo_connect_left_action = parts.piezo_connect_left_action
         self.piezo_connect_right_action = parts.piezo_connect_right_action
         self.piezo_config_action = parts.piezo_config_action
+        self.discover_cameras_action = parts.discover_cameras_action
         self.application_icon_action = parts.application_icon_action
         self.log_console_action = parts.log_console_action
         self.cinema_mode_action = parts.cinema_mode_action
@@ -404,6 +405,7 @@ class MainWindow(QMainWindow):
                     self.edfa_connect_action,
                     self.piezo_connect_left_action,
                     self.piezo_connect_right_action,
+                    self.discover_cameras_action,
                     self.open_scan_action,
                     self.add_scan_action,
                 ),

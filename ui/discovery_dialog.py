@@ -1,7 +1,9 @@
 import logging
 import threading
+from collections.abc import Callable
 from typing import override
 
+import shiboken6
 from PySide6.QtCore import Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
@@ -23,6 +25,15 @@ from ui.assets import ui_icon
 from ui.primitives.lifecycle import is_widget_shutting_down
 
 logger = logging.getLogger("LabApp.DiscoveryDialog")
+
+
+def _bind_cancel_on_destroy(cancel_event: threading.Event) -> Callable[..., None]:
+    """Return a QObject-free callback that sets cancel_event if the dialog is destroyed directly."""
+
+    def _cancel(*_args: object) -> None:
+        cancel_event.set()
+
+    return _cancel
 
 
 class _CameraDiscoveryWorker(BaseWorker):
@@ -56,6 +67,7 @@ class CameraDiscoveryDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._discovery_cancel_event = threading.Event()
+        self._cancel_on_destroy: Callable[..., None] | None = None
         self._discovery_runner: TaskRunner | None = None
         self._closing = False
         self._pending_done_result: int | None = None
@@ -122,6 +134,7 @@ class CameraDiscoveryDialog(QDialog):
             return
         if self._closing or self._discovery_runner is not None:
             return
+        self.table.clearSpans()
         self.table.setRowCount(0)  # Clear existing rows
         self.refresh_button.setEnabled(False)
         self.setCursor(Qt.CursorShape.WaitCursor)
@@ -130,10 +143,14 @@ class CameraDiscoveryDialog(QDialog):
             self._finish_discovery()
             return
 
-        self._discovery_cancel_event.clear()
-        worker = _CameraDiscoveryWorker(self._discovery_cancel_event)
+        cancel_event = threading.Event()
+        self._discovery_cancel_event = cancel_event
+        worker = _CameraDiscoveryWorker(cancel_event)
         runner = TaskRunner(worker)
         runner.worker_thread.setObjectName("CameraDiscovery")
+        cancel_on_destroy = _bind_cancel_on_destroy(cancel_event)
+        self._cancel_on_destroy = cancel_on_destroy
+        self.destroyed.connect(cancel_on_destroy)
         worker.updated.connect(self._show_cameras, Qt.ConnectionType.QueuedConnection)
         worker.failed.connect(self._show_error, Qt.ConnectionType.QueuedConnection)
         runner.stopped.connect(self._on_discovery_runner_stopped)
@@ -147,6 +164,7 @@ class CameraDiscoveryDialog(QDialog):
         if not cameras_info:
             self._show_message("No Vimba cameras found on this system.")
             return
+        self.table.clearSpans()
         self.table.setRowCount(len(cameras_info))
         for row, cam_info in enumerate(cameras_info):
             values = (
@@ -166,6 +184,7 @@ class CameraDiscoveryDialog(QDialog):
         self.table.horizontalHeader().setStretchLastSection(True)
 
     def _show_message(self, message: str) -> None:
+        self.table.clearSpans()
         self.table.setRowCount(1)
         item = QTableWidgetItem(message)
         item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -180,6 +199,13 @@ class CameraDiscoveryDialog(QDialog):
         self._show_message(f"Camera discovery failed: {error}")
 
     def _finish_discovery(self) -> None:
+        cancel_on_destroy = self._cancel_on_destroy
+        self._cancel_on_destroy = None
+        if cancel_on_destroy is not None and shiboken6.isValid(self):
+            try:
+                self.destroyed.disconnect(cancel_on_destroy)
+            except (RuntimeError, TypeError):
+                pass
         self.unsetCursor()
         self._discovery_runner = None
         if not self._closing:
@@ -189,6 +215,8 @@ class CameraDiscoveryDialog(QDialog):
     @Slot()
     def _on_discovery_runner_stopped(self) -> None:
         self._finish_discovery()
+        if not shiboken6.isValid(self):
+            return
         if self._pending_done_result is not None:
             result = self._pending_done_result
             self._pending_done_result = None
