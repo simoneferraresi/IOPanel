@@ -43,7 +43,7 @@ wheels = [
 
 [[package]]
 name = "iopanel"
-version = "0.3.0"
+version = "1.0.0"
 source = { virtual = "." }
 default-groups = ["lab"]
 dependencies = [

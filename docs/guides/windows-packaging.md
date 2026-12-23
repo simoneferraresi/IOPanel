@@ -37,7 +37,7 @@ IOPanel uses a zero-OpenCV camera pipeline (VmbPy `as_numpy_ndarray()` with NumP
 
 ## Tagged GitHub Releases
 
-Pushing a semantic version tag matching `pyproject.toml` and `app.py` (for example `v0.3.0`) triggers `.github/workflows/release.yml`:
+Pushing a semantic version tag matching `pyproject.toml` and `app.py` (for example `v1.0.0`) triggers `.github/workflows/release.yml`:
 
 1. Verifies tag/version parity and runs `python -m tools check --full` (Ruff, `ty`, `--verify`, and all 5 hardware-independent pytest partitions).
 2. Builds `dist/IOPanel/` via `packaging/IOPanel.spec`, enforces the size/license/LGPL budget, and runs both `frozen smoke` and `frozen smoke-opengl`.
