@@ -26,7 +26,6 @@ import shiboken6
 from PySide6.QtCore import QCoreApplication, QEvent, QObject, QSettings, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtWidgets import QApplication, QComboBox, QDialog, QMessageBox, QWidget
 
-from app_settings import AppSettings
 from hardware.ct400_types import Detector
 from hardware.dummy_ct400 import DummyCT400
 from logic.task_runner import BaseWorker
@@ -37,11 +36,12 @@ from tests.pure_helpers import (
     make_in_memory_config,
     make_sim_camera_config,
 )
+from ui.app_settings import AppSettings
 
 if TYPE_CHECKING:
-    from config_model import AppConfig
     from hardware.ct400 import CT400
     from hardware.simulated_camera import SimulatedCamera
+    from logic.config_model import AppConfig
     from ui.control_panel import CT400ControlPanel
     from ui.main_window import MainWindow
     from ui.plot_widgets import PlotWidget

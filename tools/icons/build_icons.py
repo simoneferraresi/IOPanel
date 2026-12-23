@@ -30,7 +30,7 @@ from skimage.feature import canny
 from skimage.metrics import structural_similarity
 
 ROOT = Path(__file__).resolve().parents[2]
-ICONS = ROOT / "assets" / "icons"
+ICONS = ROOT / "packaging" / "icons"
 SIZES = (16, 24, 32, 48, 64, 128, 256, 512, 1024)
 ICO_SIZES = (16, 24, 32, 48, 64, 128, 256)
 NATIVE_SIZE = 1254
@@ -497,7 +497,7 @@ def main() -> int:
     args = parser.parse_args()
     png_root, windows, validation = ICONS / "png", ICONS / "windows", ICONS / "validation"
     if args.clean:
-        # Deliberately only remove known generated roots below assets/icons.
+        # Deliberately only remove known generated roots below packaging/icons.
         for folder in (png_root, windows, validation):
             if folder.resolve().parent != ICONS.resolve():
                 raise ValueError(f"Refusing to clean outside the known icon roots: {folder}")

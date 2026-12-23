@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from config_model import AppConfig
+from logic.config_model import AppConfig
 from ui.active_page_tabs import ActivePageTabWidget
 from ui.assets import ui_icon
 from ui.constants import CINEMA_MODE_BANNER_STYLE, GLOBAL_STATUS_BAR_STYLE, ID_CT400_STATUS_LABEL

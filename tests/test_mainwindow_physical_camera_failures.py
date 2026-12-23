@@ -2,10 +2,10 @@ import threading
 
 from PySide6.QtGui import QCloseEvent
 
-from config_model import CameraConfig
 from hardware import camera as camera_module
 from hardware import camera_init_worker
 from hardware.simulated_camera import SimulatedCamera
+from logic.config_model import CameraConfig
 from logic.shutdown_coordinator import PendingCloseFlag
 from logic.task_runner import TaskRunner
 from tests.qt_helpers import (

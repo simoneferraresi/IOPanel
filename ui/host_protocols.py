@@ -5,9 +5,9 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
-    from config_model import AppConfig
     from hardware.interfaces import AbstractCT400
     from hardware.pm5020_types import ChannelConfig, PowerChannel
+    from logic.config_model import AppConfig
     from logic.ct400_state_machine import CT400ConnectionSnapshot
     from logic.pm5020_monitor import PM5020MonitorWorker
     from logic.synchronized_owner_leases import SynchronizedOwnerLeases

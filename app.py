@@ -18,10 +18,10 @@ from pydantic import ValidationError
 from PySide6.QtCore import Q_ARG, QCoreApplication, QMetaObject, QObject, Qt, QThread, Slot
 from PySide6.QtWidgets import QApplication, QMessageBox
 
-from app_settings import AppSettings
-from config_model import AppConfig, ConfigLoadError, ConfigSemanticError, load_raw_config_from_ini
 from logic import app_paths
+from logic.config_model import AppConfig, ConfigLoadError, ConfigSemanticError, load_raw_config_from_ini
 from logic.log_buffer import install_log_handler
+from ui.app_settings import AppSettings
 from ui.assets import register_asset_search_paths
 from ui.main_window import MainWindow
 from ui.typography import install_application_fonts
@@ -44,7 +44,7 @@ def is_simulation_smoke_config(app_config: AppConfig) -> bool:
 
 def run_frozen_opengl_smoke(app: QApplication, log_file: Path, logger: logging.Logger) -> int:
     """Run the opt-in packaged alignment-viewer diagnostic without eager OpenGL import."""
-    from app_opengl_smoke import run_frozen_opengl_smoke as run_diagnostic
+    from ui.smoke.opengl_smoke import run_frozen_opengl_smoke as run_diagnostic
 
     return run_diagnostic(app, log_file, logger)
 
@@ -71,7 +71,7 @@ def configure_qt_application(app: QApplication, app_name: str = APP_NAME) -> Non
 
 def create_application_settings(*, smoke_test: bool, log_file: Path) -> AppSettings:
     if smoke_test:
-        from app_smoke import create_smoke_settings
+        from ui.smoke.app_smoke import create_smoke_settings
 
         return create_smoke_settings(log_file)
     return AppSettings()
@@ -409,7 +409,7 @@ def _run_qt_session(
         app = QApplication(sys.argv)
         configure_qt_application(app, app_config.app_name)
         if args.smoke_test:
-            from app_smoke import schedule_smoke_shutdown, verify_smoke_environment
+            from ui.smoke.app_smoke import schedule_smoke_shutdown, verify_smoke_environment
 
             smoke_rc = verify_smoke_environment(config_path, logger)
             if smoke_rc is not None:

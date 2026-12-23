@@ -16,7 +16,6 @@ from PySide6.QtTest import QSignalSpy
 from PySide6.QtWidgets import QMessageBox
 
 import ui.pm5020_panel as pm_mod
-from app_settings import AppSettings
 from hardware.dummy_ct400 import DummyCT400
 from hardware.dummy_pm5020 import DummyPM5020
 from hardware.pm5020 import TLPMXPM5020
@@ -36,6 +35,7 @@ from tests.qt_helpers import (
     stub_dialog_exec,
     stub_message_boxes,
 )
+from ui.app_settings import AppSettings
 from ui.pm5020_panel import PM5020Panel
 from ui.unsaved_prompts import suppress_unsaved_prompts
 

@@ -20,9 +20,8 @@ import numpy as np
 from PySide6 import QtCore, QtWidgets
 from scipy.io import savemat
 
-from app_settings import AppSettings
-from config_model import AppConfig, InstrumentsConfig
 from hardware.ct400_types import Detector
+from logic.config_model import AppConfig, InstrumentsConfig
 from logic.scan_export import build_scan_export_v2
 from logic.scan_import import load_scan
 from tools._common.json_io import write_json
@@ -31,6 +30,7 @@ from tools._common.synthetic_scans import build_synthetic_io_scan
 from tools.benchmarks.scan_io import timed_on_qt_thread
 from ui import ct400_init_coordinator, plot_widgets
 from ui import main_window as main_window_module
+from ui.app_settings import AppSettings
 from ui.plots import scan_export
 from ui.scan_export_dialog import ScanExportRequest
 from ui.shell import camera_controller

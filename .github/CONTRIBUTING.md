@@ -44,15 +44,15 @@ Do not run camera discovery, CT400 scans, piezo motion, or other physical-device
 operations as an incidental side effect of tests, scripts, or documentation work.
 Physical-device testing must take place under operator supervision on a lab PC
 with its compatible drivers, vendor software, and connected instruments.
-See the [hardware validation protocol](docs/qualification/laboratory-hardware-validation.md)
-and the [compatibility profiles](docs/qualification/vmbpy-compatibility.md).
+See the [hardware validation protocol](../docs/qualification/laboratory-hardware-validation.md)
+and the [compatibility profiles](../docs/qualification/vmbpy-compatibility.md).
 
 ## Documentation contributions
 
-Keep the [root README](README.md) concise and oriented toward first-time
+Keep the [root README](../README.md) concise and oriented toward first-time
 visitors. Place step-by-step technical material in the
-[technical guide](docs/guides/technical-guide.md) or in dedicated documents, and
-link it from the [documentation index](docs/README.md).
+[technical guide](../docs/guides/technical-guide.md) or in dedicated documents, and
+link it from the [documentation index](../docs/README.md).
 Use real, versioned screenshots, meaningful alt text, and accurate badge
 destinations. Do not add release/download claims before an actual published,
 supported distribution exists.

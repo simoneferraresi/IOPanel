@@ -4,9 +4,9 @@ from typing import override
 
 from PySide6.QtCore import Signal, Slot
 
-from config_model import InstrumentsConfig
 from hardware.piezo import PiezoController, PiezoError
 from hardware.piezo_ports import enumerate_piezo_ports, resolve_piezo_port
+from logic.config_model import InstrumentsConfig
 from logic.task_runner import BaseWorker
 
 logger = logging.getLogger("LabApp.PiezoInit")

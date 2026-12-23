@@ -41,7 +41,7 @@ from logic.scan_import import ImportedScan
 from logic.scan_measurement import ScanAcquisitionSettings, ScanMeasurement
 
 if TYPE_CHECKING:
-    from config_model import AppConfig, CameraConfig
+    from logic.config_model import AppConfig, CameraConfig
 
 
 def make_in_memory_config(
@@ -53,7 +53,7 @@ def make_in_memory_config(
     histogram_defaults_overrides: dict[str, Any] | None = None,
     app_name: str = "IOPanel Test",
 ) -> AppConfig:
-    from config_model import AppConfig, CameraConfig, HistogramDefaults, InstrumentsConfig, ScanDefaults
+    from logic.config_model import AppConfig, CameraConfig, HistogramDefaults, InstrumentsConfig, ScanDefaults
 
     inst = {"ct400_backend": ct400_backend, **(instruments_overrides or {})}
     cams: dict[str, CameraConfig] = {}

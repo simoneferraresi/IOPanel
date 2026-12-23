@@ -6,12 +6,13 @@ from typing import override
 
 from PySide6.QtCore import Signal, Slot
 
-# We need to import from the main project, so adjust path if necessary
-# This assumes 'app.py' is in the parent directory
-from config_model import AppConfig
 from hardware.ct400 import CT400, CT400Error
 from hardware.dummy_ct400 import DummyCT400
 from hardware.interfaces import AbstractCT400
+
+# We need to import from the main project, so adjust path if necessary
+# This assumes 'app.py' is in the parent directory
+from logic.config_model import AppConfig
 from logic.task_runner import BaseWorker
 
 logger = logging.getLogger("LabApp.CT400Init")

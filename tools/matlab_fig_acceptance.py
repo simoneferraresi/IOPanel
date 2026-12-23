@@ -330,10 +330,10 @@ def child_main(scenario: str, evidence: Path, deadline_seconds: float) -> int:
     import numpy as np
     from PySide6.QtCore import QSettings, QTimer
 
-    from app_settings import AppSettings
     from logic.matlab_engine_manager import MatlabEngineState
     from logic.scan_settings import ScanSettings
     from tools._common.qt_cli import ensure_qapplication
+    from ui.app_settings import AppSettings
     from ui.plot_widgets import PlotWidget, PreparedMatlabFigPayload, PreparedMatlabFigTrace
 
     if matlab_engine_mod is None:

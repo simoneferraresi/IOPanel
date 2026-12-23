@@ -10,7 +10,6 @@ from dataclasses import dataclass, field
 import numpy as np
 import pytest
 
-from config_model import AppConfig
 from hardware.ct400_types import Detector, Enable, LaserInput, PowerData
 from hardware.dummy_ct400 import DummyCT400
 from hardware.dummy_piezo import DummyPiezo
@@ -33,6 +32,7 @@ from logic.alignment_models import (
     estimate_mapping_point_count,
     estimate_spiral_point_count,
 )
+from logic.config_model import AppConfig
 from logic.laser_power import laser_power_to_mw
 from tests.pure_helpers import FakeAlignmentPiezo, NonSubclassProtocolCT400, VirtualClock
 

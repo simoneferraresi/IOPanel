@@ -9,7 +9,6 @@ from datetime import UTC, datetime, timedelta, timezone
 import pytest
 
 import hardware.ipg_ead2kc as edfa_backend_module
-from config_model import AppConfig, InstrumentsConfig
 from hardware.dummy_edfa import DummyEDFA
 from hardware.edfa_gpib import (
     _READ_QUERIES,
@@ -41,6 +40,7 @@ from hardware.ipg_ead2kc import (
     VI_GPIB_REN_DEASSERT_GTL,
     GPIBLocalOnCloseMode,
 )
+from logic.config_model import AppConfig, InstrumentsConfig
 from tools.edfa_readonly_probe import run as run_edfa_probe
 from tools.edfa_readonly_probe import summarize_telemetry
 

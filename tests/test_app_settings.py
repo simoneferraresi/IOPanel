@@ -7,9 +7,9 @@ from pathlib import Path
 import pytest
 from PySide6.QtCore import QByteArray, QSettings
 
-from app_settings import AppSettings
-from application_icon_registry import APPLICATION_ICON_IDS, DEFAULT_APPLICATION_ICON_ID
+from logic.application_icon_registry import APPLICATION_ICON_IDS, DEFAULT_APPLICATION_ICON_ID
 from tests.qt_helpers import make_settings
+from ui.app_settings import AppSettings
 
 
 def _set_values(settings: AppSettings, items: dict) -> None:
@@ -348,14 +348,14 @@ def test_scan_import_directory_typed_persistence_and_frozen_fallback(
     assert reloaded.scan_import_directory() == Path.cwd()
 
     # Frozen default delegates to logic.app_paths.frozen_output_dir across Windows and POSIX.
-    monkeypatch.setattr("app_settings.sys.frozen", True, raising=False)
-    monkeypatch.setattr("app_settings.sys.platform", "win32")
+    monkeypatch.setattr("ui.app_settings.sys.frozen", True, raising=False)
+    monkeypatch.setattr("ui.app_settings.sys.platform", "win32")
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "LocalAppData"))
     win_default = reloaded.scan_import_directory()
     assert win_default == tmp_path / "LocalAppData" / "IOPanel" / "output"
     assert win_default.is_dir()
 
-    monkeypatch.setattr("app_settings.sys.platform", "linux")
+    monkeypatch.setattr("ui.app_settings.sys.platform", "linux")
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "XdgState"))
     posix_default = reloaded.scan_import_directory()
     assert posix_default == tmp_path / "XdgState" / "IOPanel" / "output"

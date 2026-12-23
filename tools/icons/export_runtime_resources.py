@@ -12,7 +12,7 @@ ICON_IDS = ("optical_burst", "prism_spectrum")
 
 
 def main() -> None:
-    generated = ROOT / "assets" / "icons" / "png"
+    generated = ROOT / "packaging" / "icons" / "png"
     runtime = ROOT / "resources" / "icons" / "app"
     for icon_id in ICON_IDS:
         for size in SIZES:

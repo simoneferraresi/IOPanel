@@ -18,10 +18,10 @@ import shiboken6
 from PySide6.QtCore import QCoreApplication, QEvent, QObject, QThread, QTimer
 from PySide6.QtTest import QSignalSpy
 
-from config_model import CameraConfig
 from hardware.ct400_types import PowerData
 from hardware.dummy_ct400 import DummyCT400
 from logic import matlab_deferred_start
+from logic.config_model import CameraConfig
 from logic.matlab_engine_manager import MatlabEngineManager, MatlabEngineState
 from logic.qt_worker_lifecycle import retire_worker_on_thread_finish
 from tests.pure_helpers import make_gate, make_in_memory_config

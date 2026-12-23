@@ -16,7 +16,7 @@ from ui.primitives.styling import repolish_widget
 from ui.typography import make_font, style_group_box_title
 
 if TYPE_CHECKING:
-    from config_model import AppConfig
+    from logic.config_model import AppConfig
 
 __all__ = ["ALIGNMENT_ACTION_BUTTON_STYLE", "AlignmentControlsWidget"]
 

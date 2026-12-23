@@ -82,7 +82,7 @@ def test_ast_pure_vs_qt_classification_and_default_assignment(tmp_path: Path) ->
         ("test_indirect_qt_worker.py", "from logic.qt_worker import QObject\ndef test_worker(): assert QObject\n"),
         (
             "test_deferred_settings_import.py",
-            "def test_settings():\n    import app_settings\n    assert app_settings\n",
+            "def test_settings():\n    import ui.app_settings\n    assert ui.app_settings\n",
         ),
     ):
         (tests_dir / name).write_text(src, encoding="utf-8")
@@ -815,13 +815,15 @@ def test_ci_supply_chain_uv_policy_ruff_dependabot_and_docs_sync() -> None:
     assert not any(c.lower().startswith(("filelock", "virtualenv")) for c in constraints)
     assert any(c.lower().startswith("setuptools") for c in constraints)
 
-    pre_commit_cfg = (repo / ".pre-commit-config.yaml").read_text(encoding="utf-8")
-    assert "repo: builtin" in pre_commit_cfg
-    assert "repo: local" in pre_commit_cfg
-    assert "entry: uv run --no-default-groups --no-sync ruff check --force-exclude --fix" in pre_commit_cfg
-    assert "entry: uv run --no-default-groups --no-sync ruff format --force-exclude" in pre_commit_cfg
-    assert "pre-commit/pre-commit-hooks" not in pre_commit_cfg
-    assert "astral-sh/ruff-pre-commit" not in pre_commit_cfg
+    assert not (repo / ".pre-commit-config.yaml").exists()
+    prek_repos = pyproject["tool"]["prek"]["repos"]
+    prek_by_repo = {entry["repo"]: entry["hooks"] for entry in prek_repos}
+    assert {"builtin", "local"} <= set(prek_by_repo)
+    local_entries = {hook["id"]: hook["entry"] for hook in prek_by_repo["local"]}
+    assert local_entries["ruff-check"] == "uv run --no-default-groups --no-sync ruff check --force-exclude --fix"
+    assert local_entries["ruff-format"] == "uv run --no-default-groups --no-sync ruff format --force-exclude"
+    assert "pre-commit/pre-commit-hooks" not in prek_by_repo
+    assert "astral-sh/ruff-pre-commit" not in prek_by_repo
 
     link_re = re.compile(r"\[[^\]]+\]\(([^)#]+)(?:#[^)]*)?\)")
     for doc_rel in (
@@ -905,7 +907,10 @@ def test_ty_covers_all_production_modules_and_uses_active_venv() -> None:
     uncovered_tools = [p.relative_to(repo).as_posix() for p in tools_files if not _is_covered(p)]
     assert not uncovered_tools, f"Maintained tools modules escaped [tool.ty.src]: {uncovered_tools}"
 
-    assert {"app_smoke.py", "app_opengl_smoke.py"}.issubset(include)
+    assert _is_covered(repo / "ui" / "smoke" / "app_smoke.py")
+    assert _is_covered(repo / "ui" / "smoke" / "opengl_smoke.py")
+    assert _is_covered(repo / "tools" / "discover" / "cameras.py")
+    assert _is_covered(repo / "tools" / "discover" / "piezos.py")
     assert "tools/frozen_opengl_viewer.py" not in include
     assert "tools/qt_test_lifecycle.py" not in include
 

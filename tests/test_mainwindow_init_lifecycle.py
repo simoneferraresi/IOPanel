@@ -16,11 +16,11 @@ from PySide6.QtGui import QCloseEvent, QGuiApplication
 from PySide6.QtTest import QSignalSpy
 from PySide6.QtWidgets import QApplication, QWidget
 
-from config_model import AppConfig, CameraConfig
 from hardware import ct400_init_worker, piezo_init_worker
 from hardware.ct400_init_worker import CT400InitOutcome, CT400InitWorker
 from hardware.dummy_ct400 import DummyCT400
 from hardware.simulated_camera import SimulatedCamera
+from logic.config_model import AppConfig, CameraConfig
 from logic.shutdown_coordinator import PendingCloseFlag
 from logic.task_runner import BaseWorker, TaskRunner
 from tests.qt_helpers import (

@@ -16,8 +16,8 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 PRODUCTION_PACKAGES = ("hardware", "logic", "ui")
 EMPTY_INIT_PACKAGES = ("hardware", "logic", "ui", "tools")
 
-# Explicitly classified Layer 5 root CLI scripts (excluded from Layers 0-4 vendor-SDK bans).
-LAYER_5_ROOT_CLI_MODULES = frozenset({"cameras_info", "find_piezos"})
+# Standalone discovery CLIs now live under Layer 5 tools/discover/.
+LAYER_5_ROOT_CLI_MODULES: frozenset[str] = frozenset()
 
 # Exact backend & root modules allowed to import PySide6/shiboken6 (default-pure inversion).
 EXPLICIT_QT_BACKEND_MODULES = frozenset(
@@ -48,7 +48,7 @@ EXPLICIT_QT_BACKEND_MODULES = frozenset(
         "logic.task_runner",
     }
 )
-EXPLICIT_QT_ROOT_MODULES = frozenset({"app", "app_opengl_smoke", "app_settings", "app_smoke"})
+EXPLICIT_QT_ROOT_MODULES = frozenset({"app"})
 
 # Legacy boundary allowlists (monotonic: may only shrink; new violations fail immediately).
 LEGACY_PURE_HARDWARE_TO_LOGIC_ALLOWLIST: frozenset[tuple[str, str]] = frozenset()
@@ -317,7 +317,7 @@ DECLARATIVE_LAYER_RULES: tuple[LayerBoundaryRule, ...] = (
         name="hardware_no_gui_or_tools",
         source_matches=lambda mod, _rel: mod == "hardware" or mod.startswith("hardware."),
         forbidden_prefixes=frozenset(
-            {"ui", "app", "app_settings", "pyqtgraph", "OpenGL", "PySide6.QtGui", "PySide6.QtWidgets", "tools", "tests"}
+            {"ui", "app", "pyqtgraph", "OpenGL", "PySide6.QtGui", "PySide6.QtWidgets", "tools", "tests"}
         ),
     ),
     LayerBoundaryRule(
@@ -335,7 +335,6 @@ DECLARATIVE_LAYER_RULES: tuple[LayerBoundaryRule, ...] = (
             {
                 "ui",
                 "app",
-                "app_settings",
                 "pyqtgraph",
                 "OpenGL",
                 "PySide6.QtGui",
@@ -363,8 +362,9 @@ DECLARATIVE_LAYER_RULES: tuple[LayerBoundaryRule, ...] = (
         forbidden_prefixes=frozenset(
             {
                 "hardware",
-                "config_model",
-                "app_settings",
+                "logic.config_model",
+                "ui.app_settings",
+                "ui.smoke",
                 "pyqtgraph",
                 "OpenGL",
                 "scipy",

@@ -13,7 +13,7 @@ from PySide6.QtCore import QObject, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import QHBoxLayout, QMainWindow, QMenu, QMessageBox, QWidget
 
-from config_model import AppConfig, CameraConfig
+from logic.config_model import AppConfig, CameraConfig
 from logic.shutdown_coordinator import PendingCloseFlag
 from logic.task_runner import TaskRunner
 from ui.constants import MSG_CAMERA_CONNECTING, MSG_CAMERA_WAITING

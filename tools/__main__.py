@@ -128,11 +128,11 @@ GROUP_TARGETS: dict[str, tuple[str, dict[str, CommandTarget]]] = {
         "Read-only vendor camera and piezo discovery helpers.",
         {
             "cameras": CommandTarget(
-                "cameras_info",
+                "tools.discover.cameras",
                 "List Vimba X cameras without starting IOPanel acquisition.",
             ),
             "piezos": CommandTarget(
-                "find_piezos",
+                "tools.discover.piezos",
                 "List Thorlabs MDT piezo identifiers via vendor DLL without opening stages.",
             ),
         },

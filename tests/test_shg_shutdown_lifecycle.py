@@ -11,10 +11,10 @@ from pathlib import Path
 import pytest
 from PySide6.QtTest import QSignalSpy
 
-from config_model import AppConfig
 from hardware.dummy_ct400 import DummyCT400
 from hardware.dummy_pm5020 import DummyPM5020
 from hardware.pm5020_types import BurstAcquisitionConfig, PM5020State
+from logic.config_model import AppConfig
 from logic.device_lease_registry import DeviceLeaseRegistry, DeviceResource, LeaseState
 from logic.pm5020_monitor import PM5020MonitorWorker
 from tests.qt_helpers import build_test_mainwindow

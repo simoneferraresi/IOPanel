@@ -5,7 +5,7 @@ from __future__ import annotations
 from PySide6.QtCore import QSize
 from PySide6.QtGui import QIcon
 
-from application_icon_registry import APPLICATION_ICON_IDS, APPLICATION_ICONS, DEFAULT_APPLICATION_ICON_ID
+from logic.application_icon_registry import APPLICATION_ICON_IDS, APPLICATION_ICONS, DEFAULT_APPLICATION_ICON_ID
 from ui.assets import ensure_asset_search_paths, icon_uri, ui_icon
 
 APPLICATION_ICON_SIZES = (16, 24, 32, 48, 64, 128, 256)

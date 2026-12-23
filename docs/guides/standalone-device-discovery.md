@@ -2,12 +2,12 @@
 
 ## Status and scope
 
-**Retained intentionally.** The [October 2026 legacy audit](../reports/test-legacy-audit-2026-10-18.md)
-found no in-repository callers for `cameras_info.py` or `find_piezos.py`.
-That **does not establish that operators never invoke them manually**. Both
-commands remain at their original paths, and running either with no arguments
-retains its inventory function. Do not delete, rename or silently replace these
-entry points without checking lab practice and validating a replacement.
+**Retained intentionally under `tools/discover/`.** Both operator-only
+inventory commands are maintained as `tools/discover/cameras.py` and
+`tools/discover/piezos.py` and exposed through the unified CLI router
+(`python -m tools discover cameras` and `python -m tools discover piezos`),
+retaining their no-argument inventory behavior without cluttering the
+repository root.
 
 These are **opt-in, source-checkout, hardware-facing diagnostic commands**, not
 parts of the packaged executable or of the ordinary application startup.
@@ -18,8 +18,8 @@ scan. Vendor SDKs may perform internal initialization and I/O.
 
 | Tool | Discovery operation | Prerequisites | What it does *not* qualify |
 | --- | --- | --- | --- |
-| `cameras_info.py` | Enters `VmbSystem`, calls `get_all_cameras()` and prints vendor descriptions while the context is active | Installed, working VmbPy and Vimba X/transport | Camera opening, frames, SDK/firmware compatibility or streaming |
-| `find_piezos.py` | Loads an explicitly identified MDT vendor DLL and calls its `List` entry point, parsing COM and long numeric identifiers | Matching DLL/driver/bitness, connected Thorlabs MDT hardware | Successful port opening, controller identity/side, movement or electrical safe state |
+| `python -m tools discover cameras` (`tools/discover/cameras.py`) | Enters `VmbSystem`, calls `get_all_cameras()` and prints vendor descriptions while the context is active | Installed, working VmbPy and Vimba X/transport | Camera opening, frames, SDK/firmware compatibility or streaming |
+| `python -m tools discover piezos` (`tools/discover/piezos.py`) | Loads an explicitly identified MDT vendor DLL and calls its `List` entry point, parsing COM and long numeric identifiers | Matching DLL/driver/bitness, connected Thorlabs MDT hardware | Successful port opening, controller identity/side, movement or electrical safe state |
 
 The application's separate `PiezoController.find_devices()` goes **further**
 than this inventory script: it probes system COM ports using the vendor
@@ -31,17 +31,17 @@ physical validation.
 Start with **static** checks, which never load the camera SDK or instrument DLL:
 
 ```powershell
-python -m tools.check_environment --config config.ini
-python cameras_info.py --help
-python find_piezos.py --help
+python -m tools env --config config.ini
+python -m tools discover cameras --help
+python -m tools discover piezos --help
 ```
 
 Only on an authorized lab PC, with IOPanel and conflicting vendor acquisition
 applications closed, an operator may then request discovery:
 
 ```powershell
-python cameras_info.py
-python find_piezos.py --dll "C:\Program Files (x86)\Thorlabs\MDT69XB\Sample\Thorlabs_MDT69XB_PythonSDK\MDT_COMMAND_LIB_x64.dll"
+python -m tools discover cameras
+python -m tools discover piezos --dll "C:\Program Files (x86)\Thorlabs\MDT69XB\Sample\Thorlabs_MDT69XB_PythonSDK\MDT_COMMAND_LIB_x64.dll"
 ```
 
 The piezo command still defaults to the original lab DLL location when `--dll`
@@ -52,7 +52,7 @@ cannot be parsed, the command returns a nonzero status rather than guessing
 an identifier. No configuration file is modified.
 
 VmbPy is optional in driver-free developer/CI environments, so
-`cameras_info.py` imports it only when discovery is explicitly invoked.
+`tools/discover/cameras.py` imports it only when discovery is explicitly invoked.
 A missing or broken SDK produces an error; the script does **not** silently
 fall back to simulated cameras. The camera inventory prints raw vendor object
 descriptions, not independently verified device assignments.
@@ -64,7 +64,7 @@ verify the physical controller assignment before any alignment or motion.
 
 ## Testing and acceptance
 
-`tests/test_standalone_discovery_cli.py` covers SDK-free imports, `--help`,
+`tests/test_check_environment.py` covers SDK-free imports, `--help`,
 VmbPy inventory with an injected fake system, missing SDK handling, DLL
 presence, parsing, negative vendor results and the **List-only** call boundary.
 The tests never load the real vendor libraries or connect to a device.
@@ -75,11 +75,3 @@ is not physical qualification. Do not run either inventory during a live
 experiment or while another process owns the same instrument. Keep serial
 numbers and lab installation paths out of public logs and issues where
 possible.
-
-## Future deprecation decision
-
-Before retiring either command, confirm with laboratory operators whether it
-remains in runbooks, desktop shortcuts, troubleshooting instructions or setup
-procedures. If a maintained replacement offers equivalent raw device inventory,
-prove its side-effect and output behavior on the lab PC, then document an
-operator-approved transition. Until then **both entry points stay supported**.

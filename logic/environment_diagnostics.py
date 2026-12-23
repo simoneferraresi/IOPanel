@@ -21,8 +21,8 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from config_model import AppConfig, ConfigSemanticError
 from logic.app_paths import resolve_config_path
+from logic.config_model import AppConfig, ConfigSemanticError
 from logic.dll_diagnostics import (
     KNOWN_BROKEN_PM5020_DLL_X64_SHA256,
     VERIFIED_PM5020_DLL_X64_SHA256,

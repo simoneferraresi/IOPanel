@@ -13,10 +13,10 @@ import json
 import logging
 from pathlib import Path
 
-from config_model import AppConfig
 from hardware.edfa_gpib import EXTENDED_READ_QUERIES
 from hardware.edfa_types import EDFAConfiguration, EDFAOpticalPower, EDFATelemetry
 from hardware.ipg_ead2kc import IPGEAD2KCGPIB
+from logic.config_model import AppConfig
 
 logger = logging.getLogger(__name__)
 

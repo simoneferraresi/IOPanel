@@ -19,7 +19,6 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app_settings import AppSettings
 from hardware.pm5020_types import ChannelConfig, PowerChannel
 from logic.device_lease_registry import DeviceLeaseRegistry
 from logic.pm5020_monitor import PM5020MonitorWorker
@@ -30,6 +29,7 @@ from logic.pm5020_presenter import (
     parse_interval_ms,
 )
 from logic.pm5020_trace_export import MAX_PM5020_TRACE_SAMPLES
+from ui.app_settings import AppSettings
 from ui.assets import ui_icon
 from ui.pm5020_channel_widget import PM5020ChannelControls
 from ui.primitives.forms import make_group_box

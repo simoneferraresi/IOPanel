@@ -11,9 +11,9 @@ from typing import Any
 
 from PySide6.QtCore import QByteArray, QSettings
 
-from application_icon_registry import APPLICATION_ICON_IDS as _APPLICATION_ICON_IDS
-from application_icon_registry import DEFAULT_APPLICATION_ICON_ID
 from logic.app_paths import frozen_output_dir
+from logic.application_icon_registry import APPLICATION_ICON_IDS as _APPLICATION_ICON_IDS
+from logic.application_icon_registry import DEFAULT_APPLICATION_ICON_ID
 
 
 class AppSettings:

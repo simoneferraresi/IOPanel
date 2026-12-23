@@ -12,14 +12,14 @@ from PySide6.QtGui import QFont, QFontInfo
 from PySide6.QtWidgets import QApplication, QDialog, QScrollArea, QSizePolicy, QWidget
 
 import app
-from app_settings import AppSettings
-from application_icon_registry import APPLICATION_ICON_IDS, APPLICATION_ICONS, DEFAULT_APPLICATION_ICON_ID
-from config_model import CameraConfig
 from hardware.pm5020_types import PowerChannel
+from logic.application_icon_registry import APPLICATION_ICON_IDS, APPLICATION_ICONS, DEFAULT_APPLICATION_ICON_ID
+from logic.config_model import CameraConfig
 from tests.qt_helpers import build_test_mainwindow, make_in_memory_config, make_settings
 from ui import application_icons as application_icon_ui
 from ui import assets, discovery_dialog, typography
 from ui.active_page_tabs import ActivePageTabWidget
+from ui.app_settings import AppSettings
 from ui.appearance_dialog import AppearanceDialog
 from ui.application_icons import APPLICATION_ICON_SIZES, application_icon
 from ui.camera_widgets import CameraPanel

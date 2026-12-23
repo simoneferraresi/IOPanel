@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from config_model import AppConfig
+from logic.config_model import AppConfig
 from logic.ct400_calibration import ISSUE_140_CASES, build_calibration_matrix
 
 

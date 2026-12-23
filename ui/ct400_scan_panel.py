@@ -11,10 +11,10 @@ from typing import Any, override
 from PySide6.QtCore import Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtWidgets import QCheckBox, QGroupBox, QLabel, QLineEdit, QProgressBar, QVBoxLayout, QWidget
 
-from config_model import AppConfig
 from hardware.ct400_types import CT400ScanResultKind, Detector, InstrumentError, LaserInput
 from hardware.interfaces import AbstractCT400, is_simulated_ct400
 from logic import ct400_panel_presenter as scan_presenter
+from logic.config_model import AppConfig
 from logic.ct400_scan_worker import ScanWorker
 from logic.laser_power import (
     WAVELENGTH_DISPLAY_DECIMALS,

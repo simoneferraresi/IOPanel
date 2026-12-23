@@ -18,8 +18,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from config_model import InstrumentsConfig
 from hardware.piezo_ports import enumerate_piezo_ports, format_piezo_usb_bindings_ini, unique_usb_serials
+from logic.config_model import InstrumentsConfig
 
 
 class PiezoConfigurationDialog(QDialog):

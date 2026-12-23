@@ -9,9 +9,9 @@ from typing import TYPE_CHECKING, Any, override
 
 from PySide6.QtCore import QMutex, QMutexLocker, QObject, QRunnable, QThread, Signal, Slot
 
-from config_model import AppConfig
 from hardware.ct400_types import Enable, LaserInput, PowerData
 from hardware.interfaces import AbstractCT400
+from logic.config_model import AppConfig
 from logic.ct400_panel_presenter import ScanRequest
 from logic.laser_power import resolve_laser_source, resolve_safe_disable_parameters
 

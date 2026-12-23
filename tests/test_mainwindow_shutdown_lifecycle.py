@@ -16,7 +16,6 @@ from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtTest import QSignalSpy
 from PySide6.QtWidgets import QDialog, QMessageBox, QWidget
 
-from config_model import AppConfig
 from hardware.camera_init_worker import CameraInitWorker
 from hardware.ct400 import CT400, CT400Error
 from hardware.ct400_init_worker import CT400InitOutcome, CT400InitWorker
@@ -25,6 +24,7 @@ from hardware.dummy_ct400 import DummyCT400
 from hardware.dummy_edfa import DummyEDFA
 from hardware.piezo_init_worker import PiezoInitWorker
 from hardware.pm5020_types import ChannelConfig, PowerChannel, PowerReading
+from logic.config_model import AppConfig
 from logic.device_lease_registry import DeviceResource, LeaseState
 from logic.edfa_monitor import EDFAMonitorWorker
 from logic.matlab_engine_manager import MatlabEngineManager, MatlabEngineState

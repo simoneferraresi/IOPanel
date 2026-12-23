@@ -24,7 +24,7 @@ from logic import alignment_models as am
 from logic import laser_power as lp
 
 if TYPE_CHECKING:
-    from config_model import AppConfig
+    from logic.config_model import AppConfig
 
 logger = logging.getLogger("LabApp.AlignmentWorker")
 _SPIRAL_PROGRESS_INTERVAL_S: float = 0.1

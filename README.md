@@ -18,7 +18,7 @@ optical measurements, and sample alignment.
 [Installation](#installation) ·
 [Documentation](#documentation) ·
 [Development](#development) ·
-[Contributing](CONTRIBUTING.md)
+[Contributing](.github/CONTRIBUTING.md)
 
 <img src="docs/screenshots/issue132-main-layout.png" alt="IOPanel desktop interface with optical lab control panels" width="100%">
 
@@ -143,7 +143,7 @@ uv run --no-default-groups --no-sync ty check
 ~~~
 
 For scoped PRs, test expectations, and handling physical hardware safely,
-see [CONTRIBUTING.md](CONTRIBUTING.md). For the detailed development
+see [CONTRIBUTING.md](.github/CONTRIBUTING.md). For the detailed development
 reference, see the [technical guide](docs/guides/technical-guide.md#development).
 
 ## Contributing
@@ -151,11 +151,11 @@ reference, see the [technical guide](docs/guides/technical-guide.md#development)
 Bug reports, documentation improvements, and focused pull requests are welcome
 through [GitHub Issues](https://github.com/simoneferraresi/IOPanel/issues)
 and [Pull Requests](https://github.com/simoneferraresi/IOPanel/pulls).
-Please read [CONTRIBUTING.md](CONTRIBUTING.md) before making changes that
+Please read [CONTRIBUTING.md](.github/CONTRIBUTING.md) before making changes that
 could affect instrument behavior.
 
 ## License
 
 IOPanel is licensed under the [MIT License](LICENSE). See
-[third-party notices](THIRD_PARTY_NOTICES.md) for relevant dependencies
+[third-party notices](packaging/THIRD_PARTY_NOTICES.md) for relevant dependencies
 and assets.

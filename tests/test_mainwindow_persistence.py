@@ -7,8 +7,8 @@ from types import SimpleNamespace
 from PySide6.QtCore import QByteArray, Qt
 from PySide6.QtWidgets import QApplication, QDockWidget, QMainWindow
 
-from config_model import CameraConfig
 from hardware.ct400_types import Detector
+from logic.config_model import CameraConfig
 from tests.qt_helpers import build_test_mainwindow, make_settings
 from ui.camera_widgets import CameraPanel
 from ui.shell.camera_controller import create_camera_panel

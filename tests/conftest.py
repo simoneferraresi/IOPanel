@@ -68,7 +68,7 @@ def _classify_module_tier(path: Path) -> int:
             constructs_mainwindow = True
 
     roots = {name.split(".")[0] for name in imported}
-    if not (roots & {"PySide6", "pyqtgraph", "shiboken6", "pytestqt", "OpenGL", "ui", "app", "app_settings"}):
+    if not (roots & {"PySide6", "pyqtgraph", "shiboken6", "pytestqt", "OpenGL", "ui", "app"}):
         tier = 0
     elif (
         constructs_mainwindow

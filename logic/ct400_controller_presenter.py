@@ -7,9 +7,9 @@ import weakref
 from dataclasses import dataclass
 from enum import Enum, auto
 
-from config_model import ScanDefaults
 from hardware.ct400_types import Enable, LaserInput
 from hardware.interfaces import AbstractCT400, is_non_simulated_ct400, is_simulated_ct400
+from logic.config_model import ScanDefaults
 from logic.ct400_state_machine import CT400OperationState, CT400Status
 from logic.laser_power import resolve_safe_disable_parameters
 

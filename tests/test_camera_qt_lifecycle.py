@@ -24,12 +24,12 @@ from PySide6.QtGui import QCloseEvent, QPixmap
 from PySide6.QtTest import QSignalSpy
 from PySide6.QtWidgets import QApplication
 
-from config_model import CameraConfig
 from hardware import camera as camera_module
 from hardware import camera_init_worker
 from hardware.camera_init_worker import CameraInitWorker
 from hardware.camera_recovery_worker import CameraRecoveryWorker
 from hardware.simulated_camera import SimulatedCamera
+from logic.config_model import CameraConfig
 from logic.shutdown_coordinator import PendingCloseFlag
 from logic.task_runner import BaseWorker, TaskRunner
 from tests.pure_helpers import make_gate

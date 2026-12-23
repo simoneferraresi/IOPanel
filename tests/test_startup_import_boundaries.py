@@ -47,11 +47,11 @@ EXPLICIT_QT_BACKEND_MODULES = frozenset(
     }
 )
 
-EXPLICIT_QT_ROOT_MODULES = frozenset({"app", "app_opengl_smoke", "app_settings", "app_smoke"})
+EXPLICIT_QT_ROOT_MODULES = frozenset({"app"})
 
 DEFERRED_STARTUP_MODULES = (
-    "app_opengl_smoke",
-    "app_smoke",
+    "ui.smoke.opengl_smoke",
+    "ui.smoke.app_smoke",
     "ui.log_console",
     "ui.camera_widgets",
     "ui.control_panel",
@@ -230,14 +230,14 @@ def test_static_production_import_closures_preserve_architectural_boundaries() -
         closure = _transitive_closure(module_name, graph)
         ancestors = {".".join(module_name.split(".")[:i]) for i in range(1, len(module_name.split(".")))}
         roots = {item.split(".")[0] for item in (closure - ancestors)}
-        forbidden = roots & {"PySide6", "pyqtgraph", "shiboken6", "OpenGL", "ui", "app", "app_settings", "vmbpy"}
+        forbidden = roots & {"PySide6", "pyqtgraph", "shiboken6", "OpenGL", "ui", "app", "vmbpy"}
         assert not forbidden, f"{module_name} transitively imports forbidden packages: {sorted(forbidden)}"
         assert "matlab.engine" not in closure and "matlab" not in roots, f"{module_name} eagerly imports MATLAB"
 
     for module_name in sorted(name for name in graph if name.startswith("logic.")):
         closure = _transitive_closure(module_name, graph)
         roots = {item.split(".")[0] for item in closure}
-        assert not (roots & {"pyqtgraph", "OpenGL", "ui", "app", "app_settings"}), f"{module_name} imports GUI layer"
+        assert not (roots & {"pyqtgraph", "OpenGL", "ui", "app"}), f"{module_name} imports GUI layer"
         assert not any(item.startswith(("PySide6.QtWidgets", "PySide6.QtGui", "scipy.io")) for item in closure)
         assert "matlab.engine" not in closure and "matlab" not in roots
 
@@ -328,7 +328,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 # Stage 1: zero-Qt leaf contracts must never load Qt, resources, or hardware SDKs.
-import application_icon_registry
+import logic.application_icon_registry
 import logic.scan_settings
 assert not any(name == "PySide6" or name.startswith("PySide6.") for name in sys.modules)
 for forbidden in ("ui.assets", "ui.application_icons", "ui.control_panel", "ui.plot_widgets", "hardware.ct400", "vmbpy", "matlab.engine"):
