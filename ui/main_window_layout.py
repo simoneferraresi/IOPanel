@@ -101,6 +101,7 @@ class MainWindowUiParts:
     piezo_connect_left_action: QAction
     piezo_connect_right_action: QAction
     piezo_config_action: QAction
+    discover_cameras_action: QAction
     application_icon_action: QAction
     log_console_action: QAction
     cinema_mode_action: QAction
@@ -386,7 +387,7 @@ def build_main_window_ui(
         window, inst_menu, callbacks
     )
     cams_menu = menu_bar.addMenu("&Cameras")
-    _add_action(
+    discover_cams_act = _add_action(
         window,
         cams_menu,
         _ActionSpec(
@@ -476,6 +477,7 @@ def build_main_window_ui(
         pz_l,
         pz_r,
         pz_cfg,
+        discover_cams_act,
         icon_act,
         log_act,
         cinema_act,
