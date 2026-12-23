@@ -12,7 +12,7 @@ import logging
 import re
 import threading
 from collections.abc import Callable
-from enum import Enum
+from enum import StrEnum
 from typing import Protocol, Self, cast, override
 
 from hardware.edfa_gpib import EXTENDED_READ_QUERIES, GPIBQuerySession, GPIBReadOnlyReader, parse_status
@@ -42,7 +42,7 @@ VI_GPIB_REN_DEASSERT_GTL = 2
 VI_GPIB_REN_ADDRESS_GTL = 6
 
 
-class GPIBLocalOnCloseMode(str, Enum):
+class GPIBLocalOnCloseMode(StrEnum):
     """Configurable VISA Go-To-Local (GTL) policy on close() pending Gate Q3-B qualification.
 
     NONE: Default before lab qualification — do not invoke control_ren() on close.

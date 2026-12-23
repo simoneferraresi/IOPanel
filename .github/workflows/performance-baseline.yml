@@ -25,6 +25,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   scan-overlays:
     runs-on: windows-latest
@@ -44,6 +48,13 @@ jobs:
           --repetitions 3
           --warmups 1
           --output benchmark-results/scan-overlays-offscreen.json
+      - name: Summarize scan-overlays baseline
+        if: always()
+        shell: pwsh
+        run: |
+          if (Test-Path benchmark-results/scan-overlays-offscreen.json) {
+            uv run --no-sync python -c "import json, os; from pathlib import Path; d = json.loads(Path('benchmark-results/scan-overlays-offscreen.json').read_text(encoding='utf-8')); rows = d.get('scenarios', d.get('results', [])); lines = ['### Performance Baseline: scan-overlays (offscreen)', '', f'- Schema: `{d.get(\"schema_version\", \"?\")}` · Scenarios: **{len(rows)}**']; Path(os.environ['GITHUB_STEP_SUMMARY']).open('a', encoding='utf-8').write('\n'.join(lines) + '\n')"
+          }
       - name: Upload informational baseline JSON
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -70,6 +81,13 @@ jobs:
           --repetitions 3
           --warmups 1
           --output benchmark-results/scan-io-offscreen.json
+      - name: Summarize scan-io baseline
+        if: always()
+        shell: pwsh
+        run: |
+          if (Test-Path benchmark-results/scan-io-offscreen.json) {
+            uv run --no-sync python -c "import json, os; from pathlib import Path; d = json.loads(Path('benchmark-results/scan-io-offscreen.json').read_text(encoding='utf-8')); rows = d.get('scenarios', d.get('results', [])); lines = ['### Performance Baseline: scan-io (offscreen)', '', f'- Schema: `{d.get(\"schema_version\", \"?\")}` · Scenarios: **{len(rows)}**']; Path(os.environ['GITHUB_STEP_SUMMARY']).open('a', encoding='utf-8').write('\n'.join(lines) + '\n')"
+          }
       - name: Upload informational scan-I/O JSON
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -96,6 +114,13 @@ jobs:
           --repetitions 3
           --warmups 1
           --output benchmark-results/scan-gui-offscreen.json
+      - name: Summarize scan-gui baseline
+        if: always()
+        shell: pwsh
+        run: |
+          if (Test-Path benchmark-results/scan-gui-offscreen.json) {
+            uv run --no-sync python -c "import json, os; from pathlib import Path; d = json.loads(Path('benchmark-results/scan-gui-offscreen.json').read_text(encoding='utf-8')); rows = d.get('scenarios', d.get('results', [])); lines = ['### Performance Baseline: scan-gui (offscreen)', '', f'- Schema: `{d.get(\"schema_version\", \"?\")}` · Scenarios: **{len(rows)}**']; Path(os.environ['GITHUB_STEP_SUMMARY']).open('a', encoding='utf-8').write('\n'.join(lines) + '\n')"
+          }
       - name: Upload informational scan GUI handler JSON
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -120,6 +145,13 @@ jobs:
           --repetitions 5
           --warmups 0
           --output benchmark-results/startup-offscreen.json
+      - name: Summarize startup baseline
+        if: always()
+        shell: pwsh
+        run: |
+          if (Test-Path benchmark-results/startup-offscreen.json) {
+            uv run --no-sync python -c "import json, os; from pathlib import Path; d = json.loads(Path('benchmark-results/startup-offscreen.json').read_text(encoding='utf-8')); summary = d.get('summary', {}); metrics = [f'| `{k}` | {v.get(\"median_ms\", v.get(\"median\", \"—\"))} |' for k, v in sorted(summary.items()) if isinstance(v, dict)]; lines = ['### Performance Baseline: startup (offscreen)', '', '| Milestone | Median (ms) |', '| --- | ---: |', *metrics]; Path(os.environ['GITHUB_STEP_SUMMARY']).open('a', encoding='utf-8').write('\n'.join(lines) + '\n')"
+          }
       - name: Upload informational startup baseline JSON
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

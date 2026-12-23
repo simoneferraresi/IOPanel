@@ -134,7 +134,7 @@ class DummyCT400(AbstractCT400):
 
     @override
     def is_connected(self) -> bool:
-        logger.debug(f"Dummy is_connected called. Returning: {self._is_connected}")
+        logger.debug("Dummy is_connected called. Returning: %s", self._is_connected)
         return self._is_connected
 
     @override

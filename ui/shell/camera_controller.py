@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import sys
 from collections.abc import Callable
@@ -80,10 +81,8 @@ def create_camera_panel(
 
 
 def _disconnect_quietly(signal: Any, slot: Any) -> None:
-    try:
+    with contextlib.suppress(AttributeError, RuntimeError, TypeError):
         signal.disconnect(slot)
-    except (AttributeError, RuntimeError, TypeError):
-        pass
 
 
 class CameraLifecycleController(QObject):

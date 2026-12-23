@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: IOPanel documentation index
+    url: https://github.com/simoneferraresi/IOPanel/blob/main/docs/README.md
+    about: Installation, configuration, packaging, and laboratory hardware qualification guides.

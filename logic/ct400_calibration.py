@@ -6,6 +6,7 @@ use the normal CT400 scan panel after the connection-state safety gate is ready.
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import json
 import logging
@@ -182,15 +183,11 @@ class CalibrationCampaign:
 
 def _rollback_journal_write(journal: Path, *, created_journal: bool, prior_size: int | None) -> None:
     if created_journal:
-        try:
+        with contextlib.suppress(OSError):
             journal.unlink(missing_ok=True)
-        except OSError:
-            pass
     elif prior_size is not None:
-        try:
+        with contextlib.suppress(OSError):
             os.truncate(journal, prior_size)
-        except OSError:
-            pass
 
 
 def append_calibration_record(directory: Path, campaign: CalibrationCampaign, record: dict[str, Any]) -> None:

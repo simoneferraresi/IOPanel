@@ -241,8 +241,10 @@ class HistogramControlPanel(CT400InstrumentPanelBase):
         self._active_monitor_device, self._active_monitor_laser_input = ct400, params.input_port
         self._monitor_laser_active, self._last_disable_safety_issue = True, None
         logger.info(
-            f"Monitor Panel: Laser commanded for monitoring. Port {params.input_port.value}, "
-            f"WL {params.wavelength_nm}nm, P {params.laser_power_mw:.3f}mW"
+            "Monitor Panel: Laser commanded for monitoring. Port %s, WL %snm, P %.3fmW",
+            params.input_port.value,
+            params.wavelength_nm,
+            params.laser_power_mw,
         )
 
     def _apply_monitoring_settings(self) -> bool:
@@ -256,20 +258,20 @@ class HistogramControlPanel(CT400InstrumentPanelBase):
             logger.error("Monitor Panel: Cannot apply settings, instrument not connected.")
             return False
         if len(self.detector_cbs) != 4:
-            logger.error(f"Monitor Panel: Incorrect number of detector checkboxes ({len(self.detector_cbs)}).")
+            logger.error("Monitor Panel: Incorrect number of detector checkboxes (%s).", len(self.detector_cbs))
             return False
         try:
             self._validate_and_command_monitor(ct400)
             return True
         except TypeError:
-            logger.error(f"Invalid data type for input port: {type(self.input_port.currentData())}.")
+            logger.error("Invalid data type for input port: %s.", type(self.input_port.currentData()))
             self._show_modal("critical", "Internal Error", "Invalid laser input port configuration.", context="mon_cfg")
         except ValueError as ve:
             self._show_modal("critical", "Invalid Input", f"Invalid monitoring parameter: {ve}", context="mon_cfg")
-            logger.warning(f"Monitor Panel: Settings validation failed: {ve}")
+            logger.warning("Monitor Panel: Settings validation failed: %s", ve)
         except _ct400_error_types() as ce:
             self._show_modal("critical", "Instrument Error", f"Failed to apply settings: {ce}", context="mon_cfg")
-            logger.error(f"Monitor Panel: CT400 Error applying settings: {ce}")
+            logger.error("Monitor Panel: CT400 Error applying settings: %s", ce)
         except Exception as exc:
             self._show_modal("critical", "Error", f"Unexpected error applying settings: {exc}", context="mon_cfg")
             logger.exception("Monitor Panel: Error applying settings")
@@ -326,7 +328,7 @@ class HistogramControlPanel(CT400InstrumentPanelBase):
                 else PowerMonitorRecordingStopReason.MONITORING_STOPPED
             )
             self._finalize_recording_safely(reason)
-        logger.info(f"Monitor Panel: Stopping monitoring. Forced: {instrument_error_or_disconnect}")
+        logger.info("Monitor Panel: Stopping monitoring. Forced: %s", instrument_error_or_disconnect)
         was_active, self.monitoring = self.monitoring, False
         self._monitor_stop_pending = was_active
         if self.timer.isActive():
@@ -366,7 +368,7 @@ class HistogramControlPanel(CT400InstrumentPanelBase):
         port_data = self.input_port.currentData()
         if isinstance(port_data, LaserInput):
             return port_data
-        logger.warning(f"Monitor Panel: input_port.currentData() was {type(port_data)}; falling back to text.")
+        logger.warning("Monitor Panel: input_port.currentData() was %s; falling back to text.", type(port_data))
         return LaserInput(int(self.input_port.currentText()))
 
     def _handle_disable_failure(
@@ -374,7 +376,7 @@ class HistogramControlPanel(CT400InstrumentPanelBase):
     ) -> bool:
         port_name = getattr(input_port_enum, "name", "unknown")
         if unexpected:
-            logger.exception("Monitor Panel: Laser disable could not be confirmed for input %s", port_name)
+            logger.error("Monitor Panel: Laser disable could not be confirmed for input %s", port_name, exc_info=error)
         else:
             logger.error("Monitor Panel: Laser disable could not be confirmed for input %s: %s", port_name, error)
         issue = build_monitor_disable_safety_issue(ct400, input_port_enum, error)
@@ -400,7 +402,7 @@ class HistogramControlPanel(CT400InstrumentPanelBase):
             input_port_enum = self._resolve_disable_laser_input()
             disable_params = resolve_safe_disable_parameters(self.config.scan_defaults)
             ct400.cmd_laser(input_port_enum, Enable.DISABLE, disable_params.wavelength_nm, disable_params.power_mw)
-            logger.info(f"Monitor Panel: Laser disable command sent for port {input_port_enum.name}.")
+            logger.info("Monitor Panel: Laser disable command sent for port %s.", input_port_enum.name)
             return True
         except (*_ct400_error_types(), ValueError) as exc:
             return self._handle_disable_failure(ct400, input_port_enum, exc, unexpected=False)
@@ -520,7 +522,7 @@ class HistogramControlPanel(CT400InstrumentPanelBase):
 
     @Slot(str)
     def _handle_worker_error(self, error_msg: str) -> None:
-        logger.error(f"Monitor Panel (Main Thread): Error from power fetch worker: {error_msg}")
+        logger.error("Monitor Panel (Main Thread): Error from power fetch worker: %s", error_msg)
         if self.monitoring:
             self._stop_monitoring(instrument_error_or_disconnect=True)
             if not self._show_modal(
@@ -571,9 +573,9 @@ class HistogramControlPanel(CT400InstrumentPanelBase):
             if len(det_enables) == 4:
                 ct400.set_detector_array(det_enables[1], det_enables[2], det_enables[3], Enable.DISABLE)
             else:
-                logger.error(f"Monitor Panel: Incorrect detector checkbox count ({len(det_enables)}).")
+                logger.error("Monitor Panel: Incorrect detector checkbox count (%s).", len(det_enables))
         except _ct400_error_types() as exc:
-            logger.error(f"Monitor Panel: Failed to update CT400 detector array: {exc}")
+            logger.error("Monitor Panel: Failed to update CT400 detector array: %s", exc)
             self._show_modal("warning", "Detector Error", f"Failed to update detector selection on CT400: {exc}")
         except Exception as exc:
             logger.exception("Monitor Panel: Unexpected error updating CT400 detectors")

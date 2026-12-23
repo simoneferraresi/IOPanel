@@ -31,6 +31,16 @@ The CT400 native DLL and Thorlabs PM5020 wrapper/native DLL are external SDK fil
 
 ## Build scope
 
-PyInstaller's analysis and platform hooks package the locked application's imported Python and Qt runtime dependencies, together with the runtime icon and font assets under `resources/`. The spec explicitly excludes MATLAB, MATLAB Engine, and VmbPy. The output is an unpacked one-folder application with a visible console for startup diagnostics. No installer, updater, signing, or proprietary SDK redistribution is included.
+PyInstaller's analysis and platform hooks package the locked application's imported Python and Qt runtime dependencies, together with the runtime icon and font assets under `resources/` and Windows `VSVersionInfo` metadata derived from `pyproject.toml`. The spec explicitly excludes MATLAB, MATLAB Engine, and VmbPy. The output is an unpacked one-folder application with a visible console for startup diagnostics. No installer, updater, signing, or proprietary SDK redistribution is included.
 
 IOPanel uses a zero-OpenCV camera pipeline (VmbPy `as_numpy_ndarray()` with NumPy/Qt frame conversion and viewport horizontal flipping). `packaging/IOPanel.spec` defensively excludes `cv2` alongside unused Qt6, SciPy, and duplicate OpenBLAS binaries (retaining NumPy's required `_internal/numpy.libs/libscipy_openblas64_*.dll`), and the Windows CI workflow enforces the `PERF-A8` bundle ceiling via `uv run --no-sync python -m tools frozen inventory dist/IOPanel --check-budget --max-extracted-mib 155 --max-zip-mib 62 --forbid-prefix _internal/cv2/ --forbid-prefix _internal/scipy.libs/ --forbid-glob "_internal/scipy.libs/*libscipy_openblas*.dll"`. See [the measured package inventory and size comparison](windows-package-optimization.md).
+
+## Tagged GitHub Releases
+
+Pushing a semantic version tag matching `pyproject.toml` and `app.py` (for example `v0.3.0`) triggers `.github/workflows/release.yml`:
+
+1. Verifies tag/version parity and runs `python -m tools check --full` (Ruff, `ty`, `--verify`, and all 5 hardware-independent pytest partitions).
+2. Builds `dist/IOPanel/` via `packaging/IOPanel.spec`, enforces the size/license/LGPL budget, and runs both `frozen smoke` and `frozen smoke-opengl`.
+3. Zips the unpacked one-folder distribution as `IOPanel-<tag>-windows-x64-simulation.zip`, computes `SHA256SUMS.txt`, and publishes a GitHub Release with generated release notes (`.github/release.yml`).
+
+Recipients extract the entire `IOPanel/` folder and run `IOPanel.exe` inside it (keeping the unpacked folder layout preserves LGPL-3.0 Qt 6 / PySide6 dynamic relinking). The release workflow can also be run manually via `workflow_dispatch` as a dry-run without publishing a Release.

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import time
 from pathlib import Path
@@ -535,10 +536,8 @@ class CameraPanel(CameraPanelCompatMixin, QFrame):
         self._flasher.stop_all()
         self._button_flash_states.clear()
         if self.camera is not None:
-            try:
+            with contextlib.suppress(TypeError, RuntimeError):
                 self.camera.disconnected.disconnect(self.cancel_pending_parameter_updates)
-            except (TypeError, RuntimeError):
-                pass
         self.camera = self._controls_available_state = None
         if hasattr(self, "_active_view_mode_worker"):
             del self._active_view_mode_worker

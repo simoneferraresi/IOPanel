@@ -21,6 +21,8 @@ if __package__ in {None, ""}:
     if _repo_root not in sys.path:
         sys.path.insert(0, _repo_root)
 
+import contextlib
+
 from tools.ci_pytest_partition import FATAL_QT_STDERR_TOKENS, GROUPS
 
 logger = logging.getLogger(__name__)
@@ -524,10 +526,8 @@ def supervise(
                 raise RuntimeError(f"Supervised child process identity did not match launched command: {identity!r}")
             deadline = time.monotonic() + timeout_s
             while process.poll() is None:
-                try:
+                with contextlib.suppress(subprocess.TimeoutExpired):
                     process.wait(timeout=0.2)
-                except subprocess.TimeoutExpired:
-                    pass
                 stdout_offset, lines = _tail(stdout_path, stdout_offset)
                 stderr_offset, err_lines = _tail(stderr_path, stderr_offset)
                 if err_lines:

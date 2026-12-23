@@ -20,18 +20,20 @@ Use Python 3.12 and a compatible uv release (`>=0.14.0,<0.15` locally; CI pins `
 
 ~~~powershell
 uv sync --locked --no-default-groups --group test --group typecheck --group lint
-uv run --no-default-groups --no-sync pytest -q
-uv run --no-default-groups --no-sync ruff check .
-uv run --no-default-groups --no-sync ruff format --check .
-uv run --no-default-groups --no-sync ty check
+uv run --no-default-groups --no-sync python -m tools check --full
 ~~~
+
+You can also invoke individual checks directly (`pytest -q`, `ruff check .`,
+`ruff format --check .`, `ty check`) or run `python -m tools check --fix` to
+auto-fix lint and formatting before pushing.
 
 For ad-hoc coverage runs without adding `pytest-cov` to `uv.lock`, run
 `uv run --no-default-groups --group test --with pytest-cov pytest --cov=...`.
-To run the repository git hooks locally via `prek`, include `--group dev` when
+To run the repository git hooks locally via `prek` (`pre-commit` formatting/lint
+and `pre-push` type/partition checks), include `--group dev` when
 syncing (which also pulls in the locked `lint` group's `ruff`) and run
 `uv run --no-default-groups --no-sync prek run --all-files`
-(or `uv run --no-default-groups --no-sync prek install`).
+(or `uv run --no-default-groups --no-sync prek install --install-hooks`).
 
 Run appropriate focused tests during implementation, and run
 `git diff --check` before proposing a PR. The GitHub Actions workflow tests

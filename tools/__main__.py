@@ -4,6 +4,7 @@ Usage:
     python -m tools <group> [<subcommand>] [args...]
 
 Groups:
+    check     Single-command Ruff, ty, partition verification, and optional parallel pytest
     ci        CI test partitioning, Qt stall stress supervisor, and reliability campaign
     perf      Hardware-free scan/GUI/startup performance benchmarks and baseline comparisons
     frozen    Frozen Windows package smoke, OpenGL smoke, inventory/budget, and startup timing
@@ -140,6 +141,10 @@ GROUP_TARGETS: dict[str, tuple[str, dict[str, CommandTarget]]] = {
 }
 
 LEAF_TARGETS: dict[str, CommandTarget] = {
+    "check": CommandTarget(
+        "tools.check_repo",
+        "Run Ruff lint/format, ty check, partition --verify, and optional --full parallel pytest.",
+    ),
     "env": CommandTarget(
         "tools.check_environment",
         "Read-only IOPanel environment and dependency diagnostics.",
@@ -163,7 +168,7 @@ def _print_root_help() -> None:
     print("usage: python -m tools <group> [<subcommand>] [args...]\n")
     print("Unified IOPanel maintenance, verification, packaging, benchmark, and lab CLI.\n")
     print("groups:")
-    for name in ("ci", "perf", "frozen", "camera", "discover", "env", "edfa", "sync", "matlab"):
+    for name in ("check", "ci", "perf", "frozen", "camera", "discover", "env", "edfa", "sync", "matlab"):
         if name in GROUP_TARGETS:
             summary, _sub = GROUP_TARGETS[name]
         else:
@@ -239,7 +244,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
         return _invoke_target(f"python -m tools {group} {subcommand}", subcommands[subcommand], rest[1:])
 
-    all_groups = "ci, perf, frozen, camera, discover, env, edfa, sync, matlab"
+    all_groups = "check, ci, perf, frozen, camera, discover, env, edfa, sync, matlab"
     print(f"error: unknown tool group {group!r} (choose from: {all_groups})", file=sys.stderr)
     return 2
 

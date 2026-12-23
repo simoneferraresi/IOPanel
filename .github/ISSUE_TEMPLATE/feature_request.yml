@@ -1,0 +1,33 @@
+name: Feature request
+description: Propose a new instrument capability, workflow improvement, or UI enhancement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or laboratory workflow need
+      description: What workflow or limitation does this address?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the desired behavior, UI, CLI, or configuration changes.
+    validations:
+      required: true
+
+  - type: textarea
+    id: safety
+    attributes:
+      label: Hardware safety and compatibility considerations
+      description: Does this affect laser emission/safe-state, piezo motion, device ownership leases, or physical driver requirements?
+      placeholder: "Leave blank or write N/A if purely driver-free / UI-only."
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Any alternative designs or workarounds you considered.

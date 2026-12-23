@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import time
 from collections.abc import Callable
@@ -289,12 +290,10 @@ class WindowShutdownOrchestrator(QObject):
 
     def _stop_camera_discovery_for_close(self, active_discovery: list[Any]) -> None:
         for dialog in active_discovery:
-            try:
+            with contextlib.suppress(RuntimeError, TypeError):
                 dialog.discovery_finished.connect(
                     self._on_camera_discovery_finished, Qt.ConnectionType.UniqueConnection
                 )
-            except (RuntimeError, TypeError):
-                pass
             dialog.request_shutdown()
         logger.info("Deferring application close until %d camera discovery dialog(s) finish.", len(active_discovery))
 
@@ -528,10 +527,8 @@ class WindowShutdownOrchestrator(QObject):
         self._hooks.stop_lazy_init_timer()
         self._tracked_init_thread_tasks.clear()
         for signal in self._retirement_connected_signals:
-            try:
+            with contextlib.suppress(AttributeError, RuntimeError, TypeError):
                 signal.disconnect(self.notify_retirement_progress)
-            except (AttributeError, RuntimeError, TypeError):
-                pass
         self._retirement_connected_signals.clear()
         self.alignment_shutdown_signal_connected = False
         self._hooks.finish_controllers_ui()

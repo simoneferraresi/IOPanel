@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import random
 import string
 from datetime import UTC, datetime, timedelta, timezone
@@ -244,10 +245,8 @@ def test_edfa_parser_fuzz_only_raises_protocol_error() -> None:
     samples.extend("".join(rng.choice(alphabet) for _ in range(rng.randint(0, 12))) for _ in range(250))
     for text in samples:
         for parser in (parse_number, parse_status, lambda s: parse_output_power(s, PowerUnit.W)):
-            try:
+            with contextlib.suppress(EDFAProtocolError):
                 parser(text)
-            except EDFAProtocolError:
-                pass
 
 
 def test_read_only_reader_allowlist_units_skip_monitors_and_observed_snapshot() -> None:

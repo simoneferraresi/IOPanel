@@ -253,7 +253,8 @@ class ScanWorker(QObject):
             return True
 
         logger.info(
-            f"ScanWorker: Ensuring laser is disabled on input {self.input_port.name} before starting scan operations."
+            "ScanWorker: Ensuring laser is disabled on input %s before starting scan operations.",
+            self.input_port.name,
         )
         self._timed_call(
             "initial_laser_disable_seconds",
@@ -264,15 +265,18 @@ class ScanWorker(QObject):
                 power=float(self.disable_power),
             ),
         )
-        logger.info(f"ScanWorker: Defensive laser disable command sent for input {self.input_port.name}.")
+        logger.info("ScanWorker: Defensive laser disable command sent for input %s.", self.input_port.name)
         self._timed_call("stabilization_delay_observed_seconds", lambda: QThread.msleep(self._LASER_COMMAND_DELAY_MS))
         if self._is_cancel_requested():
             self._report_cancelled()
             return True
 
         logger.info(
-            f"ScanWorker: Setting up scan from {self.start_wl}nm to {self.end_wl}nm, "
-            f"Res: {self.resolution}pm, Power: {self.laser_power}mW"
+            "ScanWorker: Setting up scan from %snm to %snm, Res: %spm, Power: %smW",
+            self.start_wl,
+            self.end_wl,
+            self.resolution,
+            self.laser_power,
         )
         self._timed_call("set_scan_seconds", lambda: self.ct400.set_scan(self.laser_power, self.start_wl, self.end_wl))
         if self._is_cancel_requested():
@@ -373,7 +377,7 @@ class ScanWorker(QObject):
             final_power_reading = self._timed_call("get_all_powers_seconds", self.ct400.get_all_powers)
             final_pout = getattr(final_power_reading, "pout", None)
         except Exception as exc:  # noqa: BLE001  # Preserve CT400 worker recovery and cleanup behavior.
-            logger.warning(f"ScanWorker: Could not get final Pout: {exc}")
+            logger.warning("ScanWorker: Could not get final Pout: %s", exc)
         return laser_output_power_dbm, final_pout
 
     def _process_scan_result(self, result: ScanWaitResult) -> None:

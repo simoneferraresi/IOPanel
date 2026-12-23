@@ -11,18 +11,18 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
-from enum import Enum
+from enum import StrEnum
 from threading import Event, Lock
 from types import MappingProxyType
 
 
-class DeviceResource(str, Enum):
+class DeviceResource(StrEnum):
     CT400 = "ct400"
     PM5020 = "pm5020"
     EDFA = "edfa"
 
 
-class GPIBArbitrationPolicy(str, Enum):
+class GPIBArbitrationPolicy(StrEnum):
     """Configurable GPIB0 bus coexistence policy pending Gate Q0-B / Q3-C qualification.
 
     UNQUALIFIED: Bench GPIB0 cabling topology has not yet been certified. Fails closed
@@ -39,7 +39,7 @@ class GPIBArbitrationPolicy(str, Enum):
     SHARED_GPIB0 = "shared_gpib0"
 
 
-class LeaseState(str, Enum):
+class LeaseState(StrEnum):
     RESERVED = "reserved"
     UNCERTAIN = "uncertain"
 

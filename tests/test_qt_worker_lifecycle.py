@@ -1007,7 +1007,7 @@ def test_one_shot_task_lifecycle_enforces_gui_qobject_receivers_and_marshals_to_
     assert lifecycle.busy is True
 
     duplicate_worker = _NamedThreadOutcomeWorker("dup", [])
-    with pytest.raises(RuntimeError, match="Cannot start another import while a native import thread is owned."):
+    with pytest.raises(RuntimeError, match=r"Cannot start another import while a native import thread is owned\."):
         lifecycle.start(
             duplicate_worker,
             on_outcome=receiver.on_outcome,

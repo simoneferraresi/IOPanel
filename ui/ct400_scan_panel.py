@@ -291,7 +291,7 @@ class CT400ControlPanel(CT400InstrumentPanelBase):
             self.shared_settings.laser_power = self.laser_power.text()
             self.shared_settings.power_unit = self.power_unit.currentText()
         except Exception as exc:  # noqa: BLE001  # Preserve CT400 worker recovery and cleanup behavior.
-            logger.warning(f"Could not update shared settings: {exc}")
+            logger.warning("Could not update shared settings: %s", exc)
 
     def _read_and_validate_scan_parameters(self, ct400: AbstractCT400) -> scan_presenter.ValidatedScanParameters | None:
         defaults = self.config.scan_defaults
@@ -318,7 +318,7 @@ class CT400ControlPanel(CT400InstrumentPanelBase):
         try:
             return scan_presenter.validate_scan_inputs(draft)
         except TypeError:
-            logger.error(f"Invalid data type for input port: {type(draft.input_port)}. Expected LaserInput.")
+            logger.error("Invalid data type for input port: %s. Expected LaserInput.", type(draft.input_port))
             self._show_modal("critical", "Internal Error", "Invalid laser input port configuration.", context="scan")
             self.reset_scan_ui()
             return None
@@ -441,7 +441,7 @@ class CT400ControlPanel(CT400InstrumentPanelBase):
                 self._launch_scan_worker(*validated)
         except ValueError as ve:
             self._show_modal("critical", "Invalid Input", f"Invalid scan parameter: {ve}", context="scan_start")
-            logger.warning(f"Scan start validation failed: {ve}")
+            logger.warning("Scan start validation failed: %s", ve)
             self._abort_failed_start(reset_when_unclaimed=False)
         except Exception as exc:
             self._show_modal("critical", "Scan Start Error", f"Could not start scan: {exc}", context="scan_start")
@@ -452,7 +452,7 @@ class CT400ControlPanel(CT400InstrumentPanelBase):
         self._stop_scan(cancelled=True)
 
     def _stop_scan(self, cancelled: bool = False) -> None:
-        logger.info(f"Stopping scan (Cancelled: {cancelled}).")
+        logger.info("Stopping scan (Cancelled: %s).", cancelled)
         if self.scan_worker and self.scan_thread and self.scan_thread.isRunning():
             if cancelled:
                 self._scan_stopping = True
@@ -465,7 +465,7 @@ class CT400ControlPanel(CT400InstrumentPanelBase):
 
     @Slot(InstrumentError)
     def _handle_scan_error(self, error: InstrumentError) -> None:
-        logger.error(f"ScanPanel received result from {error.source}: {error.message} (Code: {error.code_name})")
+        logger.error("ScanPanel received result from %s: %s (Code: %s)", error.source, error.message, error.code_name)
         if error.kind == CT400ScanResultKind.USER_CANCELLED:
             return
         if self is not None and self.is_shutting_down():
@@ -580,7 +580,7 @@ class CT400ControlPanel(CT400InstrumentPanelBase):
         self.scan_btn.setIcon(ui_icon("icons:play.svg"))
         repolish_widget(self.scan_btn, prop_name=ui_const.PROP_SCANNING, value=False)
         self.on_instrument_connected(self.is_instrument_connected)
-        logger.info(f"Scan panel UI reset. Status: {self.scan_status_label.text()}")
+        logger.info("Scan panel UI reset. Status: %s", self.scan_status_label.text())
 
     def reset_for_test_reuse(self, config: AppConfig) -> None:
         """Reset transient scan, calibration, and UI state for module-scoped test reuse."""

@@ -9,6 +9,10 @@ on:
   pull_request:
     branches: [main]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   windows-x64:
     runs-on: windows-latest
@@ -22,7 +26,7 @@ jobs:
         run: Copy-Item packaging/config.simulation.ini dist/IOPanel/config.ini
         shell: pwsh
       - name: Enforce packaged size and compliance budget
-        run: uv run --no-sync python -m tools frozen inventory dist/IOPanel --check-budget --max-extracted-mib 155 --max-zip-mib 62 --forbid-prefix _internal/cv2/ --forbid-prefix _internal/scipy.libs/ --forbid-glob "_internal/scipy.libs/*libscipy_openblas*.dll"
+        run: uv run --no-sync python -m tools frozen inventory dist/IOPanel --check-budget --max-extracted-mib 155 --max-zip-mib 62 --forbid-prefix _internal/cv2/ --forbid-prefix _internal/scipy.libs/ --forbid-glob "_internal/scipy.libs/*libscipy_openblas*.dll" --output package-inventory.json
       - name: Launch packaged application and verify clean shutdown
         run: uv run --no-sync python -m tools frozen smoke dist/IOPanel/IOPanel.exe --timeout 45
       - name: Safely exercise packaged OpenGL first view
@@ -30,6 +34,26 @@ jobs:
           uv run --no-sync python -m tools frozen smoke-opengl
           dist/IOPanel/IOPanel.exe --platform windows --timeout 30
           --evidence-dir opengl-smoke-evidence
+      - name: Write packaging step summary
+        if: always()
+        shell: pwsh
+        run: |
+          if (Test-Path package-inventory.json) {
+            $inv = Get-Content package-inventory.json -Raw | ConvertFrom-Json
+            $extractedMib = [math]::Round($inv.extracted_bytes / 1MB, 2)
+            $zipBytes = uv run --no-sync python -c "from pathlib import Path; from tools.packaging.inventory import compute_deflated_zip_bytes; print(compute_deflated_zip_bytes(Path('dist/IOPanel')))"
+            $zipMib = [math]::Round(([double]$zipBytes) / 1MB, 2)
+            $gl = if (Test-Path opengl-smoke-evidence/opengl-smoke.json) { (Get-Content opengl-smoke-evidence/opengl-smoke.json -Raw | ConvertFrom-Json).result } else { "not-run" }
+            @(
+              "### Windows One-Folder Package (`IOPanel.exe`)"
+              ""
+              "| Metric | Value | Budget |"
+              "| --- | ---: | ---: |"
+              "| Extracted size | $extractedMib MiB ($($inv.file_count) files) | <= 155 MiB |"
+              "| Deflated ZIP size | $zipMib MiB | <= 62 MiB |"
+              "| OpenGL smoke outcome | $gl | explicit capability |"
+            ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

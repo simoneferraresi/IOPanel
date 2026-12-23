@@ -1035,7 +1035,7 @@ def test_d7_columnar_audit_sha256_first_limits_and_fallback_parity(tmp_path: Pat
         (bad_json / "acquisition_metadata.json").write_text(
             f'{{"schema_version":1,"run_id":"r","bad":{token}}}', encoding="utf-8"
         )
-        with pytest.raises(CaptureAuditError, match="acquisition_metadata.json"):
+        with pytest.raises(CaptureAuditError, match=r"acquisition_metadata\.json"):
             audit_pm5020_burst_run(bad_json)
 
     # 3. AuditLimits DoS guards reject oversized metadata, raw CSV, sync, row counts, and line lengths.

@@ -390,7 +390,7 @@ def run_baseline(
                             report["resources"]["camera_closes"][camera_id] = "FAIL OR CAMERA STAGE FAILED"
                             report["stages"][f"single:{camera_id}"] = stream_results[camera_id]
                             break
-                    for camera_id, label in cameras:
+                    for camera_id, _label in cameras:
                         if camera_id not in stream_results:
                             stream_results[camera_id] = {
                                 "status": "NOT RUN",

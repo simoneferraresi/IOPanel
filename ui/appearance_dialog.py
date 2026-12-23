@@ -210,7 +210,7 @@ class AppearanceDialog(QDialog):
         self._update_card_labels()
 
     def _update_card_labels(self) -> None:
-        for icon_id, display_name in APPLICATION_ICONS:
+        for icon_id, _display_name in APPLICATION_ICONS:
             selected = icon_id == self._selected_icon_id
             button = self.selection_buttons[icon_id]
             button.setChecked(selected)

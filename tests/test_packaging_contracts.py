@@ -575,12 +575,23 @@ def test_pyinstaller_spec_contract_tomllib_deps_and_pruning_budget(
     fake_hooks = ModuleType("PyInstaller.utils.hooks")
     fake_hooks.collect_submodules = fake_collect_submodules  # type: ignore[attr-defined]
     fake_hooks.copy_metadata = fake_copy_metadata  # type: ignore[attr-defined]
+    fake_win32 = ModuleType("PyInstaller.utils.win32")
+    fake_versioninfo = ModuleType("PyInstaller.utils.win32.versioninfo")
+    fake_versioninfo.FixedFileInfo = lambda **kw: SimpleNamespace(**kw)  # type: ignore[attr-defined]
+    fake_versioninfo.StringStruct = lambda k, v: (k, v)  # type: ignore[attr-defined]
+    fake_versioninfo.StringTable = lambda lang, structs: SimpleNamespace(lang=lang, structs=dict(structs))  # type: ignore[attr-defined]
+    fake_versioninfo.StringFileInfo = lambda tables: SimpleNamespace(tables=tables)  # type: ignore[attr-defined]
+    fake_versioninfo.VarStruct = lambda k, v: (k, v)  # type: ignore[attr-defined]
+    fake_versioninfo.VarFileInfo = lambda structs: SimpleNamespace(structs=structs)  # type: ignore[attr-defined]
+    fake_versioninfo.VSVersionInfo = lambda **kw: SimpleNamespace(**kw)  # type: ignore[attr-defined]
     for mod_name, mod in (
         ("PyInstaller", fake_pyi),
         ("PyInstaller.building", fake_building),
         ("PyInstaller.building.datastruct", fake_datastruct),
         ("PyInstaller.utils", fake_utils),
         ("PyInstaller.utils.hooks", fake_hooks),
+        ("PyInstaller.utils.win32", fake_win32),
+        ("PyInstaller.utils.win32.versioninfo", fake_versioninfo),
     ):
         monkeypatch.setitem(sys.modules, mod_name, mod)
 
@@ -694,11 +705,37 @@ def test_pyinstaller_spec_contract_tomllib_deps_and_pruning_budget(
     assert namespace["CORE_DISTRIBUTIONS"] == expected_dist_tuple
     assert {name.lower() for name in expected_dist_tuple} <= {name.lower() for name in copied_metadata}
 
-    # 3. EXE icon set and --onedir dynamic linking preserved.
+    # 3. EXE icon, Windows VSVersionInfo metadata, app.py version parity, and --onedir dynamic linking preserved.
     exe_kwargs = recorded["exe_kwargs"]
     assert isinstance(exe_kwargs, dict)
     assert exe_kwargs["exclude_binaries"] is True
     assert Path(exe_kwargs["icon"]) == ROOT / "packaging" / "icons" / "windows" / "optical_burst.ico"
+
+    expected_version = pyproject["project"]["version"]
+    app_tree = ast.parse((ROOT / "app.py").read_text(encoding="utf-8"), filename="app.py")
+    app_version_values = [
+        stmt.value.value
+        for stmt in app_tree.body
+        if isinstance(stmt, ast.Assign)
+        and len(stmt.targets) == 1
+        and isinstance(stmt.targets[0], ast.Name)
+        and stmt.targets[0].id == "APP_VERSION"
+        and isinstance(stmt.value, ast.Constant)
+        and isinstance(stmt.value.value, str)
+    ]
+    assert app_version_values == [expected_version], (
+        f"app.py APP_VERSION {app_version_values!r} drifted from pyproject.toml {expected_version!r}"
+    )
+
+    version_info = exe_kwargs["version"]
+    major, minor, patch = (int(part) for part in expected_version.split(".")[:3])
+    assert version_info.ffi.filevers == (major, minor, patch, 0)
+    assert version_info.ffi.prodvers == (major, minor, patch, 0)
+    string_table = version_info.kids[0].tables[0].structs
+    assert string_table["ProductName"] == "IOPanel"
+    assert string_table["OriginalFilename"] == "IOPanel.exe"
+    assert string_table["ProductVersion"] == expected_version
+    assert string_table["FileVersion"] == f"{major}.{minor}.{patch}.0"
 
     # 4. Compliance files (including packaging/licenses/OFL.txt) copied to top-level dist/IOPanel/.
     dist_root = dist_base / "IOPanel"
