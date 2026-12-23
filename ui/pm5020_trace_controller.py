@@ -13,7 +13,6 @@ from PySide6.QtCore import QObject, QTimer
 from PySide6.QtWidgets import QMessageBox, QWidget
 from shiboken6 import isValid
 
-from app_settings import AppSettings
 from hardware.pm5020_types import ChannelConfig, PowerChannel, PowerReading
 from logic.csv_mat_export_worker import (
     CsvMatExportJob,
@@ -38,6 +37,7 @@ from logic.pm5020_trace_export import (
     derive_pm5020_trace_export_targets,
 )
 from logic.power_monitor_export import PowerMonitorExportPayload
+from ui.app_settings import AppSettings
 from ui.pm5020_channel_widget import PM5020ChannelControls
 from ui.pm5020_controls_view import PM5020PanelWidgets
 from ui.primitives.lifecycle import AsyncExportRunner

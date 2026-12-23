@@ -15,10 +15,10 @@ from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
 from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
 
-from config_model import CameraConfig
 from hardware.camera import VimbaCam
 from hardware.camera_capabilities import ROI, FeatureCapability
 from hardware.simulated_camera import SimulatedCamera
+from logic.config_model import CameraConfig
 from tests.pure_helpers import CountingDevice, CountingFeature, FakeDevice, FakeFeature
 from tests.qt_helpers import FastSimulatedCamera, make_settings, module_widget_scope
 from ui import camera_widgets

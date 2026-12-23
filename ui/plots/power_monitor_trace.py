@@ -15,7 +15,6 @@ from PySide6 import QtGui
 from PySide6.QtCore import Qt, QTimer, Signal, Slot
 from PySide6.QtWidgets import QLabel, QMessageBox, QSizePolicy, QToolButton, QVBoxLayout, QWidget
 
-from app_settings import AppSettings
 from hardware.ct400_types import Detector
 from logic.power_monitor_display import DEFAULT_DISPLAY_POINT_LIMIT, PowerMonitorDisplayHistory
 from logic.power_monitor_export import (
@@ -29,6 +28,7 @@ from logic.power_monitor_recording import (
     PowerMonitorRecording,
     PowerMonitorRecordingSample,
 )
+from ui.app_settings import AppSettings
 from ui.assets import ui_icon
 from ui.plots.canvas import (
     POWER_MONITOR_DETECTOR_BORDER_COLOR_BY_ID,

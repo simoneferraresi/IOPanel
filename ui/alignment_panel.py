@@ -25,7 +25,7 @@ from ui.primitives.modals import ModalSeverity, show_modal_unless_shutting_down
 from ui.primitives.styling import repolish_widget
 
 if TYPE_CHECKING:
-    from config_model import AppConfig
+    from logic.config_model import AppConfig
 
 __all__ = ["ALIGNMENT_ACTION_BUTTON_STYLE", "AlignmentPanel", "QMessageBox"]
 

@@ -17,9 +17,9 @@ from PySide6.QtCore import QSettings
 from PySide6.QtWidgets import QLabel, QMessageBox
 
 import app
-from app_settings import AppSettings
-from config_model import AppConfig
+from logic.config_model import AppConfig
 from tools.qt_stall_stress_supervisor import _terminate_process_tree
+from ui.app_settings import AppSettings
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -116,8 +116,8 @@ def test_source_and_frozen_path_resolution_and_writable_output_isolation(
     monkeypatch.setattr(app.sys, "frozen", True, raising=False)
     monkeypatch.setattr(app.sys, "executable", str(tmp_path / "dist" / "IOPanel.exe"))
     monkeypatch.setattr(app.sys, "platform", "win32")
-    monkeypatch.setattr("app_settings.sys.frozen", True, raising=False)
-    monkeypatch.setattr("app_settings.sys.platform", "win32")
+    monkeypatch.setattr("ui.app_settings.sys.frozen", True, raising=False)
+    monkeypatch.setattr("ui.app_settings.sys.platform", "win32")
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "LocalAppData"))
 
     assert app.resolve_config_path(None) == tmp_path / "dist" / "config.ini"
@@ -290,14 +290,14 @@ def test_frozen_opengl_routing_and_unavailable_surface(
     qapp, qtbot, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, tmp_path: Path
 ) -> None:
     fake_module, received, application, log_file = (
-        ModuleType("app_opengl_smoke"),
+        ModuleType("ui.smoke.opengl_smoke"),
         [],
         object(),
         tmp_path / "opengl-smoke.log",
     )
     logger = logging.getLogger("LabApp.opengl_route_test")
     fake_module.run_frozen_opengl_smoke = lambda qt_app, dest, sel: (received.append((qt_app, dest, sel)), 6)[1]  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "app_opengl_smoke", fake_module)
+    monkeypatch.setitem(sys.modules, "ui.smoke.opengl_smoke", fake_module)
     assert app.run_frozen_opengl_smoke(application, log_file, logger) == 6  # type: ignore[arg-type]
     assert received == [(application, log_file, logger)]
 
@@ -322,7 +322,7 @@ def test_frozen_opengl_routing_and_unavailable_surface(
     surface = InvalidSurface()
     monkeypatch.setattr(QtGui, "QOffscreenSurface", lambda: surface)
     monkeypatch.setattr(QtGui, "QOpenGLContext", ContextNeverUsed)
-    from app_opengl_smoke import run_frozen_opengl_smoke
+    from ui.smoke.opengl_smoke import run_frozen_opengl_smoke
 
     with caplog.at_level(logging.INFO, logger="opengl_smoke_diagnostic_test"):
         result = run_frozen_opengl_smoke(qapp, tmp_path / "gl.log", logging.getLogger("opengl_smoke_diagnostic_test"))
@@ -351,8 +351,8 @@ def test_verify_smoke_environment_scipy_io_roundtrip_and_exit_code_8(
     """verify_smoke_environment logs SMOKE_SCIPY_IO_OK on pass and returns exit code 8 on SciPy I/O failure."""
     import scipy.io as sio
 
-    import app_smoke
     from logic.io import mat_scan_reader
+    from ui.smoke import app_smoke
     from ui.typography import install_application_fonts
 
     sim_config = ROOT / "packaging" / "config.simulation.ini"

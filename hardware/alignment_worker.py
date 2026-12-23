@@ -26,7 +26,7 @@ from logic.alignment_models import (
 )
 
 if TYPE_CHECKING:
-    from config_model import AppConfig
+    from logic.config_model import AppConfig
 
 __all__ = [
     "DEFAULT_BUTT_Z_MAX_DELTA_UM",

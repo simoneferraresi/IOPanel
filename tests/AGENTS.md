@@ -5,7 +5,7 @@ These rules supplement root `AGENTS.md` and `docs/guides/qt-test-lifecycle-guide
 ## 1. Where new tests belong
 
 - **Extend an existing domain module** (`test_scan_import.py`, `test_pm5020_panel_ui.py`, `test_pm5020_worker_lifecycle.py`, `test_ct400_safe_state_parity.py`, `test_mainwindow_shutdown_lifecycle.py`, etc.) instead of creating per-PR or single-issue files. All `test_pr<N>_*.py` filenames are unconditionally rejected by `--verify`.
-- **Separate pure logic from Qt UI**: keep pure math, protocol, parser, config, and CLI checks free of `PySide6`, `pyqtgraph`, `shiboken6`, `OpenGL`, `ui`, `app`, and `app_settings` so they classify into the `pure` shard (`-p no:pytest-qt`). `tests/conftest.py` fails the `pure` session if any Qt/OpenGL module enters `sys.modules`.
+- **Separate pure logic from Qt UI**: keep pure math, protocol, parser, config, and CLI checks free of `PySide6`, `pyqtgraph`, `shiboken6`, `OpenGL`, `ui`, and `app` so they classify into the `pure` shard (`-p no:pytest-qt`). `tests/conftest.py` fails the `pure` session if any Qt/OpenGL module enters `sys.modules`.
 - **Keep everything running by default**: `@pytest.mark.slow`, `@pytest.mark.skip`, opt-in `@pytest.mark.skipif` (anything other than Windows platform guards `os.name != "nt"` / `sys.platform != "win32"`), and `pytest.skip(...)` are rejected by `--verify` outside `ALLOWED_SKIP_TEST_FILES` (currently only desktop-OpenGL offscreen fallback in `test_lazy_alignment_viewer.py`).
 
 ## 2. Reuse canonical helpers and fixtures

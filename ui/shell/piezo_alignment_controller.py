@@ -11,9 +11,9 @@ from PySide6.QtCore import QObject, QThreadPool, QTimer, Signal, Slot
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import QMainWindow, QMessageBox
 
-from config_model import AppConfig
 from hardware.ct400_types import LaserInput
 from hardware.interfaces import AbstractCT400, AbstractPiezo, is_non_simulated_ct400, is_simulated_ct400
+from logic.config_model import AppConfig
 from logic.ct400_state_machine import CT400OperationState
 from logic.shutdown_coordinator import PendingCloseFlag
 from logic.task_runner import TaskRunner

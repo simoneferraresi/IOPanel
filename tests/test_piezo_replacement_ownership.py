@@ -12,7 +12,6 @@ from PySide6.QtGui import QCloseEvent, QIcon
 from PySide6.QtTest import QSignalSpy
 from PySide6.QtWidgets import QWidget
 
-from config_model import InstrumentsConfig
 from hardware import piezo_init_worker
 from hardware.dummy_ct400 import DummyCT400
 from hardware.dummy_piezo import DummyPiezo
@@ -20,6 +19,7 @@ from hardware.interfaces import AbstractPiezo
 from hardware.piezo import PiezoConnectionError, PiezoController
 from hardware.piezo_connection_worker import PiezoConnectionSignals, PiezoConnectionWorker
 from hardware.piezo_ports import PiezoPortInfo
+from logic.config_model import InstrumentsConfig
 from logic.ct400_state_machine import CT400OperationState, CT400Status
 from logic.device_lease_registry import DeviceLeaseRegistry
 from logic.shutdown_coordinator import PendingCloseFlag

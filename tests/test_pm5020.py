@@ -12,7 +12,6 @@ from threading import Event, Thread
 import pytest
 from pydantic import ValidationError
 
-from config_model import AppConfig
 from hardware import pm5020_sdk_loader
 from hardware.dummy_pm5020 import DummyPM5020
 from hardware.pm5020 import (
@@ -41,6 +40,7 @@ from hardware.pm5020_types import (
     PowerReading,
     coerce_power_channel,
 )
+from logic.config_model import AppConfig
 from tests.pure_helpers import FakeTLPMX
 
 

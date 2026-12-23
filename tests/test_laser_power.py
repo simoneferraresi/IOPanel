@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import pytest
 
-from config_model import AppConfig
 from hardware.ct400_types import LaserSource
+from logic.config_model import AppConfig
 from logic.laser_power import (
     DEFAULT_MAX_LASER_POWER_MW,
     convert_display_power_text,

@@ -8,14 +8,14 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast, overload
 
-from app_settings import AppSettings
-from config_model import AppConfig, ScanDefaults
 from hardware.ct400_types import Enable, LaserInput
 from hardware.interfaces import AbstractCT400, is_non_simulated_ct400
+from logic.config_model import AppConfig, ScanDefaults
 from logic.device_lease_registry import DeviceLeaseRegistry
 from logic.laser_power import resolve_safe_disable_parameters
 from logic.shutdown_coordinator import ShutdownCoordinator
 from logic.synchronized_owner_leases import SynchronizedOwnerLeases
+from ui.app_settings import AppSettings
 
 if TYPE_CHECKING:
     from logic.task_runner import TaskRunner

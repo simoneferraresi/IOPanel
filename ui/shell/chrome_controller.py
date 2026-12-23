@@ -12,7 +12,6 @@ from PySide6.QtCore import QObject, Qt, Slot
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import QApplication, QDockWidget, QLabel, QMainWindow, QSplitter, QWidget
 
-from app_settings import AppSettings
 from hardware.edfa_types import EDFAState
 from hardware.pm5020_types import PM5020State
 from logic.ct400_state_machine import CT400OperationState, CT400Status
@@ -27,6 +26,7 @@ from logic.global_status import (
     format_pm5020_status,
 )
 from logic.matlab_engine_manager import MatlabEngineState
+from ui.app_settings import AppSettings
 from ui.assets import ui_icon
 from ui.constants import PROP_STATUS
 from ui.shell.app_services import AppServices

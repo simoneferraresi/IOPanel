@@ -8,9 +8,9 @@ from typing import Any, override
 
 from PySide6.QtCore import QCoreApplication, QThread, Signal, Slot
 
-from config_model import CameraConfig
 from hardware.camera import VimbaCam
 from hardware.simulated_camera import SimulatedCamera
+from logic.config_model import CameraConfig
 from logic.task_runner import BaseWorker
 
 logger = logging.getLogger("LabApp.CameraInit")

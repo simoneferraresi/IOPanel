@@ -13,8 +13,6 @@ from PySide6.QtCore import QSignalBlocker, QSize, Qt, QThreadPool, QTimer, Signa
 from PySide6.QtGui import QFont, QImage, QPixmap
 from PySide6.QtWidgets import QFileDialog, QFrame, QLabel, QSizePolicy, QVBoxLayout, QWidget
 
-from app_settings import AppSettings
-from config_model import CameraConfig
 from hardware.camera_capabilities import ROI
 from logic import camera_presenter
 from logic.camera_presenter import (
@@ -25,8 +23,10 @@ from logic.camera_presenter import (
     CameraStatusSnapshot,
     ParameterControlSpec,
 )
+from logic.config_model import CameraConfig
 from ui import camera_viewport, camera_workers
 from ui import constants as ui_constants
+from ui.app_settings import AppSettings
 from ui.camera_controls_drawer import CameraControlsDrawer, ParameterControl
 from ui.camera_viewport import CameraViewportWidget
 from ui.camera_workers import AutoOpWorker, ImageConversionWorker, PinnedFrame, ViewModeSignals, ViewModeWorker

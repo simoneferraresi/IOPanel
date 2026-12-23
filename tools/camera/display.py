@@ -28,7 +28,6 @@ if __package__ in {None, ""}:
     if _repo_root not in sys.path:
         sys.path.insert(0, _repo_root)
 
-from config_model import CameraConfig
 from hardware.camera import VimbaCam
 from hardware.camera_capabilities import (
     FEATURE_ALIASES,
@@ -41,6 +40,7 @@ from hardware.camera_capabilities import (
     report_value,
 )
 from hardware.camera_discovery import DISCOVERY_TIMEOUT_SECONDS, wait_for_cameras_by_id
+from logic.config_model import CameraConfig
 from tools._common.env_meta import git_revision, utc_now_iso
 from tools._common.json_io import write_json
 from tools._common.qt_cli import ensure_qapplication

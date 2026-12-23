@@ -25,10 +25,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app_settings import AppSettings
-from config_model import AppConfig
 from hardware.edfa_types import EDFAState
 from hardware.interfaces import AbstractCT400, AbstractPiezo, is_simulated_ct400
+from logic.config_model import AppConfig
 from logic.ct400_state_machine import CT400ConnectionSnapshot, CT400Status
 from logic.device_lease_registry import DeviceLeaseRegistry
 from logic.matlab_engine_manager import MATLAB_ENGINE_AVAILABLE, MatlabEngineManager
@@ -36,6 +35,7 @@ from logic.scan_settings import ScanSettings
 from logic.shutdown_coordinator import PendingCloseFlag, ShutdownCoordinator
 from logic.synchronized_owner_leases import SynchronizedOwnerLeases
 from logic.task_runner import TaskRunner
+from ui.app_settings import AppSettings
 from ui.application_icons import application_icon
 from ui.ct400_monitor_panel import HistogramControlPanel
 from ui.plots.histogram_widget import HistogramWidget

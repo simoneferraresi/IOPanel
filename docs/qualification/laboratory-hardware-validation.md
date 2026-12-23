@@ -86,7 +86,7 @@ Expected: the recorded commit is the intended release; the environment resolves 
 Validate the lab-local INI without constructing a window or opening devices:
 
 ```powershell
-uv run python -c "from pathlib import Path; from app import load_raw_config_from_ini; from config_model import AppConfig; AppConfig.from_ini_dict(load_raw_config_from_ini(Path('config.lab.ini'))); print('Configuration is valid')"
+uv run python -c "from pathlib import Path; from app import load_raw_config_from_ini; from logic.config_model import AppConfig; AppConfig.from_ini_dict(load_raw_config_from_ini(Path('config.lab.ini'))); print('Configuration is valid')"
 ```
 
 Create `config.lab.ini` only if it does not already exist, by copying the checked-in example and reviewing every value; never overwrite an existing lab configuration. For a repository-only smoke check, the same command can target `config.ini`.

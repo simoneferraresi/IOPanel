@@ -8,7 +8,6 @@ from PySide6.QtCore import QTimer, Signal, Slot
 from PySide6.QtGui import QCloseEvent, QHideEvent, QIcon, QShowEvent
 from PySide6.QtWidgets import QWidget
 
-from app_settings import AppSettings
 from hardware.pm5020_types import ChannelConfig, PM5020State, PowerChannel, PowerReading
 from logic.pm5020_presenter import (
     HISTORY_SECONDS,
@@ -19,6 +18,7 @@ from logic.pm5020_presenter import (
 )
 from logic.pm5020_session import PM5020PanelEnv, PM5020SessionState, pm5020_lease_flags
 from logic.pm5020_trace_export import MAX_PM5020_TRACE_SAMPLES, build_pm5020_trace_export_from_columns
+from ui.app_settings import AppSettings
 from ui.pm5020_actions import PM5020ActionCoordinator
 from ui.pm5020_channel_widget import PM5020ChannelControls
 from ui.pm5020_controls_view import (

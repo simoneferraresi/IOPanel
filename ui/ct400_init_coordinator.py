@@ -11,9 +11,9 @@ from PySide6.QtCore import QObject, Qt, Signal, Slot
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import QMainWindow
 
-from config_model import AppConfig
 from hardware.interfaces import AbstractCT400, is_non_simulated_ct400, is_simulated_ct400
 from logic import ct400_controller_presenter as _pres
+from logic.config_model import AppConfig
 from logic.ct400_state_machine import CT400OperationState, CT400StateMachine, CT400Status
 from logic.device_lease_registry import ResourceSnapshot
 from logic.shutdown_coordinator import PendingCloseFlag, ShutdownCoordinator

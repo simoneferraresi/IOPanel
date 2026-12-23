@@ -11,8 +11,8 @@ import pytest
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QLabel, QWidget
 
-from config_model import CameraConfig
 from hardware.simulated_camera import SimulatedCamera
+from logic.config_model import CameraConfig
 from tests.pure_helpers import FakeDevice, FakeFeature, make_gate
 from tools.camera import display as display_diagnostic
 from tools.camera.display import DiagnosticCameraWindow, InstrumentedCameraPanel, validate_args

@@ -9,7 +9,8 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from config_model import (
+from hardware.ct400_types import LaserSource
+from logic.config_model import (
     AppConfig,
     CameraConfig,
     ConfigLoadError,
@@ -27,7 +28,6 @@ from config_model import (
     UIConfig,
     load_raw_config_from_ini,
 )
-from hardware.ct400_types import LaserSource
 
 
 def test_defaults_aliases_case_insensitivity_and_non_mutation() -> None:

@@ -11,12 +11,12 @@ import shiboken6
 from PySide6.QtCore import QCoreApplication, Qt
 from PySide6.QtWidgets import QMessageBox
 
-from config_model import AppConfig
 from hardware import ct400_init_worker
 from hardware.ct400_init_worker import CT400InitOutcome
 from hardware.ct400_types import Enable, InstrumentError, LaserInput, ScanWaitResult
 from hardware.dummy_ct400 import DummyCT400
 from hardware.interfaces import CT400SafetyIssue
+from logic.config_model import AppConfig
 from logic.ct400_state_machine import CT400OperationState, CT400Status
 from logic.device_lease_registry import DeviceLeaseRegistry
 from logic.synchronized_owner_leases import SynchronizedOwnerLeases

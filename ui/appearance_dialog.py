@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from application_icon_registry import DEFAULT_APPLICATION_ICON_ID
+from logic.application_icon_registry import DEFAULT_APPLICATION_ICON_ID
 from ui.application_icons import APPLICATION_ICON_IDS, APPLICATION_ICONS, application_icon
 
 

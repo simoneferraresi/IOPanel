@@ -11,9 +11,9 @@ from PySide6.QtCore import QMetaObject, QSignalBlocker, Qt, QThread, QTimer, Sig
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import QWidget
 
-from config_model import AppConfig
 from hardware.ct400_types import Enable, LaserInput, PowerData
 from hardware.interfaces import AbstractCT400, CT400SafetyIssue
+from logic.config_model import AppConfig
 from logic.ct400_panel_presenter import MonitorInputDraft, map_detector_powers_to_ui, validate_monitor_inputs
 from logic.ct400_workers import PowerFetchWorker
 from logic.laser_power import format_wavelength_nm, resolve_safe_disable_parameters

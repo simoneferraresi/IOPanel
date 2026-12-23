@@ -9,10 +9,10 @@ from PySide6.QtCore import QLocale
 from PySide6.QtGui import QValidator
 from PySide6.QtTest import QTest
 
-from config_model import AppConfig
 from hardware.alignment_worker import AlignmentSettings, AlignmentWorker, MappingSettings
 from hardware.ct400_types import Enable, LaserInput
 from hardware.dummy_ct400 import DummyCT400
+from logic.config_model import AppConfig
 from logic.laser_power import DEFAULT_MAX_LASER_POWER_MW, DEFAULT_MIN_LASER_POWER_MW, format_wavelength_nm
 from logic.scan_settings import ScanSettings
 from tests.qt_helpers import build_test_mainwindow, module_widget_scope, stub_message_boxes

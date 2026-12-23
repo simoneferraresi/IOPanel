@@ -492,7 +492,7 @@ def test_license_and_third_party_notices_compliance_files() -> None:
     license_text = (ROOT / "LICENSE").read_text(encoding="utf-8")
     assert "MIT License" in license_text and "[2025]" not in license_text and "[Simone Ferraresi]" not in license_text
 
-    notices_text = (ROOT / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
+    notices_text = (ROOT / "packaging" / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
     for token in (
         "PySide6",
         "LGPL-3.0",
@@ -514,7 +514,7 @@ def test_license_and_third_party_notices_compliance_files() -> None:
     assert "SIL OPEN FONT LICENSE Version 1.1" in ofl_text
     assert "GNU LESSER GENERAL PUBLIC LICENSE" in lgpl_text and "Version 3, 29 June 2007" in lgpl_text
     assert "GNU GENERAL PUBLIC LICENSE" in gpl_text and "Version 3, 29 June 2007" in gpl_text
-    assert (ROOT / "assets" / "icons" / "windows" / "optical_burst.ico").is_file()
+    assert (ROOT / "packaging" / "icons" / "windows" / "optical_burst.ico").is_file()
 
 
 def test_pyinstaller_spec_contract_tomllib_deps_and_pruning_budget(
@@ -698,7 +698,7 @@ def test_pyinstaller_spec_contract_tomllib_deps_and_pruning_budget(
     exe_kwargs = recorded["exe_kwargs"]
     assert isinstance(exe_kwargs, dict)
     assert exe_kwargs["exclude_binaries"] is True
-    assert Path(exe_kwargs["icon"]) == ROOT / "assets" / "icons" / "windows" / "optical_burst.ico"
+    assert Path(exe_kwargs["icon"]) == ROOT / "packaging" / "icons" / "windows" / "optical_burst.ico"
 
     # 4. Compliance files (including packaging/licenses/OFL.txt) copied to top-level dist/IOPanel/.
     dist_root = dist_base / "IOPanel"

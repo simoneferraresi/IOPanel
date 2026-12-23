@@ -43,7 +43,7 @@ def characterize(
     from PySide6.QtCore import QCoreApplication, QEvent, QEventLoop, QObject, QSettings, QTimer
     from PySide6.QtWidgets import QApplication
 
-    from config_model import InstrumentsConfig
+    from logic.config_model import InstrumentsConfig
     from logic.matlab_engine_manager import MATLAB_ENGINE_AVAILABLE
     from ui.shell.app_services import AppServices, UiWidgetFactories
 

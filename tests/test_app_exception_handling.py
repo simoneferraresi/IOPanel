@@ -19,13 +19,13 @@ from PySide6.QtCore import QCoreApplication, QEvent, QObject, Signal
 from PySide6.QtWidgets import QMessageBox
 
 import app
-from config_model import AppConfig, CameraConfig
 from hardware.ct400 import CT400
 from hardware.ct400_init_worker import CT400InitOutcome, CT400InitWorker
 from hardware.ct400_types import Enable, LaserInput
 from hardware.dummy_ct400 import DummyCT400
 from hardware.piezo_init_worker import PiezoInitWorker
 from hardware.simulated_camera import SimulatedCamera
+from logic.config_model import AppConfig, CameraConfig
 from logic.matlab_engine_manager import MatlabEngineState
 from logic.scan_settings import ScanSettings
 from logic.task_runner import BaseWorker, TaskRunner
@@ -78,7 +78,7 @@ import shiboken6
 from PySide6.QtCore import QCoreApplication, QEvent, QObject, QThread, QThreadPool, QTimer, Signal, Slot
 from PySide6.QtWidgets import QApplication, QMessageBox
 import app as iopanel_app
-from config_model import CameraConfig
+from logic.config_model import CameraConfig
 from hardware.alignment_worker import AlignmentWorker, MappingSettings
 from hardware.dummy_ct400 import DummyCT400
 from hardware.simulated_camera import SimulatedCamera

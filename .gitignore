@@ -109,9 +109,9 @@ ENV/
 camera-validation-results/
 
 # Reviewed app-icon candidates: retain references, masters, and Windows assets.
-!assets/icons/source/*_reference.png
-!assets/icons/svg/*.svg
+!packaging/icons/source/*_reference.png
+!packaging/icons/svg/*.svg
 # PNG exports and visual diagnostics are reproducible and remain available locally.
-/assets/icons/png/
-/assets/icons/validation/
+/packaging/icons/png/
+/packaging/icons/validation/
 /.icon-tools/

@@ -10,7 +10,7 @@ from PyInstaller.building.datastruct import TOC
 from PyInstaller.utils.hooks import collect_submodules, copy_metadata
 
 repo_root = Path(SPECPATH).parent
-icon_path = repo_root / "assets" / "icons" / "windows" / "optical_burst.ico"
+icon_path = repo_root / "packaging" / "icons" / "windows" / "optical_burst.ico"
 if not icon_path.is_file():
     raise FileNotFoundError(f"Required Windows application icon not found: {icon_path}")
 
@@ -36,7 +36,7 @@ CORE_DISTRIBUTIONS = _load_core_distributions(repo_root / "pyproject.toml")
 
 COMPLIANCE_FILES = (
     (repo_root / "LICENSE", "."),
-    (repo_root / "THIRD_PARTY_NOTICES.md", "."),
+    (repo_root / "packaging" / "THIRD_PARTY_NOTICES.md", "."),
     (repo_root / "packaging" / "licenses" / "OFL.txt", "licenses"),
     (repo_root / "packaging" / "licenses" / "LGPL-3.0.txt", "licenses"),
     (repo_root / "packaging" / "licenses" / "GPL-3.0.txt", "licenses"),

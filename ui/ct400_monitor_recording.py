@@ -20,9 +20,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from config_model import AppConfig
 from hardware.ct400_types import LaserInput, PowerData
 from hardware.interfaces import AbstractCT400
+from logic.config_model import AppConfig
 from logic.laser_power import WAVELENGTH_DISPLAY_DECIMALS
 from logic.power_monitor_recording import (
     PowerMonitorAcquisitionSettings,

@@ -17,10 +17,10 @@ from typing import TYPE_CHECKING, Literal
 from PySide6.QtCore import QObject, QSettings, QTimer
 from PySide6.QtWidgets import QApplication
 
-from app_settings import AppSettings
+from ui.app_settings import AppSettings
 
 if TYPE_CHECKING:
-    from config_model import AppConfig
+    from logic.config_model import AppConfig
     from ui.main_window import MainWindow
 
 __all__ = [

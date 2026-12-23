@@ -126,8 +126,10 @@ when the physical CT400 backend is selected.
 
 ### Operator-only device inventory scripts
 
-The standalone `cameras_info.py` and `find_piezos.py` scripts are retained
-for independent camera and piezo discovery on an authorized laboratory PC.
+The standalone `tools/discover/cameras.py` and `tools/discover/piezos.py`
+utilities (invoked via `python -m tools discover cameras` and
+`python -m tools discover piezos`) are retained for independent camera and
+piezo discovery on an authorized laboratory PC.
 Their `--help` options are safe in driver-free environments; actually
 running discovery enters the vendor SDK or loads a native DLL, so **do not
 invoke either during a live experiment**. The piezo tool accepts
@@ -174,7 +176,7 @@ does not itself package or install IOPanel.
 Before running with physical hardware, configure your site-specific connections in a local INI file (keep machine-specific paths and serial numbers out of git).
 
 1.  **Start from the Sanitized Template:** The checked-in `config.ini` in the project root is a sanitized template that defaults to simulation backends with physical cameras disabled. For a laboratory PC, copy it to a git-ignored `config.local.ini` or `config.lab.ini` and pass `--config config.local.ini`. For driver-free exploration or smoke tests with a simulated camera, use `packaging/config.simulation.ini`.
-2.  **Edit Configuration Sections** (schema enforced strictly by `config_model.py` with `extra="forbid"`):
+2.  **Edit Configuration Sections** (schema enforced strictly by `logic/config_model.py` with `extra="forbid"`):
     -   **`[App]` and `[Logging]` Sections:** Application display `name`, log `level`, rotating log `file`, `max_bytes`, and `backup_count`.
     -   **`[Instruments]` Section:**
         -   **CT400 / TUNICS:** `ct400_backend` (`simulation` or `physical`), `ct400_dll_path` (absolute path to `CT400_lib.dll`, using forward slashes `/`), `tunics_gpib_address`, and `tunics_laser_type`.
@@ -270,7 +272,7 @@ Qt updates the running app and window icon, which Windows uses for the running
 window, taskbar, and Alt+Tab where supported. This does not change an executable's
 embedded icon or existing pinned shortcuts. Executable builds configure their
 build-time icon separately (Optical Burst is the default icon asset under
-`assets/icons/windows/optical_burst.ico`, with Prism Spectrum available as an
+`packaging/icons/windows/optical_burst.ico`, with Prism Spectrum available as an
 alternative). Reproducible Windows one-folder packaging is defined in
 `packaging/IOPanel.spec` and `.github/workflows/windows-package.yml`; see
 [Windows one-folder packaging](windows-packaging.md) and
@@ -290,7 +292,7 @@ uv run --no-project --with-requirements tools/icons/requirements-icon-tools.txt 
 The exporter copies the 16, 24, 32, 48, 64, 128, and 256 px RGBA outputs for
 both identifiers from the generator's ignored output directory. To add a future
 candidate, first approve its vector master and generated PNGs, then add its
-stable identifier and display name in `application_icon_registry.py`, then
+stable identifier and display name in `logic/application_icon_registry.py`, then
 update `tests/test_qt_resources.py` and focused tests. The GUI and QSettings
 validator use that same shared registry.
 
@@ -315,7 +317,7 @@ deliberately avoids an out-of-date file-by-file snapshot.
 
 ## Per-user UI preferences
 
-IOPanel stores harmless interface preferences and recent output folders through Qt `QSettings` (managed via `app_settings.py`). This includes:
+IOPanel stores harmless interface preferences and recent output folders through Qt `QSettings` (managed via `ui/app_settings.py`). This includes:
 
 - Main window geometry, splitter sizes, and active tab (`MainWindow/*`)
 - Selected application icon (`Appearance/application_icon`)

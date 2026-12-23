@@ -27,7 +27,7 @@ directories (`calibration-example/`, `packaging/`, `performance-evidence/`,
   package size baseline, Wave-4 `IOPanel.spec` pruning addendum, and startup
   comparisons
 - [Standalone instrument discovery](guides/standalone-device-discovery.md) —
-  operator-only `cameras_info.py` and `find_piezos.py` utilities
+  operator-only `python -m tools discover cameras` and `piezos` utilities
 - [IPG EDFA read-only GUI](guides/edfa-m3-gui.md) — EDFA telemetry tab layout
   and safety boundaries
 
@@ -53,7 +53,7 @@ directories (`calibration-example/`, `packaging/`, `performance-evidence/`,
   PySide6/Qt 6.12.0 lifecycle policy
 - [Qt test lifecycle standards (detailed reference)](guides/qt-test-lifecycle-standards.md) —
   supplementary fixture, worker lifetime, and native-campaign reference
-- [Contribution guidelines](../CONTRIBUTING.md)
+- [Contribution guidelines](../.github/CONTRIBUTING.md)
 
 ## Hardware and laboratory qualification (`qualification/`)
 

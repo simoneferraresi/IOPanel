@@ -16,12 +16,12 @@ from PySide6.QtTest import QSignalSpy
 from PySide6.QtWidgets import QMessageBox
 
 import hardware.alignment_worker as alignment_worker_module
-from config_model import AppConfig
 from hardware.alignment_worker import AlignmentSettings, AlignmentWorker
 from hardware.ct400 import CT400, CT400CommunicationError, CT400Error
 from hardware.ct400_types import Enable, LaserInput, PowerData, ScanWaitResult
 from hardware.dummy_ct400 import DummyCT400
 from hardware.interfaces import CT400SafetyIssue, is_non_simulated_ct400, is_simulated_ct400
+from logic.config_model import AppConfig
 from logic.device_lease_registry import DeviceResource, LeaseState
 from logic.scan_settings import ScanSettings
 from tests.qt_helpers import (

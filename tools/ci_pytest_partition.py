@@ -2,7 +2,7 @@
 
 Partition by *module* so all parametrizations and fixtures within a file stay
 together:
-- ``pure``: AST-verified zero-Qt test modules (no PySide6/pyqtgraph/ui/app/app_settings
+- ``pure``: AST-verified zero-Qt test modules (no PySide6/pyqtgraph/ui/app
   imports anywhere in their transitive local import closure and no pytest-qt fixtures),
   executed with ``-p no:pytest-qt``.
 - ``camera``: Qt camera widget, recovery, MainWindow camera, and concurrent camera tests.
@@ -46,7 +46,6 @@ _FORBIDDEN_PURE_IMPORT_ROOTS = frozenset(
         "OpenGL",
         "ui",
         "app",
-        "app_settings",
     }
 )
 _QT_FIXTURE_NAMES = frozenset(
@@ -216,7 +215,6 @@ _SKIP_MODULE_INDEX_DIRS = frozenset(
         "dist",
         "output",
         "docs",
-        "assets",
         "packaging",
     }
 )

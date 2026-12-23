@@ -1,9 +1,9 @@
 # IOPanel application icons
 
-Both vector masters below are integrated into IOPanel via `application_icon_registry.py`
+Both vector masters below are integrated into IOPanel via `logic/application_icon_registry.py`
 and loaded directly from `resources/icons/app/` via Qt `icons:` search paths (`ui/assets.py`):
 **Optical Burst** (`optical_burst`) is the active default application and
-Windows executable icon (`assets/icons/windows/optical_burst.ico` in
+Windows executable icon (`packaging/icons/windows/optical_burst.ico` in
 `packaging/IOPanel.spec`), and **Prism Spectrum** (`prism_spectrum`) is
 available as a runtime-selectable alternative via **View → Application Icon…**.
 
@@ -198,9 +198,9 @@ variant could improve legibility; no such variant has been created or selected.
 At the pre-integration baseline HEAD `1f30e2f22452c025e38c7259d4273cdb7b9b45db`,
 `ui/main_window.py` used `QIcon(":/icons/laser.svg")` and there was no
 checked-in ICO or PyInstaller executable-icon configuration. Both icons have
-since been integrated: `application_icon_registry.py` registers `optical_burst`
+since been integrated: `logic/application_icon_registry.py` registers `optical_burst`
 (default) and `prism_spectrum`, `tools/icons/export_runtime_resources.py`
 exports pre-rendered PNGs into `resources/icons/app/` for runtime loading via
 `ui/assets.py` (bundled by `packaging/IOPanel.spec`), `packaging/IOPanel.spec`
-embeds `assets/icons/windows/optical_burst.ico`, and `tests/test_qt_resources.py`
+embeds `packaging/icons/windows/optical_burst.ico`, and `tests/test_qt_resources.py`
 verifies the runtime icon assets.

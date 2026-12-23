@@ -22,8 +22,8 @@ if __package__ in {None, ""}:
     if _repo_root not in sys.path:
         sys.path.insert(0, _repo_root)
 
-from config_model import CameraConfig
 from hardware.simulated_camera import SimulatedCamera
+from logic.config_model import CameraConfig
 from tools._common.env_meta import benchmark_environment, utc_now_iso
 from tools._common.json_io import write_json
 from tools._common.qt_cli import drain_deferred_deletes, ensure_qapplication

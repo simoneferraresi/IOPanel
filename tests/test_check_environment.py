@@ -15,12 +15,12 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
-import cameras_info
-import find_piezos
 from hardware import pm5020_sdk_loader
 from logic import dll_diagnostics
 from logic import environment_diagnostics as diagnostics
 from tools import check_environment as cli_diagnostics
+from tools.discover import cameras as cameras_info
+from tools.discover import piezos as find_piezos
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -443,7 +443,7 @@ def test_static_pm5020_piezo_and_edfa_config_preflight_without_hardware_imports(
     assert _statuses(diagnostics.config_checks(edfa_cfg)[0])["edfa.pyvisa"] == diagnostics.Status.OK
 
 
-# --- 2. Standalone operator discovery CLIs (cameras_info.py & find_piezos.py) ---
+# --- 2. Standalone operator discovery CLIs (tools/discover/cameras.py & piezos.py) ---
 
 
 def test_camera_inventory_cli_import_help_listing_and_missing_sdk(

@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw
 
-ROOT = Path(__file__).resolve().parents[2] / "assets" / "icons"
+ROOT = Path(__file__).resolve().parents[2] / "packaging" / "icons"
 SIZES = (16, 24, 32, 48, 64, 128, 256)
 
 

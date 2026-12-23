@@ -21,9 +21,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from config_model import AppConfig
 from hardware.ct400_types import LaserInput
 from hardware.interfaces import AbstractCT400, is_simulated_ct400
+from logic.config_model import AppConfig
 from logic.ct400_panel_presenter import (
     CT400ActionPolicyState,
     CT400ControlAvailability,

@@ -15,11 +15,11 @@ from PySide6.QtCore import QCoreApplication, QEvent, QSettings
 from PySide6.QtWidgets import QApplication
 
 import app
-from app_settings import AppSettings
-from config_model import AppConfig
 from hardware import ct400_init_worker
 from hardware.dummy_ct400 import DummyCT400
+from logic.config_model import AppConfig
 from ui import main_window as main_window_module
+from ui.app_settings import AppSettings
 from ui.plots import matlab_fig_export
 from ui.shell import camera_controller
 

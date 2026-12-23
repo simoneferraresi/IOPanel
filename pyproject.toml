@@ -106,15 +106,8 @@ default-groups = ["lab"]
 
 [tool.ty.src]
 include = [
-    # 100% of root production entrypoints
+    # Root production entrypoint
     "app.py",
-    "app_opengl_smoke.py",
-    "app_settings.py",
-    "app_smoke.py",
-    "application_icon_registry.py",
-    "cameras_info.py",
-    "config_model.py",
-    "find_piezos.py",
     # 100% of production packages & maintained tools (directory-level so new modules cannot escape)
     "hardware",
     "logic",
@@ -136,3 +129,20 @@ missing-override-decorator = "error"
 testpaths = ["tests"]
 pythonpath = ["."]
 xfail_strict = true
+
+# Git hooks managed by prek (keep ruff invoked from the locked uv environment).
+[[tool.prek.repos]]
+repo = "builtin"
+hooks = [
+    { id = "check-yaml" },
+    # Preserve verbatim upstream third-party license texts under packaging/licenses/.
+    { id = "end-of-file-fixer", exclude = "^packaging/licenses/" },
+    { id = "trailing-whitespace", exclude = "^packaging/licenses/" },
+]
+
+[[tool.prek.repos]]
+repo = "local"
+hooks = [
+    { id = "ruff-check", name = "ruff check", entry = "uv run --no-default-groups --no-sync ruff check --force-exclude --fix", language = "system", types_or = ["python", "pyi"], require_serial = true },
+    { id = "ruff-format", name = "ruff format", entry = "uv run --no-default-groups --no-sync ruff format --force-exclude", language = "system", types_or = ["python", "pyi"], require_serial = true },
+]

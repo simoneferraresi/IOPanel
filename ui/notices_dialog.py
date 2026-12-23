@@ -60,7 +60,7 @@ _NOTICE_TAB_SPECS: tuple[_NoticeTabSpec, ...] = (
     _NoticeTabSpec(
         title="Notices",
         object_name="thirdPartyNoticesText",
-        candidates=("THIRD_PARTY_NOTICES.md",),
+        candidates=("THIRD_PARTY_NOTICES.md", "packaging/THIRD_PARTY_NOTICES.md"),
         fallback=_NOTICES_FALLBACK,
     ),
     _NoticeTabSpec(

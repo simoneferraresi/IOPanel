@@ -14,13 +14,13 @@ from PySide6 import QtGui, QtWidgets
 from PySide6.QtCore import Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtWidgets import QLabel, QSizePolicy, QToolButton, QVBoxLayout, QWidget
 
-from app_settings import AppSettings
 from hardware.ct400_types import Detector
 from logic.matlab_engine_manager import MatlabEngineManager
 from logic.plot_geometry import build_wavelength_lookup
 from logic.scan_import import ImportedScan
 from logic.scan_measurement import ScanMeasurement
 from logic.scan_settings import ScanSettings
+from ui.app_settings import AppSettings
 from ui.plots import canvas as plot_canvas
 from ui.plots.canvas import DelegateAttr, DelegateMethod
 from ui.plots.matlab_fig_export import (
